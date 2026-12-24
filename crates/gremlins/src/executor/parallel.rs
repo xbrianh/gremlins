@@ -344,9 +344,6 @@ impl<'a> ParallelGroup<'a> {
         if completed || child.has_published_success() {
             return Ok(PreparedChild::Completed(child.into_child_result()));
         }
-        child = child
-            .recover_resume()
-            .map_err(|error| error.into_child_error())?;
         if child.terminal_cursor_done() {
             return Ok(PreparedChild::Terminal(child.into_child_result()));
         }
@@ -356,9 +353,6 @@ impl<'a> ParallelGroup<'a> {
             )));
         }
         child.install_config(gremlin.runtime_config.settings.clone());
-        if let Some(selection) = &gremlin.runtime_config.resolved_model_selection {
-            child.apply_selection(selection)?;
-        }
         child.runtime_config.registry = Some(registry.clone());
         child.scripts = gremlin.scripts.clone();
         child.init_runtime(None).await?;
@@ -729,10 +723,8 @@ mod tests {
 
     #[tokio::test]
     async fn recorded_child_corrupt_definition_is_rejected_without_refork_or_replay() {
-        assert_recorded_child_rejected(
-            crate::executor::gremlin::write_invalid_definition_archive_json,
-        )
-        .await;
+        assert_recorded_child_rejected(crate::executor::gremlin::write_invalid_definition_json)
+            .await;
     }
 
     #[tokio::test]

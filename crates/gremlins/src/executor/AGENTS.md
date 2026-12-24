@@ -42,7 +42,8 @@ take no lock.
 | `gremlin/primitives.rs` | Worker-owned model/client selection and agent/exec checkout preparation on the exact retained backing. |
 | `gremlin/conversations.rs` | Worker-owned chat/pipeline conversation scope, fresh-slot reset, restore, delta/replacement persistence and cancellation policy. |
 | `gremlin/bootstrap_outputs.rs` | Private bootstrap output checkout preparation, substitution aliases, regular-file validation and import on the worker's backing. |
-| `gremlin/resume.rs` | `ResumeModelInput`, `Gremlin::recover_resume`, `Gremlin::prepare_resume` and `Gremlin::apply_selection`: consuming recovery, resume planning, child selection publication, ordinary resume publication, and protected successor publication. |
+| `gremlin/resume.rs` | `Gremlin::prepare_resume`: resume planning, ordinary resume publication, and protected successor publication. |
+| `gremlin/snapshot.rs` | The run's definition snapshot: written once at creation, read by workers, views and export. |
 | `gremlin/fork.rs` | Child construction for a destination ID whose lock the caller holds, model/client selection, inherited state and missing-field defaults, and definition snapshot. |
 | `gremlin/workspace.rs` | Workspace copying, fork and clean commands, and workspace removal. |
 | `gremlin/stage_errors.rs` | Private Gremlin-owned stage-error selection, first-writer record policy, best-effort current status, strict explicit-suffix resume reads, and authorized bail retirement over physical storage primitives. |
@@ -78,7 +79,7 @@ summarizes one chat ID at a time. It selects the attempt with Gremlin's winner
 rule, rereads only that attempt's checkpoint, and returns a detached
 `ChatAttemptSummary` of optional string facts. A nonempty string `attempt`
 selects the bail diagnostic to read; numeric attempts never do. It never opens a
-writable store, recovers, locks or writes. The TUI owns matching and presentation.
+writable store, locks or writes. The TUI owns matching and presentation.
 
 ## Gremlin
 
@@ -114,8 +115,8 @@ Construction is cheap: it only sets identity and paths. Definition loading,
 input registration and environment resolution happen in `Gremlin::prepare_run`
 (`gremlin/runtime.rs`). Reading metadata or cleaning never pays for the runtime.
 
-Read-only access goes through `GremlinView::from(id)`, which takes no lock and
-never recovers. `status_view` is an open-time snapshot; log, marker, exit,
+Read-only access goes through `GremlinView::from(id)`, which takes no lock.
+`status_view` is an open-time snapshot; log, marker, exit,
 tries, definition, active-invocation and usage reads are live. Display locations
 are rendered by the backing for people; never parse or probe them.
 
@@ -130,7 +131,7 @@ never falls back to a runner-up.
 
 The catalogue (`gremlins ls`/status) groups attempts by recorded ID, else the
 key's base, else the key. It keeps the greatest key per run and omits closed or
-empty runs. It opens no store and does no recovery or writes.
+empty runs. It opens no store and does no writes.
 
 Purge confirms each attempt's checkpoint names the run before removing it.
 Ambiguous, foreign or unreadable attempts are retained with a warning.
@@ -145,35 +146,25 @@ committed history:
 
 - Running runs are rejected. `done` requires an explicit stage. Otherwise the
   run must be stopped or have a recorded bail.
-- A model change is validated after eligibility and replaces the committed
-  definition's model selection.
 - The saved cursor is validated, even for rewinds.
 
-Ordinary resume publishes on the same worker and backing. An explicit-stage
+Resume never changes the definition snapshot. `definition.json` is written once,
+when the run or fork child is created; only state surgery changes it later.
+
+Ordinary resume publishes on the same worker and backing: it rereads the
+checkpoint, fails if it no longer matches the planned snapshot, deletes the
+finished marker and then conditionally replaces the checkpoint. An explicit-stage
 rewind instead publishes a successor attempt through `publish_rewind`: Gremlin
 rereads the source, checks it still matches the planned snapshot and selects
 which bindings to carry. `publish_successor` stages the successor fully and
 promotes it atomically only if the source checkpoint still has the version
-Gremlin read. A mismatch fails; nothing replans or retries. The successor starts
-with empty accounting, no log and no completion marker.
+Gremlin read. A mismatch fails; nothing replans or retries. The successor
+carries the run log, token usage and definition snapshot, and no completion
+marker.
 
-Definition publication is journaled. `replace_checkpoint_durably` installs a
-journal, the checkpoint and any new archive. A failure after the journal is
-installed returns `DurableWrite::FailedPrecommit` and Gremlin settles recovery
-at once. Ordinary resume additionally removes the finished marker before it
-may dispatch; failure there blocks dispatch.
-
-Recovery: `StateStore::read_recovery` returns the journal's evidence and
-Gremlin decides whether the target committed, passing a `RecoverySettlement` to
-`settle_recovery`. Recovery never rewrites the checkpoint, rolls back or
-retries. `Gremlin::recover_resume` consumes an unstarted worker; if evidence was
-settled it reopens under the same ID lock. Ordinary opens and views never
-recover.
-
-Parallel child restoration recovers each recorded child, applies the parent's
-resolved model selection with `Gremlin::apply_selection`, and only after
-runtime initialization calls `Gremlin::admit_relaunch`, which deletes the
-finished marker. Any failure blocks the launch.
+Parallel child restoration reopens each recorded child and only after runtime
+initialization calls `Gremlin::admit_relaunch`, which deletes the finished
+marker. Any failure blocks the launch.
 
 Rewind seeds for parallel children are parsed by Gremlin before scheduling;
 parallel carries them without interpreting them. Importing retained inputs into

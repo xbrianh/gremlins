@@ -1,5 +1,4 @@
 use super::*;
-use crate::executor::gremlin::definition_read::DefinitionReadError;
 use crate::executor::gremlin::history;
 use crate::executor::gremlin::GremlinView;
 use crate::executor::state;
@@ -428,38 +427,12 @@ fn persisted_status_preserves_running_when_finished_marker_lookup_fails() {
     assert_eq!(list_runs()[0].view.status, "running");
 }
 
-#[test]
-fn definition_bytes_revision_is_authoritative() {
-    let _sandbox = Sandbox::new();
-    let (store, evidence) = create("gr-definition", json!({}));
-    let gremlin = GremlinView::from("gr-definition").unwrap();
-    let committed = br#"{"stages":[]}"#;
-    crate::executor::gremlin::publication::initialize(store.as_ref(), committed).unwrap();
-    evidence.overwrite_definition_alias(b"stale");
-    assert_eq!(gremlin.definition_bytes().unwrap(), committed);
-    for revision in [Value::Null, json!(42), json!("missing"), json!("")] {
-        {
-            let snapshot = store.read_checkpoint().expect("read fixture checkpoint");
-            let mut candidate = snapshot.decode_object().expect("decode fixture checkpoint");
-            candidate.insert("definition_revision".into(), revision);
-            let bytes = serde_json::to_vec(&candidate).expect("serialize fixture checkpoint");
-            assert_eq!(
-                store
-                    .replace_checkpoint(snapshot.version(), &bytes)
-                    .expect("replace fixture checkpoint"),
-                crate::executor::state::contracts::CheckpointWrite::Applied,
-            );
-        }
-        assert!(gremlin.definition_bytes().is_err());
-    }
-}
-
 #[tokio::test]
 async fn definition_snapshot_reads_saved_sequence_without_loading_runtime() {
     use crate::definition::{ExecutorStage, GremlinDefinition};
 
     let _sandbox = Sandbox::new();
-    let (store, evidence) = create("gr-snapshot", json!({}));
+    let (store, _evidence) = create("gr-snapshot", json!({}));
     let saved = json!({
         "name": "saved", "default_model": "openai/true",
         "stages": [
@@ -470,12 +443,8 @@ async fn definition_snapshot_reads_saved_sequence_without_loading_runtime() {
             {"name": "publish", "type": "exec", "options": {"cmds": ["true"]}}
         ]
     });
-    crate::executor::gremlin::publication::initialize(
-        store.as_ref(),
-        &serde_json::to_vec(&saved).unwrap(),
-    )
-    .unwrap();
-    evidence.overwrite_definition_alias(b"stale");
+    crate::executor::gremlin::snapshot::save(store.as_ref(), &serde_json::to_vec(&saved).unwrap())
+        .unwrap();
     let gremlin = GremlinView::from("gr-snapshot").unwrap();
     let before = history::materialize(store.as_ref());
     let mut definition = gremlin.definition_snapshot().unwrap();
@@ -508,7 +477,7 @@ async fn definition_snapshot_reads_saved_sequence_without_loading_runtime() {
 fn definition_snapshot_rejects_corrupt_saved_bytes() {
     let _sandbox = Sandbox::new();
     let (store, _evidence) = create("gr-corrupt-snapshot", json!({}));
-    crate::executor::gremlin::publication::initialize(store.as_ref(), b"not a definition").unwrap();
+    crate::executor::gremlin::snapshot::save(store.as_ref(), b"not a definition").unwrap();
     let gremlin = GremlinView::from("gr-corrupt-snapshot").unwrap();
     assert_eq!(gremlin.definition_bytes().unwrap(), b"not a definition");
     let error = gremlin.definition_snapshot().unwrap_err();
@@ -517,24 +486,6 @@ fn definition_snapshot_rejects_corrupt_saved_bytes() {
         crate::executor::gremlin::DefinitionSnapshotError::Parse(_)
     ));
     assert!(error.to_string().starts_with("failed to parse definition:"));
-}
-
-#[test]
-fn definition_errors_preserve_caller_specific_context() {
-    {
-        let (error, persisted) = (
-            DefinitionReadError::Revision("missing".into()),
-            "failed to read definition revision: missing",
-        );
-        assert_eq!(error.query_message(), "missing");
-        assert_eq!(error.to_string(), persisted);
-    }
-    let error = DefinitionReadError::InvalidRevision;
-    assert_eq!(
-        error.query_message(),
-        "invalid definition_revision: expected a string"
-    );
-    assert_eq!(error.to_string(), error.query_message());
 }
 
 #[test]

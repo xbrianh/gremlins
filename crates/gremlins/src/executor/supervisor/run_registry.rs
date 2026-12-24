@@ -17,7 +17,7 @@ use crate::clients::cancel::CancelToken;
 use crate::clients::interactive::InteractiveHandle;
 use crate::executor::gremlin::{
     validate_gremlin_id, ChildResult, Gremlin, GremlinStatus, GremlinView, PersistedStop,
-    ReadyPipeline, ResumeModelInput, TerminalOwner,
+    ReadyPipeline, TerminalOwner,
 };
 use crate::executor::run::RunCompletion;
 use crate::executor::state;
@@ -466,30 +466,17 @@ impl RunRegistry {
         Gremlin::put_finished_artifact(id, artifact, content).await
     }
 
-    pub(crate) async fn snapshot_run(
-        self: &Arc<Self>,
-        id: &str,
-    ) -> Result<(std::path::PathBuf, usize), String> {
-        let _lock = self
-            .lock_for_mutation(id, || {
-                format!("gremlin {id} is running — use `gremlins stop {id}` first")
-            })
-            .await?;
-        Gremlin::refresh_snapshot(id)
-    }
-
     /// Publish and register a resume while holding the run's ID lock.
     pub(super) async fn resume_run(
         self: &Arc<Self>,
         id: &str,
         requested_stage: Option<String>,
-        model: ResumeModelInput,
     ) -> Result<String, String> {
         let lock = self
             .lock_for_mutation(id, || format!("gremlin {id} is already running"))
             .await?;
         let (gremlin, resume_stage, definition_name) =
-            Gremlin::prepare_resume(id, requested_stage, model).await?;
+            Gremlin::prepare_resume(id, requested_stage).await?;
         self.launch_locked(
             lock,
             gremlin,

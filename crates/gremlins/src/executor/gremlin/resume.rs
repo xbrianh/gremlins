@@ -6,7 +6,7 @@ use serde_json::Value;
 
 use super::{history, stage_errors, validate_gremlin_id, Gremlin};
 use crate::config;
-use crate::definition::{ResolvedModelSelection, StaticDefinition};
+use crate::definition::StaticDefinition;
 use crate::executor::checkout::Checkout;
 use crate::executor::state;
 use crate::executor::state::contracts::{ArtifactRead, BindingSelection};
@@ -61,83 +61,28 @@ impl RewindSeed {
     }
 }
 
-/// Transport-independent model input. Invalid input is rejected only after
-/// persisted resume eligibility has been checked.
-pub(in crate::executor) enum ResumeModelInput {
-    Absent,
-    Selection(String),
-    Invalid,
-}
-
-pub(in crate::executor) struct ResumeRecoveryError(RecoveryFailure);
-
-enum RecoveryFailure {
-    Recovery(String),
-    Worker(RunError),
-}
-
-impl ResumeRecoveryError {
-    fn into_resume_error(self, id: &str) -> String {
-        match self.0 {
-            RecoveryFailure::Recovery(error) => {
-                format!("gremlin {id}: failed to recover resume: {error}")
-            }
-            RecoveryFailure::Worker(error) => format!("gremlin {id}: {error}"),
-        }
-    }
-
-    pub(in crate::executor) fn into_child_error(self) -> RunError {
-        match self.0 {
-            RecoveryFailure::Recovery(error) => RunError::Message(error),
-            RecoveryFailure::Worker(error) => error,
-        }
-    }
-}
-
-/// Select the predecessor from the expected source before editing the destination.
-/// Invalid types fail here; archive names and presence are checked at publication.
+/// The rewind successor's checkpoint: the planned state without live invocations.
 pub(in crate::executor) fn prepare_rewind_destination(
-    expected: &serde_json::Map<String, Value>,
     planned: &serde_json::Map<String, Value>,
-    replacement: Option<&[u8]>,
-) -> Result<(Vec<u8>, state::contracts::NamespaceCompanions), String> {
-    let predecessor = super::publication::predecessor(expected)?;
+) -> Result<Vec<u8>, String> {
     let mut destination = planned.clone();
     destination.remove(super::ACTIVE_INVOCATIONS);
-    for field in ["definition_revision", "definition_history"] {
-        destination.remove(field);
-        if let Some(value) = expected.get(field) {
-            destination.insert(field.into(), value.clone());
-        }
-    }
-    let payload = replacement
-        .map(|bytes| {
-            let id =
-                super::publication::prepare_revision(&mut destination, bytes, &Default::default())?;
-            super::publication::insert_publication_id(&mut destination)?;
-            Ok::<_, String>(state::contracts::ImmutableEntry::new(id, bytes.to_vec()))
-        })
-        .transpose()?;
-    let checkpoint = serde_json::to_vec(&destination).map_err(|error| error.to_string())?;
-    let companions = state::contracts::NamespaceCompanions::new(
-        predecessor,
-        payload,
-        vec![
-            state::contracts::NamespaceCopySlot::SLOT_0,
-            state::contracts::NamespaceCopySlot::SLOT_1,
-        ],
-    );
-    Ok((checkpoint, companions))
+    serde_json::to_vec(&destination).map_err(|error| error.to_string())
 }
+
+/// The successor carries the run log, token usage and definition snapshot.
+const SUCCESSOR_COPIES: [state::contracts::NamespaceCopySlot; 3] = [
+    state::contracts::NamespaceCopySlot::SLOT_0,
+    state::contracts::NamespaceCopySlot::SLOT_1,
+    state::contracts::NamespaceCopySlot::SLOT_2,
+];
 
 pub(in crate::executor) async fn publish_rewind(
     source: &dyn state::contracts::StateStore,
     expected: &serde_json::Map<String, Value>,
     keys: &[String],
     checkpoint: &[u8],
-    companions: &state::contracts::NamespaceCompanions,
 ) -> Result<Box<dyn state::contracts::StateStore + Send + Sync>, Box<dyn std::error::Error>> {
-    Gremlin::recover_checkpoint(source)?;
     let (snapshot, observed) = history::read_planning_pair(source)?;
     if &observed != expected {
         return Err("resume conflict: state changed since planning".into());
@@ -157,8 +102,41 @@ pub(in crate::executor) async fn publish_rewind(
         })
         .collect();
     source
-        .publish_successor(snapshot.version(), &selections, checkpoint, companions)
+        .publish_successor(
+            snapshot.version(),
+            &selections,
+            checkpoint,
+            &SUCCESSOR_COPIES,
+        )
         .await
+}
+
+/// Publish `fields` over the planned state if it is unchanged since planning.
+/// The finished marker goes first: a crash between the two leaves a stopped run.
+pub(super) fn publish_resume(
+    store: &dyn state::contracts::StateStore,
+    expected: &serde_json::Map<String, Value>,
+    fields: &serde_json::Map<String, Value>,
+) -> Result<(), String> {
+    let conflict = || "resume conflict: state changed since planning".to_owned();
+    let (snapshot, observed) =
+        history::read_planning_pair(store).map_err(|error| error.to_string())?;
+    if &observed != expected {
+        return Err(conflict());
+    }
+    let mut destination = snapshot.decode_object().map_err(|e| e.to_string())?;
+    destination.extend(fields.clone());
+    let bytes = serde_json::to_vec(&destination).map_err(|e| e.to_string())?;
+    super::FINISHED_SLOT
+        .delete(store)
+        .map_err(|error| error.to_string())?;
+    match store
+        .replace_checkpoint(snapshot.version(), &bytes)
+        .map_err(|error| error.to_string())?
+    {
+        state::contracts::CheckpointWrite::Applied => Ok(()),
+        state::contracts::CheckpointWrite::Conflict => Err(conflict()),
+    }
 }
 
 impl Gremlin {
@@ -178,71 +156,6 @@ impl Gremlin {
         crate::executor::rewind::recorded_child_seed(snapshot, bindings, path).await
     }
 
-    /// Recover an unstarted persisted worker. The caller holds its ID lock.
-    pub(in crate::executor) fn recover_resume(self) -> Result<Self, ResumeRecoveryError> {
-        let recovery = Self::recover_checkpoint(self.state.as_ref())
-            .map_err(|error| ResumeRecoveryError(RecoveryFailure::Recovery(error.to_string())))?;
-        match recovery {
-            state::contracts::CheckpointRecovery::Clean => Ok(self),
-            state::contracts::CheckpointRecovery::Recovered => {
-                let id = self.id.to_string();
-                drop(self);
-                Self::open(&id).map_err(|error| ResumeRecoveryError(RecoveryFailure::Worker(error)))
-            }
-        }
-    }
-
-    /// Publish an inherited resolved selection on this worker's backing.
-    pub(in crate::executor) fn apply_selection(
-        &mut self,
-        selection: &ResolvedModelSelection,
-    ) -> Result<(), RunError> {
-        let expected = history::read_planning_state(self.state.as_ref()).map_err(|error| {
-            RunError::Message(format!(
-                "gremlin {}: failed to read planning state: {error}",
-                self.id
-            ))
-        })?;
-        if expected.get("id").and_then(Value::as_str) != Some(self.id.as_str()) {
-            return Err(RunError::Message(
-                "child selection state identity mismatch".into(),
-            ));
-        }
-        let bytes = self.pinned_definition_bytes(&expected)?;
-        let mut snapshot = crate::definition::r#static::expanded::parse_expanded_json(&bytes)
-            .map_err(|e| RunError::Message(e.to_string()))?;
-        let root = snapshot
-            .as_object_mut()
-            .ok_or_else(|| RunError::Message("invalid child definition snapshot".into()))?;
-        let resolved = serde_json::json!(selection);
-        if root.get("resolved_model_selection") == Some(&resolved) {
-            return Ok(());
-        }
-        root.insert("resolved_model_selection".into(), resolved);
-        root.insert(
-            "default_model".into(),
-            selection.default_model.clone().into(),
-        );
-        let bytes = serde_json::to_vec(&snapshot).map_err(|e| RunError::Message(e.to_string()))?;
-        StaticDefinition::from_expanded_bytes(&bytes, None, None)
-            .map_err(|e| RunError::Message(e.to_string()))?;
-        let fields = serde_json::json!({
-            "model": selection.default_model,
-            "model_override": selection.default_model,
-            "model_selection_profile": null,
-        });
-        super::publication::resume(
-            self.state.as_ref(),
-            &expected,
-            fields.as_object().unwrap(),
-            Some(&bytes),
-            &Default::default(),
-        )
-        .map_err(RunError::Message)?;
-        self.model_override = Some(selection.default_model.clone());
-        Ok(())
-    }
-
     /// Consume an unstarted predecessor only after atomic publication selects
     /// its successor. Failure leaves the exact predecessor with its owner.
     async fn rewind(
@@ -250,7 +163,6 @@ impl Gremlin {
         expected: &serde_json::Map<String, Value>,
         planned: &serde_json::Map<String, Value>,
         keys: &[String],
-        replacement: Option<&[u8]>,
     ) -> Result<Self, (Box<Self>, String)> {
         assert!(
             !self.is_daemon_run,
@@ -261,19 +173,11 @@ impl Gremlin {
             self.accounting.get().is_none(),
             "rewind after accounting initialization"
         );
-        let (destination, companions) =
-            match prepare_rewind_destination(expected, planned, replacement) {
-                Ok(prepared) => prepared,
-                Err(error) => return Err((Box::new(self), error)),
-            };
-        let backing = match publish_rewind(
-            self.state.as_ref(),
-            expected,
-            keys,
-            &destination,
-            &companions,
-        )
-        .await
+        let destination = match prepare_rewind_destination(planned) {
+            Ok(destination) => destination,
+            Err(error) => return Err((Box::new(self), error)),
+        };
+        let backing = match publish_rewind(self.state.as_ref(), expected, keys, &destination).await
         {
             Ok(backing) => backing,
             Err(error) => return Err((Box::new(self), error.to_string())),
@@ -392,7 +296,7 @@ impl Gremlin {
         fields.insert("progress_history_complete".into(), true.into());
         // Fork the new child's backing, never the historical source's.
         let successor = self
-            .rewind(&expected, &fields, &[], None)
+            .rewind(&expected, &fields, &[])
             .await
             .map_err(|(child, error)| (child, RunError::Message(error)))?;
         let imported: Result<(), RunError> = async {
@@ -457,7 +361,6 @@ impl Gremlin {
     pub(in crate::executor) async fn prepare_resume(
         id: &str,
         requested_stage: Option<String>,
-        model: ResumeModelInput,
     ) -> Result<(Gremlin, String, String), String> {
         config::init_global().map_err(|error| format!("failed to load config: {error}"))?;
         let mut gremlin = Self::open(id).map_err(|e| format!("gremlin {id}: {e}"))?;
@@ -474,9 +377,6 @@ impl Gremlin {
             config::Config::load_for_overlay(&StaticDefinition::overlay_for(definition_path))
                 .map_err(|error| error.to_string())?,
         );
-        gremlin = gremlin
-            .recover_resume()
-            .map_err(|error| error.into_resume_error(id))?;
         gremlin.install_config(Arc::clone(&cfg));
 
         let expected_state = history::read_planning_state(gremlin.state.as_ref())
@@ -497,21 +397,7 @@ impl Gremlin {
             ));
         }
 
-        let requested_selection = match model {
-            ResumeModelInput::Absent => None,
-            ResumeModelInput::Selection(spec) => Some(spec),
-            ResumeModelInput::Invalid => return Err("model must be a string".into()),
-        };
-        let replacement = requested_selection
-            .as_deref()
-            .map(|spec| prepare_resume_model(&gremlin, &expected_state, spec, &cfg))
-            .transpose()
-            .map_err(|e| format!("gremlin {id}: {e}"))?;
-        let definition = match &replacement {
-            Some((_, bytes)) => StaticDefinition::from_expanded_bytes(bytes, None, None)
-                .map_err(|error| format!("gremlin {id}: {error}"))?,
-            None => load_definition_snapshot(&gremlin, &expected_state)?,
-        };
+        let definition = load_definition_snapshot(&gremlin)?;
         // Rewinds must validate the saved cursor before planning or publishing.
         let cursor = expected_state
             .get("cursor")
@@ -526,11 +412,6 @@ impl Gremlin {
             "pid": std::process::id(), "pid_recorded_at": state::now_stamp(),
             "attempt": format!("{}-resume-{}", if current_attempt.is_empty() { "1" } else { &current_attempt }, state::token_hex(2)),
         }).as_object().unwrap().clone());
-        if let Some((model, _)) = &replacement {
-            running.insert("model_selection_profile".into(), Value::Null);
-            running.insert("model_override".into(), Value::String(model.clone()));
-            running.insert("model".into(), Value::String(model.clone()));
-        }
 
         let resume_stage = if let Some(target) = requested_stage {
             let plan = crate::executor::rewind::plan(
@@ -558,12 +439,7 @@ impl Gremlin {
             // positions and provenance remain available for subsequent rewinds.
             rewind_state.remove("published_outputs");
             gremlin = gremlin
-                .rewind(
-                    &expected_state,
-                    &rewind_state,
-                    &keys,
-                    replacement.as_ref().map(|(_, bytes)| bytes.as_slice()),
-                )
+                .rewind(&expected_state, &rewind_state, &keys)
                 .await
                 .map_err(|(_, error)| format!("gremlin {id}: failed to fork state: {error}"))?;
             root_stage
@@ -572,33 +448,10 @@ impl Gremlin {
                 .as_str()
                 .expect("validated resume cursor")
                 .to_owned();
-            let metadata = replacement
-                .as_ref()
-                .map(|(_, bytes)| {
-                    let snapshot: Value =
-                        serde_json::from_slice(bytes).expect("validated snapshot");
-                    serde_json::json!({
-                        "requested_selection": requested_selection,
-                        "resolved_selection": snapshot.get("resolved_model_selection"),
-                    })
-                    .as_object()
-                    .unwrap()
-                    .clone()
-                })
-                .unwrap_or_default();
-            super::publication::resume(
-                gremlin.state.as_ref(),
-                &expected_state,
-                &running,
-                replacement.as_ref().map(|(_, bytes)| bytes.as_slice()),
-                &metadata,
-            )
-            .map_err(|e| format!("gremlin {id}: failed to publish resume state: {e}"))?;
+            publish_resume(gremlin.state.as_ref(), &expected_state, &running)
+                .map_err(|e| format!("gremlin {id}: failed to publish resume state: {e}"))?;
             stage
         };
-        if let Some((model, _)) = replacement {
-            gremlin.model_override = Some(model);
-        }
         let definition_name = super::scalar_string(expected_state.get("kind"));
         Ok((gremlin, resume_stage, definition_name))
     }
@@ -615,11 +468,8 @@ fn snapshot_has_bail(
     stage_errors::read(store, &attempt).map(|error| error.is_some())
 }
 
-fn load_definition_snapshot(
-    gremlin: &Gremlin,
-    snapshot: &serde_json::Map<String, Value>,
-) -> Result<StaticDefinition, String> {
-    let bytes = gremlin.selected_definition_bytes(snapshot).map_err(|e| {
+fn load_definition_snapshot(gremlin: &Gremlin) -> Result<StaticDefinition, String> {
+    let bytes = super::snapshot::read(gremlin.state.as_ref()).map_err(|e| {
         format!(
             "gremlin {}: failed to read definition snapshot: {e}",
             gremlin.id()
@@ -627,79 +477,6 @@ fn load_definition_snapshot(
     })?;
     StaticDefinition::from_expanded_bytes(&bytes, None, None)
         .map_err(|e| format!("gremlin {}: invalid definition snapshot: {e}", gremlin.id()))
-}
-
-fn prepare_resume_model(
-    gremlin: &Gremlin,
-    snapshot: &serde_json::Map<String, Value>,
-    spec: &str,
-    cfg: &config::Config,
-) -> Result<(String, Vec<u8>), String> {
-    let concrete = config::resolve_model_reference(spec, cfg)?
-        .trim()
-        .to_owned();
-    crate::clients::client::Client::parse(&concrete)?;
-    let bytes = gremlin
-        .selected_definition_bytes(snapshot)
-        .map_err(|e| format!("failed to read definition snapshot: {e}"))?;
-    let mut snapshot = crate::definition::r#static::expanded::parse_expanded_json(&bytes)
-        .map_err(|e| e.to_string())?;
-    let root = snapshot
-        .as_object_mut()
-        .ok_or("invalid definition snapshot: expected object")?;
-    let mut selection = crate::definition::r#static::ResolvedModelSelection {
-        requested: spec.trim().to_owned(),
-        default_model: concrete.clone(),
-        stage_models_exact: Default::default(),
-        stage_models_prefix: Default::default(),
-        task_models: None,
-    };
-    if let Some(name) = config::profile_name(spec.trim()) {
-        let profile = cfg
-            .model_profiles()
-            .get(name)
-            .ok_or("unknown model profile")?;
-        if let Some(mappings) = &profile.model_by_stage {
-            for (stage, model) in mappings {
-                let model = config::resolve_model_reference(model, cfg)?
-                    .trim()
-                    .to_owned();
-                crate::clients::client::Client::parse(&model)?;
-                if let Some(prefix) = stage.strip_suffix('*') {
-                    selection
-                        .stage_models_prefix
-                        .insert(prefix.to_owned(), model);
-                } else {
-                    selection.stage_models_exact.insert(stage.clone(), model);
-                }
-            }
-        }
-        selection.task_models = profile
-            .task_models
-            .as_ref()
-            .map(|models| {
-                models
-                    .iter()
-                    .map(|(task, model)| {
-                        let model = config::resolve_model_reference(model, cfg)?
-                            .trim()
-                            .to_owned();
-                        crate::clients::client::Client::parse(&model)?;
-                        Ok((task.clone(), model))
-                    })
-                    .collect::<Result<_, String>>()
-            })
-            .transpose()?;
-    }
-    selection.validate()?;
-    root.insert("default_model".into(), Value::String(concrete.clone()));
-    root.insert(
-        "resolved_model_selection".into(),
-        serde_json::to_value(selection).map_err(|e| e.to_string())?,
-    );
-    let bytes = serde_json::to_vec(&snapshot).map_err(|e| e.to_string())?;
-    StaticDefinition::from_expanded_bytes(&bytes, None, None).map_err(|e| e.to_string())?;
-    Ok((concrete, bytes))
 }
 
 #[cfg(test)]
@@ -818,17 +595,9 @@ mod snapshot_tests {
             .as_object()
             .unwrap()
             .clone();
-        assert!(super::super::publication::resume(
-            store.as_ref(),
-            &expected,
-            &fields,
-            None,
-            &serde_json::Map::new()
-        )
-        .is_err());
-        let (destination, companions) =
-            prepare_rewind_destination(&expected, &expected, None).unwrap();
-        let error = publish_rewind(store.as_ref(), &expected, &[], &destination, &companions)
+        assert!(publish_resume(store.as_ref(), &expected, &fields).is_err());
+        let destination = prepare_rewind_destination(&expected).unwrap();
+        let error = publish_rewind(store.as_ref(), &expected, &[], &destination)
             .await
             .unwrap_err();
         assert_eq!(

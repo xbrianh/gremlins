@@ -42,37 +42,6 @@ impl Gremlin {
         self.arrange_supervisor_checkpoint(&[("log_level", json!("warn"))]);
     }
 
-    pub(in crate::executor) fn arrange_terminal_snapshot(&self) {
-        self.arrange_supervisor_checkpoint(&[
-            ("status", json!("done")),
-            ("attempt", json!(1)),
-            ("stage", json!("old")),
-            ("metadata", json!({"keep": true})),
-        ]);
-    }
-
-    pub(in crate::executor) fn install_snapshot_terminal_sentinel(&self) {
-        self.remove_snapshot_terminal_sentinel();
-        assert!(super::FINISHED_SLOT
-            .publish_if_absent(self.state.as_ref(), b"terminal sentinel")
-            .expect("install terminal sentinel"));
-    }
-
-    pub(in crate::executor) fn assert_snapshot_terminal_sentinel(&self) {
-        assert_eq!(
-            super::FINISHED_SLOT
-                .read(self.state.as_ref())
-                .expect("read terminal sentinel"),
-            b"terminal sentinel"
-        );
-    }
-
-    pub(in crate::executor) fn remove_snapshot_terminal_sentinel(&self) {
-        super::FINISHED_SLOT
-            .delete(self.state.as_ref())
-            .expect("delete terminal sentinel");
-    }
-
     pub(in crate::executor) fn arrange_serialized_removal(
         id: &str,
         workspace: &Path,
@@ -92,8 +61,7 @@ impl Gremlin {
                 marker.display()
             )]}
         });
-        super::publication::initialize(state.as_ref(), &serde_json::to_vec(&definition).unwrap())
-            .unwrap();
+        super::snapshot::save(state.as_ref(), &serde_json::to_vec(&definition).unwrap()).unwrap();
         pin
     }
 }

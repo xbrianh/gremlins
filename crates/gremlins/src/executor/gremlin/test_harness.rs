@@ -291,8 +291,6 @@ pub(in crate::executor) struct ResumeFixture {
     store: Box<dyn StateStore + Send + Sync>,
 }
 
-const DEFINITION_ALIAS: &str = "definition.json";
-
 impl ResumeFixture {
     pub(in crate::executor) fn new(_owner: &Sandbox, id: &str) -> Self {
         Self {
@@ -301,15 +299,17 @@ impl ResumeFixture {
         }
     }
 
-    pub(in crate::executor) fn write_alias(&self, bytes: &[u8]) -> Result<(), StateError> {
-        self.store.delete_blob(DEFINITION_ALIAS)?;
+    pub(in crate::executor) fn write_definition(&self, bytes: &[u8]) -> Result<(), StateError> {
         self.store
-            .publish_blob_if_absent(DEFINITION_ALIAS, bytes)
+            .delete_blob(crate::executor::state::contracts::DEFINITION_BLOB)?;
+        self.store
+            .publish_blob_if_absent(crate::executor::state::contracts::DEFINITION_BLOB, bytes)
             .map(drop)
     }
 
-    pub(in crate::executor) fn read_alias(&self) -> Result<Vec<u8>, StateError> {
-        self.store.read_blob(DEFINITION_ALIAS)
+    pub(in crate::executor) fn read_definition(&self) -> Result<Vec<u8>, StateError> {
+        self.store
+            .read_blob(crate::executor::state::contracts::DEFINITION_BLOB)
     }
 
     /// Whether the run can still be found by its ID.
@@ -336,30 +336,6 @@ impl ResumeFixture {
         }
     }
 
-    /// Publish the alias written so far as the run's first definition revision.
-    pub(in crate::executor) fn initialize(&self) {
-        let bytes = self.read_alias().unwrap();
-        self.store.delete_blob(DEFINITION_ALIAS).unwrap();
-        super::publication::initialize(self.store.as_ref(), &bytes).unwrap();
-    }
-
-    pub(in crate::executor) fn selected_revision(&self) -> String {
-        let selected = super::materialize_history(self.store.as_ref());
-        selected["definition_revision"].as_str().unwrap().to_owned()
-    }
-
-    pub(in crate::executor) fn write_archive(
-        &self,
-        revision: &str,
-        bytes: &[u8],
-    ) -> Result<(), StateError> {
-        state::overwrite_definition_archive(self.store.as_ref(), revision, Some(bytes))
-    }
-
-    pub(in crate::executor) fn remove_archive(&self, revision: &str) -> Result<(), StateError> {
-        state::overwrite_definition_archive(self.store.as_ref(), revision, None)
-    }
-
     pub(in crate::executor) fn write_finished(&self, bytes: &[u8]) -> Result<(), StateError> {
         super::FINISHED_SLOT.delete(self.store.as_ref())?;
         super::FINISHED_SLOT
@@ -371,10 +347,6 @@ impl ResumeFixture {
         super::FINISHED_SLOT.read(self.store.as_ref())
     }
 
-    pub(in crate::executor) fn finished_exists(&self) -> bool {
-        super::FINISHED_SLOT.exists(self.store.as_ref())
-    }
-
     pub(in crate::executor) fn write_diagnostic(
         &self,
         suffix: &str,
@@ -383,10 +355,6 @@ impl ResumeFixture {
         let slot = state::DiagnosticSlot::new(suffix);
         slot.delete(self.store.as_ref())?;
         slot.publish_if_absent(self.store.as_ref(), bytes).map(drop)
-    }
-
-    pub(in crate::executor) fn recovery_pending(&self) -> bool {
-        self.store.read_recovery().unwrap().is_some()
     }
 
     /// The run's attempts, oldest first.

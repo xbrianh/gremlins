@@ -1,7 +1,5 @@
 //! Physical Watch fixture installation and checked byte replacement.
-use super::{
-    attempt_dir_path, blob_names::definition_archive_name, durable::read_json_map, write_state,
-};
+use super::{attempt_dir_path, write_state};
 use serde_json::{Map, Value};
 use std::{
     fs,
@@ -90,7 +88,6 @@ pub(crate) fn seed_active_invocation(id: &str, checkpoint: &[u8]) {
 /// Exclusively create a fixed attempt, writing its locked checkpoint last.
 pub(crate) fn install_fresh(
     id: &str,
-    archive_key: &str,
     definition: &[u8],
     log: Option<&[u8]>,
     checkpoint: &Map<String, Value>,
@@ -102,24 +99,15 @@ pub(crate) fn install_fresh(
     let dir = attempt_dir_path(id, 1);
     fs::create_dir_all(dir.parent().expect("attempt parent")).expect("create fixture root");
     fs::create_dir(&dir).expect("create fresh Watch attempt");
-    let archive = dir.join(definition_archive_name(archive_key).expect("valid fixture revision"));
-    fs::create_dir_all(archive.parent().expect("archive parent"))
-        .expect("create definition archive directory");
-    fs::write(archive, definition).expect("write Watch definition archive");
-    fs::write(dir.join("definition.json"), definition).expect("write editable Watch alias");
+    fs::write(dir.join("definition.json"), definition).expect("write Watch definition");
     if let Some(bytes) = log {
         fs::write(dir.join(RUN_LOG_BLOB), bytes).expect("write Watch log");
     }
     write_state(&dir, checkpoint).expect("write complete Watch checkpoint last");
 }
 
-/// Read strict checkpoint evidence before overwriting only the validated archive.
-pub(crate) fn corrupt_saved_watch_tree(
-    check: impl FnOnce(&Map<String, Value>) -> (&'static str, &'static [u8]),
-) {
+/// Overwrite the saved Watch tree's definition snapshot.
+pub(crate) fn corrupt_saved_watch_tree(bytes: &[u8]) {
     let dir = attempt_dir_path("gr-tree", 1);
-    let checkpoint = read_json_map(&dir.join("state.json")).expect("read saved tree checkpoint");
-    let (archive_key, bytes) = check(&checkpoint);
-    let archive = definition_archive_name(archive_key).expect("valid fixture revision");
-    fs::write(dir.join(archive), bytes).expect("corrupt committed tree archive");
+    fs::write(dir.join("definition.json"), bytes).expect("corrupt saved tree definition");
 }

@@ -378,6 +378,7 @@ description lives in the CLI dispatch table.
 | `validate <name>` | Validate a definition and print its expanded stage tree |
 | `bundle <name>` | Print the expanded definition as JSON |
 | `resume` | Re-spawn an existing gremlin from its recorded stage |
+| `snapshot <run> <path>` | Write the run's definition snapshot to a new file |
 | `stop` | Send SIGTERM to a running gremlin and wait for it to exit |
 | `land` | Execute a committed land block from the caller's directory |
 | `rm` | Ask the daemon to remove a gremlin's workspace and scratchpad; `--purge` also best-effort deletes confirmed state attempts |
@@ -1055,7 +1056,9 @@ model, selected default profile's `model-by-stage`, settings
 `default-model-by-stage`, then the definition default. Maps prefer exact matches,
 then the longest matching prefix. The header's `model` supplies the definition
 default; launch `--model` or settings `default-model` fills it only when absent.
-Resume `--model` replaces selection pins for remaining or rerun work instead.
+Resume never changes a run's models. To rerun work with other models, export
+the run's definition with `gremlins snapshot <id> <path>`, edit it, and launch
+the edited file as a new run.
 
 #### Model profile example
 
@@ -1074,8 +1077,7 @@ model-profiles:
 ```
 
 ```sh
-gremlins resume <id> --model profile/recovery
-gremlins resume <id> --stage review --model model://openai/gpt-4o
+gremlins launch <name> --model profile/recovery
 ```
 
 With `profile/recovery`, `review/security` matches exactly; descendants of
@@ -1145,7 +1147,7 @@ The bail detail is written to a per-attempt `bail_<attempt>.json` file in the gr
 
 ### Recovering from gremlin failures
 
-When a gremlin bails and halts, you have three recovery options:
+When a gremlin bails and halts, you have four recovery options:
 
 **`gremlins resume <id>`** — Re-spawn the bailed gremlin from the stage where it
 bailed. Use this when the cause has been fixed externally (e.g., a code review
@@ -1153,18 +1155,7 @@ fix has been merged, or a merge conflict has been resolved). The gremlin will
 restart from the bailed stage with the current worktree state, but its captured
 scripts are restored from the run's saved `bin/` blobs. To fix a script, edit
 its file under `bin/` in the run's state directory, then resume; the project's
-scripts are unaffected. After an explicit
-`resume --model` replacement, resume without `--model` reuses that frozen model
-selection, not current settings or changed profile definitions. Runs without an
-explicit replacement retain existing launch-time resolution behavior.
-
-**`gremlins resume <id> --model <selection>`** replaces all model-selection pins
-for remaining or rerun work: the definition default, explicit stage and enclosing
-composite models, stage maps, and task-model mappings. A concrete model URI
-selects that model throughout. A `profile/<name>` selects its exact stage match,
-then longest matching stage prefix, then profile default. The new selection's
-task mappings replace the previous ones; unmapped task kinds inherit the effective
-stage model.
+scripts are unaffected.
 
 Completed history is immutable. Ordinary resume continues from its execution
 cursor and keeps existing artifacts. `--stage <path>` creates a new attempt and
@@ -1173,17 +1164,15 @@ Paths are dot-separated and may cross sequences, repeats, and parallel branches:
 
 ```sh
 gremlins resume <id> --stage implementation.review.fix
-gremlins resume <id> --stage checks.backend.unit --model profile/recovery
+gremlins resume <id> --stage checks.backend.unit
 ```
 
 A composite target restarts that composite. A nested target uses the recorded
 iteration of each enclosing repeat (latest reached occurrence, or the first if
 never entered). Bootstrap inputs, previous iterations, and earlier producer
 outputs remain available; target and later outputs are excluded. The existing
-worktree policy is unchanged. Stage structure and model revision history come
-from the run's hermetic definition snapshot, not edited project definitions.
-A model replacement affects only remaining or rerun work and never rewrites
-completed history. Launch `--model` behavior is unchanged.
+worktree policy is unchanged. Stage structure and models come from the run's
+definition snapshot, not edited project definitions.
 
 Rewind requires publication history recorded from attempt creation.
 `ls` and `info` report the nested position from the cursor, including after an
@@ -1192,6 +1181,11 @@ reports the group position rather than choosing an arbitrary concurrent branch;
 inspect the child runs for their nested stage positions. Resume responses expose
 the dispatched root as `resume_from` and a dotted rewind request as
 `requested_stage`.
+
+**`gremlins snapshot <id> <path>`** — Write the run's definition, as expanded
+JSON, to a new file at `<path>`. It never overwrites an existing file and never
+changes the run. Use this to rerun with changes the run cannot take, such as
+other models: edit the file and launch it as a new run.
 
 **`gremlins ack <id>`** — Acknowledge the gremlin without re-running. Use this
 when the bailed condition is acceptable (e.g., the review found minor style

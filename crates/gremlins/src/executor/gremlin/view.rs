@@ -1,8 +1,8 @@
 //! Read-only access to a selected run backing, without an executor runtime.
 
 use super::{
-    history, validate_gremlin_id, ActiveInvocation, DefinitionReadError, DefinitionSnapshotError,
-    GremlinId, GremlinStatus, UsageLedger,
+    history, validate_gremlin_id, ActiveInvocation, DefinitionSnapshotError, GremlinId,
+    GremlinStatus, UsageLedger,
 };
 use crate::config;
 use crate::definition::StaticDefinition;
@@ -178,13 +178,15 @@ impl<S> GremlinView<S> {
     }
 
     /// Read authoritative committed bytes independently of status validity.
-    pub(in crate::executor) fn definition_bytes(&self) -> Result<Vec<u8>, DefinitionReadError> {
-        super::definition_bytes_from_store(self.store.as_ref())
+    pub(in crate::executor) fn definition_bytes(
+        &self,
+    ) -> Result<Vec<u8>, crate::executor::state::contracts::StateError> {
+        super::snapshot::read(self.store.as_ref())
     }
 
     /// Decode the current authoritative committed definition without runtime setup.
     pub fn definition_snapshot(&self) -> Result<StaticDefinition, DefinitionSnapshotError> {
-        super::definition_snapshot_from_store(self.store.as_ref())
+        super::snapshot::load(self.store.as_ref())
     }
 
     /// Read a fresh tree and checked marker presence from the selected backing.

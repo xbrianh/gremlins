@@ -7,19 +7,17 @@ use super::contracts::{
 };
 use super::contracts::{
     validate_replacements, BindingSelection, CheckpointAppend, CheckpointReplacement,
-    CheckpointSnapshot, CheckpointVersion, CheckpointWrite, DurableCheckpointReplacement,
-    DurableWrite, NamespaceCompanions, PendingRecovery, RecoverySettlement, StateError, StateStore,
-    StreamChunk, StreamWriter,
+    CheckpointSnapshot, CheckpointVersion, CheckpointWrite, NamespaceCopySlot, StateError,
+    StateStore, StreamChunk, StreamWriter,
 };
-use super::durable::resume_write_failure;
 use super::durable::{
-    acquire_lock, attempt_dir_path, copy_dir_sync, durable_replace, durable_replace_private,
-    strip_attempt_suffix, RemoveOnDrop,
+    acquire_lock, attempt_dir_path, copy_dir_sync, durable_replace, strip_attempt_suffix,
+    RemoveOnDrop,
 };
 #[cfg(test)]
 use super::durable::{blob_fault, BlobFault, BlobOperation};
 use super::durable::{rand_hex, sync_blob_directory, sync_open_blob_directory};
-use super::{history, resume};
+use super::history;
 use crate::artifacts::uri::Uri;
 use serde_json::{Map, Value};
 use std::collections::HashMap;
@@ -341,21 +339,6 @@ impl StateStore for FileSystemStateStore {
         Ok(CheckpointWrite::Applied)
     }
 
-    fn replace_checkpoint_durably(
-        &self,
-        replacement: &DurableCheckpointReplacement,
-    ) -> Result<DurableWrite, StateError> {
-        resume::replace_durably(self.root.path(), replacement)
-    }
-
-    fn read_recovery(&self) -> Result<Option<PendingRecovery>, StateError> {
-        resume::read_recovery(self.root.path())
-    }
-
-    fn settle_recovery(&self, settlement: RecoverySettlement) -> Result<(), StateError> {
-        resume::settle_recovery(self.root.path(), settlement)
-    }
-
     fn read_blob(&self, name: &str) -> Result<Vec<u8>, StateError> {
         validate_blob_name(name)?;
         Ok(std::fs::read(self.root.path().join(name))?)
@@ -605,7 +588,7 @@ impl StateStore for FileSystemStateStore {
         expected: &CheckpointVersion,
         selections: &[BindingSelection],
         checkpoint: &[u8],
-        companions: &NamespaceCompanions,
+        copies: &[NamespaceCopySlot],
     ) -> Result<Box<dyn StateStore + Send + Sync>, Box<dyn std::error::Error>> {
         let source = self;
         serde_json::from_slice::<Map<String, Value>>(checkpoint)?;
@@ -670,21 +653,7 @@ impl StateStore for FileSystemStateStore {
             child_store.publish_blob_if_absent(&name, &source.read_blob(&name)?)?;
         }
 
-        // Carry the hermetic definition snapshot into the new attempt so
-        // `init_runtime`, `land`, and teardown can keep reading it through
-        // the store even when the original source file has since moved.
-        let definition = companions.assigned.as_ref();
-        if definition.is_some() {
-            resume_write_failure("fork-definition")?;
-        }
-        let selected = match companions.predecessor.as_deref() {
-            Some(key) => Some(super::read_definition_archive(source, key)?),
-            None if source.root.path().join("definition.json").try_exists()? => {
-                return Err(super::revision::MISSING_REVISION.into());
-            }
-            None => None,
-        };
-        for slot in &companions.copies {
+        for slot in copies {
             let name = slot.blob_name();
             let source_path = source.root.path().join(name);
             if source_path.try_exists()? {
@@ -693,29 +662,7 @@ impl StateStore for FileSystemStateStore {
                 std::io::copy(&mut source, &mut destination)?;
             }
         }
-
-        if source.root.path().join("definition-revisions").exists() {
-            copy_dir_sync(
-                &source.root.path().join("definition-revisions"),
-                &tmp_dir.join("definition-revisions"),
-            )?;
-        }
-        if let Some(bytes) = selected.filter(|_| definition.is_none()) {
-            durable_replace_private(&tmp_dir.join("definition.json"), &bytes)?;
-        }
-        if let Some(payload) = definition {
-            let (id, bytes) = payload.contents();
-            super::revision::archive(&tmp_dir, id, bytes)?;
-            resume_write_failure("snapshot")?;
-            resume_write_failure("alias")?;
-            durable_replace_private(&tmp_dir.join("definition.json"), bytes)?;
-        }
-        resume_write_failure("metadata")?;
-        if definition.is_some() {
-            durable_replace_private(&tmp_dir.join("state.json"), checkpoint)?;
-        } else {
-            durable_replace(&tmp_dir.join("state.json"), checkpoint)?;
-        }
+        durable_replace(&tmp_dir.join("state.json"), checkpoint)?;
 
         if !source.read_checkpoint()?.version().eq(expected) {
             return Err("resume conflict: state changed since planning".into());
@@ -1215,10 +1162,9 @@ mod namespace_deletion_tests {
         store: &FileSystemStateStore,
         copies: Vec<NamespaceCopySlot>,
     ) -> Result<Box<dyn StateStore + Send + Sync>, Box<dyn std::error::Error>> {
-        let companions = NamespaceCompanions::new(None, None, copies);
         let expected = store.read_checkpoint().unwrap();
         store
-            .publish_successor(expected.version(), &[], b"{}", &companions)
+            .publish_successor(expected.version(), &[], b"{}", &copies)
             .await
     }
 
@@ -1307,35 +1253,6 @@ mod namespace_deletion_tests {
     }
 
     #[test]
-    fn published_successor_files_are_private() {
-        use std::os::unix::fs::PermissionsExt;
-        crate::test_support::with_sandbox(None, |_| {
-            tokio::runtime::Runtime::new().unwrap().block_on(async {
-                let store = FileSystemStateStore::create("gr-private", &Map::new(), false).unwrap();
-                let assigned = super::super::contracts::ImmutableEntry::new(
-                    "rev-1".into(),
-                    b"definition".to_vec(),
-                );
-                let companions = NamespaceCompanions::new(None, Some(assigned), Vec::new());
-                let expected = store.read_checkpoint().unwrap();
-                let successor = store
-                    .publish_successor(expected.version(), &[], b"{}", &companions)
-                    .await
-                    .unwrap();
-                assert_eq!(successor.read_checkpoint().unwrap().bytes(), b"{}");
-                let root = attempt_dir_path("gr-private", 2);
-                for name in ["definition.json", "state.json"] {
-                    let mode = std::fs::metadata(root.join(name))
-                        .unwrap()
-                        .permissions()
-                        .mode();
-                    assert_eq!(mode & 0o077, 0, "{name}");
-                }
-            });
-        });
-    }
-
-    #[test]
     fn successor_copies_local_aliases_but_keeps_external_bindings() {
         use super::super::artifacts::read_base_registry;
         use super::super::contracts::BindingSelection;
@@ -1357,10 +1274,9 @@ mod namespace_deletion_tests {
                 std::fs::write(store.registry_path(), registry.to_string()).unwrap();
                 let selections = ["payload", "alias", "external"]
                     .map(|key| BindingSelection::Base { key: key.into() });
-                let companions = NamespaceCompanions::new(None, None, Vec::new());
                 let expected = store.read_checkpoint().unwrap();
                 store
-                    .publish_successor(expected.version(), &selections, b"{}", &companions)
+                    .publish_successor(expected.version(), &selections, b"{}", &[])
                     .await
                     .unwrap();
                 std::fs::write(&payload, b"changed").unwrap();

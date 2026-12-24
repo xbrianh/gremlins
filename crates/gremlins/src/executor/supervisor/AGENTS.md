@@ -75,11 +75,10 @@ run's ID lock for the whole operation and calls one Gremlin operation:
 | Resume | `resume_run` → `launch_locked` | `prepare_resume` |
 | Stop | `stop_for_control`, `stop_run`, `stop_for_retirement`, `ChildStop` | `stop_orphan` when not live |
 | Remove | `remove_run` | `remove(id, purge)` |
-| Snapshot | `snapshot_run` | `refresh_snapshot` |
 | Artifact put | `put_artifact` | `put_finished_artifact` |
 | Parallel child | `lock_inactive` → `launch_child` | `fork_with_context`, `admit_fresh_child` |
 
-Snapshot, artifact put and resume reject live runs. Handlers validate wire
+Artifact put and resume reject live runs. Handlers validate wire
 fields and format the result; they never receive a writable `Gremlin`, store or
 lock.
 

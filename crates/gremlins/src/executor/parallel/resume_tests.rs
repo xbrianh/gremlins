@@ -5,12 +5,11 @@ use crate::builders::composite::{ParallelBuilder, SequenceBuilder};
 use crate::builders::exec::ExecBuilder;
 use crate::definition::StageSpec;
 use crate::executor::gremlin::{
-    assert_saved_child_index, assert_saved_cursor_presence, assert_saved_loop, committed_revision,
+    assert_saved_child_index, assert_saved_cursor_presence, assert_saved_loop,
     inner_done_published, outer_done_published, stopped_parallel_frame, GremlinView,
 };
 use crate::executor::supervisor::run_registry::StoppedRun;
 use crate::executor::test_harness::{exec, GremlinBuilder};
-use serde_json::Value;
 use std::path::Path;
 use std::time::Duration;
 
@@ -207,22 +206,6 @@ async fn regression(nested: bool) {
         );
     }
     std::fs::write(root.join("release"), "go").unwrap();
-    let selection = crate::definition::ResolvedModelSelection {
-        requested: "replacement".into(),
-        default_model: "openai/true".into(),
-        stage_models_exact: [(
-            "outer/rounds/fanout/slow/inner/leaf".into(),
-            "openai/parallel-resume-rejected".into(),
-        )]
-        .into(),
-        stage_models_prefix: Default::default(),
-        task_models: Some([("Scout".into(), "openai/parallel-resume-rejected".into())].into()),
-    };
-    let completed_id = format!("{id}.fanout.2.done");
-    let completed_revision = committed_revision(&completed_id);
-    let (_, assert_pinned) = resumed.assert_selection_definition_retained();
-    resumed.apply_selection(&selection).unwrap();
-    assert_pinned(&resumed, &selection);
     resumed.init_runtime(None).await.unwrap();
     resumed.admit_relaunch().unwrap();
     resumed.cancel_token = Some(crate::clients::CancelToken::new());
@@ -235,20 +218,6 @@ async fn regression(nested: bool) {
     let finished = finished.expect("completed parent result");
     assert!(parent_view.is_finished());
     assert_eq!(parent_view.exit_code(), Some(0));
-    assert_eq!(committed_revision(&completed_id), completed_revision);
-    let descendant = if nested {
-        format!("{slow_id}.inner.1.leaf")
-    } else {
-        format!("{id}.fanout.2.queued")
-    };
-    for run_id in [&slow_id, &descendant] {
-        let child = GremlinView::from(run_id).unwrap();
-        let snapshot: Value = serde_json::from_slice(&child.definition_bytes().unwrap()).unwrap();
-        assert_eq!(
-            snapshot["resolved_model_selection"],
-            serde_json::json!(selection)
-        );
-    }
     assert_eq!(parent_view.exit_code(), Some(0));
     for (name, expected) in [
         ("before", 1),

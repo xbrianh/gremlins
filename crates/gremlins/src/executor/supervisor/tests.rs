@@ -3,12 +3,9 @@
 mod idle_shutdown;
 mod markdown_launch;
 mod orphan_stop_contract_tests;
-mod resume_boundary;
 mod resume_context;
-mod resume_dispatch;
 mod resume_history;
-mod resume_model;
-mod resume_runtime_default;
+mod resume_snapshot;
 mod run_log_level;
 
 use super::{

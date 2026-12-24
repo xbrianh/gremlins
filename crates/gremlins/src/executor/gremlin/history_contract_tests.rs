@@ -2,7 +2,7 @@ use super::{
     history::{
         materialize as materialize_history, prepare as prepare_history_append, read_planning_state,
     },
-    publication,
+    resume::publish_resume,
 };
 use crate::executor::state::{
     contracts::{CheckpointWrite, StateStore},
@@ -36,12 +36,10 @@ fn full_trees_suppress_failed_replay_without_changing_checkpoints() {
             assert!(!tree.contains_key("progress_history"));
             assert!(!tree.contains_key("progress_history_complete"));
             assert_eq!(tree["unrelated"], serde_json::json!("preserved"));
-            assert!(publication::resume(
+            assert!(publish_resume(
                 store,
                 &tree,
                 &Map::from_iter([("edited".into(), Value::Bool(true))]),
-                None,
-                &Map::new(),
             )
             .is_err());
             assert_eq!(store.read_checkpoint().unwrap().bytes(), before.bytes());
@@ -77,12 +75,10 @@ fn zero_history_boundary_preserves_inline_history_and_conditional_publication() 
             assert_eq!(expected["progress_history_complete"], complete);
             assert_eq!(expected["unrelated"], "preserved");
             assert_eq!(store.read_checkpoint().unwrap().bytes(), before.bytes());
-            publication::resume(
+            publish_resume(
                 store,
                 &expected,
                 &Map::from_iter([("edited".into(), Value::Bool(true))]),
-                None,
-                &Map::new(),
             )
             .unwrap();
             let raw = store.read_checkpoint().unwrap().decode_object().unwrap();
@@ -129,12 +125,10 @@ fn appended_history_replays_and_survives_resume() {
     let expected = read_planning_state(&store).unwrap();
     assert_eq!(materialize_history(&store), expected);
     assert_eq!(expected["progress_history"], json!([winner, next]));
-    publication::resume(
+    publish_resume(
         &store,
         &expected,
         &Map::from_iter([("edited".into(), Value::Bool(true))]),
-        None,
-        &Map::new(),
     )
     .unwrap();
     let raw = store.read_checkpoint().unwrap().decode_object().unwrap();

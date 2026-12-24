@@ -97,8 +97,6 @@ impl Gremlin {
                     crate::executor::run::validate_resume_cursor(&definition.stages, cursor)
                         .map_err(RunError::Message)?;
                 }
-                self.runtime_config.resolved_model_selection =
-                    definition.resolved_model_selection.clone();
             }
             self.loop_iter = loop_iter;
             self.resume_cursor = resume_cursor;
@@ -106,7 +104,6 @@ impl Gremlin {
         }
 
         let definition = self.load_runtime_definition(resume_cursor.as_ref())?;
-        self.runtime_config.resolved_model_selection = definition.resolved_model_selection.clone();
         let scripts = self.materialize_scripts()?;
         let env = self
             .resolve_runtime_inputs(&definition, resume_cursor.is_none(), scripts.path())
@@ -167,7 +164,7 @@ impl Gremlin {
             .map_err(|error| RunError::Message(error.to_string()))?
         } else {
             // Parse the committed hermetic snapshot's already-expanded bytes.
-            let bytes = self.live_worker_definition_bytes("definition snapshot is missing")?;
+            let bytes = self.read_snapshot()?;
             StaticDefinition::from_expanded_bytes(
                 &bytes,
                 self.model_override.as_deref(),

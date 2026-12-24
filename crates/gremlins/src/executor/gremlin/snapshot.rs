@@ -1,0 +1,66 @@
+//! The run's definition snapshot. It is written once, when the run is created.
+//! A run never rewrites it; only state surgery changes it afterwards.
+use crate::definition::{DefinitionError, StaticDefinition};
+use crate::executor::state::contracts::{StateError, StateStore, DEFINITION_BLOB};
+
+/// Failure to read or parse a run's definition snapshot.
+#[derive(Debug)]
+pub enum DefinitionSnapshotError {
+    Read(StateError),
+    Parse(DefinitionError),
+}
+
+impl std::fmt::Display for DefinitionSnapshotError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Read(error) => write!(f, "failed to read definition snapshot: {error}"),
+            Self::Parse(error) => write!(f, "failed to parse definition: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for DefinitionSnapshotError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Read(error) => Some(error),
+            Self::Parse(error) => Some(error),
+        }
+    }
+}
+
+/// Write the run's snapshot; a run that already has one is an error.
+pub(in crate::executor) fn save(store: &dyn StateStore, bytes: &[u8]) -> Result<(), StateError> {
+    if store.publish_blob_if_absent(DEFINITION_BLOB, bytes)? {
+        Ok(())
+    } else {
+        Err(StateError::Other(
+            "run already has a definition snapshot".into(),
+        ))
+    }
+}
+
+pub(crate) fn read(store: &dyn StateStore) -> Result<Vec<u8>, StateError> {
+    store.read_blob(DEFINITION_BLOB)
+}
+
+/// Replace the snapshot of a child that a retried fork creates again.
+pub(in crate::executor) fn recreate(
+    store: &dyn StateStore,
+    bytes: &[u8],
+) -> Result<(), StateError> {
+    store.delete_blob(DEFINITION_BLOB)?;
+    save(store, bytes)
+}
+
+impl super::Gremlin {
+    pub(super) fn read_snapshot(&self) -> Result<Vec<u8>, super::RunError> {
+        read(self.state.as_ref()).map_err(|error| {
+            super::RunError::Message(format!("failed to read definition snapshot: {error}"))
+        })
+    }
+}
+
+pub(super) fn load(store: &dyn StateStore) -> Result<StaticDefinition, DefinitionSnapshotError> {
+    let bytes = read(store).map_err(DefinitionSnapshotError::Read)?;
+    StaticDefinition::deserialize_owned(&bytes).map_err(DefinitionSnapshotError::Parse)
+}

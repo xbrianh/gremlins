@@ -3,8 +3,8 @@ use serde_json::{Map, Value};
 
 use super::{discovery, materialize_history, ArtifactReader, ACTIVE_INVOCATIONS, FINISHED_SLOT};
 use crate::artifacts::uri::Uri;
+use crate::executor::state;
 use crate::executor::state::contracts::{self, ArtifactRead, CheckpointWrite, StateStore};
-use crate::executor::state::{self, read_definition_archive, scoped_resume_write_failure};
 use crate::test_support::with_sandbox;
 
 fn blob_image(store: &dyn StateStore) -> Vec<(String, Vec<u8>)> {
@@ -23,14 +23,6 @@ fn selected_attempt(id: &str) -> Box<dyn StateStore + Send + Sync> {
     state::open_attempt(id, &discovery::fixture_attempt_key(id))
 }
 
-fn checkpoint_and_registry(
-    store: &dyn StateStore,
-) -> (Vec<u8>, std::collections::HashMap<String, String>) {
-    let checkpoint = store.read_checkpoint().unwrap().bytes().to_vec();
-    let registry = futures::executor::block_on(store.lookup_inputs()).0;
-    (checkpoint, registry)
-}
-
 #[test]
 fn failed_self_copy_preserves_source_through_state_store() {
     with_sandbox(None, |_| {
@@ -40,7 +32,7 @@ fn failed_self_copy_preserves_source_through_state_store() {
                 .into_iter()
                 .collect();
             let store: Box<dyn StateStore + Send + Sync> = state::persistent_fixture(id, &initial);
-            super::publication::initialize(store.as_ref(), b"original definition").unwrap();
+            super::snapshot::save(store.as_ref(), b"original definition").unwrap();
             let uri = Uri::new("artifact".into(), "kept".into());
             super::publish_bytes(store.as_ref(), &uri, b"preserved")
                 .await
@@ -104,7 +96,7 @@ fn successor_success_cases() {
     for (name, id, initial_stage, target_stage) in cases {
         with_sandbox(None, |sandbox| {
             let rt = tokio::runtime::Runtime::new().unwrap();
-            let (store, source, mut prepared, companions) = rt.block_on(async {
+            let (store, source, mut prepared) = rt.block_on(async {
                 let mut initial = Map::new();
                 initial.insert("id".into(), Value::String(id.into()));
                 initial.insert(
@@ -160,9 +152,8 @@ fn successor_success_cases() {
                     );
                 }
 
-                let (prepared, companions) =
-                    super::prepare_rewind_destination(&source, &rewind, None).unwrap();
-                (store, source, prepared, companions)
+                let prepared = super::prepare_rewind_destination(&rewind).unwrap();
+                (store, source, prepared)
             });
 
             if name == "preserved_keys" {
@@ -175,7 +166,6 @@ fn successor_success_cases() {
                     &source,
                     &["artifact://a".to_string()],
                     &prepared,
-                    &companions,
                 )
                 .await
                 .unwrap();
@@ -251,198 +241,4 @@ fn successor_success_cases() {
             });
         });
     }
-}
-
-#[test]
-fn successor_replaces_definition_without_changing_parent() {
-    with_sandbox(None, |_| {
-        tokio::runtime::Runtime::new().unwrap().block_on(async {
-            let mut initial = Map::new();
-            initial.insert("id".into(), Value::String("gr-definition".into()));
-            let store = state::create("gr-definition", &initial, false).unwrap();
-            let original = b"{\"name\":\"parent\"}";
-            let replacement = b"{\"name\":\"replacement\"}";
-            super::publication::initialize(store.as_ref(), original).unwrap();
-            let uri = Uri::new("artifact".into(), "kept".into());
-            super::publish_bytes(store.as_ref(), &uri, b"preserved")
-                .await
-                .unwrap();
-            let source = materialize_history(store.as_ref());
-            let rewind = source.clone();
-
-            let (prepared, companions) =
-                super::prepare_rewind_destination(&source, &rewind, Some(replacement)).unwrap();
-            let forked = super::publish_rewind(
-                store.as_ref(),
-                &source,
-                &["artifact://kept".to_string()],
-                &prepared,
-                &companions,
-            )
-            .await
-            .unwrap();
-            let bytes = forked.as_ref().read_blob("definition.json").unwrap();
-            assert_eq!(bytes, replacement);
-            let replaced = materialize_history(forked.as_ref());
-            assert_eq!(
-                read_definition_archive(
-                    forked.as_ref(),
-                    replaced["definition_revision"].as_str().unwrap(),
-                )
-                .unwrap(),
-                replacement
-            );
-            let history = replaced["definition_history"].as_array().unwrap();
-            let source_history = source["definition_history"].as_array().unwrap();
-            assert_eq!(history.len(), source_history.len() + 1);
-            assert_eq!(&history[..source_history.len()], source_history.as_slice());
-            assert_eq!(
-                history.last().unwrap()["predecessor"],
-                source["definition_revision"]
-            );
-            assert_eq!(
-                history.last().unwrap()["id"],
-                replaced["definition_revision"]
-            );
-            assert_eq!(
-                store.as_ref().read_blob("definition.json").unwrap(),
-                original
-            );
-            assert_eq!(
-                contracts::ArtifactRead::content(
-                    &ArtifactReader::new(forked.as_ref()),
-                    "artifact://kept",
-                    None
-                )
-                .await
-                .unwrap(),
-                "preserved"
-            );
-            assert_eq!(
-                contracts::ArtifactRead::content(
-                    &ArtifactReader::new(store.as_ref()),
-                    "artifact://kept",
-                    None
-                )
-                .await
-                .unwrap(),
-                "preserved"
-            );
-            assert_eq!(
-                store.read_checkpoint().unwrap().decode_object().unwrap(),
-                source
-            );
-
-            let successor_source = materialize_history(forked.as_ref());
-            let rewind = successor_source.clone();
-            let (prepared, companions) =
-                super::prepare_rewind_destination(&successor_source, &rewind, None).unwrap();
-            let copied = super::publish_rewind(
-                forked.as_ref(),
-                &successor_source,
-                &[],
-                &prepared,
-                &companions,
-            )
-            .await
-            .unwrap();
-            let bytes = copied.as_ref().read_blob("definition.json").unwrap();
-            assert_eq!(bytes, replacement);
-            let inherited = materialize_history(copied.as_ref());
-            assert_eq!(
-                inherited["definition_revision"],
-                replaced["definition_revision"]
-            );
-            assert_eq!(
-                inherited["definition_history"],
-                replaced["definition_history"]
-            );
-            assert_eq!(
-                read_definition_archive(
-                    copied.as_ref(),
-                    inherited["definition_revision"].as_str().unwrap(),
-                )
-                .unwrap(),
-                replacement
-            );
-        });
-    });
-}
-
-#[test]
-fn successor_definition_write_failure_preserves_loadable_parent() {
-    with_sandbox(None, |_| {
-        tokio::runtime::Runtime::new().unwrap().block_on(async {
-            let id = "gr-definition-failure";
-            let mut initial = Map::new();
-            initial.insert("id".into(), Value::String(id.into()));
-            initial.insert("stage".into(), Value::String("build".into()));
-            initial.insert("status".into(), Value::String("stopped".into()));
-            let store = state::create(id, &initial, false).unwrap();
-            let original = b"{\"name\":\"parent\"}";
-            super::publication::initialize(store.as_ref(), original).unwrap();
-            let uri = Uri::new("artifact".into(), "kept".into());
-            super::publish_bytes(store.as_ref(), &uri, b"preserved")
-                .await
-                .unwrap();
-            let source = materialize_history(store.as_ref());
-            let bytes_before = checkpoint_and_registry(store.as_ref());
-            let mut rewind = source.clone();
-            rewind.insert("stage".into(), Value::String("review".into()));
-            for fault in ["fork-definition", "alias"] {
-                let (prepared, companions) =
-                    super::prepare_rewind_destination(&source, &rewind, Some(b"replacement"))
-                        .unwrap();
-                let failure_guard = scoped_resume_write_failure(Some(fault));
-                let result = super::publish_rewind(
-                    store.as_ref(),
-                    &source,
-                    &["artifact://kept".to_string()],
-                    &prepared,
-                    &companions,
-                )
-                .await;
-                drop(failure_guard);
-                assert!(
-                    result
-                        .unwrap_err()
-                        .to_string()
-                        .contains(&format!("injected resume {fault} write failure")),
-                    "{fault}"
-                );
-                let selected = discovery::catalogue();
-                assert_eq!(selected.len(), 1);
-                assert_eq!(selected[0].id, id);
-                assert_eq!(selected[0].snapshot, source);
-                let reopened = selected_attempt(id);
-                assert_eq!(checkpoint_and_registry(reopened.as_ref()), bytes_before);
-                assert_eq!(
-                    reopened.as_ref().read_blob("definition.json").unwrap(),
-                    original
-                );
-                assert_eq!(
-                    read_definition_archive(
-                        reopened.as_ref(),
-                        source["definition_revision"].as_str().unwrap(),
-                    )
-                    .unwrap(),
-                    original
-                );
-                assert_eq!(
-                    reopened.read_checkpoint().unwrap().decode_object().unwrap(),
-                    source
-                );
-                assert_eq!(
-                    contracts::ArtifactRead::content(
-                        &ArtifactReader::new(reopened.as_ref()),
-                        "artifact://kept",
-                        None
-                    )
-                    .await
-                    .unwrap(),
-                    "preserved"
-                );
-            }
-        });
-    });
 }

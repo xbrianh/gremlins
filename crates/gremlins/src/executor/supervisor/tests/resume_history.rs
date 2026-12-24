@@ -3,7 +3,6 @@
 
 use super::resume_context::{drained, launch, source};
 use super::spawn_test_actor;
-use crate::config;
 use crate::executor::gremlin::Attempt;
 use crate::executor::gremlin::GremlinView;
 use crate::executor::supervisor::handle_resume;
@@ -12,74 +11,6 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;
-use std::path::Path;
-
-fn model(log: &Path, label: &str) -> String {
-    use std::io::Write;
-    let identity = format!(
-        "resume-history-{}-{label}",
-        log.parent().unwrap().file_name().unwrap().to_string_lossy()
-    );
-    let spec = format!("model://openai/{identity}");
-    let log = log.to_owned();
-    let label = label.to_owned();
-    crate::clients::client::install_test_backend(
-        &spec,
-        std::sync::Arc::new(crate::test_support::ClosureBackend::new(
-            identity,
-            move |_| {
-                let mut file = fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&log)
-                    .unwrap();
-                writeln!(file, "{label}").unwrap();
-                Ok(serde_json::from_value(json!({"exit_code": 0, "text_result": "done"})).unwrap())
-            },
-        )),
-    );
-    spec
-}
-
-fn settings(sandbox: &Sandbox, log: &Path, edited: bool) {
-    let label = if edited { "edited" } else { "B" };
-    fs::create_dir_all(sandbox.join("config")).unwrap();
-    fs::write(
-        sandbox.join("config/settings.yaml"),
-        serde_json::to_vec(&json!({
-            "model-profiles": {
-                "A": {"model": model(log, "A")},
-                "B": {"model": model(log, label), "model-by-stage": {
-                    "enclosing/prefix-exact": model(log, &format!("{label}-exact")),
-                    "enclosing/pre*": model(log, &format!("{label}-short")),
-                    "enclosing/prefix*": model(log, &format!("{label}-long"))
-                }},
-                "C": {"model": model(log, "C")}
-            }
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-    config::init_global().unwrap();
-}
-
-fn rewind(pin: &Attempt) {
-    let definition = crate::definition::StaticDefinition::from_expanded_bytes(
-        &pin.definition_mirror(),
-        None,
-        Some("openai/true"),
-    )
-    .unwrap();
-    let stage = definition
-        .stages()
-        .iter()
-        .find(|stage| stage.name() == "gate")
-        .unwrap()
-        .clone();
-    pin.stop_at_gate(crate::executor::gremlin::cursor_frame(
-        &definition.convert_stage(stage),
-    ));
-}
 
 fn log_text(id: &str) -> String {
     let view = GremlinView::from(id).unwrap();
@@ -106,25 +37,13 @@ fn assert_not_done(id: &str) {
     );
 }
 
-async fn run(id: &str, selection: Option<&str>, stage: Option<&str>) {
+async fn run(id: &str) {
     // A fresh actor models daemon restart; no previous live handle survives.
     let (registry, _shutdown) = spawn_test_actor().await;
-    let mut request = json!({"id": id});
-    if let Some(selection) = selection {
-        request["model"] = json!(selection);
-    }
-    if let Some(stage) = stage {
-        request["stage"] = json!(stage);
-    }
-    let response = handle_resume(&request, &registry).await;
+    let response = handle_resume(&json!({"id": id}), &registry).await;
     assert_eq!(response["type"], "ok", "{response}");
     drained(&registry, id).await;
     assert_done(id);
-}
-
-#[tokio::test]
-async fn rewind_resume_dispatch_preserves_revision_chain_and_parent() {
-    profile_history(true).await;
 }
 
 fn recorded_exec(sandbox: &Sandbox, name: &str, guarded: bool) -> Value {
@@ -212,7 +131,7 @@ async fn composite_target_restarts_body_then_ordinary_resume_continues_it() {
     }
 
     fs::write(sandbox.join("ready"), "ready").unwrap();
-    run(&id, None, None).await;
+    run(&id).await;
     assert_eq!(Attempt::select(&id), fork);
     assert_eq!(
         fs::read_to_string(sandbox.join("executed")).unwrap(),
@@ -229,45 +148,6 @@ async fn composite_target_restarts_body_then_ordinary_resume_continues_it() {
         );
     }
     assert_eq!(parent.tree_snapshot(), parent_before);
-    assert_eq!(fs::read(&path).unwrap(), source_before);
-}
-
-#[tokio::test]
-async fn ordinary_nested_resume_targets_profile_model_from_cursor() {
-    let sandbox = Sandbox::new();
-    let log = sandbox.join("dispatch.log");
-    settings(&sandbox, &log, false);
-    fs::create_dir_all(sandbox.join("project/.gremlins")).unwrap();
-    fs::write(sandbox.join("project/.gremlins/Finish."), "Finish.").unwrap();
-    let path = source(
-        &sandbox,
-        json!({"default_model": model(&log, "wrong-default"), "stages": [
-            {"name": "enclosing", "type": "sequence", "body": [
-                {"name": "gate", "type": "exec", "options": {"cmds": [format!("test -f {}", sandbox.join("ready").display())]}},
-                {"name": "prefix-exact", "type": "agent", "model": model(&log, "wrong-pinned"), "prompt": ["Finish."]}
-            ]}
-        ]}),
-    );
-    let source_before = fs::read(&path).unwrap();
-    let (registry, shutdown) = spawn_test_actor().await;
-    let id = launch(&registry, &path, Some("profile/B")).await;
-    drop(shutdown);
-    let original = Attempt::select(&id);
-    let (registry, shutdown) = spawn_test_actor().await;
-    let response = handle_resume(&json!({"id": id, "model": "profile/B"}), &registry).await;
-    assert_eq!(response["type"], "ok", "{response}");
-    drained(&registry, &id).await;
-    drop(shutdown);
-    assert_eq!(Attempt::select(&id), original);
-    assert_not_done(&id);
-    original.seed_misleading_hints_at_gate();
-    let definition_before = original.definition_mirror();
-    settings(&sandbox, &log, true);
-    fs::write(sandbox.join("ready"), "ready").unwrap();
-    run(&id, None, None).await;
-    assert_eq!(Attempt::select(&id), original);
-    assert_eq!(fs::read_to_string(log).unwrap(), "B-exact\n");
-    assert_eq!(original.definition_mirror(), definition_before);
     assert_eq!(fs::read(&path).unwrap(), source_before);
 }
 
@@ -424,7 +304,7 @@ async fn nested_rewind(repeat: bool, parallel: bool) {
             .any(|key| key.ends_with(&format!("/{name}.txt"))));
     }
     fs::write(sandbox.join("ready"), "ready").unwrap();
-    run(&id, None, None).await;
+    run(&id).await;
     assert_eq!(Attempt::select(&id), fork);
     let final_log = fs::read_to_string(sandbox.join("executed")).unwrap();
     let suffix = final_log.strip_prefix(&first_log).unwrap();
@@ -447,106 +327,4 @@ async fn nested_rewind(repeat: bool, parallel: bool) {
         assert_eq!(Attempt::select(&child), pin);
         assert_eq!(pin.tree_snapshot(), child_before.unwrap());
     }
-}
-
-async fn profile_history(fork_c: bool) {
-    let sandbox = Sandbox::new();
-    let log = sandbox.join("dispatch.log");
-    let gate = sandbox.join("ready");
-    settings(&sandbox, &log, false);
-    let agent = |name: &str| json!({"name": name, "type": "agent", "model": model(&log, "old-stage"), "prompt": ["Finish."]});
-    fs::create_dir_all(sandbox.join("project/.gremlins")).unwrap();
-    fs::write(sandbox.join("project/.gremlins/Finish."), "Finish.").unwrap();
-    let path = source(
-        &sandbox,
-        json!({"default_model": model(&log, "old-default"), "stages": [
-            {"name": "gate", "type": "exec", "options": {"cmds": [format!("test -f {}", gate.display())]}},
-            {"name": "enclosing", "type": "sequence", "model": model(&log, "old-enclosing"), "body": [
-                agent("prefix-exact"), agent("prefix-leaf"), agent("pre-leaf"), agent("unmatched")
-            ]}
-        ]}),
-    );
-    let (registry, shutdown) = spawn_test_actor().await;
-    let id = launch(&registry, &path, Some("profile/A")).await;
-    drop(shutdown);
-    let original = Attempt::select(&id);
-    let a = original.definition_mirror();
-    fs::write(&gate, "ready").unwrap();
-    run(&id, Some("profile/B"), None).await;
-    assert_eq!(Attempt::select(&id), original);
-    let b = original.definition_mirror();
-    original.assert_history(&[&a, &b]);
-    original.seed_acceptance_history();
-    let expected = "B-exact\nB-long\nB-short\nB\n";
-    assert_eq!(fs::read_to_string(&log).unwrap(), expected);
-
-    settings(&sandbox, &log, true);
-    rewind(&original);
-    run(&id, None, None).await;
-    assert_eq!(Attempt::select(&id), original);
-    assert_eq!(original.definition_mirror(), b);
-    fs::write(sandbox.join("config/settings.yaml"), "{}\n").unwrap();
-    config::init_global().unwrap();
-    rewind(&original);
-    run(&id, None, None).await;
-    assert_eq!(Attempt::select(&id), original);
-    assert_eq!(original.definition_mirror(), b);
-    assert_eq!(fs::read_to_string(&log).unwrap(), expected.repeat(3));
-
-    settings(&sandbox, &log, false);
-    rewind(&original);
-    let parent_state = original.record_snapshot();
-    run(&id, Some("profile/C"), fork_c.then_some("gate")).await;
-    let fork = Attempt::select(&id);
-    if fork_c {
-        assert_ne!(fork, original);
-        assert_eq!(original.record_snapshot(), parent_state);
-        assert_eq!(original.definition_mirror(), b);
-        original.assert_history(&[&a, &b]);
-    } else {
-        assert_eq!(fork, original);
-    }
-    original.assert_acceptance_history();
-    let c = fork.definition_mirror();
-    let selected: Value = serde_json::from_slice(&c).unwrap();
-    assert_eq!(
-        selected["resolved_model_selection"]["requested"],
-        "profile/C"
-    );
-    fork.assert_history(&[&a, &b, &c]);
-    assert_eq!(
-        fs::read_to_string(&log).unwrap(),
-        format!("{}{}", expected.repeat(3), "C\n".repeat(4))
-    );
-
-    fs::write(sandbox.join("config/settings.yaml"), "{}\n").unwrap();
-    config::init_global().unwrap();
-    rewind(&fork);
-    run(&id, None, None).await;
-    assert_eq!(Attempt::select(&id), fork);
-    assert_eq!(fork.definition_mirror(), c);
-    fork.assert_history(&[&a, &b, &c]);
-    assert_eq!(
-        fs::read_to_string(&log).unwrap(),
-        format!("{}{}", expected.repeat(3), "C\n".repeat(8))
-    );
-    original.assert_acceptance_history();
-    if fork_c {
-        assert_eq!(original.record_snapshot(), parent_state);
-        assert_eq!(original.definition_mirror(), b);
-        original.assert_history(&[&a, &b]);
-    }
-
-    rewind(&fork);
-    let concrete = model(&log, "concrete");
-    run(&id, Some(&concrete), None).await;
-    assert_eq!(Attempt::select(&id), fork);
-    let snapshot = fork.definition_mirror();
-    rewind(&fork);
-    run(&id, None, None).await;
-    assert_eq!(Attempt::select(&id), fork);
-    assert_eq!(fork.definition_mirror(), snapshot);
-    assert!(fs::read_to_string(&log)
-        .unwrap()
-        .ends_with(&"concrete\n".repeat(8)));
 }

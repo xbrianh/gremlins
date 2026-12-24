@@ -7,7 +7,7 @@ use serde_json::{Map, Value};
 use super::{inherit, validate_gremlin_id, Gremlin, GremlinId, RewindSeed, WorkDir};
 use crate::clients::client::Client;
 use crate::config;
-use crate::definition::{GremlinDefinition, StaticDefinition};
+use crate::definition::GremlinDefinition;
 use crate::executor::state;
 use crate::executor::state::contracts::{CheckpointWrite, StateError, StateStore};
 use crate::executor::{str_field, RunError};
@@ -55,7 +55,6 @@ impl Gremlin {
         seed: Option<&RewindSeed>,
     ) -> Result<(), RunError> {
         let store = self.state.as_ref();
-        Self::recover_checkpoint(store).map_err(|error| RunError::Message(error.to_string()))?;
         let checkpoint = store.read_checkpoint()?;
         let mut candidate = checkpoint.decode_object()?;
         if candidate.get("id").and_then(Value::as_str) != Some(self.id.as_str())
@@ -64,11 +63,6 @@ impl Gremlin {
             return Err(RunError::Message(
                 "fresh child checkpoint identity or running status mismatch".into(),
             ));
-        }
-        let alias_present = state::definition_alias_present(store)?;
-        if candidate.contains_key("definition_revision") || alias_present {
-            self.selected_definition_bytes(&candidate)
-                .map_err(RunError::Message)?;
         }
         candidate.insert("parallel_admitted".into(), Value::Bool(seed.is_none()));
         candidate.insert(
@@ -244,23 +238,6 @@ impl Gremlin {
         child_provider: &mut dyn GremlinDefinition,
         effective_model: Option<&'a ModelURI>,
     ) -> Result<Option<&'a ModelURI>, RunError> {
-        let effective_model = if let Some(selection) = &self.runtime_config.resolved_model_selection
-        {
-            let definition = child_provider
-                .as_any_mut()
-                .and_then(|value| value.downcast_mut::<StaticDefinition>())
-                .ok_or_else(|| {
-                    RunError::Message(
-                        "cannot apply resolved model selection to unsupported child definition; expected StaticDefinition".into(),
-                    )
-                })?;
-            definition
-                .apply_resolved_model_selection(selection.clone())
-                .map_err(|error| RunError::Message(error.to_string()))?;
-            None
-        } else {
-            effective_model
-        };
         if let Some(model_spec) = effective_model {
             Client::from_uri(model_spec.clone()).map_err(|e| {
                 RunError::Message(format!("invalid model spec '{model_spec}': {e}"))
@@ -375,16 +352,6 @@ impl Gremlin {
             RunError::Message(format!("failed to write child state: {e}"))
         };
         let existing = forked_store.read_checkpoint().ok();
-        if let Some(destination) = existing
-            .as_ref()
-            .and_then(|snapshot| snapshot.decode_object().ok())
-        {
-            for field in ["definition_revision", "definition_history"] {
-                if let Some(value) = destination.get(field).filter(|value| !value.is_null()) {
-                    child.insert(field.into(), value.clone());
-                }
-            }
-        }
         let bytes = serde_json::to_vec(&child).map_err(|e| failed(&e))?;
         let written = match &existing {
             Some(snapshot) => forked_store.replace_checkpoint(snapshot.version(), &bytes),
@@ -403,8 +370,7 @@ impl Gremlin {
         child_provider: &dyn GremlinDefinition,
         child_workdir: &WorkDir,
     ) -> Result<(), RunError> {
-        // A resumable child needs its branch-local program, not the parent's
-        // snapshot: otherwise --model could reload stages outside this branch.
+        // A resumable child gets its branch-local program, not the parent's.
         // Ephemeral/native children retain their live provider instead.
         if matches!(child_workdir, WorkDir::Persistent(_)) {
             let snapshot = child_provider.serialize().map_err(|e| {
@@ -422,7 +388,7 @@ impl Gremlin {
                 .map_err(|e| RunError::Message(e.to_string()))?;
             let snapshot =
                 serde_json::to_vec(&expanded).map_err(|e| RunError::Message(e.to_string()))?;
-            super::publication::initialize(child_state, &snapshot).map_err(RunError::Message)?;
+            super::snapshot::recreate(child_state, &snapshot)?;
         }
         Ok(())
     }

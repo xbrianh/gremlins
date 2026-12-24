@@ -14,9 +14,7 @@ use crate::config;
 use crate::definition::StageSpec;
 use crate::definition::StaticDefinition;
 use crate::events::RunLogLevel;
-use crate::executor::gremlin::{
-    Gremlin, GremlinConfig, PersistedStop, PreparedPipeline, ResumeModelInput,
-};
+use crate::executor::gremlin::{Gremlin, GremlinConfig, PersistedStop, PreparedPipeline};
 
 use super::super::run_registry::{ControlStop, RunRegistry, StoppedRun};
 use super::super::session_task::SessionTaskHandle;
@@ -382,16 +380,8 @@ pub(crate) async fn handle_resume(request: &Value, registry: &Arc<RunRegistry>) 
         .get("stage")
         .and_then(Value::as_str)
         .map(str::to_string);
-    let model = match request.get("model") {
-        None => ResumeModelInput::Absent,
-        Some(Value::String(selection)) => ResumeModelInput::Selection(selection.clone()),
-        Some(_) => ResumeModelInput::Invalid,
-    };
 
-    match registry
-        .resume_run(id, requested_stage.clone(), model)
-        .await
-    {
+    match registry.resume_run(id, requested_stage.clone()).await {
         Ok(stage) => ok_response(serde_json::json!({
             "id": id,
             "resume_from": stage,

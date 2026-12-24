@@ -1407,68 +1407,6 @@ mod tests {
         assert_eq!(resolved, model(expected));
     }
 
-    #[tokio::test]
-    async fn resolved_selection_keeps_nonempty_cursor_path_when_leaf_differs() {
-        let (_sandbox, mut gremlin) = GremlinBuilder::new(vec![AgentBuilder::new("work")
-            .prompt("hi")
-            .build()
-            .unwrap()])
-        .model("openai/default")
-        .random_id()
-        .build();
-        gremlin.runtime_config.resolved_model_selection =
-            Some(crate::definition::ResolvedModelSelection {
-                requested: "profile/replacement".into(),
-                default_model: "openai/default".into(),
-                stage_models_exact: [
-                    ("pipeline/review".into(), "openai/cursor".into()),
-                    ("work".into(), "openai/bare".into()),
-                ]
-                .into(),
-                stage_models_prefix: Default::default(),
-                task_models: None,
-            });
-        gremlin.arrange_run_model_cursor_with_differing_leaf();
-        let stage = gremlin.definition.next_stage().await.unwrap();
-        let resolved = gremlin.resolve_model_spec(&stage, None).unwrap();
-        assert_eq!(resolved.to_string(), "model://openai/cursor");
-    }
-
-    #[tokio::test]
-    async fn resolved_replacement_overrides_all_old_pins() {
-        for (name, expected) in [
-            ("review-exact", "openai/new-exact"),
-            ("review-long-leaf", "openai/new-long"),
-            ("review-leaf", "openai/new-prefix"),
-            ("other", "openai/new-default"),
-        ] {
-            assert_resolved(
-                name,
-                [Some("openai/old-stage"), Some("openai/old-enclosing")],
-                RuntimeConfig {
-                    resolved_model_selection: Some(crate::definition::ResolvedModelSelection {
-                        requested: "profile/replacement".into(),
-                        default_model: "openai/new-default".into(),
-                        stage_models_exact: [("review-exact".into(), "openai/new-exact".into())]
-                            .into(),
-                        stage_models_prefix: [
-                            ("review-".into(), "openai/new-prefix".into()),
-                            ("review-long-".into(), "openai/new-long".into()),
-                        ]
-                        .into(),
-                        task_models: None,
-                    }),
-                    ..model_maps(&[
-                        (GlobalExact, name, "openai/old-global"),
-                        (ProfileExact, name, "openai/old-profile"),
-                    ])
-                },
-                expected,
-            )
-            .await;
-        }
-    }
-
     async_cases! { assert_map_precedence;
         resolve_model_spec_profile_map_wins_over_global_map => (
             "plan", [ProfileExact, GlobalExact], ["plan", "plan"]

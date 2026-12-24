@@ -54,13 +54,8 @@
 //! Confirmed opening reads each candidate's checkpoint by path; Gremlin confirms
 //! its identity and takes the store. Storage pins no directories or files.
 //!
-//! Durable replacement and successor publication run on the backing the caller
-//! holds under its ID lock. Storage owns locks, journal ordering, numbering and
-//! exhaustion checks and the predecessor check (the supplied revision's archive,
-//! or alias absence without one); it never selects a revision from checkpoint
-//! fields. `read_recovery` and `settle_recovery` expose the journal as plain data;
-//! deciding whether its target committed, and the publication-ID key, belong to
-//! Gremlin.
+//! Successor publication runs on the backing the caller holds under its ID
+//! lock. Storage owns attempt numbering and exhaustion checks.
 //!
 //! `FileSystemStateStore` is the only backend. Nothing outside this module may
 //! depend on that: callers see only [`contracts`], whose operations must stay
@@ -79,11 +74,8 @@ pub(in crate::executor) use backend::{catalogue_observations, SummaryRoot};
 pub(super) use backend::{create, open_candidates, resolve_store, StoreResolution};
 mod blob_names;
 mod command_storage;
-#[cfg(test)]
-pub(in crate::executor) use blob_names::overwrite_definition_archive;
 pub(in crate::executor) use blob_names::{
-    checkpoint_entry_present, definition_alias_present, read_checkpoint_bytes,
-    read_definition_archive, DiagnosticSlot,
+    checkpoint_entry_present, read_checkpoint_bytes, DiagnosticSlot,
 };
 pub(crate) use command_storage::ToolStreams;
 #[cfg(test)]
@@ -109,10 +101,7 @@ mod query_fixture;
 #[cfg(feature = "store-test-support")]
 pub(crate) use query_fixture::persist_compact_usage_listing;
 #[cfg(test)]
-pub(in crate::executor) use query_fixture::{
-    replace_session_definition_alias, replace_session_malformed_archive, session_query_fixture,
-    status_query_fixture, QueryDiskEvidence,
-};
+pub(in crate::executor) use query_fixture::{status_query_fixture, QueryDiskEvidence};
 #[cfg(feature = "store-test-support")]
 pub(crate) mod cli_fixture;
 #[cfg(feature = "store-test-support")]
@@ -176,9 +165,6 @@ mod parallel_fixture;
 mod stream_tests;
 #[cfg(test)]
 pub(in crate::executor) use parallel_fixture::PreparationCopyBarrier;
-mod resume;
-#[cfg(test)]
-pub(in crate::executor) use resume::{observe_publication, PublicationBoundary};
 #[cfg(test)]
 mod terminal_fixture;
 #[cfg(test)]
@@ -192,7 +178,6 @@ mod attempt_fixture;
 pub(in crate::executor) use attempt_fixture::{
     attempt_keys, copy_attempt, open_attempt, overwrite_checkpoint, seed_attempt,
 };
-mod revision;
 
 fn validate_namespace_key(key: &str) -> Result<(), contracts::StateError> {
     if key.is_empty()
@@ -256,9 +241,6 @@ pub(in crate::executor) fn registered_temporary_store(
     };
     (std::sync::Arc::new(store), registration)
 }
-
-#[cfg(test)]
-pub(in crate::executor) use durable::scoped_resume_write_failure;
 
 #[cfg(test)]
 pub(in crate::executor) use view_fixtures::{invalid_state_fixture, InvalidStateCase};

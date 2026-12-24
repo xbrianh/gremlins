@@ -76,18 +76,12 @@ pub(crate) async fn run_agent_with_client(
     let mut conversation_scope = gremlin.begin_agent_conversation(&agent.name).await?;
     let is_chat = conversation_scope.is_chat();
 
-    let task_models_by_kind =
-        if let Some(selection) = &gremlin.runtime_config.resolved_model_selection {
-            // Replacement maps are complete, not another layer over old pins.
-            resolve_task_models(selection.task_models.as_ref(), None, None)
-        } else {
-            resolve_task_models(
-                gremlin.runtime_config.default_task_models.as_ref(),
-                enclosing_task_models,
-                stage_task_models.as_ref(),
-            )
-        }
-        .map_err(|error| stage_failed(&agent.name, error))?;
+    let task_models_by_kind = resolve_task_models(
+        gremlin.runtime_config.default_task_models.as_ref(),
+        enclosing_task_models,
+        stage_task_models.as_ref(),
+    )
+    .map_err(|error| stage_failed(&agent.name, error))?;
 
     let client = client?;
     let super::model_resolution::AgentClient {
@@ -142,17 +136,8 @@ pub(crate) async fn run_agent_with_client(
             let spec = spec.to_string();
             Box::pin(async move { crate::clients::client::resolve_model(&spec).await })
         });
-    let task_models = if gremlin.runtime_config.resolved_model_selection.is_some() {
-        Some(
-            crate::clients::agent::task::TaskModelSelector::from_overrides(
-                task_models_by_kind,
-                task_model_factory,
-            )
-            .with_fallback_spec(client.to_string()),
-        )
-    } else {
-        crate::clients::agent::task::build_task_selector(task_model_factory, &task_models_by_kind)
-    };
+    let task_models =
+        crate::clients::agent::task::build_task_selector(task_model_factory, &task_models_by_kind);
 
     let (verbatim_history, mut initial_retained_content) = gremlin
         .restore_agent_conversation(&mut conversation_scope, &agent.name)
@@ -470,7 +455,7 @@ mod tests {
     use crate::clients::client::install_test_backend;
     use crate::clients::protocol::CompletedRun;
     use crate::clients::InteractiveSession;
-    use crate::definition::{GremlinDefinition, ResolvedModelSelection, StaticDefinition};
+    use crate::definition::{GremlinDefinition, StaticDefinition};
     use crate::events::CorrId;
     use crate::executor::stage_boundary::StageInvocation;
     use crate::executor::test_harness::{usage_rows as recorded_rows, GremlinBuilder};
@@ -784,7 +769,6 @@ mod tests {
 
     fn clear_model_selection(gremlin: &mut Gremlin) {
         gremlin.runtime_config.default_task_models = None;
-        gremlin.runtime_config.resolved_model_selection = None;
     }
 
     fn install_backend(spec: &str, backend: Arc<dyn Backend>) {
@@ -902,7 +886,7 @@ mod tests {
 
     #[tokio::test]
     async fn agent_lifecycle_context_uses_resolved_stage_uri_with_params() {
-        for selection in ["default", "stage", "profile", "replacement"] {
+        for selection in ["default", "stage", "profile"] {
             let spec =
                 format!("openai/lifecycle-{selection}?temperature=0.2,reasoning_effort=high");
             let stage = AgentBuilder::new("review-exact")
@@ -930,20 +914,6 @@ mod tests {
                 "profile" => {
                     fixture.gremlin.runtime_config.profile_stage_models_exact =
                         [(node.name().into(), spec.clone())].into();
-                }
-                "replacement" => {
-                    let ExecutorStage::Agent { model, .. } = &mut node else {
-                        unreachable!()
-                    };
-                    *model = Some(ModelURI::parse("openai/unselected-declared-pin").unwrap());
-                    fixture.gremlin.runtime_config.resolved_model_selection =
-                        Some(ResolvedModelSelection {
-                            requested: "profile/lifecycle".into(),
-                            default_model: "openai/unselected-replacement".into(),
-                            stage_models_exact: [(node.name().into(), spec.clone())].into(),
-                            stage_models_prefix: Default::default(),
-                            task_models: None,
-                        });
                 }
                 _ => {}
             }
@@ -987,7 +957,7 @@ mod tests {
 
     #[tokio::test]
     async fn review_interpolated_model_preserves_provider_params_and_event_identity() {
-        for case in ["interpolated", "empty", "replacement"] {
+        for case in ["interpolated", "empty"] {
             let base =
                 format!("anthropic/review-{case}-base?temperature=0.2,reasoning_effort=high");
             let expected_spec = if case == "interpolated" {
@@ -1006,16 +976,6 @@ mod tests {
                 .unwrap();
             let mut fixture = RunFixture::new(GremlinBuilder::new([stage]).model(&base).build());
             clear_model_selection(&mut fixture.gremlin);
-            if case == "replacement" {
-                fixture.gremlin.runtime_config.resolved_model_selection =
-                    Some(ResolvedModelSelection {
-                        requested: "profile/review".into(),
-                        default_model: base.clone(),
-                        stage_models_exact: Default::default(),
-                        stage_models_prefix: Default::default(),
-                        task_models: None,
-                    });
-            }
             install_backend(
                 &expected_spec,
                 usage_backend(UsageMode::Reported, Outcome::Success),
@@ -1408,8 +1368,9 @@ mod tests {
         cancelled_chat_retry_preserves_signed_history_and_turn_local_artifact: true;
     }
 
-    async fn capture_dispatch(name: &str, stage: &str, replacement: Option<&str>) {
-        let stage = AgentBuilder::new(stage)
+    #[tokio::test]
+    async fn prepared_model_is_used_at_dispatch() {
+        let stage = AgentBuilder::new("writer")
             .prompt("hi")
             .option("model", "old-prepared-model")
             .build()
@@ -1421,19 +1382,8 @@ mod tests {
         );
         let gremlin = &mut fixture.gremlin;
         gremlin.runtime_config.default_task_models = None;
-        gremlin.runtime_config.resolved_model_selection =
-            replacement.map(|_| ResolvedModelSelection {
-                requested: "profile/replacement".into(),
-                default_model: "openai/run-agent-new-default".into(),
-                stage_models_exact: [("review-exact".into(), "openai/run-agent-new-exact".into())]
-                    .into(),
-                stage_models_prefix: [("review-".into(), "openai/run-agent-new-prefix".into())]
-                    .into(),
-                task_models: None,
-            });
         let backend = usage_backend(UsageMode::Capture, Outcome::Success);
-        let spec = format!("openai/{}", replacement.unwrap_or("old-prepared-model"));
-        install_backend(&spec, backend.clone());
+        install_backend("openai/old-prepared-model", backend.clone());
         let node = gremlin.definition.next_stage().await.unwrap();
         let invocation = StageInvocation::enter(
             gremlin.id().as_str(),
@@ -1441,29 +1391,9 @@ mod tests {
             "agent",
         );
         let error = fixture.execute(&node, &invocation).await.unwrap_err();
-        assert!(error.to_string().contains(CAPTURED), "case {name}: {error}");
+        assert!(error.to_string().contains(CAPTURED), "{error}");
         let params = backend.captured.lock().unwrap().take().unwrap();
-        let expected = replacement.unwrap_or("old-prepared-model");
-        assert_eq!(params.model.as_deref(), Some(expected), "case {name}");
-        if replacement.is_some() {
-            let selector = params.task_models.expect("replacement installs a selector");
-            let parent = task_model(Scripted::new([]).erase("replacement-parent"));
-            // The installed backend cannot build task models; its error exposes the fallback spec.
-            let selected = selector.model_for(TaskKind::Implement, &parent).await;
-            let error = selected.unwrap_err();
-            assert!(error.contains(&spec), "case {name}: {error}");
-        } else {
-            assert!(
-                params.task_models.is_none(),
-                "case {name}: unexpected task models"
-            );
-        }
-    }
-
-    named_cases! { capture_dispatch;
-        replacement_default_overrides_prepared_model_at_dispatch: "writer", Some("run-agent-new-default");
-        replacement_exact_overrides_prepared_model_at_dispatch: "review-exact", Some("run-agent-new-exact");
-        replacement_prefix_overrides_prepared_model_at_dispatch: "review-leaf", Some("run-agent-new-prefix");
-        no_replacement_preserves_prepared_model_at_dispatch: "writer", None;
+        assert_eq!(params.model.as_deref(), Some("old-prepared-model"));
+        assert!(params.task_models.is_none(), "unexpected task models");
     }
 }

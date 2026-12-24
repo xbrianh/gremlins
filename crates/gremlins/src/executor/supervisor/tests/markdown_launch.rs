@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use std::fs;
 
 #[tokio::test]
-async fn markdown_file_launch_and_snapshot_refresh() {
+async fn markdown_file_launch_and_snapshot_export() {
     let sandbox = Sandbox::new();
     let project = sandbox.join("project");
     let directory = project.join(".gremlins");
@@ -40,15 +40,7 @@ async fn markdown_file_launch_and_snapshot_refresh() {
     assert_eq!(status.definition, "markdown-launch");
     assert_eq!(snapshot["default_model"], "model://openai/true");
     assert_eq!(snapshot["stages"][0]["name"], "execute");
-    fs::write(
-        &definition,
-        source.replace("@exec execute", "@exec refreshed"),
-    )
-    .unwrap();
     let response = handle_snapshot(&json!({"id":id}), &registry).await;
     assert_eq!(response["type"], "ok", "{response}");
-    let run = GremlinView::from(id).unwrap();
-    let snapshot: Value = serde_json::from_slice(&run.definition_bytes().unwrap()).unwrap();
-    assert_eq!(snapshot["default_model"], "model://openai/true");
-    assert_eq!(snapshot["stages"][0]["name"], "refreshed");
+    assert_eq!(response["definition"], snapshot);
 }

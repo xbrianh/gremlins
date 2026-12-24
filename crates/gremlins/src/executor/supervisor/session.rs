@@ -570,8 +570,8 @@ mod aux_tests {
 #[cfg(test)]
 mod definition_tests {
     use super::*;
+    use crate::executor::state;
     use crate::executor::state::contracts::StateStore;
-    use crate::executor::state::{self, QueryDiskEvidence};
     use crate::test_support::Sandbox;
     use serde_json::json;
 
@@ -594,11 +594,12 @@ mod definition_tests {
         .unwrap()
     }
 
-    fn fixture() -> (Box<dyn StateStore>, QueryDiskEvidence, Arc<RunRegistry>) {
+    fn fixture() -> (Box<dyn StateStore>, Arc<RunRegistry>) {
         let initial = json!({"id": "gr-session-definition"});
-        let (store, evidence) = state::session_query_fixture(initial.as_object().unwrap());
+        let (store, _) =
+            state::status_query_fixture("gr-session-definition", initial.as_object().unwrap());
         let (shutdown, _) = watch::channel(false);
-        (store, evidence, Arc::new(RunRegistry::new(shutdown)))
+        (store, Arc::new(RunRegistry::new(shutdown)))
     }
 
     async fn read(registry: &Arc<RunRegistry>) -> Value {
@@ -606,12 +607,10 @@ mod definition_tests {
     }
 
     #[tokio::test]
-    async fn committed_revision_ignores_stale_and_missing_alias() {
+    async fn read_definition_returns_the_snapshot() {
         let _sandbox = Sandbox::new();
-        let (store, evidence, registry) = fixture();
-        crate::executor::gremlin::publication::initialize(store.as_ref(), &definition("committed"))
-            .unwrap();
-        state::replace_session_definition_alias(store.as_ref(), &definition("stale"));
+        let (store, registry) = fixture();
+        crate::executor::gremlin::snapshot::save(store.as_ref(), &definition("committed")).unwrap();
         let expected = crate::definition::StaticDefinition::from_expanded_bytes(
             &definition("committed"),
             None,
@@ -619,52 +618,6 @@ mod definition_tests {
         )
         .unwrap()
         .to_expanded_json();
-        assert_eq!(read(&registry).await, ok_response(expected.clone()));
-        evidence.remove_definition_alias();
         assert_eq!(read(&registry).await, ok_response(expected));
-    }
-
-    #[tokio::test]
-    async fn present_invalid_or_missing_revision_never_falls_back() {
-        let _sandbox = Sandbox::new();
-        let (store, _evidence, registry) = fixture();
-        state::replace_session_definition_alias(store.as_ref(), &definition("valid-alias"));
-        for revision in [
-            Value::Null,
-            json!(42),
-            json!({}),
-            json!(""),
-            json!("../bad"),
-            json!("missing"),
-        ] {
-            let predecessor = store.read_checkpoint().unwrap();
-            let mut state = crate::executor::gremlin::materialize_history(store.as_ref());
-            state.insert("definition_revision".into(), revision.clone());
-            assert_eq!(
-                store
-                    .replace_checkpoint(predecessor.version(), &serde_json::to_vec(&state).unwrap())
-                    .unwrap(),
-                crate::executor::state::contracts::CheckpointWrite::Applied
-            );
-            let response = read(&registry).await;
-            assert_eq!(response["type"], "error", "revision {revision}: {response}");
-        }
-        // A readable but malformed committed snapshot must not use the valid alias either.
-        state::replace_session_malformed_archive(store.as_ref(), b"not json");
-        let predecessor = store.read_checkpoint().unwrap();
-        let mut state = crate::executor::gremlin::materialize_history(store.as_ref());
-        state.insert("definition_revision".into(), json!("malformed"));
-        assert_eq!(
-            store
-                .replace_checkpoint(predecessor.version(), &serde_json::to_vec(&state).unwrap())
-                .unwrap(),
-            crate::executor::state::contracts::CheckpointWrite::Applied
-        );
-        let response = read(&registry).await;
-        assert_eq!(response["type"], "error", "{response}");
-        assert!(response["message"]
-            .as_str()
-            .unwrap()
-            .contains("parse definition"));
     }
 }

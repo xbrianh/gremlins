@@ -43,50 +43,6 @@ impl DiagnosticSlot {
     }
 }
 
-/// Check the editable alias is readable without using it as a definition.
-pub(in crate::executor) fn definition_alias_present(
-    store: &dyn StateStore,
-) -> Result<bool, StateError> {
-    match store.read_blob("definition.json") {
-        Ok(_) => Ok(true),
-        Err(StateError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error),
-    }
-}
-
-pub(super) fn definition_archive_name(id: &str) -> Result<String, String> {
-    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
-        return Err("invalid definition revision ID".into());
-    }
-    Ok(format!("definition-revisions/{id}.json"))
-}
-
-/// Read one immutable archive without selecting an active revision or mutating storage.
-pub(in crate::executor) fn read_definition_archive(
-    store: &dyn StateStore,
-    id: &str,
-) -> Result<Vec<u8>, String> {
-    store
-        .read_blob(&definition_archive_name(id)?)
-        .map_err(|error| error.to_string())
-}
-
-/// Test-only damage or loss of a revision's archive through ordinary blob
-/// operations: `None` deletes it.
-#[cfg(test)]
-pub(in crate::executor) fn overwrite_definition_archive(
-    store: &dyn StateStore,
-    id: &str,
-    bytes: Option<&[u8]>,
-) -> Result<(), StateError> {
-    let name = definition_archive_name(id).map_err(StateError::Other)?;
-    store.delete_blob(&name)?;
-    match bytes {
-        Some(bytes) => store.publish_blob_if_absent(&name, bytes).map(drop),
-        None => Ok(()),
-    }
-}
-
 pub(super) fn replacement_blob_name(blob: ReservedBlob) -> Result<&'static str, StateError> {
     if blob == ReservedBlob::SLOT_0 {
         Ok("usage_checkpoint.json")

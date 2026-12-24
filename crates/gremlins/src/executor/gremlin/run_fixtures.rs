@@ -6,17 +6,6 @@ use crate::executor::state::contracts::CheckpointWrite;
 use serde_json::Value;
 
 impl Gremlin {
-    pub(in crate::executor) fn arrange_run_model_cursor_with_differing_leaf(&self) {
-        self.enter_cursor(
-            &[],
-            serde_json::json!({
-                "name": "pipeline", "type": "sequence", "done": false,
-                "child": {"name": "review", "type": "agent", "done": false}
-            }),
-        )
-        .unwrap();
-    }
-
     pub(in crate::executor) fn arrange_run_parent(&self, parent_id: &str) {
         let store = self.state.as_ref();
         let snapshot = store.read_checkpoint().expect("read fixture checkpoint");
@@ -119,7 +108,6 @@ impl Gremlin {
     }
 
     pub(in crate::executor) fn initialize_run_definition(&self) {
-        super::publication::initialize(self.state.as_ref(), &self.definition.serialize().unwrap())
-            .unwrap();
+        super::snapshot::save(self.state.as_ref(), &self.definition.serialize().unwrap()).unwrap();
     }
 }

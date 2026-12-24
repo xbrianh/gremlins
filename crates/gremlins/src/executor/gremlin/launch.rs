@@ -294,13 +294,7 @@ impl Gremlin {
         super::scripts::save_scripts(&definition_path, state.as_ref())?;
         let runtime_config = RuntimeConfig::snapshot(settings, model_override);
 
-        write_launch_snapshot(
-            _definition,
-            has_native_stage,
-            &runtime_config,
-            model_override,
-            state.as_ref(),
-        )?;
+        write_launch_snapshot(_definition, has_native_stage, state.as_ref())?;
 
         // Retain the source path so `definition.path()` identifies the
         // definition before runtime initialization.
@@ -508,28 +502,20 @@ fn create_launch_state(
     Ok(state)
 }
 
+/// Save the run's definition snapshot before the handle is returned.
+/// Definitions with native stages cannot be serialized and have none.
 fn write_launch_snapshot(
-    _definition: &StaticDefinition,
+    definition: &StaticDefinition,
     has_native_stage: bool,
-    runtime_config: &RuntimeConfig,
-    model_override: Option<&str>,
     state: &(dyn StateStore + Send + Sync),
 ) -> Result<(), RunError> {
-    // Write the hermetic definition.json snapshot now, before we
-    // return the handle, so the spawned child always sees the
-    // definition as it was at launch time — no TOCTTOU window.
-    if !has_native_stage {
-        let mut snapshot = _definition.to_expanded_json();
-        // Audit only: resolved_model_selection would activate resume's
-        // replacement dispatch and override explicit stage/call-site pins.
-        snapshot["launch_model_selection"] =
-            runtime_config.launch_model_selection(_definition, model_override);
-        let json_bytes = serde_json::to_vec(&snapshot)
-            .map_err(|e| RunError::Message(format!("failed to serialize definition: {e}")))?;
-        super::publication::initialize(state, &json_bytes)
-            .map_err(|e| RunError::Message(format!("failed to write hermetic definition: {e}")))?;
+    if has_native_stage {
+        return Ok(());
     }
-    Ok(())
+    let bytes = serde_json::to_vec(&definition.to_expanded_json())
+        .map_err(|e| RunError::Message(format!("failed to serialize definition: {e}")))?;
+    super::snapshot::save(state, &bytes)
+        .map_err(|e| RunError::Message(format!("failed to save definition snapshot: {e}")))
 }
 
 #[cfg(test)]
@@ -553,7 +539,7 @@ impl Gremlin {
         let definition = serde_json::json!({"default_model": "openai/echo", "stages": [
             {"name": "persisted-only", "type": "exec", "options": {"cmds": ["true"]}}
         ]});
-        super::publication::initialize(
+        super::snapshot::save(
             disk.state.as_ref(),
             &serde_json::to_vec(&definition).unwrap(),
         )
@@ -572,8 +558,7 @@ impl Gremlin {
         let definition = serde_json::json!({"default_model": "openai/echo", "stages": [
             {"name": "registered-only", "type": "exec", "options": {"cmds": ["true"]}}
         ]});
-        super::publication::initialize(state.as_ref(), &serde_json::to_vec(&definition).unwrap())
-            .unwrap();
+        super::snapshot::save(state.as_ref(), &serde_json::to_vec(&definition).unwrap()).unwrap();
         crate::executor::gremlin::publish_bytes(
             state.as_ref(),
             &crate::artifacts::uri::Uri::parse("artifact://live").unwrap(),

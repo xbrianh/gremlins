@@ -54,9 +54,8 @@ pub(in crate::executor) fn set_numeric_parallel_loop_iter(id: &str) {
     Attempt::select(id).write_checkpoint_object(&record);
 }
 
-pub(in crate::executor) fn write_invalid_definition_archive_json(id: &str) {
-    let revision = committed_revision(id);
-    Attempt::select(id).overwrite_definition_archive(&revision.0, b"not json");
+pub(in crate::executor) fn write_invalid_definition_json(id: &str) {
+    Attempt::select(id).overwrite_definition(b"not json");
 }
 
 fn saved_cursor(record: &Map<String, Value>) -> Option<&Value> {
@@ -114,19 +113,6 @@ pub(in crate::executor) fn assert_saved_child_index(id: &str, expected: u64) {
     let record = record(id);
     let cursor = saved_cursor(&record).expect("saved child cursor");
     assert_eq!(cursor["child_index"], expected);
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub(in crate::executor) struct CommittedRevision(String);
-
-pub(in crate::executor) fn committed_revision(id: &str) -> CommittedRevision {
-    let record = record(id);
-    let revision = record
-        .get("definition_revision")
-        .and_then(Value::as_str)
-        .filter(|revision| !revision.is_empty())
-        .expect("nonempty committed definition revision");
-    CommittedRevision(revision.to_owned())
 }
 
 pub(in crate::executor) fn assert_saved_loop(id: &str, expected: &str) {

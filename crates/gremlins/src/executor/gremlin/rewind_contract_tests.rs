@@ -41,13 +41,12 @@ fn rewind_selects_bindings_from_protected_source_outputs() {
                 let expected = read_planning_state(store).unwrap();
                 let mut planned = expected.clone();
                 planned.remove("published_outputs");
-                let (checkpoint, companions) =
-                    prepare_rewind_destination(&expected, &planned, None).unwrap();
+                let checkpoint = prepare_rewind_destination(&planned).unwrap();
                 let keys = [
                     "override", "empty", "removed", "ignored", "plain", "plain", "missing",
                 ]
                 .map(String::from);
-                let successor = publish_rewind(store, &expected, &keys, &checkpoint, &companions)
+                let successor = publish_rewind(store, &expected, &keys, &checkpoint)
                     .await
                     .unwrap();
                 assert_eq!(

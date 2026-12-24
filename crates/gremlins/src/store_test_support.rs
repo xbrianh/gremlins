@@ -157,18 +157,15 @@ fn seed_replay_checkpoint(id: &str, checkpoint: Value) -> ReplayLog {
     crate::executor::state::seed_replay(id, &bytes)
 }
 
-const WATCH_REVISION: &str = "0123456789abcdef0123456789abcdef";
-
 /// Persist saved Watch history for `watch-abcd` in the configured sandbox.
 pub fn persist_watch_history(definition: &StaticDefinition, lines: &[String]) {
     let bytes = serde_json::to_vec(&definition.to_expanded_json())
         .expect("encode Watch history definition");
     let id = "watch-abcd";
-    let checkpoint = json!({"id": id, "definition_revision": WATCH_REVISION});
+    let checkpoint = json!({"id": id});
     let history = format!("{}\n", lines.join("\n"));
     watch_fixture::install_fresh(
         id,
-        WATCH_REVISION,
         &bytes,
         Some(history.as_bytes()),
         checkpoint
@@ -182,10 +179,9 @@ pub fn persist_saved_watch_tree(definition: &StaticDefinition) {
     let bytes = serde_json::to_vec(&definition.to_expanded_json())
         .expect("encode saved Watch tree definition");
     let id = "gr-tree";
-    let checkpoint = json!({"id": id, "definition_revision": WATCH_REVISION});
+    let checkpoint = json!({"id": id});
     watch_fixture::install_fresh(
         id,
-        WATCH_REVISION,
         &bytes,
         None,
         checkpoint
@@ -194,15 +190,9 @@ pub fn persist_saved_watch_tree(definition: &StaticDefinition) {
     );
 }
 
-/// Corrupt only the saved Watch tree's committed definition archive.
+/// Corrupt the saved Watch tree's definition snapshot.
 pub fn corrupt_saved_watch_tree() {
-    watch_fixture::corrupt_saved_watch_tree(|checkpoint| {
-        assert_eq!(
-            checkpoint.get("definition_revision"),
-            Some(&json!(WATCH_REVISION))
-        );
-        (WATCH_REVISION, b"corrupt definition")
-    });
+    watch_fixture::corrupt_saved_watch_tree(b"corrupt definition");
 }
 
 /// Seed the fixed completed Chat prefetch observation with a numeric attempt.
@@ -425,30 +415,11 @@ pub fn seed_cli_listing(root: &TempDir) {
     seed_cli_checkpoint(root, "gr-closed-fixture", json!({})).close();
 }
 
-/// Seed the explicitly null committed revision rejected by Land.
-pub fn seed_cli_land_null(root: &TempDir) {
-    seed_cli_checkpoint(root, "land-invalid", json!({"definition_revision": null}));
-}
-
-/// Seed the numeric committed revision rejected by Land.
-pub fn seed_cli_land_numeric(root: &TempDir) {
-    seed_cli_checkpoint(root, "land-invalid", json!({"definition_revision": 42}));
-}
-
-/// Seed the committed Land definition and its stale invalid alias.
-pub fn seed_cli_land_committed(root: &TempDir) {
-    let committed = "committed";
-    let location = seed_cli_checkpoint(
-        root,
-        "gr-land-fixture",
-        json!({"definition_revision": committed}),
-    );
+/// Seed a finished run whose definition has a Land command.
+pub fn seed_cli_land(root: &TempDir) {
+    let location = seed_cli_checkpoint(root, "gr-land-fixture", json!({}));
     let definition = json!({"default_model": "openai/true", "stages": [], "land": {"land_cmds": ["printf landed"]}});
-    location.install_committed_definition(
-        committed,
-        definition.to_string().as_bytes(),
-        b"stale invalid alias",
-    );
+    location.install_definition(definition.to_string().as_bytes());
 }
 
 fn seed_cli_checkpoint<'a>(root: &'a TempDir, id: &str, extra: Value) -> cli_fixture::Seeded<'a> {

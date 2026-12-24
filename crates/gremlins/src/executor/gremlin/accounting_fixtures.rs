@@ -95,7 +95,6 @@ impl Gremlin {
     }
 
     pub(in crate::executor) fn initialize_parallel_accounting_snapshot(&self, snapshot: &Value) {
-        super::publication::initialize(self.state.as_ref(), &serde_json::to_vec(snapshot).unwrap())
-            .unwrap();
+        super::snapshot::save(self.state.as_ref(), &serde_json::to_vec(snapshot).unwrap()).unwrap();
     }
 }

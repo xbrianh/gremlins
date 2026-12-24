@@ -107,7 +107,6 @@ pub(crate) enum SessionRequest {
     ResumeWithOptions {
         id: String,
         stage: Option<String>,
-        model: Option<String>,
     },
     ArtifactExists {
         id: String,
@@ -501,13 +500,10 @@ impl DaemonSession {
                 (true, request)
             }
             SessionRequest::Snapshot { id } => (true, json!({"op":"snapshot","id":id})),
-            SessionRequest::ResumeWithOptions { id, stage, model } => {
+            SessionRequest::ResumeWithOptions { id, stage } => {
                 let mut request = json!({"op":"resume","id":id});
                 if let Some(stage) = stage {
                     request["stage"] = json!(stage);
-                }
-                if let Some(model) = model {
-                    request["model"] = json!(model);
                 }
                 (true, request)
             }

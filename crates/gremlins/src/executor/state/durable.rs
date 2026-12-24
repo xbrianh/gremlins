@@ -202,26 +202,8 @@ pub(super) fn durable_append(
     Ok(())
 }
 
-pub(super) fn stage(dir: &Path, bytes: &[u8]) -> Result<tempfile::NamedTempFile, String> {
-    use std::io::Write;
-    let mut file = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
-    file.write_all(bytes).map_err(|e| e.to_string())?;
-    crate::core::durable::sync(file.as_file()).map_err(|e| e.to_string())?;
-    Ok(file)
-}
-
-pub(super) fn sync_dir(dir: &Path) -> Result<(), String> {
-    File::open(dir)
-        .and_then(|file| crate::core::durable::sync(&file))
-        .map_err(|e| e.to_string())
-}
-
 pub(super) fn durable_replace(path: &Path, bytes: &[u8]) -> Result<(), StateError> {
     durable_replace_phased(path, bytes).map_err(ReplaceError::into_state_error)
-}
-
-pub(super) fn durable_replace_private(path: &Path, bytes: &[u8]) -> Result<(), StateError> {
-    durable_replace_with_mode(path, bytes, 0o600).map_err(ReplaceError::into_state_error)
 }
 
 #[derive(Debug)]
@@ -516,40 +498,6 @@ pub(super) fn acquire_lock(sf: &Path) -> Result<File, StateError> {
         return Err(StateError::Io(std::io::Error::last_os_error()));
     }
     Ok(f)
-}
-
-#[cfg(feature = "store-test-support")]
-pub(super) fn read_json_map(sf: &Path) -> Result<Map<String, Value>, StateError> {
-    Ok(serde_json::from_str(&std::fs::read_to_string(sf)?)?)
-}
-
-#[cfg(test)]
-thread_local! {
-    static RESUME_WRITE_FAILURE: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
-}
-
-/// Fail resume publication at `point` until the returned guard drops.
-#[cfg(test)]
-pub(in crate::executor) fn scoped_resume_write_failure(point: Option<&'static str>) -> impl Drop {
-    struct ResetFailure(std::marker::PhantomData<std::rc::Rc<()>>);
-    impl Drop for ResetFailure {
-        fn drop(&mut self) {
-            RESUME_WRITE_FAILURE.with(|failure| failure.set(None));
-        }
-    }
-    RESUME_WRITE_FAILURE.with(|failure| failure.set(point));
-    ResetFailure(std::marker::PhantomData)
-}
-
-pub(crate) fn resume_write_failure(point: &str) -> std::io::Result<()> {
-    #[cfg(test)]
-    if RESUME_WRITE_FAILURE.with(|failure| failure.get() == Some(point)) {
-        return Err(std::io::Error::other(format!(
-            "injected resume {point} write failure"
-        )));
-    }
-    let _ = point;
-    Ok(())
 }
 
 /// Recursively copy `src` into `dst`, creating directories as needed.

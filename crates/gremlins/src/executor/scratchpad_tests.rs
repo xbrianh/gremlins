@@ -112,7 +112,6 @@ async fn scratchpad_tools_and_cleanup_for_pipeline_and_chat() {
             ],
         );
         let spec = install(&script);
-        run.runtime_config.resolved_model_selection = None;
         run.runtime_config.stage_models_prefix = [(String::new(), spec)].into_iter().collect();
         stage(&mut run, if chat { "chat-0001" } else { "work" })
             .await
@@ -162,7 +161,6 @@ async fn scratchpad_clearing_between_pipeline_stages() {
             ],
         );
         let spec = install(&script);
-        run.runtime_config.resolved_model_selection = None;
         run.runtime_config.stage_models_prefix = [(String::new(), spec)].into_iter().collect();
         if fail_first {
             install_test_backend(

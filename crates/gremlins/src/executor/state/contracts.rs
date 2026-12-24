@@ -23,6 +23,8 @@ pub type CancellationToken = Arc<crate::clients::CancelToken>;
 /// Physical completion entry shared by live and durable storage operations.
 pub(in crate::executor::ownership::state) const FINISHED_MARKER: &str = "finished";
 pub(in crate::executor::ownership::state) const RUN_LOG_BLOB: &str = "log";
+/// The run's definition, written once when the run is created.
+pub(in crate::executor) const DEFINITION_BLOB: &str = "definition.json";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MarkerAddress {
@@ -87,17 +89,6 @@ impl MarkerSlot {
 // ---------------------------------------------------------------------------
 // Error types
 // ---------------------------------------------------------------------------
-
-/// Outcome of physical checkpoint publication settlement on this backing.
-/// Errors establish neither outcome. Observations made before `Recovered`
-/// cannot be relied upon and must be read afresh.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CheckpointRecovery {
-    /// No outstanding publication evidence exists.
-    Clean,
-    /// Outstanding evidence was settled, including a definitively unmatched target.
-    Recovered,
-}
 
 #[derive(Debug, thiserror::Error)]
 pub enum StateError {
@@ -165,114 +156,22 @@ impl CheckpointVersion {
     }
 }
 
-/// Assigned immutable definition bytes for a prepared successor, not a path.
-#[derive(Debug)]
-pub(in crate::executor) struct ImmutableEntry {
-    id: String,
-    bytes: Vec<u8>,
-}
-
-impl ImmutableEntry {
-    pub(in crate::executor) fn new(id: String, bytes: Vec<u8>) -> Self {
-        Self { id, bytes }
-    }
-
-    pub(in crate::executor::ownership::state) fn contents(&self) -> (&str, &[u8]) {
-        (&self.id, &self.bytes)
-    }
-}
-
 /// Opaque copy-source identity, not append or replacement authority.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::executor) struct NamespaceCopySlot(u8);
+pub struct NamespaceCopySlot(u8);
 
 impl NamespaceCopySlot {
     pub(in crate::executor) const SLOT_0: Self = Self(0);
     pub(in crate::executor) const SLOT_1: Self = Self(1);
+    pub(in crate::executor) const SLOT_2: Self = Self(2);
 
     pub(super) fn blob_name(self) -> &'static str {
         match self {
             Self::SLOT_0 => RUN_LOG_BLOB,
             Self::SLOT_1 => TOKEN_USAGE_JSONL,
+            Self::SLOT_2 => DEFINITION_BLOB,
             _ => unreachable!("closed namespace copy slot"),
         }
-    }
-}
-
-/// Successor companions. `predecessor` is the source's committed definition
-/// revision: its archive must exist, and without one the source must have no
-/// definition alias. Copy sources are carried unchanged if present, in order.
-#[derive(Debug)]
-pub struct NamespaceCompanions {
-    pub(in crate::executor::ownership::state) predecessor: Option<String>,
-    pub(in crate::executor::ownership::state) assigned: Option<ImmutableEntry>,
-    pub(super) copies: Vec<NamespaceCopySlot>,
-}
-
-impl NamespaceCompanions {
-    pub(in crate::executor) fn new(
-        predecessor: Option<String>,
-        assigned: Option<ImmutableEntry>,
-        copies: Vec<NamespaceCopySlot>,
-    ) -> Self {
-        Self {
-            predecessor,
-            assigned,
-            copies,
-        }
-    }
-}
-
-/// The only reserved deletion admitted by durable checkpoint publication.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::executor) struct ReservedDeletion(());
-
-impl ReservedDeletion {
-    pub(in crate::executor) const SLOT_0: Self = Self(());
-}
-
-/// A complete executor-planned publication of the checkpoint read at `expected`.
-/// `predecessor` has the same meaning as in [`NamespaceCompanions`].
-#[derive(Debug)]
-pub struct DurableCheckpointReplacement {
-    expected: CheckpointVersion,
-    predecessor: Option<String>,
-    checkpoint: Vec<u8>,
-    payload: Option<ImmutableEntry>,
-    deletion: Option<ReservedDeletion>,
-}
-
-impl DurableCheckpointReplacement {
-    pub(in crate::executor) fn new(
-        expected: CheckpointVersion,
-        predecessor: Option<String>,
-        checkpoint: Vec<u8>,
-        payload: Option<ImmutableEntry>,
-        deletion: Option<ReservedDeletion>,
-    ) -> Self {
-        Self {
-            expected,
-            predecessor,
-            checkpoint,
-            payload,
-            deletion,
-        }
-    }
-
-    pub(super) fn expected(&self) -> &CheckpointVersion {
-        &self.expected
-    }
-    pub(super) fn predecessor(&self) -> Option<&str> {
-        self.predecessor.as_deref()
-    }
-    pub(super) fn checkpoint(&self) -> &[u8] {
-        &self.checkpoint
-    }
-    pub(super) fn payload(&self) -> Option<&ImmutableEntry> {
-        self.payload.as_ref()
-    }
-    pub(super) fn deletion(&self) -> Option<ReservedDeletion> {
-        self.deletion
     }
 }
 
@@ -486,32 +385,6 @@ impl CheckpointAppend {
 pub enum CheckpointWrite {
     Applied,
     Conflict,
-}
-
-/// Outcome of a durable replacement. `FailedPrecommit` left a recovery journal
-/// and an unchanged checkpoint; the caller settles it before reporting.
-#[derive(Debug, PartialEq, Eq)]
-pub enum DurableWrite {
-    Written(CheckpointWrite),
-    FailedPrecommit(String),
-}
-
-/// An outstanding durable-publication journal: the target checkpoint and, if the
-/// journal does not record a commit, the current checkpoint bytes.
-#[derive(Debug)]
-pub struct PendingRecovery {
-    pub target: String,
-    pub current: Option<Vec<u8>>,
-}
-
-/// The caller's decision about a [`PendingRecovery`].
-#[derive(Debug)]
-pub enum RecoverySettlement {
-    /// The target never became current: discard the journal.
-    Unmatched,
-    /// The target committed: finish its obligations, restoring the definition
-    /// alias from the given revision's archive, then discard the journal.
-    Committed { revision: Option<String> },
 }
 
 /// One ordered physical binding instruction for successor publication.
@@ -876,24 +749,6 @@ pub trait StateStore: Send + Sync + Debug {
     /// The bytes must encode a JSON object. Success is durable.
     fn create_checkpoint(&self, bytes: &[u8]) -> Result<CheckpointWrite, StateError>;
 
-    /// Durably publish a complete checkpoint and optional definition payload.
-    /// Under the writer lock: a pending recovery journal or a stale version is a
-    /// conflict that changes nothing; then the predecessor is checked and the
-    /// checkpoint installed unchanged, journalled so a crash can be recovered.
-    /// Success includes durable retirement of the optional reserved deletion.
-    /// Errors may be indeterminate or committed and must never be retried implicitly.
-    fn replace_checkpoint_durably(
-        &self,
-        replacement: &DurableCheckpointReplacement,
-    ) -> Result<DurableWrite, StateError>;
-
-    /// Read any outstanding durable-publication journal on this backing.
-    /// Backends that install atomically have none.
-    fn read_recovery(&self) -> Result<Option<PendingRecovery>, StateError>;
-
-    /// Settle the outstanding journal as the caller decided.
-    fn settle_recovery(&self, settlement: RecoverySettlement) -> Result<(), StateError>;
-
     /// Block and read a whole blob without mutating the store.
     /// A missing blob is an `Io` error of kind `NotFound`.
     fn read_blob(&self, name: &str) -> Result<Vec<u8>, StateError>;
@@ -1043,13 +898,13 @@ pub trait StateStore: Send + Sync + Debug {
     /// `expected` when the successor is ready. Read the base registry once:
     /// absence is empty; malformed data and read failures are errors. Process
     /// selections in order; Base skips missing keys, Supplied uses only its
-    /// opaque string. Check the companions' predecessor before publishing.
+    /// opaque string. Each of `copies` is carried unchanged if present.
     async fn publish_successor(
         &self,
         expected: &CheckpointVersion,
         selections: &[BindingSelection],
         checkpoint: &[u8],
-        companions: &NamespaceCompanions,
+        copies: &[NamespaceCopySlot],
     ) -> Result<Box<dyn StateStore + Send + Sync>, Box<dyn std::error::Error>>;
 
     /// Observe removable physical namespaces retained by this backing.

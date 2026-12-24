@@ -35,11 +35,10 @@ impl Gremlin {
         let ExecutorStage::Agent { stage: agent, .. } = stage else {
             return Ok(client.into());
         };
-        if self.runtime_config.resolved_model_selection.is_some()
-            || !agent
-                .options
-                .get("model")
-                .is_some_and(|model| model.is_string())
+        if !agent
+            .options
+            .get("model")
+            .is_some_and(|model| model.is_string())
         {
             return Ok(client.into());
         }

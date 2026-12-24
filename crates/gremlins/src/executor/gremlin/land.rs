@@ -3,11 +3,12 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use super::{definition_bytes_from_store, scripts, view, DefinitionReadError, GremlinStatus};
+use super::{scripts, snapshot, view, GremlinStatus};
 use crate::artifacts::resolve::resolve_checkout_keys;
 use crate::definition::Exec;
 use crate::executor::checkout::Checkout;
 use crate::executor::exec_runner::{exec_prepare_err, prepare_exec};
+use crate::executor::state::contracts::StateError;
 use crate::executor::state::contracts::{ArtifactRead, StateStore};
 use crate::executor::RunError;
 
@@ -30,8 +31,8 @@ impl LandPreparation {
         &self.status
     }
 
-    pub fn definition_bytes(&self) -> Result<Vec<u8>, DefinitionReadError> {
-        definition_bytes_from_store(self.store.as_ref())
+    pub fn definition_bytes(&self) -> Result<Vec<u8>, StateError> {
+        snapshot::read(self.store.as_ref())
     }
 
     pub fn materialize_scripts(&self) -> Result<Arc<tempfile::TempDir>, RunError> {

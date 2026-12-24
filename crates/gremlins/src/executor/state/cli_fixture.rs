@@ -1,6 +1,5 @@
 //! Physical CLI fixtures anchored to the subprocess sandbox's owner.
 use super::{
-    blob_names::definition_archive_name,
     contracts::{MarkerSlot, FINISHED_MARKER, RUN_LOG_BLOB},
     marker_fixture::write_finished_marker,
     validate_namespace_key,
@@ -54,19 +53,8 @@ impl<'a> Seeded<'a> {
         fs::write(self.0.directory.join(MarkerSlot::SLOT_1.blob_name()), b"").unwrap();
     }
 
-    pub(crate) fn install_committed_definition(
-        self,
-        archive_key: &str,
-        bytes: &[u8],
-        alias: &[u8],
-    ) {
-        let archive = self
-            .0
-            .directory
-            .join(definition_archive_name(archive_key).unwrap());
-        fs::create_dir(archive.parent().unwrap()).unwrap();
-        fs::write(archive, bytes).unwrap();
-        fs::write(self.0.directory.join("definition.json"), alias).unwrap();
+    pub(crate) fn install_definition(self, bytes: &[u8]) {
+        fs::write(self.0.directory.join("definition.json"), bytes).unwrap();
     }
 }
 

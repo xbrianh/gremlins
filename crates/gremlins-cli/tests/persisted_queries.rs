@@ -2,8 +2,7 @@
 #![cfg(unix)]
 
 use gremlins::store_test_support::{
-    seed_cli_crashed, seed_cli_land_committed, seed_cli_land_null, seed_cli_land_numeric,
-    seed_cli_listing, seed_cli_query, seed_cli_running,
+    seed_cli_crashed, seed_cli_land, seed_cli_listing, seed_cli_query, seed_cli_running,
 };
 use serde_json::{json, Value};
 use std::{
@@ -273,23 +272,9 @@ fn listing_filters_closed_and_other_projects_and_displays_launch_and_usage() {
 }
 
 #[test]
-fn land_definition_rejects_malformed_revision_with_original_error() {
-    for seed in [seed_cli_land_null, seed_cli_land_numeric] {
-        let root = tempfile::tempdir().unwrap();
-        seed(&root);
-        let output = cli(root.path(), &["land", "land-invalid"]);
-        assert!(!output.status.success());
-        assert_eq!(
-            String::from_utf8(output.stderr).unwrap().trim(),
-            "gremlins: gremlin land-invalid: invalid definition_revision"
-        );
-    }
-}
-
-#[test]
-fn land_uses_committed_revision() {
+fn land_uses_saved_definition() {
     let root = tempfile::tempdir().unwrap();
-    seed_cli_land_committed(&root);
+    seed_cli_land(&root);
     assert_eq!(
         success(cli(root.path(), &["land", "gr-land-fixture"])),
         "landed"

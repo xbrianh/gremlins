@@ -32,18 +32,6 @@ pub(in crate::executor) fn status_query_fixture(
 }
 
 #[cfg(test)]
-pub(in crate::executor) fn session_query_fixture(
-    initial: &Map<String, Value>,
-) -> (Box<dyn StateStore>, QueryDiskEvidence) {
-    let store = FileSystemStateStore::create("gr-session-definition", initial, false).unwrap();
-    let evidence = QueryDiskEvidence {
-        directory: store.root_dir().to_owned(),
-        second_leaf: "gr-session-definition-0002".into(),
-    };
-    (Box::new(store), evidence)
-}
-
-#[cfg(test)]
 impl QueryDiskEvidence {
     pub(in crate::executor) fn write_finished(&self) {
         super::marker_fixture::write_finished_bytes(&self.directory, b"").unwrap();
@@ -73,14 +61,6 @@ impl QueryDiskEvidence {
         std::fs::read(self.directory.join("state.json")).unwrap()
     }
 
-    pub(in crate::executor) fn overwrite_definition_alias(&self, bytes: &[u8]) {
-        std::fs::write(self.directory.join("definition.json"), bytes).unwrap();
-    }
-
-    pub(in crate::executor) fn remove_definition_alias(&self) {
-        std::fs::remove_file(self.directory.join("definition.json")).unwrap();
-    }
-
     pub(in crate::executor) fn write_diagnostic(&self, suffix: &str, bytes: &[u8]) {
         super::marker_fixture::write_diagnostic_bytes(&self.directory, suffix, bytes).unwrap();
     }
@@ -106,19 +86,4 @@ impl QueryDiskEvidence {
     pub(in crate::executor) fn assert_other_state_display(&self, actual: &Path) {
         assert_ne!(actual, self.directory);
     }
-}
-
-#[cfg(test)]
-pub(in crate::executor) fn replace_session_definition_alias(store: &dyn StateStore, bytes: &[u8]) {
-    store.delete_blob("definition.json").unwrap();
-    assert!(store
-        .publish_blob_if_absent("definition.json", bytes)
-        .unwrap());
-}
-
-#[cfg(test)]
-pub(in crate::executor) fn replace_session_malformed_archive(store: &dyn StateStore, bytes: &[u8]) {
-    let name = super::blob_names::definition_archive_name("malformed").unwrap();
-    store.delete_blob(&name).unwrap();
-    assert!(store.publish_blob_if_absent(&name, bytes).unwrap());
 }

@@ -11,7 +11,7 @@ use crate::executor::exec_runner::{exec_prepare_err, prepare_exec, ExecPrepared}
 use crate::executor::RunError;
 use crate::model_uri::ModelURI;
 
-use super::{projection, Gremlin};
+use super::Gremlin;
 
 impl Gremlin {
     pub(crate) fn resolve_model_spec(
@@ -19,21 +19,6 @@ impl Gremlin {
         stage: &ExecutorStage,
         enclosing_model: Option<&ModelURI>,
     ) -> Result<ModelURI, RunError> {
-        if let Some(selection) = &self.runtime_config.resolved_model_selection {
-            let checkpoint = self
-                .state
-                .as_ref()
-                .read_checkpoint()
-                .and_then(|snapshot| snapshot.decode_object())
-                .unwrap_or_default();
-            let path = projection::model_path(&checkpoint);
-            let path = path
-                .as_deref()
-                .filter(|path| !path.is_empty())
-                .unwrap_or(stage.name());
-            return ModelURI::parse(selection.model_for_stage(path))
-                .map_err(|error| RunError::stage_failed(stage.name(), error));
-        }
         if let Some(model) = stage.model().or(enclosing_model) {
             return Ok(model.clone());
         }

@@ -1,6 +1,6 @@
 use super::{
     discovery, materialize_history, prepare_history_append, prepare_rewind_destination,
-    publication, publish_rewind, read_planning_state,
+    publish_rewind, read_planning_state, snapshot,
 };
 use crate::executor::state;
 use crate::executor::state::contracts::{
@@ -17,7 +17,7 @@ fn install_history_bytes(store: &dyn StateStore, checkpoint: &[u8], offset: u64,
 }
 
 async fn initialize_readable_history(store: &dyn StateStore) -> Map<String, Value> {
-    publication::initialize(store, b"committed").unwrap();
+    snapshot::save(store, b"committed").unwrap();
     let predecessor = store.read_checkpoint().unwrap();
     let expected = read_planning_state(store).unwrap();
     let mut unreadable = expected.clone();
@@ -35,9 +35,8 @@ async fn initialize_readable_history(store: &dyn StateStore) -> Map<String, Valu
     let suppressed = materialize_history(store);
     assert!(!suppressed.contains_key("progress_history"));
     let planning_error = read_planning_state(store).unwrap_err();
-    let (destination, companions) =
-        prepare_rewind_destination(&suppressed, &suppressed, None).unwrap();
-    let error = publish_rewind(store, &suppressed, &[], &destination, &companions)
+    let destination = prepare_rewind_destination(&suppressed).unwrap();
+    let error = publish_rewind(store, &suppressed, &[], &destination)
         .await
         .unwrap_err();
     assert_eq!(error.to_string(), planning_error.to_string());
@@ -84,7 +83,7 @@ impl CommittedHistory {
         let expected = read_planning_state(store).unwrap();
         assert_eq!(expected["progress_history"], json!([entry]));
         assert!(!expected.contains_key("progress_history_bytes"));
-        let (destination, _) = prepare_rewind_destination(&expected, &expected, None).unwrap();
+        let destination = prepare_rewind_destination(&expected).unwrap();
         let mut padded = b" \n\t".to_vec();
         padded.extend_from_slice(&destination);
         padded.extend_from_slice(b"\n \t");
@@ -100,9 +99,7 @@ impl CommittedHistory {
     }
 
     async fn reject_stale_plan(&self, store: &dyn StateStore) {
-        let (_, companions) =
-            prepare_rewind_destination(&self.expected, &self.expected, None).unwrap();
-        let error = publish_rewind(store, &self.expected, &[], &self.padded, &companions)
+        let error = publish_rewind(store, &self.expected, &[], &self.padded)
             .await
             .unwrap_err();
         assert!(error.to_string().contains("conflict"));
@@ -112,9 +109,7 @@ impl CommittedHistory {
     async fn restore_and_publish(&self, store: &dyn StateStore) {
         install_history_bytes(store, &self.raw, 0, &self.original);
         install_history_bytes(store, &self.raw, self.end, Self::IGNORED);
-        let (_, companions) =
-            prepare_rewind_destination(&self.expected, &self.expected, None).unwrap();
-        let successor = publish_rewind(store, &self.expected, &[], &self.padded, &companions)
+        let successor = publish_rewind(store, &self.expected, &[], &self.padded)
             .await
             .unwrap();
         assert_eq!(successor.read_checkpoint().unwrap().bytes(), self.padded);

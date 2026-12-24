@@ -1,6 +1,6 @@
 //! Test-only obstruction of one stored object of a run's selected backing.
 use super::blob_names::DiagnosticSlot;
-use super::contracts::{MarkerSlot, ReservedBlob, StateError, RUN_LOG_BLOB};
+use super::contracts::{ReservedBlob, StateError, RUN_LOG_BLOB};
 use super::filesystem::FileSystemStateStore;
 use std::path::PathBuf;
 
@@ -8,9 +8,7 @@ use std::path::PathBuf;
 #[derive(Clone, Copy, Debug)]
 pub(in crate::executor) enum StoredObject {
     Checkpoint,
-    DefinitionAlias,
     Diagnostic(&'static str),
-    FinishedMarker,
     UsageCheckpoint,
     UsageRows,
     Log,
@@ -88,8 +86,6 @@ fn name(object: StoredObject) -> Result<String, StateError> {
             return Ok(DiagnosticSlot::new(suffix).blob_name().into())
         }
         StoredObject::Checkpoint => "state.json",
-        StoredObject::DefinitionAlias => "definition.json",
-        StoredObject::FinishedMarker => MarkerSlot::SLOT_0.blob_name(),
         StoredObject::UsageCheckpoint => {
             super::blob_names::replacement_blob_name(ReservedBlob::SLOT_0)?
         }

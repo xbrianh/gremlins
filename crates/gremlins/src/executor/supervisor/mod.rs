@@ -26,8 +26,6 @@ mod store;
 #[cfg(test)]
 mod finished_marker_tests;
 #[cfg(test)]
-mod test_provider;
-#[cfg(test)]
 mod tests;
 
 use std::collections::HashMap;

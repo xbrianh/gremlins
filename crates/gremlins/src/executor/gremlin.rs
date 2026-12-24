@@ -69,14 +69,11 @@ pub(in crate::executor) mod log_policy_fixture;
 #[cfg(test)]
 pub(crate) use chatgpt_fixture::ChatGptOutputObserver;
 mod compaction;
-mod definition_read;
 mod history;
 #[cfg(test)]
 mod history_contract_tests;
 #[cfg(test)]
 mod parallel_run_fixtures;
-#[cfg(test)]
-mod recovery_contract_tests;
 #[cfg(test)]
 mod selected_history_tests;
 #[cfg(test)]
@@ -84,30 +81,18 @@ mod selected_reopen_tests;
 #[cfg(test)]
 pub(in crate::executor) use parallel_run_fixtures::{
     assert_saved_child_index, assert_saved_cursor_presence, assert_saved_loop,
-    assert_terminal_cursor, committed_revision, inner_done_published, outer_done_published,
-    remove_checkpoint, remove_cursor, remove_parallel_loop_iter, set_invalid_cursor_type,
+    assert_terminal_cursor, inner_done_published, outer_done_published, remove_checkpoint,
+    remove_cursor, remove_parallel_loop_iter, set_invalid_cursor_type,
     set_numeric_parallel_loop_iter, stopped_parallel_frame, write_invalid_checkpoint_json,
-    write_invalid_definition_archive_json,
+    write_invalid_definition_json,
 };
 #[cfg(test)]
 mod attempt_fixtures;
 #[cfg(test)]
 pub(in crate::executor) use attempt_fixtures::Attempt;
-#[cfg(test)]
-mod predecessor_contract_tests;
-#[cfg(test)]
-mod publication_boundary_fixture;
-#[cfg(test)]
-mod publication_boundary_tests;
-#[cfg(test)]
-mod publication_contract_tests;
+mod primitives;
 #[cfg(test)]
 mod rewind_contract_tests;
-#[cfg(test)]
-pub(in crate::executor) use publication_boundary_fixture::{
-    prepare_cursor_registered_boundary, prepare_disk_boundary, BoundaryCursorCase,
-};
-mod primitives;
 #[cfg(test)]
 mod run_fixtures;
 #[cfg(test)]
@@ -135,11 +120,8 @@ pub(in crate::executor) use progress::{
 };
 #[cfg(test)]
 mod progress_tests;
-#[cfg(not(test))]
-mod publication;
-#[cfg(test)]
-pub(in crate::executor) mod publication;
 mod resume;
+pub(in crate::executor) mod snapshot;
 #[cfg(test)]
 pub(in crate::executor) use resume::{prepare_rewind_destination, publish_rewind};
 mod discovery;
@@ -161,10 +143,9 @@ mod worker_mutations;
 mod workspace;
 pub use crate::executor::accounting::UsageLedger;
 pub use crate::usage::RunUsage;
-pub(crate) use definition_read::definition_bytes_from_store;
-pub use definition_read::{DefinitionReadError, DefinitionSnapshotError};
 pub use land::{LandPreparation, LandPrepared};
-pub(in crate::executor) use resume::{ResumeModelInput, RewindSeed};
+pub(in crate::executor) use resume::RewindSeed;
+pub use snapshot::DefinitionSnapshotError;
 pub use status::{list_runs, ActiveInvocation, GremlinStatus, RunListing};
 pub use view::GremlinView;
 pub(in crate::executor) use workspace::{ChildResult, TerminalCursorObservation};
@@ -182,9 +163,7 @@ use crate::clients::execution_input::InputRegistry;
 use crate::clients::interactive::{InteractiveSession, InteractiveSessionFactory};
 use crate::config;
 use crate::core::env_file;
-use crate::definition::{
-    ExecutorStage, GremlinDefinition, ResolvedModelSelection, StaticDefinition,
-};
+use crate::definition::{ExecutorStage, GremlinDefinition, StaticDefinition};
 use crate::executor::accounting::AccountingError;
 use crate::executor::chat_conversation::{
     chat_turn_from_stage_name, clear_chat_turn_artifact, finalize_chat_conversation_turn,
@@ -279,13 +258,6 @@ fn scalar_string(value: Option<&Value>) -> String {
 
 fn recorded_parent_id(store: &dyn StateStore) -> String {
     scalar_string(raw_checkpoint(store).get("parent_id"))
-}
-
-fn definition_snapshot_from_store(
-    store: &dyn StateStore,
-) -> Result<StaticDefinition, DefinitionSnapshotError> {
-    let bytes = definition_bytes_from_store(store).map_err(DefinitionSnapshotError::Read)?;
-    StaticDefinition::deserialize_owned(&bytes).map_err(DefinitionSnapshotError::Parse)
 }
 
 /// Configuration knobs for [`Gremlin::init`].
@@ -406,8 +378,6 @@ pub(crate) struct RuntimeConfig {
     pub(crate) settings: Arc<config::Config>,
     pub limits: config::RunLimits,
     pub(crate) clear_scratchpad: bool,
-    /// Explicit resume replacement, already resolved and independent of config.
-    pub resolved_model_selection: Option<ResolvedModelSelection>,
     /// Exact-match stage→client mappings from config.
     pub stage_models_exact: HashMap<String, String>,
     /// Prefix-match stage→client mappings from config.
@@ -438,7 +408,6 @@ impl Default for RuntimeConfig {
             settings,
             limits: config::RunLimits::default(),
             clear_scratchpad,
-            resolved_model_selection: None,
             stage_models_exact: HashMap::new(),
             stage_models_prefix: HashMap::new(),
             profile_stage_models_exact: HashMap::new(),
@@ -452,55 +421,6 @@ impl Default for RuntimeConfig {
 }
 
 impl RuntimeConfig {
-    /// Metadata only; never installed as a replacement dispatch selection.
-    fn launch_model_selection(
-        &self,
-        definition: &StaticDefinition,
-        model_override: Option<&str>,
-    ) -> Value {
-        let cfg = &self.settings;
-        let fallback = definition.default_model.as_ref().map(ToString::to_string);
-        let requested = model_override
-            .filter(|value| !value.is_empty())
-            .or(self.default_model.as_deref())
-            .or(fallback.as_deref());
-        let profile = requested
-            .and_then(config::profile_name)
-            .and_then(|name| cfg.model_profiles().get(name));
-        let mut exact = self.stage_models_exact.clone();
-        exact.extend(self.profile_stage_models_exact.clone());
-        let mut prefix = self.stage_models_prefix.clone();
-        prefix.extend(self.profile_stage_models_prefix.clone());
-        let tasks = config::merge_task_models_runtime(
-            definition.default_task_models.as_ref(),
-            None,
-            profile.and_then(|profile| profile.task_models.as_ref()),
-        )
-        .map(|models| {
-            models
-                .into_iter()
-                .map(|(key, model)| {
-                    let resolved = config::resolve_model_reference(&model, cfg)
-                        .ok()
-                        .unwrap_or(model);
-                    (key, resolved)
-                })
-                .collect::<IndexMap<_, _>>()
-        });
-        serde_json::json!({
-            "requested": requested,
-            "default_model": fallback,
-            "stage_models_exact": exact,
-            "stage_models_prefix": prefix,
-            "task_models": tasks,
-            // Keep layer boundaries: a profile prefix beats a global exact.
-            "profile_stage_models_exact": self.profile_stage_models_exact,
-            "profile_stage_models_prefix": self.profile_stage_models_prefix,
-            "global_stage_models_exact": self.stage_models_exact,
-            "global_stage_models_prefix": self.stage_models_prefix,
-        })
-    }
-
     /// Snapshot config and environment, merging CLI profile stage mappings
     /// over the global default profile without changing dispatch precedence.
     pub(crate) fn snapshot(cfg: Arc<config::Config>, model_override: Option<&str>) -> Self {
@@ -744,12 +664,10 @@ impl Gremlin {
     ) -> impl std::future::Future<Output = impl Fn(&Self) + 'static> + 'a {
         let baseline = history::materialize(self.state.as_ref());
         async move {
-            let (prepared, companions) =
-                prepare_rewind_destination(&baseline, &baseline, None).unwrap();
-            let successor =
-                publish_rewind(self.state.as_ref(), &baseline, &[], &prepared, &companions)
-                    .await
-                    .unwrap();
+            let prepared = prepare_rewind_destination(&baseline).unwrap();
+            let successor = publish_rewind(self.state.as_ref(), &baseline, &[], &prepared)
+                .await
+                .unwrap();
             publish_bytes(
                 successor.as_ref(),
                 &Uri::parse(keep).unwrap(),
@@ -1261,42 +1179,6 @@ impl Gremlin {
         Ok(())
     }
 
-    /// Refresh the recorded source of an inactive run. The caller holds its ID lock.
-    pub(in crate::executor) fn refresh_snapshot(id: &str) -> Result<(PathBuf, usize), String> {
-        let gremlin = Self::open(id).map_err(|e| format!("gremlin {id}: {e}"))?;
-        let expected = history::read_planning_state(gremlin.state.as_ref())
-            .map_err(|error| format!("gremlin {id}: failed to read planning state: {error}"))?;
-        let status = expected.get("status").and_then(Value::as_str).unwrap_or("");
-        if status != "done" && status != "stopped" {
-            return Err(format!(
-                "gremlin {id}: status is {status:?} — snapshot requires done or stopped"
-            ));
-        }
-        let definition_path = gremlin
-            .definition_path
-            .as_ref()
-            .ok_or_else(|| format!("gremlin {id}: no definition path recorded in state"))?;
-        let cfg = config::Config::load_for_overlay(&StaticDefinition::overlay_for(definition_path))
-            .map_err(|error| error.to_string())?;
-        let definition = StaticDefinition::from_source_file(
-            definition_path,
-            gremlin.model_override.as_deref(),
-            &cfg,
-        )
-        .map_err(|e| {
-            format!(
-                "gremlin {id}: failed to load definition from {}: {e}",
-                definition_path.display()
-            )
-        })?;
-        let bytes = definition
-            .serialize()
-            .map_err(|e| format!("gremlin {id}: failed to serialize definition: {e}"))?;
-        publication::refresh(gremlin.state.as_ref(), &expected, &bytes)
-            .map_err(|e| format!("gremlin {id}: failed to publish snapshot: {e}"))?;
-        Ok((definition_path.clone(), bytes.len()))
-    }
-
     /// Bind an input as a project file or verbatim text, never resolving it from process cwd.
     pub(in crate::executor) async fn bind_argument(
         &self,
@@ -1447,7 +1329,7 @@ impl Gremlin {
 
     /// Parse the saved definition without initializing or advancing the runtime.
     pub fn definition_snapshot(&self) -> Result<StaticDefinition, DefinitionSnapshotError> {
-        definition_snapshot_from_store(self.state.as_ref())
+        snapshot::load(self.state.as_ref())
     }
 
     /// True once the finished marker exists. By the finished-marker guarantee,
@@ -1562,8 +1444,7 @@ impl Gremlin {
         let (store, raw) = confirmed_store(&requested)?;
         let stage_inputs = raw.get("stage_inputs").cloned();
         let mut gremlin = Self::assemble_reopened(id, store, raw.clone(), stage_inputs)?;
-        let attachment = gremlin
-            .pinned_definition_bytes(&raw)
+        let attachment = snapshot::read(gremlin.state.as_ref())
             .map_err(RunError::from)
             .and_then(|bytes| gremlin.attach_clean_bytes(&bytes));
         if let Err(error) = attachment {
@@ -1719,7 +1600,7 @@ impl Gremlin {
     /// keeps the handle's previous (stub) definition and decides whether to
     /// continue teardown without clean commands.
     fn attach_clean_cmds(&mut self) -> Result<(), RunError> {
-        let bytes = self.live_worker_definition_bytes("definition snapshot not found")?;
+        let bytes = self.read_snapshot()?;
         self.attach_clean_bytes(&bytes)
     }
 
@@ -2469,8 +2350,7 @@ mod tests {
     }
 
     fn definition_snapshot(gremlin: &Gremlin) -> Value {
-        serde_json::from_slice(&definition_bytes_from_store(gremlin.state.as_ref()).unwrap())
-            .unwrap()
+        serde_json::from_slice(&snapshot::read(gremlin.state.as_ref()).unwrap()).unwrap()
     }
 
     fn assert_definition(gremlin: &Gremlin, name: &str) {
@@ -2683,11 +2563,8 @@ mod tests {
     async fn reopen_then_run_triggers_lazy_init() {
         let (fx, launched) = git_fixture!(false);
         let id = launched.id().to_string();
-        let assert_revision_retained = definition_read::assert_launch_revision_retained(&launched);
-        let attempt = super::Attempt::select(&id);
-        attempt.assert_worker_backing(launched.state.as_ref());
-        // The compatibility blob and source are not authoritative after commit.
-        attempt.remove_definition_mirror();
+        super::Attempt::select(&id).assert_worker_backing(launched.state.as_ref());
+        // The snapshot, not the source file, defines the run.
         std::fs::write(fx.definition_path(), "invalid source").unwrap();
         drop(launched);
 
@@ -2697,9 +2574,8 @@ mod tests {
         // Run consumes the lazy worker; inspect its retained snapshot privately.
         let result = handle.run(None).await;
         assert!(matches!(result.outcome(), Ok(0)));
-        let definition = definition_snapshot_from_store(result.store.as_ref()).unwrap();
+        let definition = snapshot::load(result.store.as_ref()).unwrap();
         assert_eq!(definition.name(), "demo");
-        assert_revision_retained(&result);
     }
 
     #[tokio::test]
@@ -2974,15 +2850,12 @@ mod tests {
             self.state
                 .overwrite_checkpoint(serde_json::to_string_pretty(&state).unwrap().as_bytes())
                 .unwrap();
-            if self.state.read_alias().is_ok() {
-                self.state.initialize();
-            }
         }
 
         fn hermetic(id: &str, body: &str) -> Self {
             let mut fx = Self::new(id);
             fx.workdir = PathBuf::new();
-            fx.state.write_alias(body.as_bytes()).unwrap();
+            fx.state.write_definition(body.as_bytes()).unwrap();
             fx.write_state(fx.project_root.join("since-deleted.json"), false);
             fx
         }
@@ -2992,7 +2865,7 @@ mod tests {
     #[allow(clippy::await_holding_lock)]
     async fn reopen_with_hermetic_snapshot_loads_saved_definition() {
         let fx = ResumeFixture::hermetic("gr-hermetic", HERMETIC_DEFINITION);
-        assert!(fx.state.read_alias().is_ok());
+        assert!(fx.state.read_definition().is_ok());
 
         let mut gremlin = Gremlin::open(&fx.id).unwrap();
         assert_eq!(gremlin.project_root, fx.project_root);
@@ -3018,7 +2891,9 @@ mod tests {
             r#"{{"default_model": "openai/true", "stages": [], "land": {{"land_cmds": ["echo land"], "clean_cmds": ["touch {marker_path}"]}}}}"#,
             marker_path = marker.display(),
         );
-        fx.state.write_alias(definition_json.as_bytes()).unwrap();
+        fx.state
+            .write_definition(definition_json.as_bytes())
+            .unwrap();
 
         fx.write_state(fx.project_root.join("since-deleted.json"), true);
 
@@ -3052,7 +2927,7 @@ mod tests {
             (
                 "missing_snapshot_reports_error_and_clean_continues",
                 "gr-attach-missing",
-                Some("definition snapshot not found"),
+                Some("failed to read definition snapshot"),
             ),
             (
                 "malformed_snapshot_reports_error_and_clean_continues",
@@ -3082,9 +2957,9 @@ mod tests {
                 bootstrap_path = bootstrap_ran.display(),
             );
             match expected_error {
-                None => state.write_alias(definition_json.as_bytes()).unwrap(),
-                Some("definition snapshot not found") => {}
-                Some(_) => state.write_alias(b"\xff\xfe").unwrap(),
+                None => state.write_definition(definition_json.as_bytes()).unwrap(),
+                Some("failed to read definition snapshot") => {}
+                Some(_) => state.write_definition(b"\xff\xfe").unwrap(),
             }
 
             let recorded_source = if expected_error.is_none() {
@@ -3312,95 +3187,6 @@ mod tests {
         assert!(state::checkpoint_entry_present(backing.as_ref()));
         gremlin.clean(true).await;
         assert!(!state::checkpoint_entry_present(backing.as_ref()));
-    }
-
-    #[tokio::test]
-    async fn launch_profile_audit_does_not_activate_replacement_dispatch() {
-        let sandbox = Sandbox::with_config(Some(
-            r#"
- default-model: profile/base
- default-model-by-stage:
-   fallback: openai/global
- default-task-models:
-   Scout: profile/task
- model-profiles:
-   task:
-     model: openrouter/test-task
-   base:
-     model: openai/base
-     model-by-stage:
-       inherited: openai/inherited
-   launch:
-     model: openai/launch
-     model-by-stage:
-       plan: openai/profile-plan
-       review*: openai/profile-review
-     task-models:
-       Implement: profile/task
- "#,
-        ));
-        let settings = Arc::new(config::Config::load().unwrap());
-        let path = sandbox.join("demo.json");
-        std::fs::write(
-            &path,
-            r#"{
-            "name": "demo",
-            "stages": [{"type": "agent", "name": "plan", "model": "openai/pinned", "prompt": ["test prompt"]}]
-        }"#,
-        )
-        .unwrap();
-        let definition =
-            StaticDefinition::from_source_file(&path, Some("profile/launch"), &settings).unwrap();
-        let mut gremlin = Gremlin::init(
-            "audit",
-            &path,
-            &definition,
-            &HashMap::new(),
-            Some("profile/launch"),
-            &GremlinConfig::default(),
-            settings,
-        )
-        .unwrap();
-        let state = gremlin
-            .state
-            .as_ref()
-            .read_checkpoint()
-            .unwrap()
-            .decode_object()
-            .unwrap();
-        let audit = &state["definition_history"][0];
-        assert_eq!(audit["requested_selection"], "profile/launch");
-        let selection = &audit["resolved_selection"];
-        assert_eq!(
-            selection["default_model"],
-            definition.default_model.as_ref().unwrap().to_string()
-        );
-        for (map, key, expected) in [
-            ("stage_models_exact", "plan", "openai/profile-plan"),
-            ("stage_models_exact", "inherited", "openai/inherited"),
-            ("stage_models_exact", "fallback", "openai/global"),
-            ("stage_models_prefix", "review", "openai/profile-review"),
-            ("task_models", "Scout", "openrouter/test-task"),
-            ("task_models", "Implement", "openrouter/test-task"),
-        ] {
-            assert_eq!(selection[map][key], expected, "{map}.{key}");
-        }
-        let snapshot = definition_snapshot(&gremlin);
-        assert!(snapshot.get("resolved_model_selection").is_none());
-        gremlin.init_runtime(None).await.unwrap();
-        assert!(gremlin.runtime_config.resolved_model_selection.is_none());
-        let stage = gremlin.definition.next_stage().await.unwrap();
-        let client = gremlin.resolve_client(&stage, None).unwrap();
-        assert_eq!(client.model(), "pinned");
-        let mut unpinned = stage;
-        if let crate::definition::ExecutorStage::Agent { model, .. } = &mut unpinned {
-            *model = None;
-        }
-        let enclosing = ModelURI::parse("openai/enclosing").unwrap();
-        let client = gremlin.resolve_client(&unpinned, Some(&enclosing)).unwrap();
-        assert_eq!(client.model(), "enclosing");
-        let client = gremlin.resolve_client(&unpinned, None).unwrap();
-        assert_eq!(client.model(), "profile-plan");
     }
 
     // --- RuntimeConfig::snapshot model-override merge ---

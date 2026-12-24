@@ -393,8 +393,8 @@ and that merge lives in one place (`gremlin/artifact_reads.rs`). `ArtifactRead`
 and by checkout.
 
 Named blobs are whole values: `publish_blob_if_absent` never replaces an
-existing blob, and stores hand out no file handles. Definitions are read from
-the committed immutable revision, not the editable `definition.json`.
+existing blob, and stores hand out no file handles. A run's definition is the
+`definition.json` blob written once when the run is created.
 
 Command output goes to append-only streams. A stream only grows and has one live
 writer; `flush` makes bytes visible to concurrent `read_stream` range reads.

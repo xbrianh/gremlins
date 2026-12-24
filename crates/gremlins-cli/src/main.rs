@@ -16,8 +16,7 @@ use gremlins::core::discovery;
 use gremlins::core::proc::run_shell_async;
 use gremlins::definition::{ExecutorStage, GremlinDefinition, StaticDefinition};
 use gremlins::executor::gremlin::{
-    list_runs, system_env, validate_gremlin_id, DefinitionReadError, GremlinStatus, GremlinView,
-    LandPreparation,
+    list_runs, system_env, validate_gremlin_id, GremlinStatus, GremlinView, LandPreparation,
 };
 use gremlins::executor::socket::{self, GremlinsDaemonLock};
 use gremlins::executor::supervisor;
@@ -123,30 +122,21 @@ enum Cmds {
     },
     /// Resume a stopped or bailed gremlin from its last recorded stage.
     ///
-    /// After an explicit resume --model replacement, omitting --model reuses that
-    /// frozen model selection. Otherwise launch-time resolution is unchanged.
-    /// History is immutable; ordinary resume keeps artifacts, while --stage forks
-    /// and preserves the parent.
+    /// The run keeps its definition snapshot. Ordinary resume keeps artifacts,
+    /// while --stage forks and preserves the parent.
     Resume {
         /// Gremlin id to resume.
         id: String,
         /// Fork from this top-level stage and rerun onward, preserving the parent.
         #[arg(long)]
         stage: Option<String>,
-        /// Replace all model-selection pins for remaining or rerun work.
-        ///
-        /// Accepts model://provider/model, provider/model, or profile/<name>.
-        /// Replaces definition, stage, composite, and task-model selections.
-        /// Profiles select exact stage, then longest prefix, then profile default.
-        /// Installs new task mappings; unmapped tasks use the effective stage model.
-        /// Completed history is unchanged.
-        #[arg(long)]
-        model: Option<String>,
     },
-    /// Re-snapshot a gremlin's definition from its .gremlin.md or expanded .json file.
+    /// Write a gremlin's definition snapshot to a new file, as expanded JSON.
     Snapshot {
-        /// Gremlin id whose definition snapshot to refresh.
+        /// Gremlin id whose definition snapshot to write.
         id: String,
+        /// Destination file; an existing file is never overwritten.
+        path: PathBuf,
     },
     /// Read or write a gremlin's artifacts.
     Artifact {
@@ -403,10 +393,8 @@ async fn run_cli(cli: Cli, scope: Option<std::ffi::OsString>) {
         Some(Cmds::Ls { here }) => ls(here).await,
         Some(Cmds::Info { id }) => info(&id).await,
         Some(Cmds::Stop { id }) => stop(&id).await,
-        Some(Cmds::Resume { id, stage, model }) => {
-            resume(&id, stage.as_deref(), model.as_deref()).await
-        }
-        Some(Cmds::Snapshot { id }) => snapshot(&id).await,
+        Some(Cmds::Resume { id, stage }) => resume(&id, stage.as_deref()).await,
+        Some(Cmds::Snapshot { id, path }) => snapshot(&id, &path).await,
         Some(Cmds::Artifact { id, exists, .. }) if !exists.is_empty() => {
             exists_cmd(&id, &exists, scope).await
         }
@@ -866,22 +854,21 @@ async fn stop(id: &str) -> Result<(), String> {
 // resume
 // ---------------------------------------------------------------------------
 
-fn resume_request(id: &str, stage: Option<&str>, model: Option<&str>) -> SessionRequest {
+fn resume_request(id: &str, stage: Option<&str>) -> SessionRequest {
     SessionRequest::ResumeWithOptions {
         id: id.to_owned(),
         stage: stage.map(str::to_owned),
-        model: model.map(str::to_owned),
     }
 }
 
-async fn resume(id: &str, stage: Option<&str>, model: Option<&str>) -> Result<(), String> {
+async fn resume(id: &str, stage: Option<&str>) -> Result<(), String> {
     config::init_global().map_err(|e| e.to_string())?;
 
     validate_gremlin_id(id).map_err(|_| {
         format!("invalid gremlin id {id:?} — ids may contain only letters, numbers, '-', and '_'")
     })?;
 
-    let response = executor_request(resume_request(id, stage, model)).await?;
+    let response = executor_request(resume_request(id, stage)).await?;
     check_error(&response)?;
 
     println!("{id}");
@@ -892,13 +879,8 @@ async fn resume(id: &str, stage: Option<&str>, model: Option<&str>) -> Result<()
 // snapshot
 // ---------------------------------------------------------------------------
 
-/// Re-snapshot a gremlin's definition from its `.gremlin.md` or expanded `.json` file.
-///
-/// Useful after editing a pipeline definition: `resume` loads the hermetic
-/// `definition.json` snapshot, so a stale snapshot would replay the old
-/// (buggy) definition. This op re-serializes the current source file back
-/// into the state directory before resume.
-async fn snapshot(id: &str) -> Result<(), String> {
+/// Write a gremlin's definition snapshot to `path`. The run is unchanged.
+async fn snapshot(id: &str, path: &Path) -> Result<(), String> {
     config::init_global().map_err(|e| e.to_string())?;
 
     validate_gremlin_id(id).map_err(|_| {
@@ -907,13 +889,18 @@ async fn snapshot(id: &str) -> Result<(), String> {
 
     let response = executor_request(SessionRequest::Snapshot { id: id.to_owned() }).await?;
     check_error(&response)?;
-
-    let path = response
-        .get("definition_path")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    let bytes = response.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0);
-    println!("gremlin {id}: snapshot refreshed from {path} ({bytes} bytes)");
+    let definition = response
+        .get("definition")
+        .ok_or_else(|| format!("gremlin {id}: daemon returned no definition"))?;
+    let mut bytes = serde_json::to_vec_pretty(definition).map_err(|e| e.to_string())?;
+    bytes.push(b'\n');
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    std::io::Write::write_all(&mut file, &bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    println!("{}", path.display());
     Ok(())
 }
 
@@ -1466,22 +1453,12 @@ fn read_land_definition(
 }
 
 fn read_land_definition_bytes(
-    definition_result: Result<Vec<u8>, DefinitionReadError>,
+    definition_result: Result<Vec<u8>, gremlins::executor::state::contracts::StateError>,
     id: &str,
     default_model: Option<&str>,
 ) -> Result<StaticDefinition, String> {
-    let bytes = definition_result.map_err(|error| {
-        let error = match error {
-            DefinitionReadError::InvalidRevision => "invalid definition_revision".to_owned(),
-            DefinitionReadError::Revision(detail) => {
-                format!("failed to read definition revision: {detail}")
-            }
-            DefinitionReadError::MissingRevision => {
-                "saved definition has no committed revision".to_owned()
-            }
-        };
-        format!("gremlin {id}: {error}")
-    })?;
+    let bytes = definition_result
+        .map_err(|error| format!("gremlin {id}: failed to read definition snapshot: {error}"))?;
     StaticDefinition::from_expanded_bytes(&bytes, None, default_model)
         .map_err(|e| format!("gremlin {id}: failed to load definition: {e}"))
 }
@@ -2762,30 +2739,6 @@ mod tests {
     }
 
     #[test]
-    fn land_definition_preserves_typed_read_errors() {
-        for (error, expected) in [
-            (
-                DefinitionReadError::InvalidRevision,
-                "invalid definition_revision",
-            ),
-            (
-                DefinitionReadError::Revision("revision detail".into()),
-                "failed to read definition revision: revision detail",
-            ),
-            (
-                DefinitionReadError::MissingRevision,
-                "saved definition has no committed revision",
-            ),
-        ] {
-            let error = match read_land_definition_bytes(Err(error), "land-test", None) {
-                Err(error) => error,
-                Ok(_) => panic!("expected a definition read error"),
-            };
-            assert_eq!(error, format!("gremlin land-test: {expected}"));
-        }
-    }
-
-    #[test]
     fn land_exec_prepares_through_read_only_checkout() {
         let sandbox = LandSandbox::new();
         let bytes = serde_json::to_vec(&json!({
@@ -2971,30 +2924,16 @@ mod tests {
                 serde_json::json!({"op": "resume", "id": "demo"}),
             ),
             (
-                vec!["gremlins", "resume", "demo", "--model", "openai/true"],
-                serde_json::json!({"op": "resume", "id": "demo", "model": "openai/true"}),
-            ),
-            (
-                vec![
-                    "gremlins",
-                    "resume",
-                    "demo",
-                    "--stage",
-                    "review",
-                    "--model",
-                    "openai/true",
-                ],
-                serde_json::json!({
-                    "op": "resume", "id": "demo", "stage": "review", "model": "openai/true"
-                }),
+                vec!["gremlins", "resume", "demo", "--stage", "review"],
+                serde_json::json!({"op": "resume", "id": "demo", "stage": "review"}),
             ),
         ] {
             let cli = Cli::try_parse_from(args).expect("resume args must parse");
-            let Some(Cmds::Resume { id, stage, model }) = cli.command else {
+            let Some(Cmds::Resume { id, stage }) = cli.command else {
                 panic!("expected resume command");
             };
-            let SessionRequest::ResumeWithOptions { id, stage, model } =
-                resume_request(&id, stage.as_deref(), model.as_deref())
+            let SessionRequest::ResumeWithOptions { id, stage } =
+                resume_request(&id, stage.as_deref())
             else {
                 panic!("expected typed resume request");
             };
@@ -3002,10 +2941,6 @@ mod tests {
             assert_eq!(
                 stage.as_deref(),
                 expected.get("stage").and_then(Value::as_str)
-            );
-            assert_eq!(
-                model.as_deref(),
-                expected.get("model").and_then(Value::as_str)
             );
         }
     }

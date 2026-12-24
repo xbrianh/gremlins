@@ -1,6 +1,5 @@
 //! A run's persisted attempt, observed and arranged only through the storage seam.
 
-use std::collections::BTreeSet;
 use std::{fmt, fs, path::Path};
 
 use serde_json::{json, Map, Value};
@@ -12,7 +11,6 @@ use crate::executor::state::{
     TerminalObservation,
 };
 
-const ACCEPTANCE_HISTORY: &[u8] = b"historical bytes\n\0";
 const CONVERSATION: &str = "artifacts/turn.json";
 
 /// One persisted attempt of a run, identified by its attempt key.
@@ -66,18 +64,6 @@ fn exec_log(stem: &str) -> String {
         "exec log stem must be one filename component"
     );
     format!("command_logs/exec-{stem}.log")
-}
-
-#[derive(PartialEq, Eq)]
-pub(in crate::executor) struct EnclosingValues {
-    model: Value,
-    task_models: Value,
-}
-
-impl fmt::Debug for EnclosingValues {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("EnclosingValues")
-    }
 }
 
 pub(in crate::executor) struct RejectionFixture<'a> {
@@ -156,6 +142,10 @@ impl Attempt {
         );
     }
 
+    pub(in crate::executor) fn overwrite_definition(&self, bytes: &[u8]) {
+        self.replace_blob(crate::executor::state::contracts::DEFINITION_BLOB, bytes);
+    }
+
     fn replace_blob(&self, name: &str, bytes: &[u8]) {
         self.store.delete_blob(name).expect("delete attempt blob");
         assert!(self
@@ -166,11 +156,6 @@ impl Attempt {
 
     pub(in crate::executor) fn overwrite_checkpoint(&self, bytes: Option<&[u8]>) {
         state::overwrite_checkpoint(&self.id, &self.key, bytes);
-    }
-
-    pub(in crate::executor) fn overwrite_definition_archive(&self, revision: &str, bytes: &[u8]) {
-        state::overwrite_definition_archive(self.store.as_ref(), revision, Some(bytes))
-            .expect("overwrite definition archive");
     }
 
     /// Persist run `child` as a copy of this attempt holding `checkpoint`.
@@ -198,16 +183,10 @@ impl Attempt {
         assert_eq!(read.expect("read worker backing probe"), payload);
     }
 
-    pub(in crate::executor) fn definition_mirror(&self) -> Vec<u8> {
+    pub(in crate::executor) fn read_definition(&self) -> Vec<u8> {
         self.store
             .read_blob("definition.json")
-            .expect("read definition mirror")
-    }
-
-    pub(in crate::executor) fn remove_definition_mirror(&self) {
-        self.store
-            .delete_blob("definition.json")
-            .expect("remove definition mirror");
+            .expect("read definition")
     }
 
     pub(in crate::executor) fn tree_snapshot(&self) -> BlobImage {
@@ -241,22 +220,6 @@ impl Attempt {
             .decode_object()
             .expect("state record is a JSON object");
         BlobImage(vec![(String::new(), snapshot.bytes().to_vec())])
-    }
-
-    pub(in crate::executor) fn seed_acceptance_history(&self) {
-        assert!(self
-            .store
-            .publish_blob_if_absent("artifacts/acceptance-history", ACCEPTANCE_HISTORY)
-            .expect("seed acceptance history"));
-    }
-
-    pub(in crate::executor) fn assert_acceptance_history(&self) {
-        assert_eq!(
-            self.store
-                .read_blob("artifacts/acceptance-history")
-                .expect("read acceptance history"),
-            ACCEPTANCE_HISTORY
-        );
     }
 
     pub(in crate::executor) fn write_conversation(&self, bytes: &[u8]) {
@@ -378,71 +341,6 @@ impl Attempt {
         assert_eq!(record.get("status"), Some(&json!("stopped")));
     }
 
-    pub(in crate::executor) fn assert_model_selection(
-        &self,
-        model: &str,
-        model_override: &str,
-        metadata: &Value,
-    ) {
-        let record = self.strict_checkpoint_object();
-        assert_eq!(record.get("model"), Some(&json!(model)));
-        assert_eq!(record.get("model_override"), Some(&json!(model_override)));
-        assert_eq!(record.get("metadata"), Some(metadata));
-    }
-
-    pub(in crate::executor) fn assert_done(&self) {
-        assert_eq!(
-            self.strict_checkpoint_object().get("status"),
-            Some(&json!("done"))
-        );
-    }
-
-    pub(in crate::executor) fn seed_selection_profile(&self, profile: Option<&str>) {
-        let mut record = self.strict_checkpoint_object();
-        match profile {
-            Some(profile) => {
-                record.insert("model_selection_profile".into(), json!(profile));
-            }
-            None => {
-                record.remove("model_selection_profile");
-            }
-        }
-        self.write_checkpoint_object(&record);
-    }
-
-    pub(in crate::executor) fn assert_null_selection_profile(&self) {
-        let record = self.strict_checkpoint_object();
-        assert_eq!(record.get("model_selection_profile"), Some(&Value::Null));
-    }
-
-    pub(in crate::executor) fn assert_history(&self, snapshots: &[&[u8]]) {
-        let record = self.strict_checkpoint_object();
-        let history = record
-            .get("definition_history")
-            .and_then(Value::as_array)
-            .expect("definition history is an array");
-        assert_eq!(history.len(), snapshots.len());
-        assert!(!history.is_empty(), "definition history is nonempty");
-        let mut ids = BTreeSet::new();
-        let mut predecessor = Value::Null;
-        for (entry, expected) in history.iter().zip(snapshots) {
-            let entry = entry.as_object().expect("history entry is an object");
-            let id = entry
-                .get("id")
-                .and_then(Value::as_str)
-                .expect("revision ID is a string");
-            assert!(ids.insert(id), "duplicate revision ID: {id}");
-            assert_eq!(entry.get("predecessor"), Some(&predecessor));
-            assert_eq!(
-                state::read_definition_archive(self.store.as_ref(), id)
-                    .expect("read immutable revision"),
-                *expected
-            );
-            predecessor = Value::String(id.to_owned());
-        }
-        assert_eq!(record.get("definition_revision"), Some(&predecessor));
-    }
-
     pub(in crate::executor) fn assert_nonempty_materialized_history(&self) {
         let tree = project(self);
         let history = tree
@@ -477,26 +375,6 @@ impl Attempt {
             .to_owned()
     }
 
-    pub(in crate::executor) fn enclosing_values(
-        &self,
-        scout: &str,
-        implement: &str,
-    ) -> EnclosingValues {
-        let record = self.strict_checkpoint_object();
-        let model = record
-            .get("enclosing_model")
-            .expect("saved enclosing model");
-        let task_models = record
-            .get("enclosing_task_models")
-            .expect("saved enclosing task models");
-        assert_eq!(task_models["Scout"], scout);
-        assert_eq!(task_models["Implement"], implement);
-        EnclosingValues {
-            model: model.clone(),
-            task_models: task_models.clone(),
-        }
-    }
-
     pub(in crate::executor) fn set_stopped(&self) {
         let mut record = self.strict_checkpoint_object();
         record.insert("status".into(), json!("stopped"));
@@ -514,30 +392,6 @@ impl Attempt {
         fs::write(Path::new(workspace).join("resume-ready"), "ready")
             .expect("write branch resume prerequisite");
         self.set_stopped();
-    }
-
-    pub(in crate::executor) fn stop_at_gate(&self, frame: Value) {
-        let mut record = self.strict_checkpoint_object();
-        record.insert("status".into(), json!("stopped"));
-        self.write_checkpoint_object(&record);
-        record.insert("stage".into(), json!("gate"));
-        record.insert("cursor".into(), frame);
-        self.write_checkpoint_object(&record);
-    }
-
-    pub(in crate::executor) fn seed_misleading_hints_at_gate(&self) {
-        let mut record = self.strict_checkpoint_object();
-        assert_eq!(
-            record
-                .get("cursor")
-                .and_then(|cursor| cursor.pointer("/child/name")),
-            Some(&json!("gate"))
-        );
-        record.insert("stage".into(), json!("wrong-stage"));
-        record.insert("sub_stage".into(), json!("wrong-leaf"));
-        record.insert("model_stage_path".into(), json!("wrong/path"));
-        record.insert("active_sequence".into(), json!(["wrong-sequence"]));
-        self.write_checkpoint_object(&record);
     }
 
     pub(in crate::executor) fn rejection_fixture(&self) -> RejectionFixture<'_> {
