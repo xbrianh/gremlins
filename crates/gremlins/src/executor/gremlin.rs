@@ -28,8 +28,6 @@
 //! redirect the harness's own paths.
 
 const ACTIVE_INVOCATIONS: &str = "active_invocations";
-#[cfg(test)]
-pub(in crate::executor) const TEST_ACTIVE_INVOCATIONS: &str = ACTIVE_INVOCATIONS;
 const FINISHED_SLOT: MarkerSlot = MarkerSlot::SLOT_0;
 const CLOSED_SLOT: MarkerSlot = MarkerSlot::SLOT_1;
 
@@ -73,6 +71,12 @@ mod definition_read;
 mod history;
 #[cfg(test)]
 mod parallel_run_fixtures;
+#[cfg(test)]
+mod selected_history_tests;
+#[cfg(test)]
+mod selected_reopen_tests;
+#[cfg(test)]
+mod selected_root_tests;
 #[cfg(test)]
 pub(in crate::executor) use parallel_run_fixtures::{
     assert_saved_child_index, assert_saved_cursor_presence, assert_saved_loop,

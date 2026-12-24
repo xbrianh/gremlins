@@ -188,7 +188,7 @@ pub(super) fn catalogue() -> Vec<CatalogueEntry> {
 }
 
 #[cfg(any(test, feature = "store-test-support"))]
-pub(in crate::executor::ownership) fn fixture_attempt_location(id: &str) -> state::FamilyLocation {
+pub(super) fn fixture_attempt_location(id: &str) -> state::FamilyLocation {
     winner(id, state::fixture_family_observations(id)).expect("select persisted fixture attempt")
 }
 
@@ -217,12 +217,4 @@ pub(in crate::executor::ownership) fn optional_for_fixture(
     id: &str,
 ) -> Result<Option<Store>, StateError> {
     optional(id)
-}
-
-#[cfg(test)]
-pub(in crate::executor::ownership) fn catalogue_evidence() -> Vec<(String, Map<String, Value>)> {
-    catalogue()
-        .into_iter()
-        .map(|entry| (entry.id, entry.snapshot))
-        .collect()
 }
