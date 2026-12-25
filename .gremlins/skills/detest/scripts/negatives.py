@@ -17,8 +17,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from rustsrc import Source, matching, split_top_level
-from workspace import FN_NAME, Workspace
+from workspace import Workspace
 
+FN_NAME = re.compile(r"\bfn\s+(\w+)")
 ASSERT = re.compile(r"\b(?:debug_|prop_)?(assert|assert_eq|assert_ne)!\s*\(")
 TEXT_CALL = re.compile(r"\.(?:contains|starts_with|ends_with|contains_key)\(\s*[&*]?\s*(?:(\")|(\w+)\s*\))")
 FOR_LITERALS = re.compile(r"\bfor\s+(\w+)\s+in\s+&?\[")

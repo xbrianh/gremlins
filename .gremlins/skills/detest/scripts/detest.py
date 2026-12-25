@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """detest: find Rust tests that overlap or state nothing, as evidence for a human judgement.
 
-Runs every test in scope alone with llvm-cov instrumentation, records the production lines each
-reaches, groups tests whose coverage another test contains, and scans test code for checks that
-text is absent. Writes report.md and report.json under target/detest/<commit>/ and prints the
+Builds the tests with llvm-cov instrumentation and takes each test's location from the compiled
+coverage mapping. Runs every test in scope alone, records the production lines each reaches,
+groups tests whose coverage another test contains, and scans test code for checks that text is
+absent. Writes report.md and report.json under target/detest/<commit>/ and prints the
 report path. Coverage is cached by working-tree inputs, packages, filter and timeout.
 """
 
@@ -25,6 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import coverage  # noqa: E402
 import derived  # noqa: E402
+import locations  # noqa: E402
 import negatives  # noqa: E402
 import overlap  # noqa: E402
 import report  # noqa: E402
@@ -43,7 +45,11 @@ def main() -> None:
         scope += f" /{args.filter}/"
     out = ws.root / "target" / "detest" / _revision(ws.root)
     out.mkdir(parents=True, exist_ok=True)
-    results = None if args.negatives_only else _coverage(ws, args, out, scope)
+    build_dir = ws.root / "target" / "detest" / "build"
+    tools = coverage.tools()
+    binaries, objects = coverage.build(ws, args.package, build_dir)
+    ws.locate(locations.read(binaries, tools, out / "locate"))
+    results = None if args.negatives_only else _coverage(ws, args, out, binaries, objects, tools)
     pattern = re.compile(args.filter) if args.filter else None
     selected = set(results) if results is not None else {
         test for fn in ws.test_fns() for test in fn.ids
@@ -63,7 +69,8 @@ def _args() -> argparse.Namespace:
     ap.add_argument("--filter", help="regex on libtest names, e.g. '^executor::'")
     ap.add_argument("-j", "--jobs", type=int, default=os.cpu_count() or 4)
     ap.add_argument("--timeout", type=int, default=300, help="seconds per test")
-    ap.add_argument("--negatives-only", action="store_true", help="skip coverage; static scan only")
+    ap.add_argument("--negatives-only", action="store_true",
+                    help="build and locate tests but run none: static scan only")
     return ap.parse_args()
 
 
@@ -98,7 +105,7 @@ def _revision(root: Path) -> str:
     return digest.hexdigest()[:12]
 
 
-def _coverage(ws: Workspace, args, out: Path, scope: str) -> dict:
+def _coverage(ws: Workspace, args, out: Path, binaries, objects, tools) -> dict:
     identity = json.dumps({"packages": sorted(set(args.package)), "filter": args.filter,
                            "timeout": args.timeout}, sort_keys=True).encode()
     cache = out / f"coverage-{hashlib.sha256(identity).hexdigest()[:12]}.json"
@@ -109,8 +116,8 @@ def _coverage(ws: Workspace, args, out: Path, scope: str) -> dict:
         if cache.exists():
             coverage.log(f"reusing {cache}")
             return json.loads(cache.read_text())
-        results = coverage.collect(ws, args.package, args.filter, args.jobs, args.timeout,
-                                   shared / "build", out / "raw")
+        results = coverage.collect(ws, binaries, objects, tools, args.filter, args.jobs,
+                                   args.timeout, shared / "build", out / "raw")
         cache.write_text(json.dumps(results))
         return results
 

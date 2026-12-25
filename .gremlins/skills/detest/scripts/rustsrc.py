@@ -33,6 +33,9 @@ class Source:
     def line_of(self, offset: int) -> int:
         return bisect.bisect_right(self._line_starts, offset)
 
+    def line_start(self, line: int) -> int:
+        return self._line_starts[line - 1] if line <= len(self._line_starts) else len(self.text)
+
     def lines_between(self, start: int, end: int) -> range:
         return range(self.line_of(start), self.line_of(end) + 1)
 
