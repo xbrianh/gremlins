@@ -31,10 +31,10 @@ Narrow `--filter` to the scope's modules when the scope is a small part of a lar
 
 ## 3. Review each unit, twice
 
-Each unit gets two reviewers that work independently: one `general-purpose` subagent with `model: opus` and one with `model: fable`. Run at most four subagents at a time. Each prompt is the full text of `reviewer.md` in this skill's directory, followed by:
+Each unit gets two reviewers that work independently: one `general-purpose` subagent with `model: opus` and one with `model: sonnet`. Run at most four subagents at a time. Each prompt is the full text of `reviewer.md` in this skill's directory, followed by:
 
 - the unit's file list from `units.json`
-- the findings file to write: `$R/reviews/<unit id>.<model>.json`, where `<model>` is `opus` or `fable`
+- the findings file to write: `$R/reviews/<unit id>.<model>.json`, where `<model>` is `opus` or `sonnet`
 - the coverage `report.json` path, if the unit has tests and the pass has finished
 
 Never show one reviewer the other's findings; their agreement is only evidence if they reach it separately. Check each findings file when its subagent finishes:
@@ -57,7 +57,7 @@ Some defects only show across units. Do this pass yourself while the units run, 
 
 ## 5. Merge and verify
 
-For each unit, merge the two reviewers' lists into `$R/findings/<unit id>.json`, and copy the cross-unit findings into `$R/findings/cross.json`. Every merged finding has a `found_by` list: `opus`, `fable` or both, and `cross` for the cross-unit pass.
+For each unit, merge the two reviewers' lists into `$R/findings/<unit id>.json`, and copy the cross-unit findings into `$R/findings/cross.json`. Every merged finding has a `found_by` list: `opus`, `sonnet` or both, and `cross` for the cross-unit pass.
 
 - Two findings are the same defect when they point at the same wrong behaviour or the same broken rule at the same place, even if worded differently. Keep the better description and list both models in `found_by`.
 - Don't raise or lower a finding's severity because one model or both found it. Agreement changes how much checking it needs, not how serious it is.

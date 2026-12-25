@@ -25,7 +25,7 @@ VERDICTS = ["confirmed", "plausible"]
 REQUIRED = {"category": str, "severity": str, "verdict": str, "path": str, "line": int,
             "title": str, "issue": str, "evidence": list, "fix": str}
 OPTIONAL = {"rule": str, "tests": list}
-FINDERS = ["opus", "fable", "cross"]
+FINDERS = ["opus", "sonnet", "cross"]
 
 
 def main() -> None:
@@ -99,10 +99,10 @@ def _render(run: Path, findings: list[dict]) -> str:
     for key, title in CATEGORIES.items():
         counts = [sum(1 for f in findings if f["category"] == key and f["severity"] == s) for s in SEVERITIES]
         out.append(f"| {title} | " + " | ".join(map(str, counts)) + " |")
-    out += ["", "| Category | Both models | Opus only | Fable only | Cross-unit pass |", "|---|---|---|---|---|"]
+    out += ["", "| Category | Both models | Opus only | Sonnet only | Cross-unit pass |", "|---|---|---|---|---|"]
     for key, title in CATEGORIES.items():
         group = [_finders(f) for f in findings if f["category"] == key]
-        counts = [group.count(k) for k in ("both models", "opus only", "fable only", "cross-unit pass")]
+        counts = [group.count(k) for k in ("both models", "opus only", "sonnet only", "cross-unit pass")]
         out.append(f"| {title} | " + " | ".join(map(str, counts)) + " |")
     out.append("")
     for key, title in CATEGORIES.items():
@@ -116,7 +116,7 @@ def _render(run: Path, findings: list[dict]) -> str:
 
 
 def _finders(f: dict) -> str:
-    models = set(f["found_by"]) & {"opus", "fable"}
+    models = set(f["found_by"]) & {"opus", "sonnet"}
     if len(models) == 2:
         return "both models"
     return f"{models.pop()} only" if models else "cross-unit pass"
