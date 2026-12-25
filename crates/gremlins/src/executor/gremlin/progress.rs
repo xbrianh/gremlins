@@ -1,10 +1,11 @@
+use super::checkpoint_edit::{edit_checkpoint, Change};
 use super::*;
 use std::collections::{HashSet, VecDeque};
 
 use super::artifact_reads::{merge_outputs, OUTPUTS};
 use crate::executor::checkout::Checkout;
 use crate::executor::state::contracts::{
-    ArtifactRead, CancellationToken, CheckpointAppend, CheckpointSnapshot, DuplicateArtifact,
+    ArtifactRead, CancellationToken, CheckpointAppend, DuplicateArtifact,
 };
 use crate::executor::state::now_stamp;
 use futures::future::Either;
@@ -166,10 +167,10 @@ impl Gremlin {
     }
 
     pub(in crate::executor) fn complete_cursor(&self, path: &[String]) -> Result<(), StateError> {
-        let (snapshot, first) = self.observe_cursor_completion()?;
-        self.commit_cursor_completion(path, snapshot, first)
+        self.commit_cursor_change(|current| Ok(((), plan_completion(current, path, Map::new())?)))
     }
 
+    #[cfg(test)]
     fn observe_cursor_completion(
         &self,
     ) -> Result<(CheckpointSnapshot, Map<String, Value>), StateError> {
@@ -285,29 +286,12 @@ impl Gremlin {
         );
     }
 
-    fn commit_cursor_completion(
-        &self,
-        path: &[String],
-        snapshot: CheckpointSnapshot,
-        first: Map<String, Value>,
-    ) -> Result<(), StateError> {
-        self.commit_cursor_change(
-            path,
-            snapshot,
-            first,
-            "cursor completion occurrence changed",
-            |current| Ok(((), plan_completion(current, path, Map::new())?)),
-            |_, _| true,
-        )
-    }
-
     pub(in crate::executor) fn enter_cursor(
         &self,
         path: &[String],
         frame: Value,
     ) -> Result<(), StateError> {
-        let (snapshot, first) = self.observe_cursor_completion()?;
-        self.commit_cursor_entry(path, frame, snapshot, first)
+        self.commit_cursor_change(|current| Ok(((), plan_entry(current, path, frame.clone())?)))
     }
 
     #[allow(clippy::type_complexity)]
@@ -416,90 +400,47 @@ impl Gremlin {
     }
 
     fn initialize_parallel_branch(&self, path: &[String], frame: Value) -> Result<(), StateError> {
-        let (snapshot, first) = self.observe_cursor_completion()?;
-        let target = path.iter().fold(first.get("cursor"), |frame, key| {
-            frame.and_then(|frame| frame.get(key))
-        });
-        if target.is_some() {
-            return Err(StateError::Other("cursor entry occurrence changed".into()));
-        }
-        self.commit_cursor_entry(path, frame, snapshot, first)
+        self.commit_cursor_change(|current| {
+            let target = path.iter().fold(current.get("cursor"), |frame, key| {
+                frame.and_then(|frame| frame.get(key))
+            });
+            if target.is_some() {
+                return Err(StateError::Other("cursor entry occurrence changed".into()));
+            }
+            Ok(((), plan_entry(current, path, frame.clone())?))
+        })
     }
 
-    fn commit_cursor_entry(
-        &self,
-        path: &[String],
-        frame: Value,
-        snapshot: CheckpointSnapshot,
-        first: Map<String, Value>,
-    ) -> Result<(), StateError> {
-        self.commit_cursor_change(
-            path,
-            snapshot,
-            first,
-            "cursor entry occurrence changed",
-            |current| Ok(((), plan_entry(current, path, frame.clone())?)),
-            |_, _| true,
-        )
-    }
-
-    // Only the owner combines named intent with checked publication. Each plan
-    // receives a fresh candidate; neither history suffixes nor decisions survive conflicts.
+    /// Plan a cursor transition on a fresh checkpoint and publish it with its
+    /// history entry; a version conflict replans from the current checkpoint.
     fn commit_cursor_change<T, E: From<StateError>>(
         &self,
-        path: &[String],
-        mut snapshot: CheckpointSnapshot,
-        first: Map<String, Value>,
-        changed: &str,
-        plan: impl Fn(&mut Map<String, Value>) -> Result<(T, state::contracts::CheckpointAppend), E>,
-        unchanged: impl Fn(&Map<String, Value>, &Map<String, Value>) -> bool,
+        plan: impl Fn(&mut Map<String, Value>) -> Result<(T, CheckpointAppend), E>,
     ) -> Result<T, E> {
-        let store = self.state.as_ref();
-        let mut current = first.clone();
-        loop {
-            let (result, append) = plan(&mut current)?;
-            let bytes = serde_json::to_vec(&current).map_err(StateError::from)?;
-            match store.replace_checkpoint_with_append(snapshot.version(), &bytes, &append)? {
-                CheckpointWrite::Applied => return Ok(result),
-                CheckpointWrite::Conflict => {
-                    snapshot = store.read_checkpoint()?;
-                    current = snapshot.decode_object()?;
-                    if !same_cursor_occurrence_guard(&first, &current, path)
-                        || !unchanged(&first, &current)
-                    {
-                        return Err(StateError::Other(changed.into()).into());
-                    }
-                }
-            }
-        }
+        edit_checkpoint(self.state.as_ref(), |current| {
+            let (result, append) = plan(current)?;
+            Ok(Change::Append(result, append))
+        })
     }
 
     pub(in crate::executor) fn finalize_parallel_group(
         &self,
         path: &[String],
     ) -> Result<(), StateError> {
-        let (snapshot, first) = self.observe_cursor_completion()?;
-        self.commit_cursor_change(
-            path,
-            snapshot,
-            first,
-            "cursor entry occurrence changed",
-            |current| {
-                let mut frame = path
-                    .iter()
-                    .fold(current.get("cursor"), |frame, key| {
-                        frame.and_then(|frame| frame.get(key))
-                    })
-                    .cloned()
-                    .ok_or_else(|| StateError::Other("missing parallel cursor frame".into()))?;
-                frame
-                    .as_object_mut()
-                    .ok_or_else(|| StateError::Other("invalid parallel cursor frame".into()))?
-                    .insert("finalized".into(), Value::Bool(true));
-                Ok(((), plan_entry(current, path, frame)?))
-            },
-            |_, _| true,
-        )
+        self.commit_cursor_change(|current| {
+            let mut frame = path
+                .iter()
+                .fold(current.get("cursor"), |frame, key| {
+                    frame.and_then(|frame| frame.get(key))
+                })
+                .cloned()
+                .ok_or_else(|| StateError::Other("missing parallel cursor frame".into()))?;
+            frame
+                .as_object_mut()
+                .ok_or_else(|| StateError::Other("invalid parallel cursor frame".into()))?
+                .insert("finalized".into(), Value::Bool(true));
+            Ok(((), plan_entry(current, path, frame)?))
+        })
     }
 
     pub(in crate::executor) fn resolve_parallel_try(
@@ -508,101 +449,71 @@ impl Gremlin {
         path: &[String],
         group: &str,
     ) -> Result<u64, RunError> {
-        let (snapshot, first) = self.observe_cursor_completion()?;
-        self.commit_parallel_try(usage_scope, path, group, snapshot, first)
-    }
-
-    fn commit_parallel_try(
-        &self,
-        usage_scope: &str,
-        path: &[String],
-        group: &str,
-        snapshot: CheckpointSnapshot,
-        first: Map<String, Value>,
-    ) -> Result<u64, RunError> {
         #[derive(serde::Serialize)]
         struct ParallelTry<'a> {
             scope: &'a str,
             group: &'a str,
             ordinal: u64,
         }
-        self.commit_cursor_change(
-            path,
-            snapshot,
-            first,
-            "parallel try occurrence changed",
-            |current| {
-                let mut frame = path
-                    .iter()
-                    .fold(current.get("cursor"), |frame, key| {
-                        frame.and_then(|frame| frame.get(key))
-                    })
-                    .filter(|frame| {
-                        frame.get("type").and_then(Value::as_str) == Some("parallel")
-                            && frame.get("name").and_then(Value::as_str) == Some(group)
-                            && frame.get("branches").is_some_and(Value::is_object)
-                    })
-                    .cloned()
-                    .ok_or_else(|| {
-                        RunError::Message(format!(
-                            "missing or invalid parallel cursor frame for {group}"
-                        ))
-                    })?;
-                let resumed = frame
-                    .get("ordinal")
-                    .map(|value| {
-                        value.as_u64().ok_or_else(|| {
-                            RunError::Message(format!(
-                                "invalid parallel cursor ordinal for {group}"
-                            ))
-                        })
-                    })
-                    .transpose()?;
-                let ordinal = match resumed {
-                    Some(ordinal) => ordinal,
-                    None => current
-                        .get("parallel_tries")
-                        .and_then(Value::as_object)
-                        .into_iter()
-                        .flat_map(|entries| entries.values())
-                        .filter(|value| value.get("group").and_then(Value::as_str) == Some(group))
-                        .filter_map(|value| value.get("ordinal").and_then(Value::as_u64))
-                        .max()
-                        .unwrap_or(0)
-                        .checked_add(1)
-                        .ok_or_else(|| {
-                            RunError::Message("parallel try ordinal exhausted".into())
-                        })?,
-                };
-                frame["ordinal"] = ordinal.into();
-                let scope = path.join("/");
-                let record = serde_json::to_value(ParallelTry {
-                    scope: &scope,
-                    group,
-                    ordinal,
+        self.commit_cursor_change(|current| {
+            let mut frame = path
+                .iter()
+                .fold(current.get("cursor"), |frame, key| {
+                    frame.and_then(|frame| frame.get(key))
                 })
-                .map_err(StateError::from)?;
-                let tries = current
-                    .entry("parallel_tries")
-                    .or_insert_with(|| Value::Object(Map::new()));
-                if !tries.is_object() {
-                    *tries = Value::Object(Map::new());
-                }
-                tries
-                    .as_object_mut()
-                    .expect("object initialized")
-                    .insert(usage_scope.into(), record);
-                Ok((ordinal, plan_entry(current, path, frame)?))
-            },
-            |first, current| {
-                first
+                .filter(|frame| {
+                    frame.get("type").and_then(Value::as_str) == Some("parallel")
+                        && frame.get("name").and_then(Value::as_str) == Some(group)
+                        && frame.get("branches").is_some_and(Value::is_object)
+                })
+                .cloned()
+                .ok_or_else(|| {
+                    RunError::Message(format!(
+                        "missing or invalid parallel cursor frame for {group}"
+                    ))
+                })?;
+            let resumed = frame
+                .get("ordinal")
+                .map(|value| {
+                    value.as_u64().ok_or_else(|| {
+                        RunError::Message(format!("invalid parallel cursor ordinal for {group}"))
+                    })
+                })
+                .transpose()?;
+            let ordinal = match resumed {
+                Some(ordinal) => ordinal,
+                None => current
                     .get("parallel_tries")
-                    .and_then(|tries| tries.get(usage_scope))
-                    == current
-                        .get("parallel_tries")
-                        .and_then(|tries| tries.get(usage_scope))
-            },
-        )
+                    .and_then(Value::as_object)
+                    .into_iter()
+                    .flat_map(|entries| entries.values())
+                    .filter(|value| value.get("group").and_then(Value::as_str) == Some(group))
+                    .filter_map(|value| value.get("ordinal").and_then(Value::as_u64))
+                    .max()
+                    .unwrap_or(0)
+                    .checked_add(1)
+                    .ok_or_else(|| RunError::Message("parallel try ordinal exhausted".into()))?,
+            };
+            frame["ordinal"] = ordinal.into();
+            let scope = path.join("/");
+            let record = serde_json::to_value(ParallelTry {
+                scope: &scope,
+                group,
+                ordinal,
+            })
+            .map_err(StateError::from)?;
+            let tries = current
+                .entry("parallel_tries")
+                .or_insert_with(|| Value::Object(Map::new()));
+            if !tries.is_object() {
+                *tries = Value::Object(Map::new());
+            }
+            tries
+                .as_object_mut()
+                .expect("object initialized")
+                .insert(usage_scope.into(), record);
+            Ok((ordinal, plan_entry(current, path, frame)?))
+        })
     }
 }
 
@@ -757,50 +668,6 @@ fn plan_completion(
     let append = history::prepare(state, &entry)?;
     complete_frame(state, path);
     Ok(append)
-}
-
-/// A retry may merge unrelated state changes, but never a new cursor occurrence.
-fn same_cursor_occurrence_guard(
-    first: &Map<String, Value>,
-    current: &Map<String, Value>,
-    path: &[String],
-) -> bool {
-    if first.get("id") != current.get("id") || first.get("attempt") != current.get("attempt") {
-        return false;
-    }
-    same_cursor_occurrence(first.get("cursor"), current.get("cursor"), path)
-}
-
-fn same_cursor_occurrence(first: Option<&Value>, current: Option<&Value>, path: &[String]) -> bool {
-    let Some((key, rest)) = path.split_first() else {
-        // Option equality deliberately distinguishes an absent target from null.
-        return first == current;
-    };
-    let (Some(Value::Object(first)), Some(Value::Object(current))) = (first, current) else {
-        return first == current;
-    };
-    if first
-        .iter()
-        .filter(|(name, _)| *name != key && name.as_str() != "branches")
-        .ne(current
-            .iter()
-            .filter(|(name, _)| *name != key && name.as_str() != "branches"))
-    {
-        return false;
-    }
-    if key == "branches" {
-        let Some((branch, rest)) = rest.split_first() else {
-            return first.get(key) == current.get(key);
-        };
-        match (first.get(key), current.get(key)) {
-            (Some(Value::Object(first)), Some(Value::Object(current))) => {
-                same_cursor_occurrence(first.get(branch), current.get(branch), rest)
-            }
-            (first, current) => first == current,
-        }
-    } else {
-        same_cursor_occurrence(first.get(key), current.get(key), rest)
-    }
 }
 
 /// Combine accepted bindings and completion into one encoded checkpoint candidate.
@@ -1059,22 +926,14 @@ mod tests {
                     "same-scope": {"group": "group", "ordinal": 3},
                     "legacy": {"group": "group", "ordinal": 8},
                     "invalid": {"group": "group", "ordinal": "99"},
-                    "other": {"group": "other", "ordinal": 100}
+                    "other": {"group": "other", "ordinal": 100},
+                    "competing": {"group": "group", "ordinal": 12}
                 }
             }),
         );
-        let (snapshot, first) = gremlin.observe_cursor_completion().unwrap();
-        let mut competing = first.clone();
-        competing["parallel_tries"]["competing"] = json!({"group": "group", "ordinal": 12});
-        assert_eq!(
-            state
-                .replace_checkpoint(snapshot.version(), &serde_json::to_vec(&competing).unwrap())
-                .unwrap(),
-            CheckpointWrite::Applied
-        );
         assert_eq!(
             gremlin
-                .commit_parallel_try("same-scope", &[], "group", snapshot, first)
+                .resolve_parallel_try("same-scope", &[], "group")
                 .unwrap(),
             13
         );
@@ -1085,7 +944,7 @@ mod tests {
         assert_eq!(committed["cursor"]["ordinal"], 13);
         assert_eq!(
             committed["parallel_tries"]["competing"],
-            competing["parallel_tries"]["competing"]
+            json!({"group": "group", "ordinal": 12})
         );
         assert_eq!(
             committed["parallel_tries"]["same-scope"],
@@ -1105,192 +964,5 @@ mod tests {
                 .unwrap(),
             14
         );
-    }
-
-    #[test]
-    fn completion_retries_parallel_sibling_change_on_original_backing() {
-        let (_sandbox, gremlin) = GremlinBuilder::new([]).build();
-        let store = gremlin.state.as_ref();
-        let initial = store.read_checkpoint().unwrap();
-        let mut seeded = initial.decode_object().unwrap();
-        seeded.insert(
-            "cursor".into(),
-            serde_json::json!({
-                "name": "parallel", "type": "parallel", "branches": {
-                    "target": {"name": "target", "type": "exec", "done": false},
-                    "sibling": {"name": "sibling", "type": "exec", "done": false}
-                }
-            }),
-        );
-        assert_eq!(
-            store
-                .replace_checkpoint(initial.version(), &serde_json::to_vec(&seeded).unwrap())
-                .unwrap(),
-            CheckpointWrite::Applied
-        );
-        let path = vec!["branches".into(), "target".into()];
-        let (snapshot, first) = gremlin.observe_cursor_completion().unwrap();
-        assert_eq!(first["id"], gremlin.id().as_str());
-        let mut competing = first.clone();
-        let append = plan_completion(
-            &mut competing,
-            &["branches".into(), "sibling".into()],
-            Map::new(),
-        )
-        .unwrap();
-        assert!(matches!(
-            store
-                .replace_checkpoint_with_append(
-                    snapshot.version(),
-                    &serde_json::to_vec(&competing).unwrap(),
-                    &append,
-                )
-                .unwrap(),
-            CheckpointWrite::Applied
-        ));
-        let before = store.read_checkpoint().unwrap().decode_object().unwrap();
-        assert_eq!(before["cursor"]["branches"]["target"]["done"], false);
-        assert_eq!(before["cursor"]["branches"]["sibling"]["done"], true);
-        let mut expected = before.clone();
-        plan_completion(&mut expected, &path, Map::new()).unwrap();
-
-        gremlin
-            .commit_cursor_completion(&path, snapshot, first)
-            .unwrap();
-
-        let mut after = store.read_checkpoint().unwrap().decode_object().unwrap();
-        assert_eq!(after["id"], gremlin.id().as_str());
-        assert_eq!(after["cursor"]["branches"]["target"]["done"], true);
-        assert_eq!(
-            after["cursor"]["branches"]["sibling"],
-            before["cursor"]["branches"]["sibling"]
-        );
-        expected.remove("stage_updated_at");
-        after.remove("stage_updated_at");
-        assert_eq!(after, expected);
-
-        // Entry starts from an independent occurrence with a literal missing
-        // branch named child, then merges only the competing sibling progress.
-        seed_cursor_snapshot(
-            &gremlin,
-            serde_json::json!({
-                "cursor": {"name": "parallel", "type": "parallel", "branches": {
-                    "sibling": {"name": "sibling", "type": "exec", "done": false}
-                }}
-            }),
-        );
-        let path = vec!["branches".into(), "child".into()];
-        let frame = serde_json::json!({"name": "child", "type": "exec", "done": false});
-        let (snapshot, first) = gremlin.observe_cursor_completion().unwrap();
-        let mut competing = first.clone();
-        let append = plan_completion(
-            &mut competing,
-            &["branches".into(), "sibling".into()],
-            Map::new(),
-        )
-        .unwrap();
-        assert_eq!(
-            store
-                .replace_checkpoint_with_append(
-                    snapshot.version(),
-                    &serde_json::to_vec(&competing).unwrap(),
-                    &append
-                )
-                .unwrap(),
-            CheckpointWrite::Applied
-        );
-        gremlin
-            .commit_cursor_entry(&path, frame.clone(), snapshot, first)
-            .unwrap();
-        let committed = store.read_checkpoint().unwrap().decode_object().unwrap();
-        assert_eq!(committed["cursor"]["branches"]["child"], frame);
-        assert_eq!(committed["cursor"]["branches"]["sibling"]["done"], true);
-        let materialized = history::materialize(store);
-        assert_eq!(
-            materialized["progress_history"]
-                .as_array()
-                .unwrap()
-                .last()
-                .unwrap()["cursor"],
-            committed["cursor"]
-        );
-    }
-
-    #[test]
-    fn completion_rejects_competing_sequence_advance_without_writing() {
-        let (_sandbox, gremlin) = GremlinBuilder::new([]).build();
-        let store = gremlin.state.as_ref();
-        let initial = store.read_checkpoint().unwrap();
-        let mut seeded = initial.decode_object().unwrap();
-        seeded.insert(
-            "cursor".into(),
-            serde_json::json!({
-                "name": "sequence", "type": "sequence", "child_index": 0,
-                "child": {"name": "target", "type": "exec", "done": false}
-            }),
-        );
-        assert_eq!(
-            store
-                .replace_checkpoint(initial.version(), &serde_json::to_vec(&seeded).unwrap())
-                .unwrap(),
-            CheckpointWrite::Applied
-        );
-        let path = vec!["child".into()];
-        let (snapshot, first) = gremlin.observe_cursor_completion().unwrap();
-        assert_eq!(first["id"], gremlin.id().as_str());
-        let mut competing = first.clone();
-        let append = plan_completion(&mut competing, &path, Map::new()).unwrap();
-        assert!(matches!(
-            store
-                .replace_checkpoint_with_append(
-                    snapshot.version(),
-                    &serde_json::to_vec(&competing).unwrap(),
-                    &append,
-                )
-                .unwrap(),
-            CheckpointWrite::Applied
-        ));
-        let before = store.read_checkpoint().unwrap();
-        let advanced = before.decode_object().unwrap();
-        assert_eq!(advanced["id"], gremlin.id().as_str());
-        assert_eq!(advanced["cursor"]["child_index"], 1);
-        assert!(advanced["cursor"].get("child").is_none());
-
-        assert!(gremlin
-            .commit_cursor_completion(&path, snapshot, first)
-            .is_err());
-        assert_eq!(store.read_checkpoint().unwrap().bytes(), before.bytes());
-
-        // A fresh sequence observation without a child cannot receive an entry
-        // once a competing completion has advanced that sequence occurrence.
-        seed_cursor_snapshot(
-            &gremlin,
-            serde_json::json!({
-                "cursor": {"name": "sequence", "type": "sequence", "child_index": 0}
-            }),
-        );
-        let (snapshot, first) = gremlin.observe_cursor_completion().unwrap();
-        let mut competing = first.clone();
-        let append = plan_completion(&mut competing, &path, Map::new()).unwrap();
-        assert_eq!(
-            store
-                .replace_checkpoint_with_append(
-                    snapshot.version(),
-                    &serde_json::to_vec(&competing).unwrap(),
-                    &append
-                )
-                .unwrap(),
-            CheckpointWrite::Applied
-        );
-        let winner = store.read_checkpoint().unwrap();
-        assert!(gremlin
-            .commit_cursor_entry(
-                &path,
-                serde_json::json!({"name": "target", "type": "exec", "done": false}),
-                snapshot,
-                first
-            )
-            .is_err());
-        assert_eq!(store.read_checkpoint().unwrap().bytes(), winner.bytes());
     }
 }

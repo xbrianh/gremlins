@@ -1,3 +1,4 @@
+use super::checkpoint_edit::{edit_checkpoint, Change};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -7,7 +8,7 @@ use super::{inherit, validate_gremlin_id, Gremlin, GremlinId, RewindSeed, WorkDi
 use crate::config;
 use crate::definition::GremlinDefinition;
 use crate::executor::state;
-use crate::executor::state::contracts::{CheckpointWrite, StateError, StateStore};
+use crate::executor::state::contracts::{CheckpointWrite, StateStore};
 use crate::executor::{str_field, RunError};
 
 impl Gremlin {
@@ -51,28 +52,14 @@ impl Gremlin {
         model_stage_prefix: &str,
         seed: Option<&RewindSeed>,
     ) -> Result<(), RunError> {
-        let store = self.state.as_ref();
-        let checkpoint = store.read_checkpoint()?;
-        let mut candidate = checkpoint.decode_object()?;
-        if candidate.get("id").and_then(Value::as_str) != Some(self.id.as_str())
-            || candidate.get("status").and_then(Value::as_str) != Some("running")
-        {
-            return Err(RunError::Message(
-                "fresh child checkpoint identity or running status mismatch".into(),
-            ));
-        }
-        candidate.insert("parallel_admitted".into(), Value::Bool(seed.is_none()));
-        candidate.insert(
-            "model_stage_prefix".into(),
-            Value::String(model_stage_prefix.to_owned()),
-        );
-        let bytes = serde_json::to_vec(&candidate).map_err(StateError::from)?;
-        match store.replace_checkpoint(checkpoint.version(), &bytes)? {
-            CheckpointWrite::Applied => Ok(()),
-            CheckpointWrite::Conflict => Err(RunError::Message(
-                "fresh child admission conflict: checkpoint changed".into(),
-            )),
-        }
+        edit_checkpoint(self.state.as_ref(), |tree| {
+            tree.insert("parallel_admitted".into(), Value::Bool(seed.is_none()));
+            tree.insert(
+                "model_stage_prefix".into(),
+                Value::String(model_stage_prefix.to_owned()),
+            );
+            Ok::<_, RunError>(Change::Write(()))
+        })
     }
 
     /// Construct child `child_id`: copy artifacts, create a workspace, and seed

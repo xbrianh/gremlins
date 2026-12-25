@@ -36,7 +36,8 @@ take no lock.
 |---|---|
 | `mod.rs` | Module declarations and `RunError` — the coarse failure vocabulary the run loop returns. |
 | `gremlin.rs` | Writable `Gremlin` worker, read-only `DirectRunResult`, non-cloneable `TerminalOwner`, and opaque terminal `ChildResult`. Scratchpad location, creation, clearing, and deletion. Identity validation (`GremlinId`), environment assembly (`resolve_env`/`system_env`), and the `init`/`init_chat`/`open`/`fork_with_context` constructors. Also `GremlinConfig` (ephemeral vs persistent backing), runtime configuration, and private checkpoint scalar interpretation. Deferred runtime operations live in `gremlin/runtime.rs`. |
-| `gremlin/invocations.rs` | Private checked active-invocation edits, opaque non-cloneable registrations, consuming retirement and named stale resets on exact worker/terminal backing. |
+| `gremlin/checkpoint_edit.rs` | `edit_checkpoint`: read the checkpoint, apply an edit, replace it conditionally (optionally with a history append), and reapply the edit after a version conflict. Every Gremlin checkpoint edit goes through it. |
+| `gremlin/invocations.rs` | Private active-invocation edits, opaque non-cloneable registrations, consuming retirement and named stale resets on exact worker/terminal backing. |
 | `gremlin/launch.rs` | Shared standalone/daemon pipeline validation, candidate generation, exclusive creation and worker assembly; opaque paired pipeline preparation and options readiness; `Gremlin::init_chat` creates a chat worker for a reserved ID without a worktree or serialized definition. Both own initial state and progress. |
 | `gremlin/runtime.rs` | `prepare_run`, deferred resume position, definition/environment loading and runtime installation; worker-owned bootstrap eligibility and skip guards. |
 | `gremlin/primitives.rs` | Worker-owned model/client selection and agent/exec checkout preparation on the exact retained backing. |
@@ -196,12 +197,21 @@ models; it never consults settings. The cursor is the only source of
 `model_stage_path` and display-stage fields; dispatch doesn't save or restore
 them separately.
 
+### Checkpoint edits
+
+`edit_checkpoint` applies an edit to a fresh read and publishes it
+conditionally; a version conflict rereads and applies the edit again. Edits don't
+compare against an earlier observation: run-ID exclusion leaves only this run's
+own writers, and an edit stays correct when reapplied to whatever they wrote.
+Terminal publication runs after those writers drain and refuses a run that
+already has a finished marker.
+
 ### Worker metadata and stage attempts
 
 Private `gremlin/worker_mutations.rs` owns metadata edits:
 `save_launch_options` (escaped command and optional log level),
 `save_model_label` (the final resolved label), and `prepare_stage_attempt`. All
-use checked conditional replacement and retry only explicit version conflicts.
+go through `edit_checkpoint`.
 
 Each top-level stage turn asks Gremlin once to prepare its attempt. A saved
 attempt that starts with `<stage>-` is reused verbatim; otherwise Gremlin
@@ -222,7 +232,7 @@ snapshot.
 
 `StageInvocation` (`stage_boundary.rs`) owns execution identity and boundary
 order. `gremlin/invocations.rs` owns the `active_invocations` checkpoint entries:
-registration, retirement and stale reset, all retrying only version conflicts.
+registration, retirement and stale reset, all through `edit_checkpoint`.
 Registration never overwrites an occupied execution ID; retirement removes only
 its exact entry. Drop retires synchronously before publishing inactive,
 including on abort and unwind. Failures warn and never fail the stage.

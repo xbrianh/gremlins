@@ -220,10 +220,6 @@ impl NativeJournal {
         store: &Store,
         prepared: PreparedProjection,
     ) -> Result<RunUsage, AccountingError> {
-        let mut snapshot = Self::read_checkpoint(store).await?;
-        let mut candidate = snapshot.decode_object()?;
-        let fields = ["id", "attempt", "token_usage", "usage_revision"];
-        let guards = fields.map(|field| candidate.get(field).cloned());
         let mut replacements = Vec::new();
         if let Some(checkpoint) = prepared.checkpoint {
             replacements.push(CheckpointReplacement::new(ReservedBlob::SLOT_0, checkpoint));
@@ -233,15 +229,8 @@ impl NativeJournal {
             prepared.rows,
         ));
         loop {
-            if fields
-                .iter()
-                .zip(&guards)
-                .any(|(field, original)| candidate.get(*field) != original.as_ref())
-            {
-                return Err(AccountingError::Other(
-                    "accounting publication guard changed".into(),
-                ));
-            }
+            let snapshot = Self::read_checkpoint(store).await?;
+            let mut candidate = snapshot.decode_object()?;
             candidate.insert("token_usage".into(), prepared.totals.clone());
             candidate.insert("usage_revision".into(), Value::from(prepared.revision));
             let bytes = serde_json::to_vec(&candidate)?;
@@ -255,10 +244,7 @@ impl NativeJournal {
                 .await?
             {
                 CheckpointWrite::Applied => return Ok(usage),
-                CheckpointWrite::Conflict => {
-                    snapshot = Self::read_checkpoint(store).await?;
-                    candidate = snapshot.decode_object()?;
-                }
+                CheckpointWrite::Conflict => continue,
             }
         }
     }

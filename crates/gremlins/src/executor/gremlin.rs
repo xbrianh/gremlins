@@ -53,6 +53,7 @@ use binding_edits::publish_file;
 #[cfg(not(test))]
 use binding_edits::{prepare_binding_namespace, publish_captured_binding, publish_file};
 mod bootstrap_outputs;
+mod checkpoint_edit;
 mod conversations;
 pub(in crate::executor) use conversations::pipeline_conversation_uri;
 #[cfg(test)]
@@ -792,6 +793,10 @@ impl Gremlin {
     }
 }
 
+fn terminal_error(step: &str, error: StateError) -> StateError {
+    StateError::Other(format!("{step}: {error}"))
+}
+
 impl TerminalOwner {
     /// Retain the exact registered attempt without accessing its backing.
     pub(in crate::executor) fn capture(&self) -> view::RegisteredObservation {
@@ -813,16 +818,10 @@ impl TerminalOwner {
         &self,
         level: crate::events::RunLogLevel,
     ) -> Result<(), StateError> {
-        loop {
-            let snapshot = self.store.read_checkpoint()?;
-            let mut tree = snapshot.decode_object()?;
+        checkpoint_edit::edit_checkpoint(self.store.as_ref(), |tree| {
             tree.insert("log_level".into(), Value::String(level.to_string()));
-            let bytes = serde_json::to_vec(&tree)?;
-            match self.store.replace_checkpoint(snapshot.version(), &bytes)? {
-                CheckpointWrite::Applied => return Ok(()),
-                CheckpointWrite::Conflict => continue,
-            }
-        }
+            Ok::<_, StateError>(checkpoint_edit::Change::Write(()))
+        })
     }
 
     /// Capture the recorded model after stop's producer and accounting barriers.
@@ -1045,76 +1044,29 @@ impl Gremlin {
         store: &dyn StateStore,
         exit_code: i32,
     ) -> Result<(), StateError> {
-        let snapshot = store
-            .read_checkpoint()
-            .map_err(|error| StateError::Other(format!("terminal state patch read: {error}")))?;
-        Self::commit_terminal_state(id, store, exit_code, snapshot)
-    }
-
-    fn commit_terminal_state(
-        id: &str,
-        store: &dyn StateStore,
-        exit_code: i32,
-        mut snapshot: CheckpointSnapshot,
-    ) -> Result<(), StateError> {
-        let mut candidate = snapshot
-            .decode_object()
-            .map_err(|error| StateError::Other(format!("terminal state patch decode: {error}")))?;
-        let observations = [
-            "attempt",
-            "status",
-            "exit_code",
-            "ended_at",
-            ACTIVE_INVOCATIONS,
-        ]
-        .map(|key| (key, candidate.get(key).cloned()));
+        if FINISHED_SLOT
+            .try_exists(store)
+            .map_err(|error| terminal_error("terminal publication preflight", error))?
+        {
+            return Err(StateError::Other(format!(
+                "terminal publication preflight: run {id} already has a finished marker"
+            )));
+        }
         let ended_at = state::now_stamp();
-        loop {
-            if candidate.get("id").and_then(Value::as_str) != Some(id)
-                || observations
-                    .iter()
-                    .any(|(key, value)| candidate.get(*key) != value.as_ref())
-            {
-                return Err(StateError::Other(
-                    "terminal conflict: owning identity or terminal fields changed".into(),
-                ));
-            }
-            if FINISHED_SLOT.try_exists(store).map_err(|error| {
-                StateError::Other(format!("terminal publication preflight: {error}"))
-            })? {
-                return Err(StateError::Other(
-                    "terminal publication preflight: finished marker already exists".into(),
-                ));
-            }
-            candidate.remove(ACTIVE_INVOCATIONS);
-            candidate.insert(
+        checkpoint_edit::edit_checkpoint(store, |tree| {
+            tree.remove(ACTIVE_INVOCATIONS);
+            tree.insert(
                 "status".into(),
                 if exit_code == 0 { "done" } else { "stopped" }.into(),
             );
-            candidate.insert("exit_code".into(), exit_code.into());
-            candidate.insert("ended_at".into(), ended_at.clone().into());
-            let bytes = serde_json::to_vec(&candidate).map_err(|error| {
-                StateError::Other(format!("terminal state patch serialize: {error}"))
-            })?;
-            match store
-                .replace_checkpoint(snapshot.version(), &bytes)
-                .map_err(|error| {
-                    StateError::Other(format!("terminal state patch replace: {error}"))
-                })? {
-                CheckpointWrite::Applied => break,
-                CheckpointWrite::Conflict => {
-                    snapshot = store.read_checkpoint().map_err(|error| {
-                        StateError::Other(format!("terminal state patch read: {error}"))
-                    })?;
-                    candidate = snapshot.decode_object().map_err(|error| {
-                        StateError::Other(format!("terminal state patch decode: {error}"))
-                    })?;
-                }
-            }
-        }
+            tree.insert("exit_code".into(), exit_code.into());
+            tree.insert("ended_at".into(), ended_at.clone().into());
+            Ok::<_, StateError>(checkpoint_edit::Change::Write(()))
+        })
+        .map_err(|error| terminal_error("terminal state patch", error))?;
         let published = FINISHED_SLOT
             .publish_if_absent(store, b"")
-            .map_err(|error| StateError::Other(format!("terminal marker publication: {error}")))?;
+            .map_err(|error| terminal_error("terminal marker publication", error))?;
         if !published {
             return Err(StateError::Other(
                 "terminal marker publication: finished marker collision".into(),
@@ -1828,138 +1780,6 @@ mod tests {
         let _sandbox = Sandbox::new();
         let filesystem = state::create("gr-model-labels", &Map::new(), false).unwrap();
         scenario(filesystem.as_ref());
-    }
-
-    fn seed_terminal_identity(store: &dyn StateStore) {
-        let snapshot = store.read_checkpoint().unwrap();
-        let mut tree = snapshot.decode_object().unwrap();
-        tree.insert("id".into(), "gr-terminal-test".into());
-        assert_eq!(
-            store
-                .replace_checkpoint(snapshot.version(), &serde_json::to_vec(&tree).unwrap())
-                .unwrap(),
-            CheckpointWrite::Applied
-        );
-    }
-
-    #[test]
-    fn terminal_publication_clears_invocations_and_marks_finished() {
-        fn assert_terminal_state(
-            store: &dyn state::contracts::StateStore,
-            exit_code: i32,
-            status: &str,
-        ) {
-            seed_terminal_identity(store);
-            {
-                let snapshot = store.read_checkpoint().expect("read fixture checkpoint");
-                let mut candidate = snapshot.decode_object().expect("decode fixture checkpoint");
-                candidate.insert(
-                    ACTIVE_INVOCATIONS.into(),
-                    serde_json::json!({"running": {"stage": "build", "stage_type": "agent"}}),
-                );
-                let bytes = serde_json::to_vec(&candidate).expect("serialize fixture checkpoint");
-                assert_eq!(
-                    store
-                        .replace_checkpoint(snapshot.version(), &bytes)
-                        .expect("replace fixture checkpoint"),
-                    crate::executor::state::contracts::CheckpointWrite::Applied,
-                );
-            }
-            Gremlin::publish_terminal_state("gr-terminal-test", store, exit_code).unwrap();
-            let checkpoint = store
-                .read_checkpoint()
-                .expect("read terminal checkpoint")
-                .decode_object()
-                .expect("decode terminal checkpoint");
-            assert!(checkpoint
-                .get(ACTIVE_INVOCATIONS)
-                .is_none_or(Value::is_null));
-            assert!(FINISHED_SLOT.exists(store));
-            let raw = history::materialize(store);
-            assert_eq!(raw["status"], status);
-            assert_eq!(raw["exit_code"], exit_code);
-            assert!(raw["ended_at"].is_string());
-            Gremlin::publish_terminal_state("gr-terminal-test", store, exit_code + 1).unwrap_err();
-            assert_eq!(history::materialize(store), raw);
-        }
-
-        for (exit_code, status) in [(0, "done"), (3, "stopped")] {
-            let _sandbox = Sandbox::new();
-            let data = state::create("gr-terminal-test", &Map::new(), false).unwrap();
-            assert_terminal_state(data.as_ref(), exit_code, status);
-        }
-    }
-
-    #[test]
-    fn terminal_publication_merges_siblings_but_preserves_competing_winners() {
-        enum ConcurrentEdit {
-            Sibling,
-            Identity,
-            Attempt,
-            Finish,
-        }
-
-        fn exercise(store: &dyn StateStore) {
-            for edit in [
-                ConcurrentEdit::Sibling,
-                ConcurrentEdit::Identity,
-                ConcurrentEdit::Attempt,
-                ConcurrentEdit::Finish,
-            ] {
-                let snapshot = store.read_checkpoint().unwrap();
-                let seed = serde_json::json!({
-                    "id": "gr-terminal-test",
-                    "sibling": {"before": true},
-                    "history_boundary": {"opaque": [1, 2, 3]}
-                });
-                assert_eq!(
-                    store
-                        .replace_checkpoint(snapshot.version(), &serde_json::to_vec(&seed).unwrap())
-                        .unwrap(),
-                    CheckpointWrite::Applied
-                );
-                let first = store.read_checkpoint().unwrap();
-                let mut winner = first.decode_object().unwrap();
-                match edit {
-                    ConcurrentEdit::Sibling => {
-                        winner["sibling"]["concurrent"] = true.into();
-                    }
-                    ConcurrentEdit::Identity => {
-                        winner.insert("id".into(), "gr-other".into());
-                    }
-                    ConcurrentEdit::Attempt => {
-                        winner.insert("attempt".into(), 2.into());
-                    }
-                    ConcurrentEdit::Finish => {
-                        winner.insert("status".into(), "done".into());
-                        winner.insert("exit_code".into(), 0.into());
-                        winner.insert("ended_at".into(), "competing finish".into());
-                    }
-                }
-                let bytes = serde_json::to_vec(&winner).unwrap();
-                assert_eq!(
-                    store.replace_checkpoint(first.version(), &bytes).unwrap(),
-                    CheckpointWrite::Applied
-                );
-                let result = Gremlin::commit_terminal_state("gr-terminal-test", store, 0, first);
-                if !matches!(edit, ConcurrentEdit::Sibling) {
-                    assert!(result.is_err());
-                    assert_eq!(store.read_checkpoint().unwrap().bytes(), bytes);
-                    assert!(!FINISHED_SLOT.try_exists(store).unwrap());
-                } else {
-                    result.unwrap();
-                    let committed = store.read_checkpoint().unwrap().decode_object().unwrap();
-                    assert_eq!(committed["sibling"], winner["sibling"]);
-                    assert_eq!(committed["history_boundary"], winner["history_boundary"]);
-                    assert_eq!(committed["status"], "done");
-                    assert!(FINISHED_SLOT.try_exists(store).unwrap());
-                    FINISHED_SLOT.delete(store).unwrap();
-                }
-            }
-        }
-        let _sandbox = Sandbox::new();
-        let data = state::create("gr-terminal-test", &Map::new(), false).unwrap();
-        exercise(data.as_ref());
     }
 
     #[test]

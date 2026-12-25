@@ -1,5 +1,6 @@
 //! Binding publication policy over conditional registry and checkpoint writes.
 use super::artifact_reads::{merge_outputs, OUTPUTS};
+use super::checkpoint_edit::{edit_checkpoint, Change};
 use crate::artifacts::uri::Uri;
 use crate::executor::state;
 use serde_json::{Map, Value};
@@ -67,19 +68,15 @@ fn align_checkpoint(
     store: &dyn StateStore,
     base: &HashMap<String, String>,
 ) -> Result<(), StateError> {
-    loop {
-        let Some(snapshot) = optional_checkpoint(store)? else {
-            return Ok(());
-        };
-        let mut checkpoint = snapshot.decode_object()?;
-        if !align_outputs(&mut checkpoint, base) {
-            return Ok(());
-        }
-        let bytes = serde_json::to_vec(&checkpoint)?;
-        if store.replace_checkpoint(snapshot.version(), &bytes)? == CheckpointWrite::Applied {
-            return Ok(());
-        }
+    if optional_checkpoint(store)?.is_none() {
+        return Ok(());
     }
+    edit_checkpoint(store, |checkpoint| {
+        Ok::<_, StateError>(match align_outputs(checkpoint, base) {
+            true => Change::Write(()),
+            false => Change::Keep(()),
+        })
+    })
 }
 
 fn optional_checkpoint(store: &dyn StateStore) -> Result<Option<CheckpointSnapshot>, StateError> {

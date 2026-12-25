@@ -1,0 +1,74 @@
+//! Conditional checkpoint edits: read, change, replace, and retry on a version conflict.
+use serde_json::{Map, Value};
+
+use crate::executor::state::contracts::{
+    CheckpointAppend, CheckpointWrite, StateError, StateStore,
+};
+
+/// What an edit decided for one freshly read checkpoint.
+pub(super) enum Change<T> {
+    /// Leave the checkpoint unchanged.
+    Keep(T),
+    /// Publish the edited checkpoint.
+    Write(T),
+    /// Append to the reserved history stream, then publish the edited checkpoint.
+    Append(T, CheckpointAppend),
+}
+
+/// Apply `edit` to the current checkpoint and publish the result conditionally.
+/// A version conflict rereads and applies `edit` again; every other error returns.
+pub(super) fn edit_checkpoint<T, E: From<StateError>>(
+    store: &(impl StateStore + ?Sized),
+    mut edit: impl FnMut(&mut Map<String, Value>) -> Result<Change<T>, E>,
+) -> Result<T, E> {
+    loop {
+        let snapshot = store.read_checkpoint()?;
+        let mut tree = snapshot.decode_object()?;
+        let (value, append) = match edit(&mut tree)? {
+            Change::Keep(value) => return Ok(value),
+            Change::Write(value) => (value, None),
+            Change::Append(value, append) => (value, Some(append)),
+        };
+        let bytes = serde_json::to_vec(&tree).map_err(StateError::from)?;
+        let written = match &append {
+            None => store.replace_checkpoint(snapshot.version(), &bytes)?,
+            Some(append) => {
+                store.replace_checkpoint_with_append(snapshot.version(), &bytes, append)?
+            }
+        };
+        if written == CheckpointWrite::Applied {
+            return Ok(value);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::executor::test_harness::GremlinBuilder;
+
+    #[test]
+    fn a_conflict_reapplies_the_edit_to_the_current_checkpoint() {
+        let (_sandbox, worker) = GremlinBuilder::new([]).build();
+        let store = worker.state.as_ref();
+        let mut calls = 0;
+        edit_checkpoint(store, |tree| {
+            calls += 1;
+            if calls == 1 {
+                let snapshot = store.read_checkpoint()?;
+                let mut sibling = snapshot.decode_object()?;
+                sibling.insert("sibling".into(), true.into());
+                let bytes = serde_json::to_vec(&sibling)?;
+                store.replace_checkpoint(snapshot.version(), &bytes)?;
+            }
+            tree.insert("edited".into(), calls.into());
+            Ok::<_, StateError>(Change::Write(()))
+        })
+        .unwrap();
+        let saved = store.read_checkpoint().unwrap().decode_object().unwrap();
+        assert_eq!(
+            (saved["sibling"].clone(), saved["edited"].clone()),
+            (true.into(), 2.into())
+        );
+    }
+}

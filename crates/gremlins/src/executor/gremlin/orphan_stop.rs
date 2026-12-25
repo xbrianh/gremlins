@@ -2,11 +2,9 @@
 
 use serde_json::{json, Value};
 
+use super::checkpoint_edit::{edit_checkpoint, Change};
 use super::Gremlin;
-use crate::executor::state::{
-    self,
-    contracts::{CheckpointWrite, StateError},
-};
+use crate::executor::state::{self, contracts::StateError};
 
 pub(in crate::executor) enum PersistedStop {
     Unknown,
@@ -22,27 +20,19 @@ impl Gremlin {
             Ok(Some(store)) => store,
             Ok(None) | Err(_) => return PersistedStop::Unknown,
         };
-        let update = || -> Result<PersistedStop, StateError> {
-            loop {
-                let snapshot = store.read_checkpoint()?;
-                let mut checkpoint = snapshot.decode_object()?;
-                if checkpoint.get("id").and_then(Value::as_str) != Some(id) {
-                    return Ok(PersistedStop::Unknown);
-                }
-                match checkpoint.get("status").and_then(Value::as_str) {
-                    Some("done") => return Ok(PersistedStop::AlreadyDone),
-                    Some("stopped") => return Ok(PersistedStop::AlreadyStopped),
-                    _ => {}
-                }
-                checkpoint.insert("status".into(), json!("stopped"));
-                checkpoint.insert("ended_at".into(), json!(state::now_stamp()));
-                let bytes = serde_json::to_vec(&checkpoint)?;
-                if store.replace_checkpoint(snapshot.version(), &bytes)? == CheckpointWrite::Applied
-                {
-                    return Ok(PersistedStop::MarkedStopped);
-                }
+        edit_checkpoint(store.as_ref(), |checkpoint| {
+            if checkpoint.get("id").and_then(Value::as_str) != Some(id) {
+                return Ok(Change::Keep(PersistedStop::Unknown));
             }
-        };
-        update().unwrap_or_else(|error| PersistedStop::UpdateFailed(error.to_string()))
+            match checkpoint.get("status").and_then(Value::as_str) {
+                Some("done") => return Ok(Change::Keep(PersistedStop::AlreadyDone)),
+                Some("stopped") => return Ok(Change::Keep(PersistedStop::AlreadyStopped)),
+                _ => {}
+            }
+            checkpoint.insert("status".into(), json!("stopped"));
+            checkpoint.insert("ended_at".into(), json!(state::now_stamp()));
+            Ok::<_, StateError>(Change::Write(PersistedStop::MarkedStopped))
+        })
+        .unwrap_or_else(|error| PersistedStop::UpdateFailed(error.to_string()))
     }
 }
