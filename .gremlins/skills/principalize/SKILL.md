@@ -1,7 +1,7 @@
 ---
 name: principalize
 description: Review code from scratch, as it stands rather than as a diff, against this project's design principles and conventions, and report bugs, broken principles, code that keeps the letter of a rule but not its spirit, unneeded tests and double coverage as a structured report. Use when the user runs /principalize or asks for a de novo review of a branch, module or the whole codebase.
-argument-hint: "[paths…] [--base <branch>]"
+argument-hint: "[paths…] [--base <branch>] [--name <run>] [--coverage <dir>]"
 ---
 
 # principalize
@@ -10,18 +10,24 @@ Review code as it is, not as it changed. Split the scope into units one reviewer
 
 ## 1. Scope
 
-Run from the checkout to review. The arguments are paths, files or directories. Without paths, the scope is every module with a file the current branch changed against its merge base with `--base` (default `main`). Only file names are compared, so every module in scope is still reviewed in full. A module is a source file, its tests (`x_tests.rs`, `x/tests.rs`, `x/tests/`) and the `AGENTS.md` beside it.
+Run from the checkout to review. The arguments are paths, files or directories, and three options:
+
+- `--base <branch>`: the branch whose merge base sets the default scope (default `main`)
+- `--name <run>`: names this run, so several runs on one commit, such as slices of a large review, keep separate directories
+- `--coverage <dir>`: a detest output directory to use instead of running detest (step 2), so several runs can share one coverage pass
+
+ Without paths, the scope is every module with a file the current branch changed against its merge base with `--base` (default `main`). Only file names are compared, so every module in scope is still reviewed in full. A module is a source file, its tests (`x_tests.rs`, `x/tests.rs`, `x/tests/`) and the `AGENTS.md` beside it.
 
 ```sh
-R=target/principalize/$(git rev-parse --short HEAD)
+R=target/principalize/$(git rev-parse --short HEAD)[/<run>]
 python3 .claude/skills/principalize/scripts/units.py [paths…] [--base main] --out $R
 ```
 
-This writes `$R/units.json` and prints the units. Write `$R/meta.json` with `{"ref": "<branch> at <sha>", "scope": "<paths or 'modules changed against <base>'>", "units": <count>}`. Show the user the unit list and the total size before going on. If there are more than 20 units, ask whether to narrow the scope.
+If `$R/units.json` already exists, this is a stopped run: don't run `units.py` again, and go to "Resuming" below. Otherwise this writes `$R/units.json` and prints the units. Write `$R/meta.json` with `{"ref": "<branch> at <sha>", "scope": "<paths or 'modules changed against <base>'>", "units": <count>}`. Show the user the unit list and the total size before going on. If there are more than 20 units, ask whether to narrow the scope.
 
 ## 2. Coverage evidence
 
-Tests are judged with coverage evidence from `/detest`. As soon as the units are known, start one coverage pass in the background covering every cargo package with Rust files in scope. One run, because every detest run for a revision writes to the same directory:
+Tests are judged with coverage evidence from `/detest`. With `--coverage <dir>`, that directory is the evidence: skip the rest of this step. Otherwise, as soon as the units are known, start one coverage pass in the background covering every cargo package with Rust files in scope. One run, because every detest run for a revision writes to the same directory:
 
 ```sh
 python3 .claude/skills/detest/scripts/detest.py -p <package> [-p <package> …] [--filter <regex>]
@@ -82,6 +88,16 @@ Write your corrections into `$R/findings/`, never into `$R/reviews/`, which keep
 ```sh
 python3 .claude/skills/principalize/scripts/report.py render $R
 ```
+
+## Resuming
+
+A run can stop anywhere, for instance when a model runs out of credits. Its directory records how far it got; resume from there with the same arguments:
+
+1. Keep `$R/units.json`. Unit IDs must stay the same.
+2. Run `report.py check` on each file in `$R/reviews/`. Delete any that fail: a review interrupted while writing.
+3. Launch only the reviews still missing, after checking both models can run (step 3).
+4. Do the cross-unit pass if `$R/reviews/cross.json` is missing.
+5. Merge and verify every unit with both reviews but no `$R/findings/<unit>.json`, then render the report.
 
 ## 6. Report
 
