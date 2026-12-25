@@ -29,7 +29,7 @@ Cite the rule a finding breaks by its source and its own words, for example `AGE
 
 **double-cover**: two or more tests that state the same promise. Name every test involved in `tests`, say which one goes through the interface callers use with the most realistic case, and fix by deleting the others or merging their distinct inputs into it. Running the same lines is not enough; the promises must match.
 
-If a coverage report path is given below, use it to find tests that reach the same lines as the unit's tests, or that reach nothing. Coverage decides what to read, never what to conclude.
+If a coverage directory is given below, use it to find tests that reach the same lines as the unit's tests, or that reach nothing. Its `report.json` holds same-file clusters, containment in tests elsewhere, and each test's nearest neighbour; `coverage-*.json` holds each test's covered production lines. Coverage decides what to read, never what to conclude.
 
 Don't report style preferences the rules don't state, missing tests, or problems outside the unit unless the unit causes them. One finding per defect, at the line that is wrong.
 

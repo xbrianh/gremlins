@@ -21,21 +21,23 @@ This writes `$R/units.json` and prints the units. Write `$R/meta.json` with `{"r
 
 ## 2. Coverage evidence
 
-Tests are judged with coverage evidence from `/detest`. For each cargo package with Rust files in scope, start the coverage pass in the background as soon as the units are known:
+Tests are judged with coverage evidence from `/detest`. As soon as the units are known, start one coverage pass in the background covering every cargo package with Rust files in scope. One run, because every detest run for a revision writes to the same directory:
 
 ```sh
-python3 .claude/skills/detest/scripts/detest.py -p <package> [--filter <regex>]
+python3 .claude/skills/detest/scripts/detest.py -p <package> [-p <package> …] [--filter <regex>]
 ```
 
-Narrow `--filter` to the scope's modules when the scope is a small part of a large package. It prints a `report.md` path; `report.json` beside it holds every test's file, line, covered lines, clusters and containment. Hand that `report.json` path to the reviewers of units with tests. Don't wait for coverage before starting units without tests, and don't hold up the whole review for it. If a package's pass fails, say so in the report and judge its tests by reading.
+Narrow `--filter` to the scope's modules when the scope is a small part of a large package. It prints a `report.md` path. Its directory is the coverage evidence: `report.json` holds the overlap analysis (same-file clusters, containment in tests elsewhere, the cost ranking with each test's nearest neighbour) and the static scans, and `coverage-*.json` beside it holds each test's covered production lines. Hand that directory to the reviewers of units with tests. Don't wait for coverage before starting units without tests, and don't hold up the whole review for it. If the pass fails, say so in the report and judge tests by reading.
 
 ## 3. Review each unit, twice
 
-Each unit gets two reviewers that work independently: one `general-purpose` subagent with `model: opus` and one with `model: sonnet`. Run at most four subagents at a time. Each prompt is the full text of `reviewer.md` in this skill's directory, followed by:
+Each unit gets two reviewers that work independently: one `general-purpose` subagent with `model: opus` and one with `model: sonnet`. A review from one model is not a result. Before launching any review, start one subagent on each model with the prompt "Reply with the word ready." If either fails, stop and tell the user which model can't run; review nothing.
+
+Run at most four subagents at a time. Each prompt is the full text of `reviewer.md` in this skill's directory, followed by:
 
 - the unit's file list from `units.json`
 - the findings file to write: `$R/reviews/<unit id>.<model>.json`, where `<model>` is `opus` or `sonnet`
-- the coverage `report.json` path, if the unit has tests and the pass has finished
+- the coverage directory, if the unit has tests and the pass has finished
 
 Never show one reviewer the other's findings; their agreement is only evidence if they reach it separately. Check each findings file when its subagent finishes:
 
@@ -43,7 +45,7 @@ Never show one reviewer the other's findings; their agreement is only evidence i
 python3 .claude/skills/principalize/scripts/report.py check $R/reviews/<unit id>.<model>.json
 ```
 
-The script exits with the index of the first finding that breaks the schema. Send that reviewer back to fix it; don't edit their findings yourself. A reviewer that fails or writes nothing gets one rerun; if that fails too, record the unit as reviewed by one model only, or as unreviewed, in the final message.
+The script exits with the index of the first finding that breaks the schema. Send that reviewer back to fix it; don't edit their findings yourself. A reviewer that fails or writes nothing gets one rerun. If that fails too, the unit is unreviewed: leave both of its reviews out of the merge, and name the unit in the final message.
 
 ## 4. Look across units
 

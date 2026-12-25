@@ -101,10 +101,13 @@ def _render(run: Path, findings: list[dict]) -> str:
         out.append(f"| {title} | " + " | ".join(map(str, counts)) + " |")
     out += ["", "| Category | Both models | Opus only | Sonnet only | Cross-unit pass |", "|---|---|---|---|---|"]
     for key, title in CATEGORIES.items():
-        group = [_finders(f) for f in findings if f["category"] == key]
-        counts = [group.count(k) for k in ("both models", "opus only", "sonnet only", "cross-unit pass")]
+        group = [set(f["found_by"]) for f in findings if f["category"] == key]
+        counts = [sum(1 for g in group if {"opus", "sonnet"} <= g),
+                  sum(1 for g in group if "opus" in g and "sonnet" not in g),
+                  sum(1 for g in group if "sonnet" in g and "opus" not in g),
+                  sum(1 for g in group if "cross" in g)]
         out.append(f"| {title} | " + " | ".join(map(str, counts)) + " |")
-    out.append("")
+    out += ["", "A finding the cross-unit pass shares with a model counts in both columns.", ""]
     for key, title in CATEGORIES.items():
         group = [f for f in findings if f["category"] == key]
         out += [f"## {title} ({len(group)})", ""]
@@ -116,10 +119,8 @@ def _render(run: Path, findings: list[dict]) -> str:
 
 
 def _finders(f: dict) -> str:
-    models = set(f["found_by"]) & {"opus", "sonnet"}
-    if len(models) == 2:
-        return "both models"
-    return f"{models.pop()} only" if models else "cross-unit pass"
+    names = {"opus": "Opus", "sonnet": "Sonnet", "cross": "cross-unit pass"}
+    return " + ".join(names[k] for k in FINDERS if k in f["found_by"])
 
 
 def _block(f: dict) -> list[str]:

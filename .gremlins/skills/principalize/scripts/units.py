@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Split the code under review into units one reviewer can read whole.
 
-A module is a Rust file together with its tests (`x_tests.rs`, `x/tests.rs`, `x/tests/`) and
-the AGENTS.md beside it. Scope is every module of the given paths, or by default every module
+Every tracked or untracked, unignored text file is source, lock files aside. A module is a file
+together with its tests (`x_tests.rs`, `x/tests.rs`, `x/tests/`) and the AGENTS.md beside it. Scope is every module of the given paths, or by default every module
 with a file the current branch changed against the merge base with main; only names are
 compared, never contents. Modules are packed in path order into units under the byte budget;
 a module over the budget is split by file. Writes units.json into the output directory and
@@ -17,15 +17,14 @@ import subprocess
 import sys
 from pathlib import Path
 
-SOURCE_SUFFIXES = {".rs", ".md", ".py", ".sh", ".toml"}
 
 
 def main() -> None:
     args = _args()
     root = Path(_git("rev-parse", "--show-toplevel"))
     files = [f for f in _git("ls-files", "-co", "--exclude-standard").splitlines()
-             if Path(f).suffix in SOURCE_SUFFIXES and (root / f).is_file()]
-    wanted = _scope(files, args.paths, args.base)
+             if _is_source(root / f)]
+    wanted = _scope(files, [_relative(root, p) for p in args.paths], args.base)
     modules: dict[str, list[str]] = {}
     for f in files:
         if module(f) in wanted:
@@ -49,14 +48,26 @@ def _args() -> argparse.Namespace:
     return ap.parse_args()
 
 
+def _is_source(path: Path) -> bool:
+    if path.suffix == ".lock" or not path.is_file() or path.is_symlink():
+        return False
+    with path.open("rb") as f:
+        return b"\0" not in f.read(8192)
+
+
+def _relative(root: Path, path: str) -> str:
+    """A path argument as git names it: relative to the repository root, '' for the root itself."""
+    relative = Path(path).resolve().relative_to(root.resolve()).as_posix()
+    return "" if relative == "." else relative
+
+
 def _git(*args: str) -> str:
     return subprocess.run(["git", *args], check=True, capture_output=True, text=True).stdout.strip()
 
 
 def _scope(files: list[str], paths: list[str], base: str) -> set[str]:
     if paths:
-        prefixes = [p.rstrip("/") for p in paths]
-        chosen = [f for f in files if any(f == p or f.startswith(p + "/") for p in prefixes)]
+        chosen = [f for f in files if any(p == "" or f == p or f.startswith(p + "/") for p in paths)]
     else:
         merge_base = _git("merge-base", base, "HEAD")
         changed = set(_git("diff", "--name-only", merge_base).splitlines())
@@ -70,11 +81,11 @@ def _scope(files: list[str], paths: list[str], base: str) -> set[str]:
 def module(path: str) -> str:
     """The module a file belongs to: tests and AGENTS.md join the module they sit beside."""
     p = Path(path)
-    if p.name == "AGENTS.md" or p.name == "mod.rs":
-        return str(p.parent)
     parts = list(p.with_suffix("").parts)
     if "tests" in parts[:-1]:
         parts = parts[:parts.index("tests")]
+    elif p.name in {"AGENTS.md", "mod.rs"}:
+        parts = parts[:-1]
     elif parts[-1] == "tests":
         parts = parts[:-1]
     else:
