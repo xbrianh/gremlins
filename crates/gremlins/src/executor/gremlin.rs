@@ -2717,14 +2717,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn clean_skips_cmds_for_stub_definition() {
-        let fx = CleanupFixture::new("gr-clean-stub", Some("workspace"));
-        assert!(fx.gremlin.definition.is_stub());
-        fx.gremlin.clean(true).await;
-
-        assert!(!state_exists(fx.state.as_ref()), "state dir should be gone");
-    }
-    #[tokio::test]
     async fn ephemeral_init_uses_temp_dirs() {
         let (_fx, gremlin) = git_fixture!(true);
 

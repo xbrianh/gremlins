@@ -319,7 +319,7 @@ async fn resumed_run_is_running_with_active_stage_from_persisted_state() {
             .any(|invocation| invocation.stage == "gate"));
         let status = persisted.status_view();
         assert_eq!(status.status, "running");
-        assert_eq!(status.pid(), Some(std::process::id()));
+        assert_eq!(status.common_json()["pid"], std::process::id());
         assert_eq!(status.started_at, started_at);
         let response = supervisor::handle_stop(&json!({"id": id}), &registry).await;
         assert_eq!(response["type"], "ok", "{response}");

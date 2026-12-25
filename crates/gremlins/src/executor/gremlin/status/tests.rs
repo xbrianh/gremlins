@@ -302,9 +302,6 @@ fn status_view_is_typed_and_preserves_output_keys() {
     assert_eq!(list_runs()[0].view.status, "running");
     assert_eq!(view.common_json()["status"], "running");
     assert_eq!(view.definition, "pipeline");
-    assert_eq!(view.exit_code(), Some(7));
-    assert_eq!(view.pid(), Some(123));
-    assert_eq!(view.ended_at(), Some("end"));
     evidence.assert_artifact_display(&view.artifact_dir());
     let log_file = view.log_file();
     evidence.assert_log_display(&log_file);
@@ -339,7 +336,7 @@ fn status_view_is_typed_and_preserves_output_keys() {
     evidence.write_finished();
     let terminal = GremlinView::from("gr-status").unwrap().status_view();
     assert_eq!(terminal.status, "done");
-    assert_eq!(terminal.exit_code(), Some(7));
+    assert_eq!(terminal.common_json()["exit_code"], 7);
 }
 
 #[test]
@@ -582,37 +579,12 @@ fn listings_and_info_project_active_nested_cursor_without_writing_state() {
 }
 
 #[test]
-fn invalid_optional_fields_preserve_recorded_json() {
-    for recorded in [
-        json!({"pid": -1, "exit_code": "oops", "ended_at": 42}),
-        json!({"pid": u64::MAX, "exit_code": i64::MAX, "ended_at": false}),
-        json!({"pid": "123", "exit_code": i64::MIN, "ended_at": {"raw": "end"}}),
-        json!({"pid": 1.5, "exit_code": 2.5, "ended_at": ["end"]}),
-    ] {
-        let view = GremlinStatus::project(
-            "gr-test",
-            recorded.as_object().unwrap(),
-            "state:fixture".into(),
-            "artifacts:fixture".into(),
-            "blob:fixture-log".into(),
-            "done".into(),
-        );
-        assert_eq!(view.pid(), None);
-        assert_eq!(view.exit_code(), None);
-        assert_eq!(view.ended_at(), None);
-        for output in [view.common_json(), view.info_json()] {
-            for key in ["pid", "exit_code", "ended_at"] {
-                assert_eq!(output[key], recorded[key], "{key}");
-            }
-        }
-    }
-}
-
-#[test]
-fn missing_and_null_optional_fields_serialize_as_null() {
+fn optional_fields_echo_recorded_json() {
     for recorded in [
         json!({}),
         json!({"pid": null, "exit_code": null, "ended_at": null}),
+        json!({"pid": -1, "exit_code": "oops", "ended_at": 42}),
+        json!({"pid": "123", "exit_code": i64::MIN, "ended_at": {"raw": "end"}}),
     ] {
         let view = GremlinStatus::project(
             "gr-test",
@@ -622,12 +594,10 @@ fn missing_and_null_optional_fields_serialize_as_null() {
             "blob:fixture-log".into(),
             "done".into(),
         );
-        assert_eq!(view.pid(), None);
-        assert_eq!(view.exit_code(), None);
-        assert_eq!(view.ended_at(), None);
         for output in [view.common_json(), view.info_json()] {
             for key in ["pid", "exit_code", "ended_at", "token_usage"] {
-                assert_eq!(output[key], Value::Null, "{key}");
+                let expected = recorded.get(key).cloned().unwrap_or(Value::Null);
+                assert_eq!(output[key], expected, "{key}");
             }
         }
     }
@@ -687,10 +657,7 @@ fn live_forces_running_and_preserves_snapshot_and_bail() {
     assert_eq!(view.state_dir, PathBuf::from("/state"));
     assert_eq!(view.bail_info, Some(bail.clone()));
     assert_eq!(view.info_json()["bail_info"], Value::Object(bail));
-    assert_eq!(view.pid(), None);
     assert_eq!(view.pid_display(), "legacy");
-    assert_eq!(view.exit_code(), Some(7));
-    assert_eq!(view.ended_at(), Some("end"));
     assert_eq!(view.common_json()["status"], "running");
     assert_eq!(view.common_json()["artifact_dir"], "/independent-artifacts");
     assert_eq!(view.info_json()["log_file"], "/independent-log");
@@ -708,26 +675,6 @@ fn live_forces_running_and_preserves_snapshot_and_bail() {
     )
     .bail_info
     .is_none());
-}
-
-#[test]
-fn typed_accessors_accept_numeric_boundaries_without_coercion() {
-    for code in [i32::MIN, 0, i32::MAX] {
-        for pid in [0, u32::MAX] {
-            let tree = json!({"exit_code": code, "pid": pid, "ended_at": ""});
-            let view = GremlinStatus::project(
-                "gr-bounds",
-                tree.as_object().unwrap(),
-                "state:fixture".into(),
-                "artifacts:fixture".into(),
-                "blob:fixture-log".into(),
-                "done".into(),
-            );
-            assert_eq!(view.exit_code(), Some(code));
-            assert_eq!(view.pid(), Some(pid));
-            assert_eq!(view.ended_at(), Some(""));
-        }
-    }
 }
 
 #[cfg(unix)]

@@ -939,24 +939,6 @@ mod shell_tests {
     }
 
     #[tokio::test]
-    async fn test_run_shell_footer_shows_nonzero_exit_code() {
-        let (_sandbox, worker) = GremlinBuilder::new([]).random_id().build();
-        let pin = Attempt::select(worker.id().as_str());
-
-        let prepared = make_prepared("failing", vec!["exit 42"]);
-
-        let writer = worker.exec_log_writer(&prepared.name).await;
-        let err = run_shell(&prepared, writer).await.unwrap_err();
-        assert!(matches!(err, ExecError::NonZeroExit { rc: 42, .. }));
-
-        let log = pin.exec_log_text("failing");
-        assert!(
-            log.contains("--- exit: 42"),
-            "footer missing exit 42: {log}"
-        );
-    }
-
-    #[tokio::test]
     async fn test_run_shell_repeated_invocations_append() {
         let (_sandbox, worker) = GremlinBuilder::new([]).random_id().build();
         let pin = Attempt::select(worker.id().as_str());

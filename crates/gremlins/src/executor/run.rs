@@ -1770,7 +1770,7 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
 
     fn assert_terminal(recorded: &GremlinStatus, status: &str, exit_code: i32) {
         assert_eq!(recorded.status, status);
-        assert_eq!(recorded.exit_code(), Some(exit_code));
+        assert_eq!(recorded.common_json()["exit_code"], exit_code);
     }
 
     fn broken_fixture() -> Fixture {
@@ -2149,6 +2149,6 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
         let status = GremlinView::from(id.as_str()).unwrap().status_view();
         assert_eq!(code, 0);
         assert_eq!(status.status, "done");
-        assert_eq!(status.exit_code(), Some(0));
+        assert_eq!(status.common_json()["exit_code"], 0);
     }
 }

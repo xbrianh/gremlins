@@ -646,7 +646,7 @@ fn ls_row(
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or(project.as_ref());
-    let usage = presentation::Usage::from_json(view.token_usage.as_ref());
+    let usage = presentation::Usage::from(view.usage);
     presentation::listing_row(
         &view,
         project_display.to_owned(),

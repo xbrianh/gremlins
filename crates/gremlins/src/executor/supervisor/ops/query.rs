@@ -203,12 +203,11 @@ mod query_tests {
             .await;
         let view = state_view_for_id(&id, &registry).await.unwrap();
         assert_eq!(view.status, "running");
-        assert_eq!(view.exit_code(), Some(0));
         assert_eq!(view.common_json()["exit_code"], 0);
         assert_eq!(view.state_dir.display().to_string(), state_location);
         let persisted = GremlinView::from(&id).unwrap().status_view();
         assert_eq!(persisted.status, "succeeded");
-        assert_eq!(persisted.exit_code(), Some(0));
+        assert_eq!(persisted.common_json()["exit_code"], 0);
         registry
             .handle_run_finished(
                 id.to_owned(),

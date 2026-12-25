@@ -188,24 +188,6 @@ impl GremlinStatus {
         view
     }
 
-    /// Recorded end time, when it is a string.
-    #[cfg(test)]
-    pub(crate) fn ended_at(&self) -> Option<&str> {
-        self.recorded["ended_at"].as_str()
-    }
-
-    /// Recorded exit code, when it fits in a signed 32-bit integer.
-    #[cfg(test)]
-    pub(crate) fn exit_code(&self) -> Option<i32> {
-        self.recorded["exit_code"].as_i64()?.try_into().ok()
-    }
-
-    /// Recorded process ID, when it fits in an unsigned 32-bit integer.
-    #[cfg(test)]
-    pub(crate) fn pid(&self) -> Option<u32> {
-        self.recorded["pid"].as_u64()?.try_into().ok()
-    }
-
     /// Presentation-only location of this attempt's artifact space.
     pub fn artifact_dir(&self) -> PathBuf {
         self.artifact_dir.clone()

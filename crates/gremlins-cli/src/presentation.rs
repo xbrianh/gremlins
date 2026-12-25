@@ -101,11 +101,6 @@ pub(crate) fn elapsed_duration(start: DateTime<Utc>, end: DateTime<Utc>) -> Stri
     }
 }
 
-/// Read a canonical nonnegative integer counter from a usage object.
-pub(crate) fn usage_field(usage: Option<&serde_json::Value>, field: &str) -> Option<u64> {
-    usage.and_then(|v| v.get(field)).and_then(|v| v.as_u64())
-}
-
 /// Parsed usage counters, preserving the distinction between zero and missing.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub(crate) struct Usage {
@@ -131,17 +126,6 @@ impl From<RunUsage> for Usage {
 }
 
 impl Usage {
-    pub fn from_json(usage: Option<&serde_json::Value>) -> Self {
-        Self {
-            prompt_tokens: usage_field(usage, "prompt_tokens"),
-            completion_tokens: usage_field(usage, "completion_tokens"),
-            reasoning_tokens: usage_field(usage, "reasoning_tokens"),
-            cached_input_tokens: usage_field(usage, "cached_input_tokens"),
-            cache_creation_input_tokens: usage_field(usage, "cache_creation_input_tokens"),
-            turns: usage_field(usage, "turns"),
-        }
-    }
-
     /// Uncached input, completion, reasoning, cache ratio, cumulative prompt, turns.
     pub fn listing_cells(&self) -> [String; USAGE_COLUMN_COUNT] {
         let uncached_input = self
@@ -241,28 +225,17 @@ pub(crate) fn usage_title_from_counts(usage: &Usage, total: &Usage) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn missing_and_malformed_counters_are_absent() {
-        for value in [json!(null), json!(false), json!(42), json!([]), json!({})] {
-            assert_eq!(Usage::from_json(Some(&value)), Usage::default());
-        }
-        assert_eq!(Usage::from_json(None), Usage::default());
-        let malformed = json!({
-            "prompt_tokens": -1, "completion_tokens": "12", "reasoning_tokens": 1.5,
-            "cached_input_tokens": false, "cache_creation_input_tokens": [], "turns": null
-        });
-        assert_eq!(Usage::from_json(Some(&malformed)), Usage::default());
-    }
 
     #[test]
     fn cell_order_and_cache_ratios() {
-        let value = json!({
-            "prompt_tokens": 1000, "completion_tokens": 2000, "reasoning_tokens": 3000,
-            "cached_input_tokens": 250, "cache_creation_input_tokens": 4000, "turns": 5000
-        });
-        let usage = Usage::from_json(Some(&value));
+        let usage = Usage {
+            prompt_tokens: Some(1000),
+            completion_tokens: Some(2000),
+            reasoning_tokens: Some(3000),
+            cached_input_tokens: Some(250),
+            cache_creation_input_tokens: Some(4000),
+            turns: Some(5000),
+        };
         assert_eq!(
             usage.listing_cells(),
             ["750", "2k", "3k", "25%", "1k", "5k"]
