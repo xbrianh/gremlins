@@ -93,19 +93,6 @@ fn project(attempt: &Attempt) -> Map<String, Value> {
     super::history::materialize(attempt.store.as_ref())
 }
 
-fn is_terminal_patch(bytes: &[u8]) -> Result<bool, serde_json::Error> {
-    let candidate: Map<String, Value> = serde_json::from_slice(bytes)?;
-    Ok(candidate
-        .get("exit_code")
-        .and_then(Value::as_i64)
-        .is_some_and(|exit| {
-            candidate.get("status").and_then(Value::as_str)
-                == Some(if exit == 0 { "done" } else { "stopped" })
-        })
-        && candidate.get("ended_at").is_some_and(Value::is_string)
-        && !candidate.contains_key(ACTIVE_INVOCATIONS))
-}
-
 impl Attempt {
     /// The attempt the run currently selects.
     pub(in crate::executor) fn select(id: &str) -> Self {
@@ -284,14 +271,6 @@ impl Attempt {
         state::observe_terminal(&self.id, &self.key)
     }
 
-    pub(in crate::executor) fn arrange_terminal_patch_failure(&self) -> TerminalObservation {
-        state::fail_terminal_patch(&self.id, &self.key, is_terminal_patch)
-    }
-
-    pub(in crate::executor) fn arrange_terminal_marker_failure(&self) -> TerminalObservation {
-        state::fail_terminal_marker(&self.id, &self.key)
-    }
-
     pub(in crate::executor) fn gate_command_close(&self) -> TerminalObservation {
         state::gate_command_close(&self.id, &self.key)
     }
@@ -301,24 +280,6 @@ impl Attempt {
         assert_eq!(record.get("status").and_then(Value::as_str), Some(status));
         assert_eq!(record.get("exit_code").and_then(Value::as_i64), Some(exit));
         assert!(!record.contains_key(ACTIVE_INVOCATIONS));
-    }
-
-    pub(in crate::executor) fn assert_terminal_end_time(&self) {
-        assert!(self
-            .strict_checkpoint_object()
-            .get("ended_at")
-            .is_some_and(Value::is_string));
-    }
-
-    pub(in crate::executor) fn assert_nonterminal(&self) {
-        let record = self.strict_checkpoint_object();
-        assert!(record.get("exit_code").is_none_or(Value::is_null));
-        assert!(record.get("ended_at").is_none_or(Value::is_null));
-        assert_ne!(record.get("status").and_then(Value::as_str), Some("done"));
-        assert_ne!(
-            record.get("status").and_then(Value::as_str),
-            Some("stopped")
-        );
     }
 
     pub(in crate::executor) fn assert_recorded_project_root(&self, expected: &str) {

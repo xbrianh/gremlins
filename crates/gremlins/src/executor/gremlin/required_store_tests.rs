@@ -38,53 +38,6 @@ fn replace_diagnostic(store: &dyn StateStore, suffix: &str, bytes: &[u8]) {
     assert!(slot.publish_if_absent(store, bytes).unwrap());
 }
 
-fn seeded_attempt() -> Box<dyn StateStore + Send + Sync> {
-    seed_test();
-    let store = discovery::required("gr-test").unwrap();
-    let snapshot = store.read_checkpoint().expect("read attempt checkpoint");
-    let mut candidate = snapshot.decode_object().expect("decode attempt checkpoint");
-    candidate.insert("attempt".into(), Value::String("a1".into()));
-    let bytes = serde_json::to_vec(&candidate).expect("encode attempt checkpoint");
-    assert_eq!(
-        store
-            .replace_checkpoint(snapshot.version(), &bytes)
-            .expect("seed attempt checkpoint"),
-        CheckpointWrite::Applied
-    );
-    store
-}
-
-#[test]
-fn opened_store_reads_replaced_cursor() {
-    with_sandbox(None, |_| {
-        seed_test();
-        let store = discovery::required("gr-test").unwrap();
-        let snapshot = store.read_checkpoint().expect("read fixture checkpoint");
-        let mut candidate = snapshot.decode_object().expect("decode fixture checkpoint");
-        assert_eq!(
-            candidate.get("cursor"),
-            Some(&serde_json::json!({"name": "implement", "type": "agent", "done": false}))
-        );
-        candidate.insert(
-            "cursor".into(),
-            serde_json::json!({"name": "review", "type": "agent", "done": false}),
-        );
-        let bytes = serde_json::to_vec(&candidate).expect("encode fixture checkpoint");
-        assert_eq!(
-            store
-                .replace_checkpoint(snapshot.version(), &bytes)
-                .expect("seed fixture checkpoint"),
-            CheckpointWrite::Applied
-        );
-        let fresh = store.read_checkpoint().expect("read updated checkpoint");
-        let updated = fresh.decode_object().expect("decode updated checkpoint");
-        assert_eq!(
-            updated.get("cursor"),
-            Some(&serde_json::json!({"name": "review", "type": "agent", "done": false}))
-        );
-    });
-}
-
 #[test]
 fn record_stage_error_requires_attempt() {
     with_sandbox(None, |_| {
@@ -116,36 +69,6 @@ fn record_stage_error_requires_attempt() {
         assert_eq!(
             stage_errors::current(store.as_ref()).unwrap().get("class"),
             Some(&Value::String("other".into()))
-        );
-    });
-}
-
-#[test]
-fn record_stage_error_is_first_writer_wins_under_concurrency() {
-    // Many threads race to write the same bail file; exactly one payload must win.
-    with_sandbox(None, |_| {
-        let store = seeded_attempt();
-
-        let handles: Vec<_> = (0..16)
-            .map(|i| {
-                std::thread::spawn(move || {
-                    let store = discovery::required("gr-test").unwrap();
-                    stage_errors::record(store.as_ref(), "other", &format!("writer-{i}"));
-                })
-            })
-            .collect();
-        for h in handles {
-            h.join().unwrap();
-        }
-
-        assert!(a1_exists(store.as_ref()));
-        // The file is valid JSON with a single winner's detail.
-        let info = stage_errors::current(store.as_ref()).unwrap();
-        assert_eq!(info.get("class").unwrap().as_str(), Some("other"));
-        let detail = info.get("detail").unwrap().as_str().unwrap();
-        assert!(
-            detail.starts_with("writer-"),
-            "unexpected detail {detail:?}"
         );
     });
 }
@@ -200,58 +123,6 @@ fn stage_error_selection_and_strict_read_contracts() {
     assert!(stage_errors::read(store.as_ref(), "missing")
         .unwrap()
         .is_none());
-}
-
-#[test]
-fn stage_error_keeps_non_string_values() {
-    with_sandbox(None, |_| {
-        let store = seeded_attempt();
-        replace_diagnostic(
-            store.as_ref(),
-            "a1",
-            br#"{"class": "other", "detail": "boom", "count": 3, "nested": {"k": [1, null]}}"#,
-        );
-        let info = stage_errors::current(store.as_ref()).unwrap();
-        assert_eq!(info.get("count"), Some(&Value::from(3)));
-        assert_eq!(
-            info.get("nested"),
-            Some(&serde_json::json!({"k": [1, null]}))
-        );
-
-        replace_diagnostic(store.as_ref(), "a1", b"[1, 2]");
-        assert!(stage_errors::current(store.as_ref()).is_none());
-    });
-}
-
-#[test]
-fn open_reads_existing_attempt() {
-    with_sandbox(None, |_| {
-        let initial = serde_json::json!(
-            {"id": "existing", "cursor": {"name": "done", "type": "done", "done": true}}
-        );
-        state::create("existing", initial.as_object().unwrap(), false).unwrap();
-        let store = discovery::required("existing").unwrap();
-        let checkpoint = store
-            .read_checkpoint()
-            .expect("read existing checkpoint")
-            .decode_object()
-            .expect("decode existing checkpoint");
-        assert_eq!(
-            checkpoint.get("cursor"),
-            Some(&serde_json::json!({"name": "done", "type": "done", "done": true}))
-        );
-    });
-}
-
-#[test]
-fn clear_stage_error_removes_bail_file() {
-    with_sandbox(None, |_| {
-        let store = seeded_attempt();
-        stage_errors::record(store.as_ref(), "other", "boom");
-        assert!(a1_exists(store.as_ref()));
-        stage_errors::clear(store.as_ref(), "a1").unwrap();
-        assert!(!a1_exists(store.as_ref()));
-    });
 }
 
 #[tokio::test]

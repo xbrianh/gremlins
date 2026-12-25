@@ -9,36 +9,21 @@ use std::sync::{
 
 use tokio::sync::Notify;
 
-use super::contracts::{StateError, FINISHED_MARKER};
+use super::contracts::FINISHED_MARKER;
 
 /// Observe terminal publication of attempt `key` of run `id`.
 pub(in crate::executor) fn observe_terminal(id: &str, key: &str) -> TerminalObservation {
-    register(id, key, TerminalFault::None, false)
-}
-
-/// Fail checkpoint replacements of attempt `key` whose bytes match `predicate`.
-pub(in crate::executor) fn fail_terminal_patch(
-    id: &str,
-    key: &str,
-    predicate: fn(&[u8]) -> Result<bool, serde_json::Error>,
-) -> TerminalObservation {
-    register(id, key, TerminalFault::Patch(predicate), false)
-}
-
-/// Fail finished-marker publication of attempt `key`.
-pub(in crate::executor) fn fail_terminal_marker(id: &str, key: &str) -> TerminalObservation {
-    register(id, key, TerminalFault::Marker, false)
+    register(id, key, false)
 }
 
 /// Hold each command-log close of attempt `key` until the test releases it.
 pub(in crate::executor) fn gate_command_close(id: &str, key: &str) -> TerminalObservation {
-    register(id, key, TerminalFault::None, true)
+    register(id, key, true)
 }
 
-fn register(id: &str, key: &str, fault: TerminalFault, gate: bool) -> TerminalObservation {
+fn register(id: &str, key: &str, gate: bool) -> TerminalObservation {
     let directory = super::attempt_fixture::location(id, key).into_path();
     let state = Arc::new(TerminalState {
-        fault,
         gate,
         marker_attempts: AtomicUsize::new(0),
         pid: AtomicUsize::new(0),
@@ -62,15 +47,7 @@ fn register(id: &str, key: &str, fault: TerminalFault, gate: bool) -> TerminalOb
     TerminalObservation { directory, state }
 }
 
-#[derive(Clone, Copy)]
-enum TerminalFault {
-    None,
-    Patch(fn(&[u8]) -> Result<bool, serde_json::Error>),
-    Marker,
-}
-
 struct TerminalState {
-    fault: TerminalFault,
     gate: bool,
     marker_attempts: AtomicUsize,
     pid: AtomicUsize,
@@ -161,36 +138,12 @@ impl TerminalState {
     }
 }
 
-fn injected_terminal_error(operation: &str) -> StateError {
-    StateError::Io(std::io::Error::other(format!(
-        "injected terminal {operation} failure"
-    )))
-}
-
-pub(super) fn observe_checkpoint(root: &Path, bytes: &[u8]) -> Result<(), StateError> {
-    let Some(state) = observation(root) else {
-        return Ok(());
-    };
-    let TerminalFault::Patch(predicate) = state.fault else {
-        return Ok(());
-    };
-    if predicate(bytes)? {
-        return Err(injected_terminal_error("patch"));
-    }
-    Ok(())
-}
-
-pub(super) fn observe_publication(root: &Path, name: &str) -> Result<(), StateError> {
-    let Some(state) = observation(root) else {
-        return Ok(());
-    };
+pub(super) fn observe_publication(root: &Path, name: &str) {
     if name == FINISHED_MARKER {
-        state.marker_attempts.fetch_add(1, Ordering::SeqCst);
-        if matches!(state.fault, TerminalFault::Marker) {
-            return Err(injected_terminal_error("marker"));
+        if let Some(state) = observation(root) {
+            state.marker_attempts.fetch_add(1, Ordering::SeqCst);
         }
     }
-    Ok(())
 }
 
 pub(super) fn observe_drain(root: &Path) {

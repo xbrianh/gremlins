@@ -169,8 +169,7 @@ pub(in crate::executor) use parallel_fixture::PreparationCopyBarrier;
 mod terminal_fixture;
 #[cfg(test)]
 pub(in crate::executor) use terminal_fixture::{
-    fail_terminal_marker, fail_terminal_patch, gate_command_close, observe_terminal,
-    TerminalObservation,
+    gate_command_close, observe_terminal, TerminalObservation,
 };
 #[cfg(test)]
 mod attempt_fixture;

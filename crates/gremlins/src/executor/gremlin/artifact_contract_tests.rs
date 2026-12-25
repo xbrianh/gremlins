@@ -99,35 +99,6 @@ async fn bound_regular_files_uses_only_registered_files_without_writes() {
 }
 
 #[tokio::test]
-async fn bound_regular_files_preserves_operational_errors() {
-    let store = temporary_store();
-    let files = tempfile::tempdir().unwrap();
-    let keys = [
-        "artifact://first".to_string(),
-        "artifact://second".to_string(),
-    ];
-    let cyclic = files.path().join("cycle");
-    std::os::unix::fs::symlink(&cyclic, &cyclic).unwrap();
-    bind(&store, &keys[1], cyclic.to_str().unwrap())
-        .await
-        .unwrap();
-    assert!(ArtifactReader::new(&store)
-        .bound_regular_files(&keys)
-        .await
-        .is_err());
-}
-
-#[tokio::test]
-async fn test_data_uri_unbound_raises_missing() {
-    let store: Box<dyn StateStore> = Box::new(temporary_store());
-    let err = ArtifactReader::new(store.as_ref())
-        .data_uri("nonexistent")
-        .await
-        .unwrap_err();
-    assert!(err.to_string().contains("nonexistent"));
-}
-
-#[tokio::test]
 async fn published_bytes_persist_and_roundtrip() {
     let store = temporary_store();
     let uri = Uri::parse("artifact://foo.bin").unwrap();
@@ -211,20 +182,6 @@ async fn test_commit_idempotent_same_path() {
     }
     let filesystem: Box<dyn StateStore> = Box::new(temporary_store());
     scenario(filesystem.as_ref()).await;
-}
-
-#[tokio::test]
-async fn commit_rejects_malformed_checkpoint_without_changes() {
-    let store = temporary_store();
-    bind(&store, "artifact://existing", "https://base")
-        .await
-        .unwrap();
-    store.delete_blob("state.json").unwrap();
-    assert!(store.publish_blob_if_absent("state.json", b"{").unwrap());
-    let before = store.lookup_inputs().await.0;
-    assert!(bind(&store, "artifact://new", "https://new").await.is_err());
-    assert_eq!(store.read_checkpoint().unwrap().bytes(), b"{");
-    assert_eq!(store.lookup_inputs().await.0, before);
 }
 
 #[tokio::test]

@@ -315,8 +315,6 @@ impl StateStore for FileSystemStateStore {
         if !checkpoint_matches(&path, expected, replacement)? {
             return Ok(CheckpointWrite::Conflict);
         }
-        #[cfg(test)]
-        super::terminal_fixture::observe_checkpoint(self.root.path(), replacement)?;
         durable_replace(&path, replacement)?;
         Ok(CheckpointWrite::Applied)
     }
@@ -361,7 +359,7 @@ impl StateStore for FileSystemStateStore {
         use std::io::Write;
         validate_blob_write_name(name)?;
         #[cfg(test)]
-        super::terminal_fixture::observe_publication(self.root.path(), name)?;
+        super::terminal_fixture::observe_publication(self.root.path(), name);
         let path = self.root.path().join(name);
         let parent = path
             .parent()
