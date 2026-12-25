@@ -8,7 +8,6 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
-use crate::config;
 use crate::core::text::truncate;
 #[cfg(test)]
 use crate::core::text::truncate_tail;
@@ -18,13 +17,11 @@ use crate::executor::gremlin::Gremlin;
 use crate::executor::gremlin::GremlinConfig;
 use crate::executor::model_resolution::AgentClient;
 use crate::executor::parallel::run_parallel;
-use crate::model_uri::ModelURI;
 
 use crate::events::{emit_corr_event, CorrId, EventKind};
 use crate::executor::gremlin::{cursor_frame, sequence_cursor_path};
 use crate::executor::stage_boundary::{stage_key, stage_path, StageInvocation};
 use crate::executor::RunError;
-use indexmap::IndexMap;
 
 pub(crate) fn validate_resume_cursor(
     stages: &[crate::stage_spec::node::StageSpec],
@@ -135,7 +132,7 @@ pub(crate) async fn run_stage(
     stage: &ExecutorStage,
     gremlin: &mut Gremlin,
 ) -> Result<(), RunError> {
-    run_stage_scoped(stage, gremlin, "", &[], None, None, None).await
+    run_stage_scoped(stage, gremlin, "", &[], None).await
 }
 
 /// Run an already-announced chat invocation with its exact resolved selection.
@@ -145,16 +142,7 @@ pub(crate) async fn run_chat_stage_with_client(
     invocation: StageInvocation,
     client: Option<Result<AgentClient, RunError>>,
 ) -> Result<(), RunError> {
-    run_stage_scoped(
-        stage,
-        gremlin,
-        "",
-        &[],
-        None,
-        None,
-        Some((invocation, client)),
-    )
-    .await
+    run_stage_scoped(stage, gremlin, "", &[], Some((invocation, client))).await
 }
 
 #[cfg(test)]
@@ -164,11 +152,7 @@ pub(crate) async fn run_chat_stage(
     invocation: StageInvocation,
 ) -> Result<(), RunError> {
     let client = if matches!(stage, ExecutorStage::Agent { .. }) {
-        Some(
-            gremlin
-                .resolve_agent_client(stage, gremlin.enclosing_model.as_ref())
-                .await,
-        )
+        Some(gremlin.resolve_agent_client(stage).await)
     } else {
         None
     };
@@ -185,8 +169,6 @@ async fn run_stage_scoped(
     gremlin: &mut Gremlin,
     scope: &str,
     sequences: &[&str],
-    enclosing_model: Option<&ModelURI>,
-    enclosing_task_models: Option<&IndexMap<String, String>>,
     invocation: Option<(StageInvocation, Option<Result<AgentClient, RunError>>)>,
 ) -> Result<(), RunError> {
     let cursor_path = sequence_cursor_path(sequences.len());
@@ -201,10 +183,6 @@ async fn run_stage_scoped(
     }
     let stage_usage_path = sequences.join("/");
     let invocation_path = stage_path(sequences, stage.name());
-    let tm = gremlin.enclosing_task_models.clone();
-    let enc_tm = enclosing_task_models.or(tm.as_ref());
-    let m = gremlin.enclosing_model.clone();
-    let enc_model = enclosing_model.or(m.as_ref());
 
     let top_level = scope.is_empty() && sequences.is_empty();
     let display_stage = sequences.first().copied();
@@ -216,7 +194,7 @@ async fn run_stage_scoped(
             // Retain errors as well as successful selections: execution must not
             // retry resolution after the lifecycle identity has been announced.
             let client = if matches!(stage, ExecutorStage::Agent { .. }) {
-                Some(gremlin.resolve_agent_client(stage, enc_model).await)
+                Some(gremlin.resolve_agent_client(stage).await)
             } else {
                 None
             };
@@ -273,41 +251,17 @@ async fn run_stage_scoped(
             if client.is_ok() {
                 gremlin.ensure_accounting()?;
             }
-            crate::executor::run_agent::run_agent_with_client(
-                stage,
-                gremlin,
-                &invocation,
-                client,
-                enc_tm,
-            )
-            .await
-        }
-        ExecutorStage::Exec { .. } => {
-            crate::executor::run_exec::run_exec(stage, gremlin, &invocation, enc_model, enc_tm)
+            crate::executor::run_agent::run_agent_with_client(stage, gremlin, &invocation, client)
                 .await
         }
+        ExecutorStage::Exec { .. } => {
+            crate::executor::run_exec::run_exec(stage, gremlin, &invocation).await
+        }
         ExecutorStage::Sequence(_) => {
-            run_sequence(
-                stage,
-                gremlin,
-                &invocation,
-                scope,
-                sequences,
-                enc_model,
-                enc_tm,
-            )
-            .await
+            run_sequence(stage, gremlin, &invocation, scope, sequences).await
         }
         ExecutorStage::Parallel { .. } => {
-            run_parallel(
-                stage,
-                gremlin,
-                &stage_usage_path,
-                &cursor_path,
-                enc_model,
-                enc_tm,
-            )
-            .await
+            run_parallel(stage, gremlin, &stage_usage_path, &cursor_path).await
         }
         ExecutorStage::Done => Ok(()),
     };
@@ -358,17 +312,10 @@ async fn run_sequence(
     invocation: &StageInvocation,
     scope: &str,
     sequences: &[&str],
-    enclosing_model: Option<&ModelURI>,
-    enclosing_task_models: Option<&IndexMap<String, String>>,
 ) -> Result<(), RunError> {
     let ExecutorStage::Sequence(seq) = node else {
         unreachable!("run_sequence is only called for sequence stages")
     };
-
-    let enclosing_model = seq.model.as_ref().or(enclosing_model);
-    let merged =
-        config::merge_task_models_runtime(None, enclosing_task_models, seq.task_models.as_ref());
-    let enclosing_task_models = merged.as_ref();
 
     let key = stage_key(scope, &seq.name);
     let mut child_sequences = sequences.to_vec();
@@ -399,8 +346,6 @@ async fn run_sequence(
                 gremlin,
                 &key,
                 &child_sequences,
-                enclosing_model,
-                enclosing_task_models,
                 None,
             ))
             .await?;
@@ -458,8 +403,6 @@ async fn run_sequence(
                 gremlin,
                 &loop_iter,
                 &child_sequences,
-                enclosing_model,
-                enclosing_task_models,
                 None,
             ))
             .await
@@ -730,11 +673,9 @@ mod tests {
         chat_turn_from_stage_name, conversation_to_json, messages_from_conversation,
     };
     use crate::executor::gremlin::Attempt;
-    use crate::executor::gremlin::{GremlinStatus, GremlinView, RuntimeConfig};
-    use crate::executor::run_agent::resolve_task_models;
+    use crate::executor::gremlin::{GremlinStatus, GremlinView};
     use crate::executor::state;
     use crate::executor::test_harness::{exec, GremlinBuilder};
-    use crate::task_kind::TaskKind;
     use crate::test_support::{assert_contains, drain_events, drain_log_lines, Subscription};
 
     use crate::builders::agent::AgentBuilder;
@@ -759,8 +700,8 @@ mod tests {
         };
     }
 
-    fn model(spec: &str) -> ModelURI {
-        ModelURI::parse(spec).unwrap()
+    fn model(spec: &str) -> crate::model_uri::ModelURI {
+        crate::model_uri::ModelURI::parse(spec).unwrap()
     }
 
     #[tokio::test]
@@ -1309,127 +1250,6 @@ mod tests {
     }
 
     // --- agent ---
-
-    /// Regression: ensure task-model maps aren't confused with stage-model maps.
-    #[tokio::test]
-    async fn resolve_task_models_uses_task_maps_not_stage_maps() {
-        let (_sandbox, mut gremlin) = stage_fixture([]);
-        gremlin.runtime_config = model_maps(&[
-            (GlobalExact, "writer", "openai/stage-model"),
-            (GlobalPrefix, "wri", "openai/stage-prefix"),
-        ]);
-        gremlin.runtime_config.default_task_models =
-            Some(IndexMap::from([("Scout".into(), "openai/mini".into())]));
-        let by_kind = resolve_task_models(
-            gremlin.runtime_config.default_task_models.as_ref(),
-            None,
-            None,
-        )
-        .unwrap();
-        assert_eq!(
-            by_kind.get(&TaskKind::Scout),
-            Some(&"openai/mini".to_string())
-        );
-        assert!(
-            !by_kind.contains_key(&TaskKind::Implement),
-            "stage-model entries must not leak"
-        );
-    }
-
-    // --- model resolution ---
-
-    #[derive(Clone, Copy)]
-    enum ModelMap {
-        GlobalExact,
-        GlobalPrefix,
-        ProfileExact,
-        ProfilePrefix,
-    }
-
-    use ModelMap::*;
-
-    fn model_maps(entries: &[(ModelMap, &str, &str)]) -> RuntimeConfig {
-        let mut config = RuntimeConfig::default();
-        for (map, key, value) in entries {
-            let target = match map {
-                GlobalExact => &mut config.stage_models_exact,
-                GlobalPrefix => &mut config.stage_models_prefix,
-                ProfileExact => &mut config.profile_stage_models_exact,
-                ProfilePrefix => &mut config.profile_stage_models_prefix,
-            };
-            target.insert((*key).into(), (*value).into());
-        }
-        config
-    }
-
-    async fn assert_map_precedence(stage: &str, maps: [ModelMap; 2], keys: [&str; 2]) {
-        let entries = [
-            (maps[0], keys[0], "openai/winner"),
-            (maps[1], keys[1], "openai/loser"),
-        ];
-        assert_mapped(stage, &entries, "openai/winner").await;
-    }
-
-    async fn assert_pin_beats_profile(pins: [Option<&str>; 2], expected: &str) {
-        assert_resolved(
-            "plan",
-            pins,
-            model_maps(&[(ProfileExact, "plan", "openai/profile-plan")]),
-            expected,
-        )
-        .await;
-    }
-
-    /// Shared helper for resolve_model_spec assertions.
-    async fn assert_mapped(stage: &str, maps: &[(ModelMap, &str, &str)], expected: &str) {
-        assert_resolved(stage, [None, None], model_maps(maps), expected).await;
-    }
-
-    async fn assert_resolved(
-        stage_name: &str,
-        pins: [Option<&str>; 2],
-        config: RuntimeConfig,
-        expected: &str,
-    ) {
-        let mut b = AgentBuilder::new(stage_name).prompt("hi");
-        if let Some(m) = pins[0] {
-            b = b.model(model(m));
-        }
-        let (_sandbox, mut gremlin) = GremlinBuilder::new(vec![b.build().unwrap()])
-            .model("openai/default")
-            .random_id()
-            .build();
-        gremlin.runtime_config = config;
-        let stage = gremlin.definition.next_stage().await.unwrap();
-        let resolved = gremlin
-            .resolve_model_spec(&stage, pins[1].map(model).as_ref())
-            .unwrap();
-        assert_eq!(resolved, model(expected));
-    }
-
-    async_cases! { assert_map_precedence;
-        resolve_model_spec_profile_map_wins_over_global_map => (
-            "plan", [ProfileExact, GlobalExact], ["plan", "plan"]
-        );
-        resolve_model_spec_profile_exact_beats_profile_prefix => (
-            "plan-stage", [ProfileExact, ProfilePrefix], ["plan-stage", "plan-"]
-        );
-        resolve_model_spec_profile_prefix_wins_over_global_prefix => (
-            "plan-work", [ProfilePrefix, GlobalPrefix], ["plan-", "plan-"]
-        );
-    }
-
-    async_cases! { assert_pin_beats_profile;
-        resolve_model_spec_stage_model_beats_profile_map => ([Some("openai/stage"), None], "openai/stage");
-        resolve_model_spec_enclosing_model_beats_profile_map => ([None, Some("openai/enclosing")], "openai/enclosing");
-    }
-
-    async_cases! { assert_mapped;
-        resolve_model_spec_falls_back_to_global_map => (
-            "review", &[(GlobalExact, "review", "openai/global-review")], "openai/global-review"
-        );
-        resolve_model_spec_falls_back_to_definition_default => ("review", &[], "openai/default");
-    }
 
     // --- agent ---
 

@@ -5,8 +5,8 @@ use crate::builders::composite::{ParallelBuilder, SequenceBuilder};
 use crate::builders::exec::ExecBuilder;
 use crate::definition::StageSpec;
 use crate::executor::gremlin::{
-    assert_saved_child_index, assert_saved_cursor_presence, assert_saved_loop,
-    inner_done_published, outer_done_published, stopped_parallel_frame, GremlinView,
+    assert_saved_child_index, assert_saved_loop, inner_done_published, outer_done_published,
+    stopped_parallel_frame, GremlinView,
 };
 use crate::executor::supervisor::run_registry::StoppedRun;
 use crate::executor::test_harness::{exec, GremlinBuilder};
@@ -114,8 +114,6 @@ async fn regression(nested: bool) {
             "program",
             None,
             definition,
-            None,
-            seed.enclosing_task_models.as_ref(),
         )
         .await
         .unwrap();
@@ -273,152 +271,4 @@ async fn round_two_nested_fanout_resumes_only_pending_leaf() {
 #[tokio::test]
 async fn round_two_bounded_fanout_resumes_pending_and_unstarted_branches() {
     regression(false).await;
-}
-
-#[tokio::test]
-async fn admitted_child_retries_bootstrap_in_original_workspace() {
-    let files = tempfile::tempdir().unwrap();
-    let root = files.path();
-    let group = ParallelBuilder::new("group")
-        .stage(counted(root, "leaf"))
-        .build()
-        .unwrap();
-    let (_sandbox, mut parent) = GremlinBuilder::new([group])
-        .bootstrap(crate::schemas::bootstrap::Bootstrap {
-            cmds: vec![format!(
-                "echo run >> '{0}/bootstrap'; test -f '{0}/release'",
-                root.display()
-            )],
-            ..Default::default()
-        })
-        .build();
-    let stage = parent.definition.next_stage().await.unwrap();
-    parent
-        .enter_cursor(&[], crate::executor::gremlin::cursor_frame(&stage))
-        .unwrap();
-    assert!(run_parallel(&stage, &mut parent, "", &[], None, None)
-        .await
-        .is_err());
-    let child_id = parent.recorded_branch_child_id("leaf");
-    assert_saved_cursor_presence(&child_id, false);
-    let attempt_dir = GremlinView::from(&child_id)
-        .unwrap()
-        .status_view()
-        .state_dir
-        .display()
-        .to_string();
-    assert_eq!(count(root, "leaf"), 0);
-    std::fs::write(root.join("release"), "go").unwrap();
-    run_parallel(&stage, &mut parent, "", &[], None, None)
-        .await
-        .unwrap();
-    assert_eq!(count(root, "bootstrap"), 2);
-    assert_eq!(count(root, "leaf"), 1);
-    assert_eq!(
-        GremlinView::from(&child_id)
-            .unwrap()
-            .status_view()
-            .state_dir
-            .display()
-            .to_string(),
-        attempt_dir
-    );
-}
-
-#[tokio::test]
-async fn resumed_parallel_child_keeps_the_resumes_settings() {
-    use crate::builders::agent::AgentBuilder;
-    use crate::config;
-
-    let (sandbox, seed) = GremlinBuilder::new([]).random_id().build();
-    let root = sandbox.path();
-    let branch = SequenceBuilder::new("branch")
-        .stage(exec(
-            "gate",
-            &format!("test -f '{}'", root.join("release").display()),
-        ))
-        .stage(
-            AgentBuilder::new("review")
-                .prompt("Review the change.")
-                .build()
-                .unwrap(),
-        )
-        .build()
-        .unwrap();
-    let group = ParallelBuilder::new("group").stage(branch).build().unwrap();
-    let definition = GremlinBuilder::new([group])
-        .model("openai/parallel-resume-rejected")
-        .into_definition();
-    let id = format!("{}.program", seed.id());
-    let registry = seed.runtime_config.registry.clone().unwrap();
-    let initial_lock = registry.lock_inactive(&id).await.unwrap();
-    let mut parent = seed
-        .fork_with_context(
-            &id,
-            seed.id().as_str(),
-            "fixture",
-            "program",
-            None,
-            definition,
-            None,
-            seed.enclosing_task_models.as_ref(),
-        )
-        .await
-        .unwrap();
-    let stage = parent.definition.next_stage().await.unwrap();
-    parent
-        .enter_cursor(&[], crate::executor::gremlin::cursor_frame(&stage))
-        .unwrap();
-    assert!(run_parallel(&stage, &mut parent, "", &[], None, None)
-        .await
-        .is_err());
-    let child_id = parent.recorded_branch_child_id("branch");
-    assert_saved_cursor_presence(&child_id, true);
-
-    for (spec, succeeds) in [
-        ("openai/parallel-resume-selected", true),
-        ("openai/parallel-resume-rejected", false),
-    ] {
-        let model = crate::model_uri::ModelURI::parse(spec).unwrap();
-        crate::clients::client::install_test_backend(
-            &model.to_string(),
-            std::sync::Arc::new(crate::test_support::ClosureBackend::new(spec, move |_| {
-                if !succeeds {
-                    return Err(crate::clients::error::ClientError::Runtime {
-                        message: "rejected resume model".into(),
-                    });
-                }
-                Ok(serde_json::from_value(serde_json::json!({})).unwrap())
-            })),
-        );
-    }
-    let settings_path = root.join("config/settings.yaml");
-    std::fs::create_dir_all(settings_path.parent().unwrap()).unwrap();
-    std::fs::write(
-        &settings_path,
-        "default-model-by-stage:\n  review: openai/parallel-resume-selected\n",
-    )
-    .unwrap();
-    let resume_settings = config::init_global().unwrap();
-    drop(parent);
-    drop(initial_lock);
-    let _lock = registry.lock_inactive(&id).await.unwrap();
-    let mut resumed = Gremlin::open(&id).unwrap();
-    resumed.install_config(resume_settings);
-    resumed.init_runtime(None).await.unwrap();
-    resumed.runtime_config.registry = seed.runtime_config.registry.clone();
-
-    // A different handler replaces the daemon's settings before child restore.
-    std::fs::write(
-        &settings_path,
-        "default-model-by-stage:\n  review: openai/parallel-resume-rejected\n",
-    )
-    .unwrap();
-    config::init_global().unwrap();
-    std::fs::write(root.join("release"), "go").unwrap();
-    run_parallel(&stage, &mut resumed, "", &[], None, None)
-        .await
-        .unwrap();
-    assert_eq!(GremlinView::from(&child_id).unwrap().exit_code(), Some(0));
-    config::clear_global();
 }

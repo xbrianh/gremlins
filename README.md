@@ -1056,7 +1056,10 @@ model, selected default profile's `model-by-stage`, settings
 `default-model-by-stage`, then the definition default. Maps prefer exact matches,
 then the longest matching prefix. The header's `model` supplies the definition
 default; launch `--model` or settings `default-model` fills it only when absent.
-Resume never changes a run's models. To rerun work with other models, export
+An agent's task models layer the default task models, then its own
+`task-models`, then its enclosing composites'. Launch writes every agent's final
+model and task models into the run's definition snapshot, and the run reads them
+only from there. Resume never changes a run's models. To rerun work with other models, export
 the run's definition with `gremlins snapshot <id> <path>`, edit it, and launch
 the edited file as a new run.
 

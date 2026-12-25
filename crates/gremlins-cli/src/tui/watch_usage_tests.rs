@@ -84,8 +84,7 @@ impl Fixture {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("pipeline.json");
         std::fs::write(&path, source).unwrap();
-        let definition =
-            StaticDefinition::from_expanded_bytes(source.as_bytes(), None, None).unwrap();
+        let definition = StaticDefinition::from_expanded_bytes(source.as_bytes()).unwrap();
         let gremlin = Gremlin::init(
             "watch-usage",
             &path,

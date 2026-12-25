@@ -1441,30 +1441,25 @@ async fn clean(id: &str, keep: bool) -> Result<(), String> {
 // land
 // ---------------------------------------------------------------------------
 
-fn read_land_definition(
-    preparation: &LandPreparation,
-    default_model: Option<&str>,
-) -> Result<StaticDefinition, String> {
+fn read_land_definition(preparation: &LandPreparation) -> Result<StaticDefinition, String> {
     read_land_definition_bytes(
         preparation.definition_bytes(),
         &preparation.status_view().id,
-        default_model,
     )
 }
 
 fn read_land_definition_bytes(
     definition_result: Result<Vec<u8>, gremlins::executor::state::contracts::StateError>,
     id: &str,
-    default_model: Option<&str>,
 ) -> Result<StaticDefinition, String> {
     let bytes = definition_result
         .map_err(|error| format!("gremlin {id}: failed to read definition snapshot: {error}"))?;
-    StaticDefinition::from_expanded_bytes(&bytes, None, default_model)
+    StaticDefinition::from_expanded_bytes(&bytes)
         .map_err(|e| format!("gremlin {id}: failed to load definition: {e}"))
 }
 
 async fn land(id: &str) -> Result<(), String> {
-    let settings = config::init_global().map_err(|e| e.to_string())?;
+    config::init_global().map_err(|e| e.to_string())?;
 
     validate_gremlin_id(id).map_err(|_| {
         format!("invalid gremlin id {id:?} — ids may contain only letters, numbers, '-', and '_'")
@@ -1474,7 +1469,7 @@ async fn land(id: &str) -> Result<(), String> {
         .map_err(|_| format!("unknown gremlin {id:?} — use `gremlins ls` to list gremlins"))?;
     let view = preparation.status_view();
 
-    let definition = read_land_definition(&preparation, settings.default_model())?;
+    let definition = read_land_definition(&preparation)?;
 
     let exec = match definition.land() {
         Some(ExecutorStage::Exec { stage, .. }) => stage,
@@ -2698,7 +2693,7 @@ mod tests {
         }
 
         fn gremlin_with_definition(&self, bytes: &[u8]) -> Gremlin {
-            let definition = StaticDefinition::from_expanded_bytes(bytes, None, None).unwrap();
+            let definition = StaticDefinition::from_expanded_bytes(bytes).unwrap();
             Gremlin::init(
                 "land-test",
                 &self.root.path().join("land-test.json"),
@@ -2728,14 +2723,11 @@ mod tests {
         let gremlin = sandbox.gremlin(true);
         let preparation = LandPreparation::open(gremlin.id()).unwrap();
         let bytes = preparation.definition_bytes().unwrap();
-        assert!(StaticDefinition::from_expanded_bytes(&bytes, None, None)
+        assert!(StaticDefinition::from_expanded_bytes(&bytes)
             .unwrap()
             .land()
             .is_some());
-        assert!(read_land_definition(&preparation, None)
-            .unwrap()
-            .land()
-            .is_some());
+        assert!(read_land_definition(&preparation).unwrap().land().is_some());
     }
 
     #[test]
@@ -2779,7 +2771,7 @@ mod tests {
         let text = "committed 'text' $(must-not-run)";
         // Preparation opens persisted state independently of the launched writer.
         let preparation = LandPreparation::open(&id).unwrap();
-        let definition = read_land_definition(&preparation, None).unwrap();
+        let definition = read_land_definition(&preparation).unwrap();
         let Some(ExecutorStage::Exec { stage, .. }) = definition.land() else {
             panic!("expected land exec");
         };
@@ -2859,7 +2851,7 @@ mod tests {
         let run_result = runtime.block_on(gremlin.run(None));
         run_result.outcome().as_ref().unwrap();
         let preparation = LandPreparation::open(&id).unwrap();
-        let definition = read_land_definition(&preparation, None).unwrap();
+        let definition = read_land_definition(&preparation).unwrap();
         let Some(ExecutorStage::Exec { stage, .. }) = definition.land() else {
             panic!("expected land exec");
         };

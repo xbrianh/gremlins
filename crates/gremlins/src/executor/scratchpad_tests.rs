@@ -69,7 +69,7 @@ async fn stage(run: &mut Gremlin, name: &str) -> Result<(), super::RunError> {
             .unwrap(),
     );
     let invocation = StageInvocation::enter(run.id().as_str(), name, "agent");
-    run_agent(&node, run, &invocation, None, None).await
+    run_agent(&node, run, &invocation).await
 }
 
 #[tokio::test]
@@ -90,7 +90,7 @@ async fn scratchpad_tools_and_cleanup_for_pipeline_and_chat() {
         )
         .unwrap();
         let settings = crate::config::Config::load().unwrap();
-        run.runtime_config = RuntimeConfig::snapshot(Arc::new(settings), None);
+        run.runtime_config = RuntimeConfig::snapshot(Arc::new(settings));
         if chat {
             run.arrange_agent_chat();
         }
@@ -112,7 +112,7 @@ async fn scratchpad_tools_and_cleanup_for_pipeline_and_chat() {
             ],
         );
         let spec = install(&script);
-        run.runtime_config.stage_models_prefix = [(String::new(), spec)].into_iter().collect();
+        run.definition.with_model(&ModelURI::parse(&spec).unwrap());
         stage(&mut run, if chat { "chat-0001" } else { "work" })
             .await
             .unwrap();
@@ -144,7 +144,7 @@ async fn scratchpad_clearing_between_pipeline_stages() {
         fs::create_dir_all(sandbox.join("config")).unwrap();
         fs::write(sandbox.join("config/settings.yaml"), settings_yaml).unwrap();
         let settings = Arc::new(crate::config::Config::load().unwrap());
-        run.runtime_config = RuntimeConfig::snapshot(settings, None);
+        run.runtime_config = RuntimeConfig::snapshot(settings);
         let script = ScriptedModel::from_turns(
             "scratchpad-clearing",
             [
@@ -161,12 +161,10 @@ async fn scratchpad_clearing_between_pipeline_stages() {
             ],
         );
         let spec = install(&script);
-        run.runtime_config.stage_models_prefix = [(String::new(), spec)].into_iter().collect();
+        run.definition.with_model(&ModelURI::parse(&spec).unwrap());
         if fail_first {
             install_test_backend(
-                &ModelURI::parse(run.runtime_config.stage_models_prefix.get("").unwrap())
-                    .unwrap()
-                    .to_string(),
+                &ModelURI::parse(&spec).unwrap().to_string(),
                 Arc::new(InterruptedBackend {
                     script: script.clone(),
                     first: true.into(),
@@ -183,6 +181,9 @@ async fn scratchpad_clearing_between_pipeline_stages() {
             run.retire_fixture().await;
             let mut reopened = GremlinBuilder::new([]).reconstruct(&run, run.project_root.clone());
             reopened.runtime_config = run.runtime_config.clone();
+            reopened
+                .definition
+                .with_model(&ModelURI::parse(&spec).unwrap());
             reopened.resume_cursor = Some(json!([]));
             run = reopened;
         }

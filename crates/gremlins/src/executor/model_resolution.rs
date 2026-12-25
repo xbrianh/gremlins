@@ -9,7 +9,6 @@ use crate::executor::agent_runner::AgentPrepared;
 use crate::executor::checkout::Checkout;
 use crate::executor::gremlin::Gremlin;
 use crate::executor::RunError;
-use crate::model_uri::ModelURI;
 
 pub(crate) struct AgentClient {
     pub(crate) client: Client,
@@ -29,9 +28,8 @@ impl Gremlin {
     pub(crate) async fn resolve_agent_client(
         &self,
         stage: &ExecutorStage,
-        enclosing_model: Option<&ModelURI>,
     ) -> Result<AgentClient, RunError> {
-        let client = self.resolve_client(stage, enclosing_model)?;
+        let client = self.resolve_client(stage)?;
         let ExecutorStage::Agent { stage: agent, .. } = stage else {
             return Ok(client.into());
         };

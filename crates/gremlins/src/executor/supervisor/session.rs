@@ -611,13 +611,10 @@ mod definition_tests {
         let _sandbox = Sandbox::new();
         let (store, registry) = fixture();
         crate::executor::gremlin::snapshot::save(store.as_ref(), &definition("committed")).unwrap();
-        let expected = crate::definition::StaticDefinition::from_expanded_bytes(
-            &definition("committed"),
-            None,
-            None,
-        )
-        .unwrap()
-        .to_expanded_json();
+        let expected =
+            crate::definition::StaticDefinition::from_expanded_bytes(&definition("committed"))
+                .unwrap()
+                .to_expanded_json();
         assert_eq!(read(&registry).await, ok_response(expected));
     }
 }

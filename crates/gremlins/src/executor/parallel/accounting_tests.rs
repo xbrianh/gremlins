@@ -11,6 +11,7 @@ use crate::clients::InteractiveSession;
 use crate::definition::StageSpec;
 use crate::executor::accounting_test_support::PinnedAccounting;
 use crate::executor::test_harness::GremlinBuilder;
+use crate::model_uri::ModelURI;
 use serde_json::json;
 use tokio::sync::Notify;
 
@@ -117,7 +118,7 @@ async fn run(stage: &ExecutorStage, gremlin: &mut Gremlin) -> Result<(), RunErro
     }
     tokio::time::timeout(
         std::time::Duration::from_secs(20),
-        run_parallel(stage, gremlin, "", &[], None, None),
+        run_parallel(stage, gremlin, "", &[]),
     )
     .await
     .expect("parallel accounting stalled")

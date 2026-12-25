@@ -177,7 +177,7 @@ fn assert_inherited_input_validation(snapshot: &Value) {
         (unknown, "never-produced.txt"),
     ] {
         let bytes = serde_json::to_vec(&invalid).unwrap();
-        let error = StaticDefinition::from_expanded_bytes(&bytes, None, None).unwrap_err();
+        let error = StaticDefinition::from_expanded_bytes(&bytes).unwrap_err();
         assert!(error.to_string().contains(missing), "{missing}: {error}");
     }
 }

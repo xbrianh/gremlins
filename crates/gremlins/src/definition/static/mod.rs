@@ -22,6 +22,7 @@ pub(crate) mod expanded;
 pub mod loader;
 pub(crate) mod markdown;
 pub use markdown::{summarize_definition, DefinitionSummary};
+mod models;
 mod tree;
 
 // ---------------------------------------------------------------------------
@@ -199,17 +200,12 @@ impl StaticDefinition {
     /// Reload this definition from its own expanded JSON (applying the same
     /// model resolution as a snapshot reload) while keeping every native
     /// done-check of the typed tree alive.
-    pub(crate) fn reload_keeping_native_checks(
-        &self,
-        model_override: Option<&str>,
-        config_default_model: Option<&str>,
-    ) -> Result<StaticDefinition, DefinitionError> {
+    pub(crate) fn reload_keeping_native_checks(&self) -> Result<StaticDefinition, DefinitionError> {
         let bytes = serde_json::to_vec(&self.to_expanded_json()).map_err(|e| {
             DefinitionError::Message(format!("failed to serialize definition: {e}"))
         })?;
-        let mut reloaded =
-            StaticDefinition::from_expanded_bytes(&bytes, model_override, config_default_model)
-                .map_err(|e| DefinitionError::Message(e.to_string()))?;
+        let mut reloaded = StaticDefinition::from_expanded_bytes(&bytes)
+            .map_err(|e| DefinitionError::Message(e.to_string()))?;
         if reloaded.stages.len() != self.stages.len() {
             return Err(DefinitionError::Message(
                 "stage structure changed on reload; native done check would be lost".into(),
@@ -355,8 +351,7 @@ impl StaticDefinition {
     /// [`StaticDefinition`] so callers can call [`goto`](Self::goto) and
     /// extract fields before handing it to the executor.
     pub fn deserialize_owned(data: &[u8]) -> Result<Self, DefinitionError> {
-        Self::from_expanded_bytes(data, None, None)
-            .map_err(|e| DefinitionError::Message(e.to_string()))
+        Self::from_expanded_bytes(data).map_err(|e| DefinitionError::Message(e.to_string()))
     }
 
     // -----------------------------------------------------------------------

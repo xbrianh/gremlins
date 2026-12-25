@@ -54,9 +54,7 @@ async fn execute(gremlin: &mut Gremlin, spec: &str) {
             .unwrap(),
     );
     let invocation = StageInvocation::enter(gremlin.id().as_str(), node.name(), "agent");
-    run_agent(&node, gremlin, &invocation, None, None)
-        .await
-        .unwrap();
+    run_agent(&node, gremlin, &invocation).await.unwrap();
 }
 
 #[tokio::test]
@@ -69,12 +67,12 @@ async fn concurrent_gremlins_keep_snapshotted_tool_output_caps_after_config_relo
         std::fs::write(&settings_path, format!("max-tool-output-bytes: {cap}\n")).unwrap();
         Arc::new(config::Config::load().unwrap())
     };
-    small.runtime_config = RuntimeConfig::snapshot(reload(256), None);
+    small.runtime_config = RuntimeConfig::snapshot(reload(256));
 
     let prepared = crate::executor::test_harness::prepare_large_limits(&sandbox);
     let large_settings = reload(4096);
     let mut large = prepared.finish();
-    large.runtime_config = RuntimeConfig::snapshot(large_settings, None);
+    large.runtime_config = RuntimeConfig::snapshot(large_settings);
 
     let payload = format!("cap-probe-{}", "x".repeat(1024));
     let path = sandbox.join("probe.txt");

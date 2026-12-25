@@ -123,11 +123,6 @@ pub(in crate::executor) fn assert_saved_loop(id: &str, expected: &str) {
     );
 }
 
-pub(in crate::executor) fn assert_saved_cursor_presence(id: &str, expected: bool) {
-    let record = record(id);
-    assert_eq!(saved_cursor(&record).is_some(), expected);
-}
-
 pub(in crate::executor) fn assert_terminal_cursor(id: &str) {
     let record = record(id);
     let cursor = saved_cursor(&record).expect("saved terminal child cursor");

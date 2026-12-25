@@ -32,7 +32,7 @@ pub(super) async fn read_definition(
     // Parse authoritative committed bytes away from the async executor.
     tokio::task::spawn_blocking(move || -> Result<StaticDefinition, String> {
         let bytes = view.definition_bytes().map_err(|error| error.to_string())?;
-        StaticDefinition::from_expanded_bytes(&bytes, None, None)
+        StaticDefinition::from_expanded_bytes(&bytes)
             .map_err(|e| format!("failed to parse definition: {e}"))
     })
     .await

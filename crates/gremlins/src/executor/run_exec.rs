@@ -5,15 +5,12 @@
 //! Backing access and checkout selection live in `gremlin::primitives`; leaf
 //! preparation, shell mechanics and verification live in `exec_runner`.
 
-use indexmap::IndexMap;
-
 use crate::definition::ExecutorStage;
 use crate::events::{emit_corr_event, EventKind};
 use crate::executor::exec_runner::{commit_exec, exec_commit_err, run_shell};
 use crate::executor::gremlin::Gremlin;
 use crate::executor::stage_boundary::StageInvocation;
 use crate::executor::RunError;
-use crate::model_uri::ModelURI;
 
 // ---------------------------------------------------------------------------
 // Exec
@@ -23,8 +20,6 @@ pub(crate) async fn run_exec(
     node: &ExecutorStage,
     gremlin: &mut Gremlin,
     invocation: &StageInvocation,
-    _enclosing_model: Option<&ModelURI>,
-    _enclosing_task_models: Option<&IndexMap<String, String>>,
 ) -> Result<(), RunError> {
     let ExecutorStage::Exec {
         stage: exec,

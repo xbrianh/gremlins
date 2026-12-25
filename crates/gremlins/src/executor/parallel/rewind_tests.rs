@@ -61,9 +61,7 @@ async fn nested_seeds_skip_prefixes_and_done_branches_but_rerun_fresh_siblings()
         }
     }}}}});
     parent.enter_cursor(&[], frame).unwrap();
-    run_parallel(&stage, &mut parent, "", &[], None, None)
-        .await
-        .unwrap();
+    run_parallel(&stage, &mut parent, "", &[]).await.unwrap();
 }
 
 #[tokio::test]
@@ -80,8 +78,6 @@ async fn nonhistorical_rewind_retains_only_selected_binary_artifact() {
             "target",
             None,
             parent.definition.clone_box(),
-            None,
-            parent.enclosing_task_models.as_ref(),
         )
         .await
         .unwrap();
@@ -125,8 +121,6 @@ async fn retains_only_selected_source_artifacts_without_mutating_source() {
             "target",
             None,
             parent.definition.clone_box(),
-            None,
-            parent.enclosing_task_models.as_ref(),
         )
         .await
         .unwrap();
@@ -153,8 +147,6 @@ async fn retains_only_selected_source_artifacts_without_mutating_source() {
             "target",
             None,
             parent.definition.clone_box(),
-            None,
-            parent.enclosing_task_models.as_ref(),
         )
         .await
         .unwrap();
@@ -254,8 +246,6 @@ async fn cancelled_preparation_excludes_child_until_physical_copy_finishes() {
             name: "group",
             cursor_path: &[],
             usage_scope: "group",
-            model: None,
-            task_models: None,
             fork: None,
             registry: registry.clone(),
         };

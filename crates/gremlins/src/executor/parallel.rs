@@ -19,7 +19,6 @@ use std::sync::Arc;
 
 use futures::future::Either;
 use futures::stream::{FuturesUnordered, StreamExt};
-use indexmap::IndexMap;
 
 use crate::definition::ErrorPolicy;
 use crate::definition::{ExecutorStage, GremlinDefinition};
@@ -30,7 +29,6 @@ use crate::executor::state;
 use crate::executor::supervisor::run_registry::ChildStop;
 use crate::executor::supervisor::{self, LaunchResult};
 use crate::executor::RunError;
-use crate::model_uri::ModelURI;
 
 mod identity;
 
@@ -55,30 +53,22 @@ pub(crate) async fn run_parallel(
     gremlin: &mut Gremlin,
     stage_usage_path: &str,
     cursor_path: &[String],
-    enclosing_model: Option<&ModelURI>,
-    enclosing_task_models: Option<&IndexMap<String, String>>,
 ) -> Result<(), RunError> {
     let ExecutorStage::Parallel {
         name: group_name,
         max_concurrent,
         cancel_on_error,
         error_policy,
-        model,
+        model: _,
         children,
         skip_if_exists: _,
         fork,
         join,
-        task_models,
+        task_models: _,
     } = stage
     else {
         unreachable!("run_parallel is only called for parallel stages")
     };
-
-    let merged_task_models = crate::config::merge_task_models_runtime(
-        None, // global defaults already baked into enclosing
-        enclosing_task_models,
-        task_models.as_ref(),
-    );
 
     let total_children = children.len();
 
@@ -100,8 +90,6 @@ pub(crate) async fn run_parallel(
         name: group_name,
         cursor_path,
         usage_scope: &usage_scope,
-        model: model.as_ref().or(enclosing_model),
-        task_models: merged_task_models.as_ref(),
         fork: fork.as_ref(),
         registry,
     };
@@ -149,8 +137,6 @@ struct ParallelGroup<'a> {
     name: &'a str,
     cursor_path: &'a [String],
     usage_scope: &'a str,
-    model: Option<&'a ModelURI>,
-    task_models: Option<&'a IndexMap<String, String>>,
     fork: Option<&'a crate::definition::ForkSpec>,
     registry: Arc<supervisor::run_registry::RunRegistry>,
 }
@@ -379,8 +365,6 @@ impl<'a> ParallelGroup<'a> {
                 child_name,
                 None,
                 definition.clone_box(),
-                self.model,
-                self.task_models,
             )
             .await?;
         let prefix = gremlin.parallel_child_scope(usage_scope);
@@ -585,7 +569,6 @@ async fn wait_child(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::builders::agent::AgentBuilder;
     use crate::builders::artifacts::output;
     use crate::builders::composite::ParallelBuilder;
     use crate::builders::exec::ExecBuilder;
@@ -596,11 +579,6 @@ mod tests {
     use crate::definition::ExecutorStage;
     use crate::definition::StageSpec;
     use crate::executor::state;
-    use crate::model_uri::ModelURI;
-
-    fn model(spec: &str) -> ModelURI {
-        ModelURI::parse(spec).unwrap()
-    }
 
     async fn fixture(
         stages: Vec<StageSpec>,
@@ -614,7 +592,7 @@ mod tests {
     }
 
     async fn run_group(stage: &ExecutorStage, gremlin: &mut Gremlin) -> Result<(), RunError> {
-        run_parallel(stage, gremlin, "", &[], None, None).await
+        run_parallel(stage, gremlin, "", &[]).await
     }
 
     fn group(children: impl IntoIterator<Item = StageSpec>) -> StageSpec {
@@ -1139,45 +1117,6 @@ mod tests {
         gremlin
             .assert_artifact_text("artifact://nested/out", "hello\n")
             .await;
-    }
-
-    /// A parallel group's explicit `model:` is an enclosing model for its
-    /// children, so it must keep beating the selected profile's
-    /// `model-by-stage` map. The group model succeeds, the profile
-    /// `plan` mapping would fail the child.
-    #[tokio::test]
-    async fn parallel_group_model_beats_profile_stage_model() {
-        let selected = "openai/parallel-group-model-beats-profile";
-        let rejected = "openai/parallel-group-rejected-profile";
-        for (spec, succeeds) in [(selected, true), (rejected, false)] {
-            crate::clients::client::install_test_backend(
-                &model(spec).to_string(),
-                std::sync::Arc::new(crate::test_support::ClosureBackend::new(spec, move |_| {
-                    if !succeeds {
-                        return Err(crate::clients::error::ClientError::Runtime {
-                            message: "rejected profile model".into(),
-                        });
-                    }
-                    Ok(serde_json::from_value(serde_json::json!({})).unwrap())
-                })),
-            );
-        }
-        let stages = vec![ParallelBuilder::new("group")
-            .model(model(selected))
-            .stage(AgentBuilder::new("plan").prompt("hi").build().unwrap())
-            .build()
-            .unwrap()];
-        let (_sandbox, mut gremlin, stage) = fixture(stages).await;
-        gremlin
-            .runtime_config
-            .profile_stage_models_exact
-            .insert("plan".to_string(), rejected.to_string());
-
-        let result = run_group(&stage, &mut gremlin).await;
-        assert!(
-            result.is_ok(),
-            "group model should beat profile stage model, got {result:?}"
-        );
     }
 
     // --- Descendant log routing ---

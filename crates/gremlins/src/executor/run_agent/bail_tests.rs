@@ -153,7 +153,6 @@ async fn assert_bail_boundary(fail_accounting: bool, chat: bool) {
     });
     let spec = "anthropic/operator-bail-boundary-regression";
     install_test_backend(&ModelURI::parse(spec).unwrap().to_string(), backend.clone());
-    gremlin.model_override = Some(spec.into());
     let mut node = chat_node(1, "bail regression").await;
     let ExecutorStage::Agent { model, .. } = &mut node else {
         unreachable!()
@@ -196,10 +195,7 @@ async fn assert_bail_boundary(fail_accounting: bool, chat: bool) {
         }
     };
     let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        tokio::join!(
-            run_agent(&node, &mut gremlin, &invocation, None, None),
-            observe
-        )
+        tokio::join!(run_agent(&node, &mut gremlin, &invocation), observe)
     })
     .await
     .expect("bail boundary stalled");

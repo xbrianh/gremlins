@@ -1288,8 +1288,7 @@ mod tests {
         let path = dir.path().join("demo.json");
         std::fs::write(&path, r#"{"default_model": "openai/true", "stages": []}"#).unwrap();
         let definition =
-            StaticDefinition::from_expanded_bytes(&std::fs::read(&path).unwrap(), None, None)
-                .unwrap();
+            StaticDefinition::from_expanded_bytes(&std::fs::read(&path).unwrap()).unwrap();
         let gremlin = Gremlin::init(
             "listing-test",
             &path,

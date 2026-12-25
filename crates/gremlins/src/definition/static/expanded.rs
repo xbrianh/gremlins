@@ -126,20 +126,10 @@ impl StaticDefinition {
 
     /// Parse already-expanded JSON bytes directly — no file I/O, no
     /// project-root walk.
-    pub fn from_expanded_bytes(
-        data: &[u8],
-        model_override: Option<&str>,
-        config_default_model: Option<&str>,
-    ) -> Result<Self, SchemaError> {
+    pub fn from_expanded_bytes(data: &[u8]) -> Result<Self, SchemaError> {
         let expanded = parse_expanded_json(data)?;
-        from_expanded_value(
-            expanded,
-            Path::new("definition.json"),
-            model_override,
-            config_default_model,
-            None,
-        )
-        .map_err(json_stage_error)
+        from_expanded_value(expanded, Path::new("definition.json"), None, None, None)
+            .map_err(json_stage_error)
     }
 }
 
@@ -557,8 +547,8 @@ fn validate_task_model_entry(key: &str, value: &str) -> Result<(), SchemaError> 
 /// Read `task-models` — an ordered string→string map, resolved through
 /// profiles when settings are supplied. Returns `None` when the stage has no
 /// `task-models` key and no profile contributes task-models.
-/// Global `default-task-models` are NOT merged here; that happens at
-/// runtime so composite-stage inheritance works correctly.
+/// Default task models are merged at launch by `StaticDefinition::resolve_models`,
+/// together with composite inheritance.
 ///
 /// When the stage's `model` references a profile (e.g. `profile/foo`),
 /// that profile's `task_models` are used as a base layer; the stage's own
@@ -1268,12 +1258,8 @@ mod tests {
                 format!("unknown key \"optoins\" in {location}"),
                 "{pointer}"
             );
-            let error = StaticDefinition::from_expanded_bytes(
-                &serde_json::to_vec(&value).unwrap(),
-                None,
-                None,
-            )
-            .unwrap_err();
+            let error = StaticDefinition::from_expanded_bytes(&serde_json::to_vec(&value).unwrap())
+                .unwrap_err();
             let message = format!("unknown key \"optoins\" in {location}");
             match stage_path {
                 Some(path) => {
@@ -1412,7 +1398,7 @@ model-profiles:
                         ),
                         (
                             "expanded",
-                            StaticDefinition::from_expanded_bytes(json.as_bytes(), None, None),
+                            StaticDefinition::from_expanded_bytes(json.as_bytes()),
                         ),
                     ] {
                         let context =
@@ -1499,7 +1485,7 @@ model-profiles:
         let bytes = def
             .serialize()
             .expect("serialized definition must be valid JSON");
-        let reloaded = StaticDefinition::from_expanded_bytes(&bytes, None, None)
+        let reloaded = StaticDefinition::from_expanded_bytes(&bytes)
             .expect("baked definition must reload without settings");
         assert_eq!(reloaded.default_model().unwrap().to_string(), default_model);
 
@@ -1666,7 +1652,7 @@ model-profiles:
         let _sandbox = crate::test_support::Sandbox::with_config(Some("default-model: [\n"));
 
         let json = r#"{"name": "resume-me", "default_model": "openai/gpt-4", "stages": []}"#;
-        let def = StaticDefinition::from_expanded_bytes(json.as_bytes(), None, None).unwrap();
+        let def = StaticDefinition::from_expanded_bytes(json.as_bytes()).unwrap();
         assert_eq!(def.default_model(), Some(&model("openai/gpt-4")));
     }
 

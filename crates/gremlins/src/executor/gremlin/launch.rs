@@ -151,7 +151,7 @@ impl Gremlin {
         let id = gremlin_id.as_str().to_owned();
         // Chat definitions are never serialized — skip the definition.json blob.
 
-        let runtime_config = RuntimeConfig::snapshot(cfg, None);
+        let runtime_config = RuntimeConfig::snapshot(cfg);
         ModelClient::from_uri(default_model.clone())
             .map_err(|e| format!("invalid default model '{default_model}': {e}"))?;
 
@@ -161,7 +161,6 @@ impl Gremlin {
         Ok(Gremlin {
             id: gremlin_id,
             definition_path: None,
-            model_override: None,
             definition: Box::new(ChatDefinition::new(
                 "chat".to_string(),
                 PathBuf::from("."),
@@ -185,8 +184,6 @@ impl Gremlin {
             accounting: Arc::new(std::sync::OnceLock::new()),
             run_log: None,
             clean_cmds: Vec::new(),
-            enclosing_task_models: None,
-            enclosing_model: None,
             session_access: Default::default(),
             extra_sandbox_roots: Vec::new(),
             native_definition: None,
@@ -287,14 +284,17 @@ impl Gremlin {
             &project_root,
             &workdir_str,
             stage_inputs,
-            model_override,
             config,
         )?;
 
         super::scripts::save_scripts(&definition_path, state.as_ref())?;
-        let runtime_config = RuntimeConfig::snapshot(settings, model_override);
+        let mut definition = _definition.clone();
+        definition
+            .resolve_models(&settings.stage_models(model_override))
+            .map_err(|error| RunError::Message(error.to_string()))?;
+        let runtime_config = RuntimeConfig::snapshot(settings);
 
-        write_launch_snapshot(_definition, has_native_stage, state.as_ref())?;
+        write_launch_snapshot(&definition, has_native_stage, state.as_ref())?;
 
         // Retain the source path so `definition.path()` identifies the
         // definition before runtime initialization.
@@ -309,7 +309,6 @@ impl Gremlin {
             scratchpad,
             id: gremlin_id,
             definition_path: Some(definition_path),
-            model_override: model_override.map(String::from),
             definition: stub,
             workdir: Some(workdir),
             project_root: project_root.to_path_buf(),
@@ -325,11 +324,9 @@ impl Gremlin {
             is_daemon_run: false,
             execution_inputs: InputRegistry::default(),
             clean_cmds: Vec::new(),
-            enclosing_task_models: None,
-            enclosing_model: None,
             session_access: Default::default(),
             extra_sandbox_roots: config.extra_sandbox_roots.clone(),
-            native_definition: has_native_stage.then(|| _definition.clone()),
+            native_definition: has_native_stage.then_some(definition),
             accounting: Default::default(),
             run_log: None,
             resume_cursor: None,
@@ -437,7 +434,6 @@ fn create_launch_state(
     project_root: &Path,
     workdir_str: &str,
     stage_inputs: &HashMap<String, String>,
-    model_override: Option<&str>,
     config: &GremlinConfig,
 ) -> Result<Arc<dyn StateStore + Send + Sync>, RunError> {
     // 3. Create the selected backing with the complete initial checkpoint.
@@ -465,14 +461,6 @@ fn create_launch_state(
     initial.insert("parent_id".to_string(), Value::String(String::new()));
     initial.insert("definition_args".to_string(), Value::Array(Vec::new()));
     initial.insert("model".to_string(), Value::String(String::new()));
-    initial.insert(
-        "model_override".to_string(),
-        Value::String(model_override.unwrap_or("").to_string()),
-    );
-    initial.insert(
-        "model_selection_profile".to_string(),
-        Value::String(model_override.unwrap_or("").to_string()),
-    );
     initial.insert(
         "definition_path".to_string(),
         Value::String(definition_path_str.clone()),

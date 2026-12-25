@@ -14,44 +14,20 @@ use crate::model_uri::ModelURI;
 use super::Gremlin;
 
 impl Gremlin {
-    pub(crate) fn resolve_model_spec(
-        &self,
-        stage: &ExecutorStage,
-        enclosing_model: Option<&ModelURI>,
-    ) -> Result<ModelURI, RunError> {
-        if let Some(model) = stage.model().or(enclosing_model) {
-            return Ok(model.clone());
-        }
-        let cfg = &self.runtime_config;
-        for (exact, prefix) in [
-            (
-                &cfg.profile_stage_models_exact,
-                &cfg.profile_stage_models_prefix,
-            ),
-            (&cfg.stage_models_exact, &cfg.stage_models_prefix),
-        ] {
-            if let Some(spec) = exact.get(stage.name()).or_else(|| {
-                prefix
-                    .iter()
-                    .filter(|(key, _)| stage.name().starts_with(key.as_str()))
-                    .max_by_key(|(key, _)| key.len())
-                    .map(|(_, value)| value)
-            }) {
-                return ModelURI::parse(spec)
-                    .map_err(|error| RunError::stage_failed(stage.name(), error));
-            }
-        }
-        self.definition.default_model().cloned().ok_or_else(|| {
-            RunError::stage_failed(stage.name(), "no model configured for agent stage")
-        })
+    /// The stage's model, which launch resolved into the snapshot, else the
+    /// definition default.
+    pub(crate) fn resolve_model_spec(&self, stage: &ExecutorStage) -> Result<ModelURI, RunError> {
+        stage
+            .model()
+            .or_else(|| self.definition.default_model())
+            .cloned()
+            .ok_or_else(|| {
+                RunError::stage_failed(stage.name(), "no model configured for agent stage")
+            })
     }
 
-    pub(crate) fn resolve_client(
-        &self,
-        stage: &ExecutorStage,
-        enclosing_model: Option<&ModelURI>,
-    ) -> Result<Client, RunError> {
-        let model = self.resolve_model_spec(stage, enclosing_model)?;
+    pub(crate) fn resolve_client(&self, stage: &ExecutorStage) -> Result<Client, RunError> {
+        let model = self.resolve_model_spec(stage)?;
         Client::from_uri(model).map_err(|error| RunError::stage_failed(stage.name(), error))
     }
 

@@ -185,7 +185,6 @@ impl Gremlin {
         let Self {
             id,
             definition_path,
-            model_override,
             definition,
             workdir,
             scratchpad,
@@ -203,8 +202,6 @@ impl Gremlin {
             is_daemon_run: _,
             execution_inputs,
             clean_cmds,
-            enclosing_task_models,
-            enclosing_model,
             session_access,
             extra_sandbox_roots,
             native_definition,
@@ -215,7 +212,6 @@ impl Gremlin {
         Ok(Self {
             id,
             definition_path,
-            model_override,
             definition,
             workdir,
             scratchpad,
@@ -233,8 +229,6 @@ impl Gremlin {
             is_daemon_run: false,
             execution_inputs,
             clean_cmds,
-            enclosing_task_models,
-            enclosing_model,
             session_access,
             extra_sandbox_roots,
             native_definition,
@@ -475,7 +469,7 @@ fn load_definition_snapshot(gremlin: &Gremlin) -> Result<StaticDefinition, Strin
             gremlin.id()
         )
     })?;
-    StaticDefinition::from_expanded_bytes(&bytes, None, None)
+    StaticDefinition::from_expanded_bytes(&bytes)
         .map_err(|e| format!("gremlin {}: invalid definition snapshot: {e}", gremlin.id()))
 }
 

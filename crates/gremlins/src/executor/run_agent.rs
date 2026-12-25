@@ -36,12 +36,9 @@ use rig_core::completion::Message;
 
 /// Merge task-model layers into a kind-keyed map.
 pub(crate) fn resolve_task_models(
-    global: Option<&IndexMap<String, String>>,
-    enclosing: Option<&IndexMap<String, String>>,
     stage: Option<&IndexMap<String, String>>,
 ) -> Result<HashMap<TaskKind, String>, config::ConfigError> {
-    let effective = config::merge_task_models_runtime(global, enclosing, stage);
-    config::parse_task_models_map(effective.as_ref())
+    config::parse_task_models_map(stage)
 }
 
 #[cfg(test)]
@@ -49,11 +46,9 @@ pub(crate) async fn run_agent(
     node: &ExecutorStage,
     gremlin: &mut Gremlin,
     invocation: &crate::executor::stage_boundary::StageInvocation,
-    enclosing_model: Option<&ModelURI>,
-    enclosing_task_models: Option<&IndexMap<String, String>>,
 ) -> Result<(), RunError> {
-    let client = gremlin.resolve_agent_client(node, enclosing_model).await;
-    run_agent_with_client(node, gremlin, invocation, client, enclosing_task_models).await
+    let client = gremlin.resolve_agent_client(node).await;
+    run_agent_with_client(node, gremlin, invocation, client).await
 }
 
 pub(crate) async fn run_agent_with_client(
@@ -61,7 +56,6 @@ pub(crate) async fn run_agent_with_client(
     gremlin: &mut Gremlin,
     invocation: &crate::executor::stage_boundary::StageInvocation,
     client: Result<super::model_resolution::AgentClient, RunError>,
-    enclosing_task_models: Option<&IndexMap<String, String>>,
 ) -> Result<(), RunError> {
     let ExecutorStage::Agent {
         stage: agent,
@@ -76,12 +70,8 @@ pub(crate) async fn run_agent_with_client(
     let mut conversation_scope = gremlin.begin_agent_conversation(&agent.name).await?;
     let is_chat = conversation_scope.is_chat();
 
-    let task_models_by_kind = resolve_task_models(
-        gremlin.runtime_config.default_task_models.as_ref(),
-        enclosing_task_models,
-        stage_task_models.as_ref(),
-    )
-    .map_err(|error| stage_failed(&agent.name, error))?;
+    let task_models_by_kind = resolve_task_models(stage_task_models.as_ref())
+        .map_err(|error| stage_failed(&agent.name, error))?;
 
     let client = client?;
     let super::model_resolution::AgentClient {
@@ -672,6 +662,7 @@ mod tests {
 
     struct RunFixture {
         gremlin: Gremlin,
+        selected: Option<String>,
         rx: Subscription,
         _sandbox: Sandbox,
     }
@@ -697,6 +688,7 @@ mod tests {
             let rx = Subscription::for_run(&gremlin);
             Self {
                 gremlin,
+                selected: None,
                 rx,
                 _sandbox: sandbox,
             }
@@ -705,11 +697,12 @@ mod tests {
         fn backend(&mut self, spec: &str, backend: Arc<dyn Backend>) {
             install_backend(spec, backend);
             select_model(&mut self.gremlin, spec);
+            self.selected = Some(spec.into());
         }
 
         async fn stage(&self, turn: usize, prompt: &str) -> (ExecutorStage, StageInvocation) {
             let mut node = chat_node(turn, prompt).await;
-            let spec = self.gremlin.model_override.as_deref();
+            let spec = self.selected.as_deref();
             if let Some(spec) = spec.filter(|s| s.starts_with("anthropic/")) {
                 let ExecutorStage::Agent { model, .. } = &mut node else {
                     unreachable!()
@@ -731,7 +724,7 @@ mod tests {
             reopened.runtime_config = self.gremlin.runtime_config.clone();
             reopened.execution_inputs = self.gremlin.execution_inputs.clone();
             reopened.resume_cursor = self.gremlin.resume_cursor.clone();
-            if let Some(spec) = &self.gremlin.model_override {
+            if let Some(spec) = &self.selected {
                 select_model(&mut reopened, spec);
             }
             self.gremlin = reopened;
@@ -748,7 +741,7 @@ mod tests {
             invocation: &StageInvocation,
         ) -> Result<(), RunError> {
             let gremlin = &mut self.gremlin;
-            run_agent(node, gremlin, invocation, None, None).await
+            run_agent(node, gremlin, invocation).await
         }
 
         async fn cancel_chat(&mut self, backend: &ChatCancellationBackend) -> Result<(), RunError> {
@@ -767,16 +760,11 @@ mod tests {
         }
     }
 
-    fn clear_model_selection(gremlin: &mut Gremlin) {
-        gremlin.runtime_config.default_task_models = None;
-    }
-
     fn install_backend(spec: &str, backend: Arc<dyn Backend>) {
         install_test_backend(&ModelURI::parse(spec).unwrap().to_string(), backend);
     }
 
     fn select_model(gremlin: &mut Gremlin, spec: &str) {
-        gremlin.model_override = Some(spec.into());
         gremlin
             .definition
             .with_model(&ModelURI::parse(spec).unwrap());
@@ -886,7 +874,7 @@ mod tests {
 
     #[tokio::test]
     async fn agent_lifecycle_context_uses_resolved_stage_uri_with_params() {
-        for selection in ["default", "stage", "profile"] {
+        for selection in ["default", "stage"] {
             let spec =
                 format!("openai/lifecycle-{selection}?temperature=0.2,reasoning_effort=high");
             let stage = AgentBuilder::new("review-exact")
@@ -900,22 +888,14 @@ mod tests {
             };
             let mut fixture =
                 RunFixture::new(GremlinBuilder::new([stage]).model(default_spec).build());
-            clear_model_selection(&mut fixture.gremlin);
             let backend = usage_backend(UsageMode::Reported, Outcome::Success);
             install_backend(&spec, backend);
             let mut node = fixture.gremlin.definition.next_stage().await.unwrap();
-            match selection {
-                "stage" => {
-                    let ExecutorStage::Agent { model, .. } = &mut node else {
-                        unreachable!()
-                    };
-                    *model = Some(ModelURI::parse(&spec).unwrap());
-                }
-                "profile" => {
-                    fixture.gremlin.runtime_config.profile_stage_models_exact =
-                        [(node.name().into(), spec.clone())].into();
-                }
-                _ => {}
+            if selection == "stage" {
+                let ExecutorStage::Agent { model, .. } = &mut node else {
+                    unreachable!()
+                };
+                *model = Some(ModelURI::parse(&spec).unwrap());
             }
             let run_id = fixture.gremlin.id().to_string();
             crate::events::set_run_log_level(&run_id, crate::events::RunLogLevel::Off);
@@ -975,7 +955,6 @@ mod tests {
                 .build()
                 .unwrap();
             let mut fixture = RunFixture::new(GremlinBuilder::new([stage]).model(&base).build());
-            clear_model_selection(&mut fixture.gremlin);
             install_backend(
                 &expected_spec,
                 usage_backend(UsageMode::Reported, Outcome::Success),
@@ -1020,15 +999,10 @@ mod tests {
             .build()
             .unwrap();
         let mut fixture = RunFixture::new(GremlinBuilder::new([stage]).model(base).build());
-        clear_model_selection(&mut fixture.gremlin);
         let backend = usage_backend(UsageMode::Capture, Outcome::Success);
         install_backend(effective, backend.clone());
         let mut node = fixture.gremlin.definition.next_stage().await.unwrap();
-        let resolved = fixture
-            .gremlin
-            .resolve_agent_client(&node, None)
-            .await
-            .unwrap();
+        let resolved = fixture.gremlin.resolve_agent_client(&node).await.unwrap();
         assert_eq!(
             resolved.client.to_string(),
             ModelURI::parse(effective).unwrap().to_string()
@@ -1053,17 +1027,15 @@ mod tests {
             .options
             .insert("variant".into(), json!("changed-after-boundary"));
         stage.prompts = vec!["changed prompt".into()];
-        fixture.gremlin.runtime_config.profile_stage_models_exact =
-            [(node.name().into(), "anthropic/not-announced".into())].into();
-        assert!(run_agent_with_client(
-            &node,
-            &mut fixture.gremlin,
-            &invocation,
-            Ok(resolved),
-            None
-        )
-        .await
-        .is_err());
+        fixture
+            .gremlin
+            .definition
+            .with_model(&ModelURI::parse("anthropic/not-announced").unwrap());
+        assert!(
+            run_agent_with_client(&node, &mut fixture.gremlin, &invocation, Ok(resolved))
+                .await
+                .is_err()
+        );
         let captured = backend.captured.lock().unwrap();
         let params = captured.as_ref().expect("installed backend dispatched");
         assert_eq!(params.model.as_deref(), Some("review-captured"));
@@ -1080,10 +1052,9 @@ mod tests {
         let spec = "openai/announced-client?temperature=0.2";
         let stage = AgentBuilder::new("announced").prompt("hi").build().unwrap();
         let mut fixture = RunFixture::new(GremlinBuilder::new([stage]).model(spec).build());
-        clear_model_selection(&mut fixture.gremlin);
         install_backend(spec, usage_backend(UsageMode::Reported, Outcome::Success));
         let node = fixture.gremlin.definition.next_stage().await.unwrap();
-        let client = fixture.gremlin.resolve_agent_client(&node, None).await;
+        let client = fixture.gremlin.resolve_agent_client(&node).await;
         let expected = client.as_ref().unwrap().client.to_string();
         let invocation = crate::executor::stage_boundary::StageInvocation::new_with_model(
             &fixture.gremlin,
@@ -1094,8 +1065,10 @@ mod tests {
         );
         // No backend exists for this new selection. Re-resolving at dispatch
         // would fail instead of running the client announced by the boundary.
-        fixture.gremlin.runtime_config.profile_stage_models_exact =
-            [(node.name().into(), "openai/not-the-announced-client".into())].into();
+        fixture
+            .gremlin
+            .definition
+            .with_model(&ModelURI::parse("openai/not-the-announced-client").unwrap());
         crate::executor::run::run_chat_stage_with_client(
             &node,
             &mut fixture.gremlin,
@@ -1323,7 +1296,6 @@ mod tests {
     async fn assert_cancelled_chat_recovery(_name: &str, retry: bool) {
         let mut fixture = RunFixture::new(chat_gremlin());
         fixture.gremlin.arrange_agent_chat();
-        clear_model_selection(&mut fixture.gremlin);
         let backend = Arc::new(ChatCancellationBackend::default());
         fixture.backend(&format!("openai/chat-cancel-{_name}"), backend.clone());
         fixture.run(1).await.unwrap();
@@ -1381,7 +1353,6 @@ mod tests {
                 .build(),
         );
         let gremlin = &mut fixture.gremlin;
-        gremlin.runtime_config.default_task_models = None;
         let backend = usage_backend(UsageMode::Capture, Outcome::Success);
         install_backend("openai/old-prepared-model", backend.clone());
         let node = gremlin.definition.next_stage().await.unwrap();

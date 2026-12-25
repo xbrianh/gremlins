@@ -871,8 +871,6 @@ mod tests {
         gremlins::config::clear_global();
         let definition = StaticDefinition::from_expanded_bytes(
             br#"{"default_model":"openai/gpt-4","stages":[{"name":"fail","type":"exec","options":{"cmds":["exit 7"]}}]}"#,
-            None,
-            None,
         ).unwrap();
         let gremlin = Gremlin::init(
             "follow-test",

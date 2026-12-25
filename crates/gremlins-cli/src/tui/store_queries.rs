@@ -489,8 +489,6 @@ mod tests {
         let definition = StaticDefinition::from_expanded_bytes(
             br#"{"default_model": "openai/true", "stages": [
                 {"name": "work", "type": "agent", "prompt": ["Work"]}]}"#,
-            None,
-            None,
         )
         .unwrap();
         let id = "watch-abcd".to_owned();
@@ -817,8 +815,6 @@ mod tests {
         // No subsequent log frame is required for the duration to advance.
         let exec_definition = StaticDefinition::from_expanded_bytes(
             br#"{"default_model": "openai/true", "stages": [{"name": "work", "type": "exec", "options": {"cmds": ["true"]}}]}"#,
-            None,
-            None,
         )
         .unwrap();
         let mut silent = StageTree::new(id.clone());
@@ -895,8 +891,7 @@ mod tests {
         let path = dir.path().join("fixture.json");
         std::fs::write(&path, r#"{"default_model": "openai/true", "stages": []}"#).unwrap();
         let definition =
-            StaticDefinition::from_expanded_bytes(&std::fs::read(&path).unwrap(), None, None)
-                .unwrap();
+            StaticDefinition::from_expanded_bytes(&std::fs::read(&path).unwrap()).unwrap();
         let gremlin = Gremlin::init(
             "fixture",
             &path,

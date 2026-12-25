@@ -157,20 +157,13 @@ impl Gremlin {
     ) -> Result<StaticDefinition, RunError> {
         let native = self.native_definition.clone();
         let mut definition = if let Some(live) = &native {
-            live.reload_keeping_native_checks(
-                self.model_override.as_deref(),
-                self.runtime_config.default_model.as_deref(),
-            )
-            .map_err(|error| RunError::Message(error.to_string()))?
+            live.reload_keeping_native_checks()
+                .map_err(|error| RunError::Message(error.to_string()))?
         } else {
             // Parse the committed hermetic snapshot's already-expanded bytes.
             let bytes = self.read_snapshot()?;
-            StaticDefinition::from_expanded_bytes(
-                &bytes,
-                self.model_override.as_deref(),
-                self.runtime_config.default_model.as_deref(),
-            )
-            .map_err(|error| RunError::Message(error.to_string()))?
+            StaticDefinition::from_expanded_bytes(&bytes)
+                .map_err(|error| RunError::Message(error.to_string()))?
         };
 
         if let Some(cursor) = resume_cursor {

@@ -74,8 +74,6 @@ mod tests {
                 ],
                 "land":{"land_cmds":["true"]}
             }"#,
-            None,
-            None,
         )
         .unwrap();
         assert_eq!(

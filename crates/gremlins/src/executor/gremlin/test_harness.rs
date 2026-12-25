@@ -80,7 +80,7 @@ impl GremlinBuilder {
             WorkDir::Persistent(path)
         });
         let (shutdown, _) = tokio::sync::watch::channel(false);
-        let mut config = RuntimeConfig::snapshot(Arc::new(crate::config::Config::default()), None);
+        let mut config = RuntimeConfig::snapshot(Arc::new(crate::config::Config::default()));
         config.registry = Some(Arc::new(RunRegistry::new(shutdown)));
         let gremlin = self.assemble(state, workdir, sandbox.path().to_path_buf(), config);
         (sandbox, gremlin)
@@ -187,7 +187,6 @@ impl GremlinBuilder {
             id: validate_gremlin_id(&self.id).unwrap(),
             definition,
             definition_path: None,
-            model_override: None,
             workdir,
             project_root,
             state: Arc::from(state),
@@ -202,8 +201,6 @@ impl GremlinBuilder {
             is_daemon_run: false,
             execution_inputs: Default::default(),
             clean_cmds: vec![],
-            enclosing_task_models: None,
-            enclosing_model: None,
             session_access: Default::default(),
             extra_sandbox_roots: vec![],
             native_definition: None,

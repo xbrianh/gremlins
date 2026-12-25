@@ -183,17 +183,18 @@ Repeating sequences check the guard before and after each pass.
 `Gremlin::skip_guard_exists` tries the loop-expanded key, then with
 `artifact://` prepended; lookup errors count as absent.
 
-Model and client selection is worker-owned (`gremlin/primitives.rs`;
-`Gremlin::resolve_agent_client` in `model_resolution.rs`). The cursor is the
-only source of `model_stage_path` and display-stage fields; dispatch doesn't
-save or restore them separately. A resolved model selection wins. Without one,
-the order is:
-
-1. Stage's own `model:`.
-2. Enclosing composite's explicit model.
-3. Selected default profile's `model-by-stage` (exact → longest prefix).
-4. `default-model-by-stage` runtime config (exact → longest prefix).
-5. Definition `default_model`.
+Launch resolves models (`StaticDefinition::resolve_models`, with the settings
+rules from `Config::stage_models`) and writes them into the definition snapshot.
+Each agent gets the first of: its own `model:`, the nearest enclosing
+composite's `model:`, the selected profile's `model-by-stage`, settings
+`default-model-by-stage` (each exact, then longest prefix), and the definition
+`default_model`. Its task models layer the default task models, its own, then
+its enclosing composites'. Composites keep no model afterwards. Dispatch
+(`Gremlin::resolve_agent_client` in `model_resolution.rs`) reads only the
+stage's model, falling back to the definition default, and the stage's task
+models; it never consults settings. The cursor is the only source of
+`model_stage_path` and display-stage fields; dispatch doesn't save or restore
+them separately.
 
 ### Worker metadata and stage attempts
 

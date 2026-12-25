@@ -80,11 +80,10 @@ mod selected_history_tests;
 mod selected_reopen_tests;
 #[cfg(test)]
 pub(in crate::executor) use parallel_run_fixtures::{
-    assert_saved_child_index, assert_saved_cursor_presence, assert_saved_loop,
-    assert_terminal_cursor, inner_done_published, outer_done_published, remove_checkpoint,
-    remove_cursor, remove_parallel_loop_iter, set_invalid_cursor_type,
-    set_numeric_parallel_loop_iter, stopped_parallel_frame, write_invalid_checkpoint_json,
-    write_invalid_definition_json,
+    assert_saved_child_index, assert_saved_loop, assert_terminal_cursor, inner_done_published,
+    outer_done_published, remove_checkpoint, remove_cursor, remove_parallel_loop_iter,
+    set_invalid_cursor_type, set_numeric_parallel_loop_iter, stopped_parallel_frame,
+    write_invalid_checkpoint_json, write_invalid_definition_json,
 };
 #[cfg(test)]
 mod attempt_fixtures;
@@ -154,7 +153,6 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use indexmap::IndexMap;
 use serde_json::{Map, Value};
 
 use crate::artifacts::uri::Uri;
@@ -378,20 +376,6 @@ pub(crate) struct RuntimeConfig {
     pub(crate) settings: Arc<config::Config>,
     pub limits: config::RunLimits,
     pub(crate) clear_scratchpad: bool,
-    /// Exact-match stage→client mappings from config.
-    pub stage_models_exact: HashMap<String, String>,
-    /// Prefix-match stage→client mappings from config.
-    pub stage_models_prefix: HashMap<String, String>,
-    /// Exact-match stage→client mappings from the selected default model
-    /// profile's `model-by-stage`, if any.
-    pub profile_stage_models_exact: HashMap<String, String>,
-    /// Prefix-match stage→client mappings from the selected default model
-    /// profile's `model-by-stage`, if any.
-    pub profile_stage_models_prefix: HashMap<String, String>,
-    /// The default model from settings.yaml, if any.
-    pub default_model: Option<String>,
-    /// The default task-models from settings.yaml, if any.
-    pub default_task_models: Option<IndexMap<String, String>>,
     /// The base process environment captured at startup, before any
     /// bootstrap or system vars are layered on.
     pub base_process_env: HashMap<String, String>,
@@ -408,12 +392,6 @@ impl Default for RuntimeConfig {
             settings,
             limits: config::RunLimits::default(),
             clear_scratchpad,
-            stage_models_exact: HashMap::new(),
-            stage_models_prefix: HashMap::new(),
-            profile_stage_models_exact: HashMap::new(),
-            profile_stage_models_prefix: HashMap::new(),
-            default_model: None,
-            default_task_models: None,
             base_process_env: HashMap::new(),
             registry: None,
         }
@@ -421,41 +399,20 @@ impl Default for RuntimeConfig {
 }
 
 impl RuntimeConfig {
-    /// Snapshot config and environment, merging CLI profile stage mappings
-    /// over the global default profile without changing dispatch precedence.
-    pub(crate) fn snapshot(cfg: Arc<config::Config>, model_override: Option<&str>) -> Self {
+    /// Snapshot settings and the process environment for a run.
+    pub(crate) fn snapshot(cfg: Arc<config::Config>) -> Self {
         let mut runtime = Self {
             base_process_env: std::env::vars().collect(),
             ..Self::default()
         };
-        runtime.apply_settings(cfg, model_override);
+        runtime.apply_settings(cfg);
         runtime
     }
 
-    fn apply_settings(&mut self, cfg: Arc<config::Config>, model_override: Option<&str>) {
-        let (stage_exact, stage_prefix) = cfg.default_model_by_stage();
-        let (stage_exact, stage_prefix) = (stage_exact.clone(), stage_prefix.clone());
-        let (profile_exact, profile_prefix) = cfg.profile_model_by_stage();
-        let mut profile_stage_exact = profile_exact.clone();
-        let mut profile_stage_prefix = profile_prefix.clone();
-
-        if let Some(profile_name) = model_override.and_then(config::profile_name) {
-            if let Some(map) = cfg.model_by_stage_for_profile(profile_name) {
-                let (exact, prefix) = config::parse_stage_models(Some(map));
-                profile_stage_exact.extend(exact);
-                profile_stage_prefix.extend(prefix);
-            }
-        }
-
+    fn apply_settings(&mut self, cfg: Arc<config::Config>) {
         self.limits = cfg.limits().clone();
         self.clear_scratchpad = cfg.clear_scratchpad_after_pipeline_stage();
-        self.default_model = cfg.default_model().map(String::from);
-        self.default_task_models = cfg.default_task_models().cloned();
         self.settings = cfg;
-        self.stage_models_exact = stage_exact;
-        self.stage_models_prefix = stage_prefix;
-        self.profile_stage_models_exact = profile_stage_exact;
-        self.profile_stage_models_prefix = profile_stage_prefix;
     }
 }
 
@@ -466,9 +423,6 @@ pub struct Gremlin {
     /// read until [`Gremlin::init_runtime`]. `None` means no definition could be
     /// located — a handle that reaches `init_runtime` without one is an error.
     pub definition_path: Option<PathBuf>,
-    /// The CLI `--model` value this run was launched with, replayed when the
-    /// definition is finally loaded.
-    pub model_override: Option<String>,
     pub definition: Box<dyn GremlinDefinition>,
     workdir: Option<WorkDir>,
     scratchpad: WorkDir,
@@ -501,16 +455,6 @@ pub struct Gremlin {
     /// carry a copy so that workspace teardown (e.g. git worktree remove)
     /// runs even though the child's own definition (a StageSpec) has none.
     pub(crate) clean_cmds: Vec<String>,
-    /// Task-client overrides inherited from an enclosing composite stage
-    /// (sequence or parallel). Set during fork; used by run_stage_scoped
-    /// when no explicit enclosing_task_models is passed.
-    pub(crate) enclosing_task_models: Option<IndexMap<String, String>>,
-    /// Explicit model inherited from an enclosing composite stage when this
-    /// gremlin was forked for a parallel child. Consulted by
-    /// `run_stage_scoped` before profile `model-by-stage` resolution so a
-    /// parallel group's `model:` (or its outer composite's `model:`) keeps
-    /// beating the selected profile's stage map.
-    pub(crate) enclosing_model: Option<ModelURI>,
     pub(crate) session_access: crate::clients::tools::runtime::SessionAccess,
     /// Additional sandbox roots carried forward from [`GremlinConfig`].
     /// Threaded through [`Gremlin::cwd_extra_sandbox_roots`] →
@@ -1505,33 +1449,10 @@ impl Gremlin {
         }
         let definition: Box<dyn GremlinDefinition> = Box::new(stub);
 
-        // Restore the CLI model override if one was recorded at launch.
-        let model_override = {
-            let mo = str_field(&raw, "model_override");
-            if mo.is_empty() {
-                None
-            } else {
-                Some(mo.to_string())
-            }
-        };
-
         let runtime_config = RuntimeConfig {
             base_process_env: std::env::vars().collect(),
             ..RuntimeConfig::default()
         };
-        let enclosing_model = raw
-            .get("enclosing_model")
-            .and_then(Value::as_str)
-            .filter(|value| !value.is_empty())
-            .map(ModelURI::parse)
-            .transpose()
-            .map_err(RunError::Message)?;
-        let enclosing_task_models = raw
-            .get("enclosing_task_models")
-            .filter(|value| !value.is_null())
-            .map(|value| serde_json::from_value(value.clone()))
-            .transpose()
-            .map_err(|e| RunError::Message(format!("invalid enclosing task models: {e}")))?;
 
         let scratchpad = scratchpad(&gremlin_id, false).map_err(|error| {
             RunError::Message(format!("failed to allocate scratchpad: {error}"))
@@ -1540,7 +1461,6 @@ impl Gremlin {
             scratchpad,
             id: gremlin_id,
             definition_path,
-            model_override,
             definition,
             workdir,
             project_root,
@@ -1556,8 +1476,6 @@ impl Gremlin {
             is_daemon_run: false,
             execution_inputs: InputRegistry::default(),
             clean_cmds: Vec::new(),
-            enclosing_task_models,
-            enclosing_model,
             session_access: Default::default(),
             extra_sandbox_roots: Vec::new(),
             native_definition: None,
@@ -1567,20 +1485,8 @@ impl Gremlin {
         })
     }
 
-    /// Install the settings selected by the handler reopening this run.
     pub(crate) fn install_config(&mut self, config: Arc<config::Config>) {
-        let selection_profile = self
-            .state
-            .as_ref()
-            .read_checkpoint()
-            .and_then(|snapshot| snapshot.decode_object())
-            .ok()
-            .and_then(|mut checkpoint| checkpoint.remove("model_selection_profile"))
-            .filter(|value| !value.is_null())
-            .map(|value| value.as_str().unwrap_or("").to_owned())
-            .unwrap_or_else(|| self.model_override.clone().unwrap_or_default());
-        self.runtime_config
-            .apply_settings(config, Some(&selection_profile));
+        self.runtime_config.apply_settings(config);
     }
 
     /// Load only the clean commands from the run's hermetic `definition.json`
@@ -1605,7 +1511,7 @@ impl Gremlin {
     }
 
     fn attach_clean_bytes(&mut self, bytes: &[u8]) -> Result<(), RunError> {
-        let definition = StaticDefinition::from_expanded_bytes(bytes, None, None)
+        let definition = StaticDefinition::from_expanded_bytes(bytes)
             .map_err(|error| RunError::Message(error.to_string()))?;
 
         let clean_cmds = definition.clean_cmds().to_vec();
@@ -2335,16 +2241,7 @@ mod tests {
         definition: StaticDefinition,
     ) -> Gremlin {
         parent
-            .fork_with_context(
-                child_id,
-                parent_id,
-                group,
-                key,
-                None,
-                Box::new(definition),
-                None,
-                parent.enclosing_task_models.as_ref(),
-            )
+            .fork_with_context(child_id, parent_id, group, key, None, Box::new(definition))
             .await
             .unwrap()
     }
@@ -2658,25 +2555,12 @@ mod tests {
             .unwrap();
 
         let child_provider: Box<dyn GremlinDefinition> = Box::new(load_definition(&fx));
-        let model = ModelURI::parse("openai/true").unwrap();
-        let task_models = IndexMap::from([("review".to_string(), "openai/true".to_string())]);
         let child = parent
-            .fork_with_context(
-                "gr-child",
-                "",
-                "",
-                "",
-                None,
-                child_provider,
-                Some(&model),
-                Some(&task_models),
-            )
+            .fork_with_context("gr-child", "", "", "", None, child_provider)
             .await
             .unwrap();
         assert_ne!(child.scratchpad.path(), parent.scratchpad.path());
         state::assert_definition_mirror_present(child.state.as_ref(), true);
-        assert_eq!(child.enclosing_model.as_ref(), Some(&model));
-        assert_eq!(child.enclosing_task_models.as_ref(), Some(&task_models));
 
         let child_artifact_display = child.status_view().artifact_dir().display().to_string();
         assert_ne!(
@@ -2693,8 +2577,6 @@ mod tests {
         assert_eq!(raw.get("metadata"), Some(&Value::Null));
         assert_eq!(raw["id"], "gr-child");
         assert_eq!(raw["status"], "running");
-        assert_eq!(raw["enclosing_model"], "model://openai/true");
-        assert_eq!(raw["enclosing_task_models"]["review"], "openai/true");
         assert!(raw.get(ACTIVE_INVOCATIONS).is_none());
         assert_eq!(raw["progress_history_complete"], true);
         assert_eq!(raw["progress_history"], serde_json::json!([]));
@@ -3187,64 +3069,5 @@ mod tests {
         assert!(state::checkpoint_entry_present(backing.as_ref()));
         gremlin.clean(true).await;
         assert!(!state::checkpoint_entry_present(backing.as_ref()));
-    }
-
-    // --- RuntimeConfig::snapshot model-override merge ---
-
-    #[test]
-    fn snapshot_profile_model_override_merges_stage_models() {
-        let _sandbox = Sandbox::with_config(Some(
-            r#"default-model: "profile/deep"
-model-profiles:
-  deep:
-    model: openai/deep
-    model-by-stage:
-      plan: openai/deep-plan
-      review: openai/deep-review
-  drag:
-    model: openai/drag
-    model-by-stage:
-      plan: openai/drag-plan
-      compile: openai/drag-compile
-"#,
-        ));
-        let settings = Arc::new(config::Config::load().unwrap());
-
-        for (selection, expected) in [
-            (
-                Some("profile/drag"),
-                vec![
-                    ("plan", "openai/drag-plan"),
-                    ("compile", "openai/drag-compile"),
-                    ("review", "openai/deep-review"),
-                ],
-            ),
-            (
-                Some("opernouter/anthropic/claude-sonnet-4"),
-                vec![
-                    ("plan", "openai/deep-plan"),
-                    ("review", "openai/deep-review"),
-                ],
-            ),
-            (
-                None,
-                vec![
-                    ("plan", "openai/deep-plan"),
-                    ("review", "openai/deep-review"),
-                ],
-            ),
-        ] {
-            let config = RuntimeConfig::snapshot(settings.clone(), selection);
-            for (stage, model) in expected {
-                assert_eq!(
-                    config.profile_stage_models_exact.get(stage).unwrap(),
-                    model,
-                    "selection {selection:?}, stage {stage}"
-                );
-            }
-            if selection != Some("profile/drag") {
-                assert!(!config.profile_stage_models_exact.contains_key("compile"));
-            }
-        }
     }
 }

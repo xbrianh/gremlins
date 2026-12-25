@@ -1,17 +1,14 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use indexmap::IndexMap;
 use serde_json::{Map, Value};
 
 use super::{inherit, validate_gremlin_id, Gremlin, GremlinId, RewindSeed, WorkDir};
-use crate::clients::client::Client;
 use crate::config;
 use crate::definition::GremlinDefinition;
 use crate::executor::state;
 use crate::executor::state::contracts::{CheckpointWrite, StateError, StateStore};
 use crate::executor::{str_field, RunError};
-use crate::model_uri::ModelURI;
 
 impl Gremlin {
     /// Compute the complete child model scope before fork commands can run.
@@ -85,15 +82,6 @@ impl Gremlin {
     /// `child_definition_path` is the branch's hermetic `definition.json`; pass
     /// `None` to inherit the parent's persisted `definition_path`.
     ///
-    /// When `effective_model` is `Some`, the child's provider is mutated via
-    /// [`GremlinDefinition::with_model`] so `default_model()` reflects
-    /// the override, and the child also stores it as its inherited
-    /// `enclosing_model` so it is consulted before profile
-    /// `model-by-stage` resolution during dispatch.
-    ///
-    /// Resolved model selection takes precedence over `effective_model`.
-    /// The supplied enclosing task map is retained exactly, including `None`.
-    ///
     /// Construction creates the child state directory, copies artifacts, seeds
     /// artifact bindings, and writes initial state and the definition snapshot.
     /// It does **not** populate the child workspace; the caller runs fork
@@ -108,17 +96,11 @@ impl Gremlin {
         child_key: &str,
         child_definition_path: Option<&Path>,
         child_provider: Box<dyn GremlinDefinition>,
-        effective_model: Option<&ModelURI>,
-        enclosing_task_models: Option<&IndexMap<String, String>>,
     ) -> Result<Gremlin, RunError> {
         log::debug!(
             "fork: child_id={child_id}, parent_id={parent_id}, group_name={group_name}, child_key={child_key}"
         );
         let child_gremlin_id = Self::validate_fork_id(child_id, parent_id)?;
-
-        // Allow effective_model mutation via with_model.
-        let mut child_provider = child_provider;
-        let effective_model = self.select_fork_model(child_provider.as_mut(), effective_model)?;
 
         let child_workdir = self.create_child_workspace(&child_gremlin_id)?;
         let child_workdir_str = child_workdir.path().to_string_lossy().into_owned();
@@ -131,8 +113,6 @@ impl Gremlin {
                 child_key,
                 child_definition_path,
                 child_workdir_str,
-                effective_model,
-                enclosing_task_models,
             )
             .await?;
         Self::persist_fork_snapshot(
@@ -158,7 +138,6 @@ impl Gremlin {
             definition_path: child_definition_path
                 .map(Path::to_path_buf)
                 .or_else(|| self.definition_path.clone()),
-            model_override: self.model_override.clone(),
             definition: child_provider,
             workdir: Some(child_workdir),
             project_root: self.project_root.clone(),
@@ -176,8 +155,6 @@ impl Gremlin {
             is_daemon_run: false,
             execution_inputs: self.execution_inputs.clone(),
             clean_cmds: self.clean_cmds.clone(),
-            enclosing_task_models: enclosing_task_models.cloned(),
-            enclosing_model: effective_model.cloned(),
             extra_sandbox_roots: self.extra_sandbox_roots.clone(),
             native_definition: None,
             accounting: Default::default(),
@@ -233,20 +210,6 @@ impl Gremlin {
         Ok(child_gremlin_id)
     }
 
-    fn select_fork_model<'a>(
-        &self,
-        child_provider: &mut dyn GremlinDefinition,
-        effective_model: Option<&'a ModelURI>,
-    ) -> Result<Option<&'a ModelURI>, RunError> {
-        if let Some(model_spec) = effective_model {
-            Client::from_uri(model_spec.clone()).map_err(|e| {
-                RunError::Message(format!("invalid model spec '{model_spec}': {e}"))
-            })?;
-            child_provider.with_model(model_spec);
-        }
-        Ok(effective_model)
-    }
-
     #[allow(clippy::too_many_arguments)]
     async fn write_fork_state(
         &self,
@@ -256,8 +219,6 @@ impl Gremlin {
         child_key: &str,
         child_definition_path: Option<&Path>,
         child_workdir_str: String,
-        effective_model: Option<&ModelURI>,
-        enclosing_task_models: Option<&IndexMap<String, String>>,
     ) -> Result<Arc<dyn StateStore + Send + Sync>, RunError> {
         // Invalidate completion before copying bindings; initialize the child below.
         let forked_store = crate::executor::gremlin::prepare_binding_namespace(
@@ -326,27 +287,6 @@ impl Gremlin {
         child.insert("status".to_string(), Value::String("running".to_string()));
         child.insert("pid".to_string(), Value::Null);
         child.insert("exit_code".to_string(), Value::Null);
-
-        // ID-based resume must retain the child's enclosing selection context:
-        // replacing its fallback must not erase composite/task-model precedence.
-        child.insert(
-            "model_selection_profile".into(),
-            parent
-                .get("model_selection_profile")
-                .cloned()
-                .unwrap_or_else(|| Value::String(str_field(&parent, "model_override"))),
-        );
-        child.insert(
-            "enclosing_model".into(),
-            effective_model
-                .map(|model| Value::String(model.to_string()))
-                .unwrap_or(Value::Null),
-        );
-        child.insert(
-            "enclosing_task_models".into(),
-            serde_json::to_value(enclosing_task_models)
-                .map_err(|e| RunError::Message(e.to_string()))?,
-        );
 
         let failed = |e: &dyn std::fmt::Display| {
             RunError::Message(format!("failed to write child state: {e}"))

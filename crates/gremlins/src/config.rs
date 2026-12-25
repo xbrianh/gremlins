@@ -932,20 +932,6 @@ impl Config {
         self.tui_model.as_deref()
     }
 
-    /// Returns `(exact_map, prefix_map)` from `default-model-by-stage`.
-    pub fn default_model_by_stage(&self) -> (&HashMap<String, String>, &HashMap<String, String>) {
-        (&self.exact_stage_models, &self.prefix_stage_models)
-    }
-
-    /// Returns `(exact_map, prefix_map)` from the `model-by-stage` map of the
-    /// model profile selected by the effective global `default-model`, if any.
-    pub fn profile_model_by_stage(&self) -> (&HashMap<String, String>, &HashMap<String, String>) {
-        (
-            &self.profile_exact_stage_models,
-            &self.profile_prefix_stage_models,
-        )
-    }
-
     /// The raw `default-task-models` map, in declaration order.
     ///
     /// Used by stage-level `task-models` merging at pipeline-load time: a
@@ -996,6 +982,58 @@ impl Config {
 // ---------------------------------------------------------------------------
 // Stage model parsing
 // ---------------------------------------------------------------------------
+
+/// Stage-name → model rules from settings, in precedence order: the selected
+/// profile's `model-by-stage`, then `default-model-by-stage`.
+pub struct StageModels {
+    layers: Vec<(HashMap<String, String>, HashMap<String, String>)>,
+}
+
+impl StageModels {
+    /// The first layer's exact match for `stage`, else its longest prefix match.
+    pub fn lookup(&self, stage: &str) -> Option<&str> {
+        self.layers.iter().find_map(|(exact, prefix)| {
+            exact
+                .get(stage)
+                .or_else(|| {
+                    prefix
+                        .iter()
+                        .filter(|(key, _)| stage.starts_with(key.as_str()))
+                        .max_by_key(|(key, _)| key.len())
+                        .map(|(_, value)| value)
+                })
+                .map(String::as_str)
+        })
+    }
+}
+
+impl Config {
+    /// The stage rules for a launch; a `profile/<name>` launch model adds that
+    /// profile's `model-by-stage` over the default profile's.
+    pub fn stage_models(&self, launch_model: Option<&str>) -> StageModels {
+        let (mut profile_exact, mut profile_prefix) = (
+            self.profile_exact_stage_models.clone(),
+            self.profile_prefix_stage_models.clone(),
+        );
+        if let Some(map) = launch_model
+            .and_then(profile_name)
+            .and_then(|name| self.model_by_stage_for_profile(name))
+        {
+            let (exact, prefix) = parse_stage_models(Some(map));
+            profile_exact.extend(exact);
+            profile_prefix.extend(prefix);
+        }
+        StageModels {
+            layers: vec![
+                (profile_exact, profile_prefix),
+                (
+                    self.exact_stage_models.clone(),
+                    self.prefix_stage_models.clone(),
+                ),
+            ],
+        }
+    }
+}
 
 pub(crate) fn parse_stage_models(
     map: Option<&IndexMap<String, String>>,
@@ -2422,9 +2460,9 @@ default-model-by-stage:
 "#,
         ));
         let cfg = Config::load().unwrap();
-        let (exact, prefix) = cfg.default_model_by_stage();
-        assert_eq!(exact.get("chat").unwrap(), "openai/echo");
-        assert_eq!(prefix.get("plan-").unwrap(), "openai/echo");
+        let rules = cfg.stage_models(None);
+        assert_eq!(rules.lookup("chat"), Some("openai/echo"));
+        assert_eq!(rules.lookup("plan-a"), Some("openai/echo"));
     }
 
     #[test]
@@ -2479,11 +2517,9 @@ model-profiles:
         ));
         let cfg = Config::load().unwrap();
 
-        let (exact, prefix) = cfg.profile_model_by_stage();
-        assert_eq!(exact.get("plan").unwrap(), "openai/profile-plan");
-        assert_eq!(prefix.get("review-").unwrap(), "openai/profile-review");
-        assert!(!exact.contains_key("other"));
-        assert!(!prefix.contains_key("other-"));
+        let rules = cfg.stage_models(None);
+        assert_eq!(rules.lookup("plan"), Some("openai/profile-plan"));
+        assert_eq!(rules.lookup("review-a"), Some("openai/profile-review"));
 
         let profile = cfg.model_profiles().get("fast").unwrap();
         assert_eq!(
@@ -2509,9 +2545,64 @@ model-profiles:
 "#,
         ));
         let cfg = Config::load().unwrap();
-        let (exact, prefix) = cfg.profile_model_by_stage();
-        assert!(exact.is_empty());
-        assert!(prefix.is_empty());
+        assert_eq!(cfg.stage_models(None).lookup("plan"), None);
+    }
+
+    #[test]
+    fn stage_models_layer_launch_profile_over_default_profile() {
+        let _sandbox = Sandbox::with_config(Some(
+            r#"default-model: "profile/deep"
+model-profiles:
+  deep:
+    model: openai/deep
+    model-by-stage:
+      plan: openai/deep-plan
+      review: openai/deep-review
+  drag:
+    model: openai/drag
+    model-by-stage:
+      plan: openai/drag-plan
+      compile: openai/drag-compile
+"#,
+        ));
+        let settings = Config::load().unwrap();
+
+        for (selection, expected) in [
+            (
+                Some("profile/drag"),
+                vec![
+                    ("plan", "openai/drag-plan"),
+                    ("compile", "openai/drag-compile"),
+                    ("review", "openai/deep-review"),
+                ],
+            ),
+            (
+                Some("opernouter/anthropic/claude-sonnet-4"),
+                vec![
+                    ("plan", "openai/deep-plan"),
+                    ("review", "openai/deep-review"),
+                ],
+            ),
+            (
+                None,
+                vec![
+                    ("plan", "openai/deep-plan"),
+                    ("review", "openai/deep-review"),
+                ],
+            ),
+        ] {
+            let rules = settings.stage_models(selection);
+            for (stage, model) in expected {
+                assert_eq!(
+                    rules.lookup(stage),
+                    Some(model),
+                    "selection {selection:?}, stage {stage}"
+                );
+            }
+            if selection != Some("profile/drag") {
+                assert_eq!(rules.lookup("compile"), None);
+            }
+        }
     }
 
     #[test]
