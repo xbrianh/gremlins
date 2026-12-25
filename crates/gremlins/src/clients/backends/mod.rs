@@ -186,6 +186,8 @@ macro_rules! backends {
     };
 }
 
+mod openai_responses;
+
 backends! {
     copilot: "copilot" => copilot::CopilotBackend::build; list = copilot::list_models,
     chatgpt: "chatgpt" => chatgpt::ChatGptBackend::build; list = chatgpt::list_models,
@@ -193,13 +195,13 @@ backends! {
     xai: "xai" => xai::XaiBackend::build,
     openrouter: "openrouter" => openrouter::OpenRouterBackend::build,
     anthropic: "anthropic" => anthropic::AnthropicBackend::build,
-    azure_openai: "azure-openai" => azure_openai::AzureOpenAiBackend::build,
+    foundry: "foundry" => foundry::build; list = foundry::list_models,
 }
 
 /// Generate the boilerplate [`Backend`] methods that delegate to a
 /// [`crate::clients::native::NativeRunState`] field.
 ///
-/// The `anthropic`, `azure-openai`, and `copilot` backends all store their
+/// The protocol backends and `copilot` all store their
 /// shared run state in a [`NativeRunState`](crate::clients::native::NativeRunState)
 /// and expose the same two one-line methods — `reap_all`
 /// and `resolved_params`. They differ only in the field

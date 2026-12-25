@@ -12,7 +12,7 @@ use rig_core::driver::DynModel;
 use rig_core::operation::Completion;
 
 use crate::clients::agent::agent_loop::{run_agent_loop, LoopOpts, RunContext};
-use crate::clients::backend::ClientError;
+use crate::clients::backend::{ClientError, RunParams};
 use crate::clients::cancel::{default_classify, CancelToken, ErrorClassifier};
 use crate::clients::cancels::CancelsMap;
 use crate::clients::interactive::InteractiveSession;
@@ -22,14 +22,14 @@ use crate::clients::protocol::CompletedRun;
 /// Whether the agent loop should replay structured reasoning items in
 /// persistent turn history.
 ///
-/// The Azure OpenAI Responses backend validates `function_call` → `reasoning`
+/// The OpenAI Responses protocol validates `function_call` → `reasoning`
 /// id references and therefore needs the id-bearing items kept in history.
 /// Other backends omit reasoning from replay to avoid re-billing it as input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PreserveReasoning {
     /// Omit structured reasoning items from persistent turn history.
     No,
-    /// Keep structured reasoning items (Azure OpenAI Responses backend).
+    /// Keep structured reasoning items for protocols that reference them.
     Yes,
 }
 
@@ -41,9 +41,7 @@ impl PreserveReasoning {
 
 /// Per-backend state shared by every native provider backend.
 ///
-/// `C` is the backend-specific client state (for example an enum of a
-/// statically-built client versus the ingredients to build one dynamically
-/// per attempt).
+/// `C` is the backend-specific client state.
 pub(crate) struct NativeRunState<C> {
     pub(crate) client_state: C,
     pub(crate) model: String,
@@ -76,6 +74,10 @@ impl<C> NativeRunState<C> {
         }
     }
 
+    pub(crate) fn provider(&self) -> &'static str {
+        self.provider
+    }
+
     /// The backend's `additional_params` object, or `None` when empty.
     pub(crate) fn extra_params(&self) -> Option<serde_json::Value> {
         self.resolved.additional_value()
@@ -94,6 +96,26 @@ impl<C> NativeRunState<C> {
     pub(crate) fn reap(&self, gremlin_id: &str) {
         self.cancels
             .reap_all(gremlin_id, self.log_label, &self.model);
+    }
+
+    pub(crate) async fn run_attempt(
+        &self,
+        params: RunParams,
+        interactive: InteractiveSession,
+        preserve_reasoning: PreserveReasoning,
+        make_model: impl std::future::Future<Output = Result<DynModel<Completion>, ClientError>>,
+    ) -> Result<CompletedRun, ClientError> {
+        let ctx = RunContext::from_params(params.clone());
+        let cancel = params.cancel_token.clone().unwrap_or_else(CancelToken::new);
+        self.single_attempt(
+            &params.prompt,
+            ctx,
+            cancel,
+            interactive,
+            preserve_reasoning,
+            make_model,
+        )
+        .await
     }
 
     /// Execute a single agent-loop attempt, registering and cleaning up a
@@ -252,10 +274,10 @@ mod tests {
             ("chatgpt", None, true),
             ("openai", None, true),
             ("xai", None, true),
-            ("azure-openai", None, false),
+            ("foundry", None, false),
             ("anthropic", None, false),
-            ("chatgpt", Some("azure-openai"), false),
-            ("azure-openai", Some("openai"), true),
+            ("chatgpt", Some("foundry"), false),
+            ("foundry", Some("openai"), true),
         ] {
             let backend = selected.map(|provider| {
                 Arc::new(ContextProbe {

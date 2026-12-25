@@ -34,6 +34,7 @@ macro_rules! daemon_logging_tests {
 mod daemon_logging;
 use daemon_client::SessionRequest;
 mod display;
+mod foundry_login;
 mod presentation;
 mod spawn;
 mod tui;
@@ -273,6 +274,11 @@ enum Cmds {
 
 #[derive(Subcommand)]
 enum AuthCmds {
+    /// Configure and check Microsoft Foundry Entra ID authentication.
+    Foundry {
+        #[command(subcommand)]
+        command: FoundryAuthCmds,
+    },
     /// Copilot OAuth device-flow authentication.
     Copilot {
         #[command(subcommand)]
@@ -283,6 +289,22 @@ enum AuthCmds {
     ChatGpt {
         #[command(subcommand)]
         command: ChatGptAuthCmds,
+    },
+}
+
+#[derive(Subcommand)]
+enum FoundryAuthCmds {
+    /// Interactively configure a Foundry connection using discovery or manual entry.
+    Login,
+    /// Show local configuration and variable presence without contacting Azure.
+    Status,
+    /// Test access with one small billable request per deployment.
+    Test {
+        /// Configured deployment name; test all configured deployments when omitted.
+        deployment: Option<String>,
+        /// Confirm the billable requests without prompting.
+        #[arg(long)]
+        yes: bool,
     },
 }
 
@@ -426,6 +448,7 @@ async fn run_cli(cli: Cli, scope: Option<std::ffi::OsString>) {
         Some(Cmds::LogLevel { id, level }) => log_level_cmd(id, level).await,
         Some(Cmds::ListModels { backend }) => list_models_cmd(&backend).await,
         Some(Cmds::Auth { command }) => match command {
+            AuthCmds::Foundry { command } => auth_foundry(command).await,
             AuthCmds::ChatGpt {
                 command: ChatGptAuthCmds::Login { device_code },
             } => auth_chatgpt_login(device_code).await,
@@ -2053,6 +2076,135 @@ fn parse_stage_inputs(raw: &[String]) -> Result<HashMap<String, String>, String>
 /// first-party Copilot OAuth app when none was given.
 fn copilot_login_client_id(client_id: Option<&str>) -> &str {
     client_id.unwrap_or(github_auth::DEFAULT_COPILOT_OAUTH_CLIENT_ID)
+}
+
+async fn auth_foundry(command: FoundryAuthCmds) -> Result<(), String> {
+    use gremlins::clients::foundry_auth;
+
+    config::init_global().map_err(|e| e.to_string())?;
+    match command {
+        FoundryAuthCmds::Login => foundry_login::run(),
+        FoundryAuthCmds::Status => {
+            let status = foundry_auth::status()?;
+            println!(
+                "Config: {} (no environment overrides)",
+                status.config_path.display()
+            );
+            println!("Endpoint: {}", status.endpoint);
+            println!("Auth: {}", status.auth);
+            for variable in status.variables {
+                println!(
+                    "  {}: {}",
+                    variable.name,
+                    if variable.set { "set" } else { "not set" }
+                );
+            }
+            println!("Deployments:");
+            for deployment in status.deployments {
+                println!(
+                    "  {} ({}) {}",
+                    deployment.model_reference, deployment.protocol, deployment.inference_url
+                );
+            }
+            println!("Checked only local configuration; no sign-in or inference attempted. gremlins auth foundry test verifies access.");
+            Ok(())
+        }
+        FoundryAuthCmds::Test { deployment, yes } => {
+            let deployments =
+                select_foundry_deployments(deployment, foundry_auth::status()?.deployments)?;
+            confirm_foundry_test(&deployments, yes)?;
+            foundry_auth::check_sign_in()
+                .await
+                .map_err(foundry_failure)?;
+            let mut failed = false;
+            for name in deployments {
+                match foundry_auth::probe(&name).await {
+                    Ok(()) => println!("✓ {name}"),
+                    Err(failure) => {
+                        println!(
+                            "✗ {name}: {}: {}\n  Next step: {}",
+                            failure.kind,
+                            failure.detail,
+                            failure.next_step()
+                        );
+                        failed = true;
+                    }
+                }
+            }
+            if failed {
+                Err("One or more Foundry deployment tests failed".into())
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
+fn foundry_failure(failure: gremlins::clients::foundry_auth::Failure) -> String {
+    format!(
+        "Foundry {}: {}\nNext step: {}",
+        failure.kind,
+        failure.detail,
+        failure.next_step()
+    )
+}
+
+fn select_foundry_deployments(
+    requested: Option<String>,
+    deployments: Vec<gremlins::clients::foundry_auth::DeploymentStatus>,
+) -> Result<Vec<String>, String> {
+    let names: Vec<String> = deployments
+        .into_iter()
+        .map(|deployment| deployment.name)
+        .collect();
+    if let Some(name) = requested {
+        if !names.contains(&name) {
+            return Err(format!(
+                "Unknown Foundry deployment {name:?}. Configured names: {}",
+                if names.is_empty() {
+                    "(none)".into()
+                } else {
+                    names.join(", ")
+                }
+            ));
+        }
+        return Ok(vec![name]);
+    }
+    if names.is_empty() {
+        return Err("no Foundry deployments configured in providers.yaml".into());
+    }
+    Ok(names)
+}
+
+fn confirm_foundry_test(deployments: &[String], yes: bool) -> Result<(), String> {
+    eprintln!(
+        "Warning: sends one small billable inference request to EACH deployment: {}.",
+        deployments.join(", ")
+    );
+    if yes {
+        return Ok(());
+    }
+    if !std::io::stdin().is_terminal() {
+        return Err("stdin is not a terminal; rerun gremlins auth foundry test with --yes. No sign-in or inference attempted.".into());
+    }
+    let answer = foundry_prompt("Continue? [y/N] ")?;
+    if answer.eq_ignore_ascii_case("y") {
+        Ok(())
+    } else {
+        Err("Foundry test cancelled; no sign-in or inference attempted".into())
+    }
+}
+
+fn foundry_prompt(prompt: &str) -> Result<String, String> {
+    use std::io::Write;
+
+    eprint!("{prompt}");
+    std::io::stderr().flush().map_err(|e| e.to_string())?;
+    let mut answer = String::new();
+    std::io::stdin()
+        .read_line(&mut answer)
+        .map_err(|e| e.to_string())?;
+    Ok(answer.trim().to_string())
 }
 
 fn auth_chatgpt_status() -> Result<(), String> {

@@ -92,25 +92,112 @@ browser, complete a ChatGPT run, run `status`, then `logout`; repeat with
 `login --device-code`. With no static credentials, a fresh run after logout should
 say to run `gremlins auth chatgpt login`. This is not an automated test.
 
-**Azure OpenAI / Azure AI Foundry** uses `azure-openai/<deployment>` as the model
-specifier. Set `GREMLINS_AZURE_OPENAI_ENDPOINT` (required) and one of
-`GREMLINS_AZURE_OPENAI_TOKEN` (Entra ID bearer token) or `GREMLINS_AZURE_OPENAI_API_KEY`
-(API key). Optionally set `GREMLINS_AZURE_OPENAI_API_VERSION` (defaults to
-`2024-10-21`).
+### Microsoft Foundry
 
-Alternatively, configure Azure in `~/.config/gremlins/providers.yaml` under an
-`azure-openai` key:
-
-```yaml
-azure-openai:
-  endpoint: "https://example.openai.azure.com"
-  api-version: "2025-01-01"   # optional; defaults to "2024-10-21"
-  token: "<entra-id-bearer-token>"
-  api-key: "<api-key>"
+```sh
+gremlins auth foundry login
 ```
 
-Environment variables take precedence over the corresponding
-`providers.yaml` values.
+Configure one Microsoft Foundry resource for Claude and GPT deployments through
+Entra ID with this interactive setup command.
+
+Setup uses Azure CLI to discover subscriptions, resources, and deployments.
+Discovery offers only deployments with chat completion and lists the others as
+not offered, with their enabled capabilities. Pickers accept names or numbers;
+subscriptions also accept IDs, and deployments accept a comma-separated mix or
+`all`. If needed, setup offers to run `az login`. Discovery requires permission to **list**
+those Azure resources; inference permission alone may not allow discovery. Without
+Azure CLI or listing access, enter the endpoint, deployment names, protocols, and
+authentication mode manually using the Azure / Microsoft Foundry portal. Manual
+setup needs only invoke permission, not listing permission.
+
+Setup runs only when invoked; normal execution never prompts for setup or runs
+`az login`. It writes only after setup is complete and asks before replacing an
+existing Foundry connection. Replacement changes the Foundry connection in
+`providers.yaml`, preserving other providers. It does not test inference or store
+API keys or pasted tokens. Use `gremlins auth foundry test` to verify access
+(with billable requests).
+
+For noninteractive use, hand-write the connection in
+`~/.config/gremlins/providers.yaml` instead:
+
+```yaml
+foundry:
+  resource: my-resource        # or endpoint: https://... (exactly one)
+  auth: cli                    # cli | client-secret | managed-identity | default
+  deployments:
+    claude-sonnet: anthropic-messages
+    gpt-5: openai-responses
+```
+
+`auth` selects Entra ID authentication: `cli` uses Azure CLI credentials,
+`client-secret` uses service-principal credentials, `managed-identity` uses a
+managed identity, and `default` uses the default credential chain. Omitting
+`auth` selects `default`. Foundry supports Entra ID only, not API keys or pasted
+tokens. There are no Foundry environment-variable overrides; the selected
+credential provider may read its usual environment, such as `AZURE_CLIENT_ID`.
+
+Supply exactly one of `resource` or `endpoint`. A resource name expands to
+`https://<resource>.services.ai.azure.com`; an endpoint URL is normalized to its
+origin. The connection derives the Messages and Responses routes from it.
+
+Reference deployments as `foundry/<deployment>` (or
+`model://foundry/<deployment>`). Deployment names are arbitrary: each one must be
+mapped explicitly under `deployments` to either `anthropic-messages` or
+`openai-responses`. The deployment name never determines its protocol.
+
+```sh
+gremlins list-models foundry
+```
+
+This lists the configured deployment names in sorted order without contacting
+the resource. Parsing and validating pipeline model references requires neither
+this configuration nor Azure credentials; the connection is loaded when a backend
+is built for execution.
+
+#### Check sign-in and deployment access
+
+```sh
+gremlins auth foundry status
+gremlins auth foundry test
+gremlins auth foundry test claude-sonnet
+gremlins auth foundry test gpt-5 --yes
+```
+
+- `status` is local-only: it shows the configuration path, normalized endpoint,
+  selected authentication mode, relevant environment-variable names as set/unset
+  (never their values), and configured deployment model references, protocols,
+  and inference URLs. There are no environment overrides for the configuration.
+  It makes no network requests, exposes no secrets, and attempts no sign-in or
+  inference. `gremlins auth foundry test` verifies access.
+- `test [DEPLOYMENT] [--yes]` tests the named configured deployment, or **all**
+  configured deployments when omitted, without interactive selection. An unknown
+  name is rejected with a list of configured names. Each selected deployment
+  receives one small **billable inference request** using its configured protocol.
+  A warning and confirmation (`y`, or `--yes`) come before any sign-in attempt.
+  Nonterminal stdin is refused unless `--yes` is supplied; rerun with `--yes`.
+  After confirmation, the command checks Entra ID sign-in once, then tests each
+  deployment sequentially, printing `✓ name` or `✗ name: kind: detail` and a
+  suggested next step. Any failure causes a nonzero exit.
+  It does not launch an Azure login flow, store a pasted token, or change
+  `providers.yaml`. For `auth: cli`, sign in first with `az login`.
+
+Failed sign-in checks and deployment tests report a failure kind, detail, and
+suggested next step. The kinds are:
+
+| Kind | Meaning / next step |
+|---|---|
+| `SignIn` | Credentials could not be acquired or accepted; check the selected authentication mode and sign in again. |
+| `Permission` | The identity lacks access; check the resource's inference permissions and role assignments. |
+| `UnknownDeployment` | The deployment is not configured or cannot be found; check its name and deployment mapping. |
+| `UnsupportedApi` | The configured API is unsupported; check the deployment's protocol mapping and service support. |
+| `Throttled` | Rate or quota limits were reached; wait or check available quota before retrying. |
+| `Connectivity` | The endpoint could not be reached; check endpoint, DNS, network, and firewall settings. |
+| `Other` | Another error occurred; use the reported detail and next step to investigate. |
+
+No Foundry logout command is provided: credentials remain owned by Azure CLI,
+service-principal configuration, managed identity, or the default credential
+chain, rather than a Gremlins sign-in store.
 
 ## Dev install
 
@@ -945,7 +1032,7 @@ to isolate worktrees rather than letting agents edit the same checkout.
 Model selections accept `model://provider/model` or `provider/model`, with
 optional `?key=value,...` parameters. Use `profile/<name>` for a settings profile.
 Supported providers include `openai`, `chatgpt`, `xai`, `openrouter`, `anthropic`,
-`azure-openai`, and `copilot`.
+`foundry`, and `copilot`.
 
 At launch, model precedence is: per-stage model, enclosing composite's explicit
 model, selected default profile's `model-by-stage`, settings
@@ -1533,8 +1620,8 @@ anthropic/claude-sonnet-4?cache_control={"type":"ephemeral","ttl":"1h"},max_toke
 |---|---|---|
 | `temperature` | `f64` (e.g. `0.7`) | all native backends |
 | `max_tokens` | `u64` (e.g. `4096`) | all native backends |
-| `parallel_tool_calls` | `bool` (default `true`) | `openai`, `xai`, `openrouter`, `azure-openai` |
-| `cache_control` | JSON object (default `{"type":"ephemeral"}`; `null` disables) | `anthropic`, `openrouter` |
+| `parallel_tool_calls` | `bool` (default `true`) | `openai`, `xai`, `openrouter`, `foundry` (`openai-responses`) |
+| `cache_control` | JSON object (default `{"type":"ephemeral"}`; `null` disables) | `anthropic`, `openrouter`, `foundry` (`anthropic-messages`) |
 | `intent` | `edits` / `panel` | `copilot` |
 | `route` | `responses` / `chat` (default: automatic discovery) | `copilot` |
 | `strict_tools` | `bool` | `copilot` |
@@ -1542,15 +1629,17 @@ anthropic/claude-sonnet-4?cache_control={"type":"ephemeral","ttl":"1h"},max_toke
 
 `temperature` and `max_tokens` are emitted as typed top-level request fields
 (never into `additional_params`). `max_tokens` defaults to `128_000` on
-`anthropic` and is opt-in elsewhere. `temperature` is opt-in only — it is
+`anthropic` and `foundry` deployments mapped to `anthropic-messages`, and is
+opt-in elsewhere. `temperature` is opt-in only — it is
 emitted solely from a resolved `temperature`, with no default re-introduced.
 
 **Override precedence:** a typed model-spec key overrides the backend or
 harness default for that key; the default applies only when the key is omitted.
 Passthrough keys are forwarded as supplied, with JSON-coerced typing.
 
-On `openai`, `azure-openai`, `openrouter`, and `xai`, `reasoning` is an ordinary
-passthrough key, not a typed key. Its value is JSON-coerced into
+On `openai`, `foundry` deployments mapped to `openai-responses`, `openrouter`,
+and `xai`, `reasoning` is an ordinary passthrough key, not a typed key. Its value
+is JSON-coerced into
 `additional_params`: `reasoning={"effort":"high","summary":"auto"}` forwards
 that object without adding fields or validating its shape or effort value.
 Omitting `reasoning` leaves reasoning behavior to the provider; it does not

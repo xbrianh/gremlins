@@ -1,9 +1,11 @@
 pub(crate) mod agent;
 
-pub(crate) mod azure_openai_responses_http;
 pub mod backend;
 pub mod backends;
 pub(crate) mod cancel;
+pub(crate) mod foundry;
+pub mod foundry_auth;
+pub(crate) mod foundry_discovery;
 pub use cancel::CancelToken;
 pub(crate) mod cancels;
 pub mod chatgpt_auth;

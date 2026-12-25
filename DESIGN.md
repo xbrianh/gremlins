@@ -68,7 +68,7 @@ Each stage is one of two kinds:
   invoke a model. Examples: `exec`, `loop`, `parallel`, `sequence`.
 - **Agentic stages** invoke the agent loop in `clients/agent_loop.rs` through a
   backend provider (`openai`, `chatgpt`, `xai`, `openrouter`, `anthropic`,
-  `azure-openai`, `copilot`). They receive a prompt
+  `foundry`, `copilot`). They receive a prompt
   assembled from definition-declared prompt files, run to completion, and produce
   an artifact on disk (a markdown file, a commit, a PR comment). Examples:
   `plan`, `implement`, `judge`, `review-one`, `address-plan`,

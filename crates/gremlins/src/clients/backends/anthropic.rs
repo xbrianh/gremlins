@@ -6,15 +6,11 @@ use rig_core::http_client::DynHttpClient;
 use rig_core::providers::anthropic::{Anthropic, AnthropicConfig};
 
 use crate::clients::backend::{Backend, ClientError, RunParams};
-use crate::clients::cancel::CancelToken;
-use crate::clients::config::ProviderAuth;
 use crate::clients::interactive::InteractiveSession;
-use crate::clients::lazy_auth_http::{BearerStrategy, LazyAuthHttpClient};
 
 use crate::clients::native::NativeRunState;
 use crate::clients::params::{self, ResolvedParams};
 use crate::clients::protocol::{CompactionBlock, CompactionResult, CompletedRun};
-use crate::clients::token_provider::{self, TokenProvider};
 use rig_core::driver::DynModel;
 use rig_core::operation::Completion;
 use rig_reqwest::ReqwestClient;
@@ -23,8 +19,7 @@ use rig_reqwest::ReqwestClient;
 /// Current-generation models (Opus 5.5, Sonnet 5.5, Fable 5.1) support up to 128_000 output tokens.
 const DEFAULT_MAX_TOKENS: u64 = 128_000;
 
-/// Required by AnthropicConfig, but never sent: BearerStrategy removes the
-/// x-api-key header and supplies the identity provider's bearer token instead.
+/// Required by AnthropicConfig; the authenticated transport replaces this credential.
 const DYNAMIC_AUTH_PLACEHOLDER_KEY: &str = "unused";
 
 pub(crate) fn capture_compaction(
@@ -60,140 +55,75 @@ pub(crate) fn capture_compaction(
     accounting.capture_usage(&usage, raw, completed, false);
 }
 
-// ── AnthropicClientState ─────────────────────────────────────────────────
-
-/// Either a statically-built client (for ApiKey / Token auth) or the
-/// ingredients to build one dynamically per attempt (for identity-based auth).
-enum AnthropicClientState {
-    Static(Anthropic),
-    Dynamic {
-        token_provider: Arc<dyn TokenProvider>,
-        base_url: String,
-        http_client: DynHttpClient,
-        auth_scope: String,
-    },
-}
-
-// ── AnthropicBackend ─────────────────────────────────────────────────────
-
 pub struct AnthropicBackend {
-    state: NativeRunState<AnthropicClientState>,
+    state: NativeRunState<Anthropic>,
 }
 
 impl AnthropicBackend {
-    /// Build an Anthropic backend.
-    ///
-    /// Auth is resolved via [`crate::clients::config::azure_auth_method`]:
-    ///
-    /// | `anthropic.azure.auth` / `ANTHROPIC_AUTH` | Behaviour |
-    /// |---|---|
-    /// | (unset) | Static fallback: `anthropic.token` → `anthropic.api-key` |
-    /// | `"client-secret"` | Service principal via `AZURE_CLIENT_ID` / `AZURE_CLIENT_SECRET` / `AZURE_TENANT_ID` |
-    /// | `"cli"` | `az account get-access-token` |
-    /// | `"managed-identity"` | Azure IMDS endpoint |
-    /// | `"default"` | Chains client-secret → CLI → managed identity |
-    ///
-    /// For dynamic methods the client is built per attempt (token acquisition
-    /// is async).  Configuration errors (bad env vars) surface at first use.
     pub fn build(
         model: &str,
         native_block: &HashMap<String, Vec<String>>,
         extra_params: &indexmap::IndexMap<String, String>,
     ) -> Result<Arc<dyn Backend>, String> {
-        Self::build_inner(model, native_block, extra_params)
-            .map(|b| Arc::new(b) as Arc<dyn Backend>)
-    }
-
-    /// Shared construction — returns the concrete type so both `build`
-    /// and test helpers can call it.
-    fn build_inner(
-        model: &str,
-        native_block: &HashMap<String, Vec<String>>,
-        extra_params: &indexmap::IndexMap<String, String>,
-    ) -> Result<Self, String> {
+        let key = crate::clients::config::api_key("ANTHROPIC_API_KEY", "anthropic")
+            .ok_or_else(|| {
+                "Anthropic requires ANTHROPIC_API_KEY or anthropic.api-key in providers.yaml"
+                    .to_string()
+            })?;
         let base_url = crate::clients::config::base_url(
             "ANTHROPIC_BASE_URL",
             "anthropic",
             "https://api.anthropic.com",
         );
-
-        let auth_method = crate::clients::config::azure_auth_method(
-            "ANTHROPIC_AUTH",
+        Self::with_client(
             "anthropic",
-            "ANTHROPIC_TOKEN",
-            "ANTHROPIC_API_KEY",
-        )?;
+            AnthropicConfig::new(key)
+                .with_beta("compact-2026-09-04")
+                .with_base_url(&base_url)
+                .connect(DynHttpClient::new(ReqwestClient::default())),
+            model,
+            native_block,
+            extra_params,
+        )
+    }
 
+    pub(crate) fn with_transport(
+        provider: &'static str,
+        base_url: &str,
+        http_client: DynHttpClient,
+        model: &str,
+        native_block: &HashMap<String, Vec<String>>,
+        extra_params: &indexmap::IndexMap<String, String>,
+    ) -> Result<Arc<dyn Backend>, String> {
+        let client = AnthropicConfig::new(DYNAMIC_AUTH_PLACEHOLDER_KEY)
+            .with_beta("compact-2026-09-04")
+            .with_base_url(base_url)
+            .connect(http_client);
+        Self::with_client(provider, client, model, native_block, extra_params)
+    }
+
+    fn with_client(
+        provider: &'static str,
+        client: Anthropic,
+        model: &str,
+        native_block: &HashMap<String, Vec<String>>,
+        extra_params: &indexmap::IndexMap<String, String>,
+    ) -> Result<Arc<dyn Backend>, String> {
         let model = if model.is_empty() {
-            "claude-sonnet-4-6".to_string()
+            "claude-sonnet-4-6"
         } else {
-            model.to_string()
+            model
         };
-
-        let tool_filter = crate::clients::config::tool_filter(native_block);
-        let resolved = Self::resolve_params(extra_params)?;
-
-        let http_client = DynHttpClient::new(ReqwestClient::default());
-
-        // Resolve auth_scope once for dynamic auth — avoids re-reading
-        // settings.yaml on every token acquisition attempt.
-        let auth_scope = crate::clients::config::azure_auth_scope(
-            "ANTHROPIC_AUTH_SCOPE",
-            "anthropic",
-            "https://cognitiveservices.azure.com/.default",
-        );
-
-        let client_state = match auth_method {
-            ProviderAuth::ApiKey(key) => {
-                let client = AnthropicConfig::new(key.clone())
-                    .with_beta("compact-2026-09-04")
-                    .with_base_url(&base_url)
-                    .connect(http_client.clone());
-                AnthropicClientState::Static(client)
-            }
-            ProviderAuth::Token(token) => {
-                let client = AnthropicConfig::new(token.clone())
-                    .with_beta("compact-2026-09-04")
-                    .with_base_url(&base_url)
-                    .connect(http_client.clone());
-                AnthropicClientState::Static(client)
-            }
-            ProviderAuth::ClientSecret => AnthropicClientState::Dynamic {
-                token_provider: Arc::new(token_provider::ClientSecretProvider::new()),
-                base_url: base_url.clone(),
-                http_client: http_client.clone(),
-                auth_scope: auth_scope.clone(),
-            },
-            ProviderAuth::Cli => AnthropicClientState::Dynamic {
-                token_provider: Arc::new(token_provider::AzureCliProvider::new()),
-                base_url: base_url.clone(),
-                http_client: http_client.clone(),
-                auth_scope: auth_scope.clone(),
-            },
-            ProviderAuth::ManagedIdentity => AnthropicClientState::Dynamic {
-                token_provider: Arc::new(token_provider::ManagedIdentityProvider::new()),
-                base_url: base_url.clone(),
-                http_client: http_client.clone(),
-                auth_scope: auth_scope.clone(),
-            },
-            ProviderAuth::DefaultAzure => AnthropicClientState::Dynamic {
-                token_provider: Arc::new(token_provider::DefaultAzureProvider::new()),
-                base_url: base_url.clone(),
-                http_client: http_client.clone(),
-                auth_scope: auth_scope.clone(),
-            },
-        };
-
-        Ok(Self {
+        Ok(Arc::new(Self {
             state: NativeRunState::new(
-                client_state,
-                model,
-                tool_filter,
-                resolved,
+                client,
+                model.to_string(),
+                crate::clients::config::tool_filter(native_block),
+                Self::resolve_params(extra_params)?,
                 "AnthropicBackend",
-                "anthropic",
+                provider,
             ),
-        })
+        }))
     }
 }
 
@@ -201,33 +131,8 @@ impl AnthropicBackend {
 impl Backend for AnthropicBackend {
     fn build_model(&self, spec: &str) -> Option<DynModel<Completion>> {
         let (provider, model) = crate::model_uri::provider_and_model(spec)?;
-        if provider == "anthropic" {
-            match &self.state.client_state {
-                AnthropicClientState::Static(client) => Some(client.completion(&model).erase()),
-                AnthropicClientState::Dynamic {
-                    ref base_url,
-                    ref http_client,
-                    ref token_provider,
-                    ref auth_scope,
-                } => {
-                    // Wrap the HTTP client so the bearer token is acquired
-                    // lazily on the first request — make_model is synchronous
-                    // and cannot block on token acquisition.
-                    let wrapped = LazyAuthHttpClient::<BearerStrategy>::new(
-                        http_client.clone(),
-                        token_provider.clone(),
-                        auth_scope.clone(),
-                    );
-                    let client = AnthropicConfig::new(DYNAMIC_AUTH_PLACEHOLDER_KEY)
-                        .with_beta("compact-2026-09-04")
-                        .with_base_url(base_url)
-                        .connect(wrapped);
-                    Some(client.completion(&model).erase())
-                }
-            }
-        } else {
-            None
-        }
+        (provider == self.state.provider())
+            .then(|| self.state.client_state.completion(&model).erase())
     }
 
     async fn run(
@@ -235,40 +140,13 @@ impl Backend for AnthropicBackend {
         params: RunParams,
         interactive: InteractiveSession,
     ) -> Result<CompletedRun, ClientError> {
-        let ctx = crate::clients::agent::agent_loop::RunContext::from_params(params.clone());
-        let cancel = params.cancel_token.clone().unwrap_or_else(CancelToken::new);
-        let model_name = self.state.effective_model(ctx.params.model.as_deref());
+        let model_name = self.state.effective_model(params.model.as_deref());
 
-        let make_model = async {
-            match &self.state.client_state {
-                AnthropicClientState::Static(client) => Ok(client.completion(&model_name).erase()),
-                AnthropicClientState::Dynamic {
-                    token_provider,
-                    base_url,
-                    http_client,
-                    auth_scope,
-                } => {
-                    // Token is acquired lazily on first request — the
-                    // TokenProvider owns caching and refresh.
-                    let wrapped = LazyAuthHttpClient::<BearerStrategy>::new(
-                        http_client.clone(),
-                        token_provider.clone(),
-                        auth_scope.clone(),
-                    );
-                    let client = AnthropicConfig::new(DYNAMIC_AUTH_PLACEHOLDER_KEY)
-                        .with_beta("compact-2026-09-04")
-                        .with_base_url(base_url)
-                        .connect(wrapped);
-                    Ok(client.completion(&model_name).erase())
-                }
-            }
-        };
+        let make_model = async { Ok(self.state.client_state.completion(&model_name).erase()) };
 
         self.state
-            .single_attempt(
-                &params.prompt,
-                ctx,
-                cancel,
+            .run_attempt(
+                params,
                 interactive,
                 crate::clients::native::PreserveReasoning::Yes,
                 make_model,
@@ -287,7 +165,7 @@ impl Backend for AnthropicBackend {
     }
 
     fn name(&self) -> &'static str {
-        "anthropic"
+        self.state.provider()
     }
 
     async fn compact(
@@ -298,26 +176,7 @@ impl Backend for AnthropicBackend {
         use rig_core::http_client::HttpClientExt;
         use rig_core::wire::{Body, Mode, Operation, Wire};
 
-        let driver = match &self.state.client_state {
-            AnthropicClientState::Static(client) => client.completion(&context.model),
-            AnthropicClientState::Dynamic {
-                token_provider,
-                base_url,
-                http_client,
-                auth_scope,
-            } => {
-                let wrapped = LazyAuthHttpClient::<BearerStrategy>::new(
-                    http_client.clone(),
-                    token_provider.clone(),
-                    auth_scope.clone(),
-                );
-                AnthropicConfig::new(DYNAMIC_AUTH_PLACEHOLDER_KEY)
-                    .with_beta("compact-2026-09-04")
-                    .with_base_url(base_url)
-                    .connect(wrapped)
-                    .completion(&context.model)
-            }
-        };
+        let driver = self.state.client_state.completion(&context.model);
         let mut context = context.clone();
         let extra = context.extra.get_or_insert_with(|| serde_json::json!({}));
         let extra = extra.as_object_mut().ok_or_else(|| ClientError::Runtime {
@@ -349,7 +208,7 @@ impl Backend for AnthropicBackend {
         let mut accounting = context.usage_attribution.as_ref().map(|owner| {
             let mut usage = crate::clients::request_usage::RequestUsage::new(
                 &owner.route,
-                "anthropic",
+                self.state.provider(),
                 &context.model,
                 &owner.agent_id,
             );
@@ -546,33 +405,6 @@ impl Backend for AnthropicBackend {
 // ── tests ────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
-#[derive(Debug, PartialEq)]
-pub(crate) enum ClientStateVariant {
-    Static,
-    Dynamic,
-}
-
-#[cfg(test)]
-impl AnthropicBackend {
-    pub(crate) fn client_state_variant(&self) -> ClientStateVariant {
-        match &self.state.client_state {
-            AnthropicClientState::Static(_) => ClientStateVariant::Static,
-            AnthropicClientState::Dynamic { .. } => ClientStateVariant::Dynamic,
-        }
-    }
-
-    /// Test-only build that returns the concrete type so tests can inspect
-    /// internal state before it is erased to `Arc<dyn Backend>`.
-    pub(crate) fn build_concrete(
-        model: &str,
-        native_block: &HashMap<String, Vec<String>>,
-        extra_params: &indexmap::IndexMap<String, String>,
-    ) -> Result<Self, String> {
-        Self::build_inner(model, native_block, extra_params)
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use crate::events::{CorrId, EventContext, EventRoute};
@@ -656,20 +488,7 @@ mod tests {
         }
     }
 
-    struct CompactToken(std::sync::Mutex<Vec<String>>);
-
-    #[async_trait]
-    impl TokenProvider for CompactToken {
-        async fn get_token(
-            &self,
-            scope: &str,
-        ) -> Result<String, token_provider::TokenProviderError> {
-            self.0.lock().unwrap().push(scope.into());
-            Ok("fresh-compact-token".into())
-        }
-    }
-
-    async fn compact_matches_streaming_wire(auth: &str) {
+    async fn compact_matches_streaming_wire(response: &str) {
         use rig_core::completion::message::{
             AssistantContent, AssistantMessage, Reasoning, ToolCall, ToolFunction,
         };
@@ -681,9 +500,9 @@ mod tests {
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}/gateway", listener.local_addr().unwrap());
-        let null_summary = auth == "null-summary";
-        let http_failure = auth == "http-failure";
-        let unreadable = auth == "unreadable-error";
+        let null_summary = response == "null-summary";
+        let http_failure = response == "http-failure";
+        let unreadable = response == "unreadable-error";
         let server = std::thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
             stream
@@ -793,37 +612,9 @@ mod tests {
         };
         let streaming: serde_json::Value = serde_json::from_slice(bytes).unwrap();
         assert_eq!(streaming["stream"], true);
-        let token = Arc::new(CompactToken(Default::default()));
-        let dynamic = auth == "dynamic";
-        let backend: Arc<dyn Backend> = if dynamic {
-            let state = AnthropicClientState::Dynamic {
-                token_provider: token.clone(),
-                base_url: base,
-                http_client: DynHttpClient::new(ReqwestClient::default()),
-                auth_scope: "compact-scope".into(),
-            };
-            Arc::new(AnthropicBackend {
-                state: NativeRunState::new(
-                    state,
-                    "different-default-model".into(),
-                    None,
-                    AnthropicBackend::resolve_params(&Default::default()).unwrap(),
-                    "AnthropicBackend",
-                    "anthropic",
-                ),
-            })
-        } else {
-            // Exercise production construction, including its beta configuration,
-            // rather than injecting the reference client into the backend.
+        let backend = {
             let mut guard = isolated_env();
-            guard.set(
-                if auth == "token" {
-                    "ANTHROPIC_TOKEN"
-                } else {
-                    "ANTHROPIC_API_KEY"
-                },
-                "configured-key",
-            );
+            guard.set("ANTHROPIC_API_KEY", "configured-key");
             guard.set("ANTHROPIC_BASE_URL", &base);
             AnthropicBackend::build(
                 "different-default-model",
@@ -909,13 +700,6 @@ mod tests {
         assert!(headers.contains("anthropic-version: 2023-06-01"));
         assert!(headers.contains("anthropic-beta: compact-2026-09-04"));
         assert!(headers.contains("content-type: application/json"));
-        if dynamic {
-            assert!(headers.contains("authorization: bearer fresh-compact-token"));
-            assert!(!headers.contains("x-api-key:"));
-            assert_eq!(*token.0.lock().unwrap(), vec!["compact-scope"]);
-        } else {
-            assert!(headers.contains("x-api-key: configured-key"));
-        }
         let captured_messages = body["messages"].as_array().unwrap();
         assert_eq!(captured_messages.len(), 3);
         assert_eq!(captured_messages[0]["role"], "user");
@@ -953,16 +737,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn production_compact_matches_streaming_wire_static_token() {
-        compact_matches_streaming_wire("token").await;
-    }
-
-    #[tokio::test]
-    async fn production_compact_matches_streaming_wire_dynamic() {
-        compact_matches_streaming_wire("dynamic").await;
-    }
-
-    #[tokio::test]
     async fn production_compact_null_summary_still_publishes_charge() {
         compact_matches_streaming_wire("null-summary").await;
     }
@@ -979,13 +753,7 @@ mod tests {
 
     fn scrub_anthropic_env(guard: &mut EnvGuard) {
         guard.remove("ANTHROPIC_API_KEY");
-        guard.remove("ANTHROPIC_TOKEN");
         guard.remove("ANTHROPIC_BASE_URL");
-        guard.remove("ANTHROPIC_AUTH");
-        guard.remove("ANTHROPIC_AUTH_SCOPE");
-        guard.remove("AZURE_CLIENT_ID");
-        guard.remove("AZURE_CLIENT_SECRET");
-        guard.remove("AZURE_TENANT_ID");
     }
 
     fn isolated_env() -> EnvGuard {
@@ -997,63 +765,19 @@ mod tests {
         guard
     }
 
-    #[test]
-    fn build_rejects_missing_credentials() {
-        let _guard = isolated_env();
-
-        let result = AnthropicBackend::build(
-            "claude-sonnet-4-6",
-            &HashMap::new(),
-            &indexmap::IndexMap::new(),
-        );
-        let err = result.expect_err("should be an error");
-        assert!(err.contains("no credentials for provider"), "got: {err}");
-    }
-
-    #[test]
-    fn identity_auth_produces_dynamic_state() {
-        let mut guard = isolated_env();
-        guard.set("ANTHROPIC_AUTH", "cli");
-        let backend = AnthropicBackend::build_concrete(
-            "claude-sonnet-4-6",
-            &HashMap::new(),
-            &indexmap::IndexMap::new(),
-        )
-        .unwrap();
-        // Verify the concrete variant before it's erased to Arc<dyn Backend>.
-        assert!(
-            matches!(backend.client_state_variant(), ClientStateVariant::Dynamic),
-            "CLI auth must produce Dynamic state"
-        );
-    }
-
-    #[test]
-    fn build_with_auth_unknown_rejected() {
-        let mut guard = isolated_env();
-        guard.set("ANTHROPIC_AUTH", "bogus");
-        let result = AnthropicBackend::build(
-            "claude-sonnet-4-6",
-            &HashMap::new(),
-            &indexmap::IndexMap::new(),
-        );
-        let err = result.expect_err("should be an error");
-        assert!(err.contains("unknown auth value"), "got: {err}");
-    }
-
     // ── max_tokens resolution tests ──────────────────────────────────
 
     /// `max_tokens=8192` in client params overrides the default.
     #[test]
-    fn build_max_tokens_override_8192() {
+    fn max_tokens_override_8192() {
         let mut guard = isolated_env();
         guard.set("ANTHROPIC_API_KEY", "sk-ant-test");
-
         let mut extra = indexmap::IndexMap::new();
         extra.insert("max_tokens".into(), "8192".into());
 
-        let backend =
-            AnthropicBackend::build_concrete("claude-sonnet-4-6", &HashMap::new(), &extra).unwrap();
-        assert_eq!(backend.state.resolved.max_tokens, Some(8192));
+        let backend = AnthropicBackend::build("claude-sonnet-4-6", &HashMap::new(), &extra)
+            .unwrap();
+        assert_eq!(backend.resolved_params().unwrap().max_tokens, Some(8192));
     }
 
     /// A malformed `max_tokens` value (not a valid u64) is a build error.
@@ -1092,64 +816,40 @@ mod tests {
 
     // ── cache_control default / override tests ───────────────────────
 
-    /// Explicit `cache_control=null` is preserved (not overwritten by the default).
     #[test]
-    fn cache_control_null_preserved() {
+    fn explicit_cache_control_overrides_are_preserved() {
         let mut guard = isolated_env();
         guard.set("ANTHROPIC_API_KEY", "sk-ant-test");
-
-        let mut extra = indexmap::IndexMap::new();
-        extra.insert("cache_control".into(), "null".into());
-
-        let backend =
-            AnthropicBackend::build_concrete("claude-sonnet-4-6", &HashMap::new(), &extra).unwrap();
-
-        let val = backend.state.resolved.additional.get("cache_control");
-        assert!(
-            val.is_some(),
-            "cache_control key must still be present when set to null"
-        );
-        assert_eq!(
-            val.unwrap(),
-            &serde_json::Value::Null,
-            "explicit cache_control=null must not be overwritten"
-        );
+        for expected in [
+            serde_json::Value::Null,
+            serde_json::json!({"type": "ephemeral", "ttl": "1h"}),
+        ] {
+            let mut extra = indexmap::IndexMap::new();
+            extra.insert("cache_control".into(), expected.to_string());
+            let backend = AnthropicBackend::build("claude-sonnet-4-6", &HashMap::new(), &extra)
+                .unwrap();
+            assert_eq!(
+                backend.resolved_params().unwrap().additional.get("cache_control"),
+                Some(&expected)
+            );
+        }
     }
 
     // ── make_model tests ────────────────────────────────────────────
 
-    /// `make_model` for a Static (API-key) client returns Some.
+    /// `make_model` for an API-key client returns Some.
     #[test]
-    fn make_model_static_client() {
+    fn make_model_api_key_client() {
         let mut guard = isolated_env();
         guard.set("ANTHROPIC_API_KEY", "sk-ant-test");
-        let backend = AnthropicBackend::build_concrete(
+        let backend = AnthropicBackend::build(
             "claude-sonnet-4-6",
             &HashMap::new(),
             &indexmap::IndexMap::new(),
         )
         .unwrap();
         let model = backend.build_model("anthropic/claude-sonnet-4-6");
-        assert!(model.is_some(), "Static client must produce a model");
-    }
-
-    /// `make_model` for a Dynamic (CLI auth) client returns Some.
-    /// The lazy wrapper holds the same TokenProvider as single_attempt.
-    #[test]
-    fn make_model_dynamic_client() {
-        let mut guard = isolated_env();
-        guard.set("ANTHROPIC_AUTH", "cli");
-        let backend = AnthropicBackend::build_concrete(
-            "claude-sonnet-4-6",
-            &HashMap::new(),
-            &indexmap::IndexMap::new(),
-        )
-        .unwrap();
-        let model = backend.build_model("anthropic/claude-sonnet-4-6");
-        assert!(
-            model.is_some(),
-            "Dynamic client must produce a model (lazy token acquisition)"
-        );
+        assert!(model.is_some(), "API-key client must produce a model");
     }
 
     /// `make_model` returns None for non-anthropic provider specs.
@@ -1157,40 +857,13 @@ mod tests {
     fn make_model_rejects_other_providers() {
         let mut guard = isolated_env();
         guard.set("ANTHROPIC_API_KEY", "sk-ant-test");
-        let backend = AnthropicBackend::build_concrete(
+        let backend = AnthropicBackend::build(
             "claude-sonnet-4-6",
             &HashMap::new(),
             &indexmap::IndexMap::new(),
         )
         .unwrap();
         assert!(backend.build_model("openai/gpt-4o").is_none());
-        assert!(backend.build_model("azure-openai/gpt-4o").is_none());
     }
 
-    /// Explicit `cache_control` with a custom TTL wins over the default.
-    #[test]
-    fn cache_control_custom_ttl_wins() {
-        let mut guard = isolated_env();
-        guard.set("ANTHROPIC_API_KEY", "sk-ant-test");
-
-        let mut extra = indexmap::IndexMap::new();
-        extra.insert(
-            "cache_control".into(),
-            "{\"type\":\"ephemeral\",\"ttl\":\"1h\"}".into(),
-        );
-
-        let backend =
-            AnthropicBackend::build_concrete("claude-sonnet-4-6", &HashMap::new(), &extra).unwrap();
-
-        let val = backend.state.resolved.additional.get("cache_control");
-        assert!(
-            val.is_some(),
-            "cache_control must be present when explicitly set"
-        );
-        assert_eq!(
-            val.unwrap(),
-            &serde_json::json!({"type": "ephemeral", "ttl": "1h"}),
-            "user-supplied cache_control must not be overwritten"
-        );
-    }
 }

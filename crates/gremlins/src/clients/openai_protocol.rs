@@ -322,7 +322,7 @@ mod tests {
 
     #[test]
     fn empty_model_params() {
-        for provider in ["openai", "azure-openai", "openrouter", "xai"] {
+        for provider in ["openai", "openrouter", "xai"] {
             let resolved = resolve_openai_protocol(provider, &IndexMap::new()).unwrap();
             assert!(!resolved.additional.contains_key("reasoning"));
         }
@@ -350,7 +350,7 @@ mod tests {
                 serde_json::json!({"reasoning": "high", "parallel_tool_calls": true}),
             ),
         ];
-        for provider in ["openai", "azure-openai", "openrouter", "xai"] {
+        for provider in ["openai", "openrouter", "xai"] {
             for (query, expected) in &cases {
                 let spec =
                     crate::model_uri::ModelURI::parse(&format!("{provider}/test-model?{query}"))
