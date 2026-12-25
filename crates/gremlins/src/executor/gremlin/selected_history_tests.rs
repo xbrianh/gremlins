@@ -10,7 +10,7 @@ use serde_json::{Map, Value};
 
 fn install_history_bytes(store: &dyn StateStore, checkpoint: &[u8], offset: u64, bytes: &[u8]) {
     let current = store.read_checkpoint().unwrap();
-    let append = CheckpointAppend::new(ReservedStream::SLOT_0, offset, bytes.to_vec());
+    let append = CheckpointAppend::new(ReservedStream::JOURNAL, offset, bytes.to_vec());
     store
         .replace_checkpoint_with_append(current.version(), checkpoint, &append)
         .unwrap();

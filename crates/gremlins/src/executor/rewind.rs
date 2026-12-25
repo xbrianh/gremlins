@@ -647,7 +647,7 @@ mod tests {
             .await
             .is_err());
         }
-        let _corrupt = crate::executor::state::obstruct(
+        let _corrupt = crate::executor::gremlin::obstruct(
             "gr-test",
             crate::executor::state::StoredObject::Registry,
         );

@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 
 use super::checkpoint_edit::{edit_checkpoint, Change};
 use super::Gremlin;
-use crate::executor::state::{self, contracts::StateError};
+use crate::executor::state::contracts::StateError;
 
 pub(in crate::executor) enum PersistedStop {
     Unknown,
@@ -30,7 +30,7 @@ impl Gremlin {
                 _ => {}
             }
             checkpoint.insert("status".into(), json!("stopped"));
-            checkpoint.insert("ended_at".into(), json!(state::now_stamp()));
+            checkpoint.insert("ended_at".into(), json!(crate::core::clock::now_stamp()));
             Ok::<_, StateError>(Change::Write(PersistedStop::MarkedStopped))
         })
         .unwrap_or_else(|error| PersistedStop::UpdateFailed(error.to_string()))

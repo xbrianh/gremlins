@@ -1,6 +1,5 @@
 //! Artifact file probes and filesystem registry, localization, and fork seeding.
 use super::contracts::check_writer;
-use super::contracts::{is_file_artifact, storage_work_scope, submit_blocking};
 use super::contracts::{BindingSelection, MissingArtifact, StateError};
 use super::durable::{durable_replace, read_optional_bytes};
 use super::filesystem::FileSystemStateStore;
@@ -8,6 +7,11 @@ use crate::artifacts::uri::Uri;
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
+
+/// Whether a binding names a local payload file this backend can copy.
+pub(super) fn is_file_artifact(binding: &str) -> bool {
+    binding.starts_with('/')
+}
 
 pub(super) fn read_base_registry(path: &Path) -> Result<HashMap<String, String>, StateError> {
     decode_base_registry(read_optional_bytes(path)?.as_deref())
@@ -148,49 +152,46 @@ impl FileSystemStateStore {
         }
     }
 
-    /// Each physical submission retains its actual destination backing independently
-    /// of writer drains, through disposal of an abandoned completion.
+    /// Placement registers with this backing's writers, so `drain_writers` waits for it.
     async fn submit_artifact_write<R: Send + 'static>(
         &self,
         job: impl FnOnce() -> std::io::Result<R> + Send + 'static,
-    ) -> std::io::Result<R> {
-        storage_work_scope(std::sync::Arc::new(self.root.clone()), submit_blocking(job))
+    ) -> Result<R, StateError> {
+        let root = self.root.clone();
+        self.writers
+            .run(move |_| {
+                let _root = root;
+                Ok(job()?)
+            })
             .await
-            .map_err(std::io::Error::other)?
     }
 
     /// Compute the canonical filesystem path for `uri` without touching the registry.
     async fn path_for_uri(&self, uri: &Uri) -> Result<String, Box<dyn std::error::Error>> {
-        let key = uri.to_string();
         if uri.scheme != "artifact" {
             log::warn!(
                 "path_for_uri({:?}): unrecognized scheme {:?} — typo? (expected 'artifact')",
-                key,
+                uri.to_string(),
                 uri.scheme,
             );
         }
-        let name = uri.path.trim_start_matches('/').to_string();
+        let name = uri.path.trim_start_matches('/');
+        super::blob_names::validate_blob_name(name)?;
         let ad = self.artifact_dir();
-        let path = ad.join(&name);
-        // Ensure artifact_dir exists before canonicalizing
-        let directory = ad.clone();
-        self.submit_artifact_write(move || std::fs::create_dir_all(directory))
+        let path = ad.join(name);
+        let (Some(parent), Some(file_name)) = (path.parent(), path.file_name()) else {
+            return Err(Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("artifact URI names no file: {uri}"),
+            )));
+        };
+        let parent = parent.to_path_buf();
+        self.submit_artifact_write(move || std::fs::create_dir_all(parent))
             .await?;
         let base = tokio::fs::canonicalize(&ad).await?;
-        // Create parent dirs so parent-side canonicalization works
-        if let Some(parent) = path.parent() {
-            let parent = parent.to_path_buf();
-            self.submit_artifact_write(move || std::fs::create_dir_all(parent))
-                .await?;
-        }
-        // Resolve parent to handle symlinks, then rejoin filename (file may not exist yet)
-        let parent_resolved = path
-            .parent()
-            .ok_or_else(|| {
-                std::io::Error::new(std::io::ErrorKind::InvalidInput, "no parent directory")
-            })?
-            .canonicalize()?;
-        let resolved = parent_resolved.join(path.file_name().unwrap());
+        let resolved = tokio::fs::canonicalize(path.parent().expect("checked above"))
+            .await?
+            .join(file_name);
         if !resolved.starts_with(&base) {
             return Err(Box::new(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,

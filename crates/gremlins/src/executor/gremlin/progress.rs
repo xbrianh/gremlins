@@ -3,11 +3,11 @@ use super::*;
 use std::collections::{HashSet, VecDeque};
 
 use super::artifact_reads::{merge_outputs, OUTPUTS};
+use crate::core::clock::now_stamp;
 use crate::executor::checkout::Checkout;
 use crate::executor::state::contracts::{
     ArtifactRead, CancellationToken, CheckpointAppend, DuplicateArtifact,
 };
-use crate::executor::state::now_stamp;
 use futures::future::Either;
 
 pub(in crate::executor) enum PublicationBatch {

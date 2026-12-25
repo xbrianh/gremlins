@@ -5,7 +5,6 @@ use super::{spawn_test_actor, TestRegistry};
 use crate::clients::agent::scripted::{named_mock, reply_turn, ScriptedBackend};
 use crate::clients::client::install_test_backend;
 use crate::executor::gremlin::Attempt;
-use crate::executor::state;
 use crate::executor::supervisor::{handle_launch, handle_resume};
 use crate::executor::test_harness::ResumeFixture;
 use crate::test_support::Sandbox;
@@ -63,7 +62,7 @@ pub(super) fn initial_cursor(fixture: &ResumeFixture, name: &str) -> Value {
 #[allow(clippy::await_holding_lock)]
 async fn resume_reloads_project_settings_but_keeps_launch_models() {
     let sandbox = Sandbox::with_config(Some("default-model: openai/true\n"));
-    let suffix = state::token_hex(8);
+    let suffix = crate::core::entropy::token_hex(8);
     let specs: Vec<_> = ["first", "second"]
         .into_iter()
         .map(|name| format!("openai/project-{name}-{suffix}"))

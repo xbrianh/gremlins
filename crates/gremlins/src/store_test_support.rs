@@ -13,20 +13,20 @@ use tempfile::TempDir;
 /// Append one serialized usage line to the initialized worker's log.
 pub fn append_watch_usage(gremlin: &Gremlin, bytes: &[u8]) {
     let status = gremlin.status_view();
-    watch_fixture::append_worker_log(&status.id, &status.state_dir, bytes);
+    watch_fixture::append_worker_log(&status.id, bytes);
 }
 
 /// Replace the worker's history with the ordered observations made by the test.
 pub fn replace_watch_usage_history(gremlin: &Gremlin, records: &[String]) {
     let status = gremlin.status_view();
     let history = format!("{}\n", records.join("\n"));
-    watch_fixture::overwrite_worker_history(&status.id, &status.state_dir, history.as_bytes());
+    watch_fixture::overwrite_worker_history(&status.id, history.as_bytes());
 }
 
 /// Replace only the summary, leaving ledger accounting independent.
 pub fn replace_watch_usage_summary(gremlin: &Gremlin, token_usage: Value, revision: u64) {
     let status = gremlin.status_view();
-    let (bytes, replacement) = watch_fixture::read_worker_checkpoint(&status.id, &status.state_dir);
+    let (bytes, replacement) = watch_fixture::read_worker_checkpoint(&status.id);
     let mut checkpoint: Value = serde_json::from_slice(&bytes).expect("decode Watch checkpoint");
     checkpoint["token_usage"] = token_usage;
     checkpoint["usage_revision"] = json!(revision);
@@ -36,7 +36,7 @@ pub fn replace_watch_usage_summary(gremlin: &Gremlin, token_usage: Value, revisi
 /// Damage only the accounting companion after a successful usage read.
 pub fn corrupt_watch_usage_companion(gremlin: &Gremlin) {
     let status = gremlin.status_view();
-    watch_fixture::corrupt_worker_companion(&status.id, &status.state_dir, b"corrupt");
+    watch_fixture::corrupt_worker_companion(&status.id, b"corrupt");
 }
 
 /// Replace one of the fixed active-invocation discovery snapshots.
@@ -116,14 +116,14 @@ pub fn seed_deleted_replay() -> (ReplayLog, ReplayCleanup) {
 
 /// Seed the unfinished replay checkpoint, retaining an explicit null exit code.
 pub fn seed_unfinished_replay() -> (ReplayLog, ReplayCleanup) {
-    crate::executor::state::seed_unfinished(
+    crate::executor::state::seed_replay_run(
         &serde_json::to_vec(&json!({"id":"gr-replay-test","exit_code":null})).unwrap(),
     )
 }
 
 /// Seed the completed replay checkpoint, leaving completion evidence untouched.
 pub fn seed_completed_replay() -> (ReplayLog, ReplayCleanup) {
-    crate::executor::state::seed_completed(
+    crate::executor::state::seed_replay_run(
         &serde_json::to_vec(&json!({"id":"gr-replay-test","exit_code":0})).unwrap(),
     )
 }
@@ -149,7 +149,7 @@ pub fn reserve_replay_failure() -> (String, ReplayCleanup) {
 /// Capture only the existing run's operational log, without changing the run.
 pub fn capture_run_replay_log(gremlin: &crate::executor::gremlin::Gremlin) -> RunReplayLog {
     let status = gremlin.status_view();
-    crate::executor::state::capture_run(&status.id, status.log_file())
+    crate::executor::state::capture_run(&status.id)
 }
 
 fn seed_replay_checkpoint(id: &str, checkpoint: Value) -> ReplayLog {
@@ -530,5 +530,7 @@ impl CliLogObservation<'_> {
 }
 
 pub fn poll_cli_startup_log(root: &TempDir) -> Option<CliLogObservation<'_>> {
-    cli_fixture::poll_startup_log(root).map(|location| CliLogObservation { location })
+    cli_fixture::poll_finished_log(root).map(|log| CliLogObservation {
+        location: log.into_location(),
+    })
 }

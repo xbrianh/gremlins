@@ -5,7 +5,7 @@ use serde_json::{Map, Value};
 #[cfg(test)]
 use super::contracts::StateStore;
 #[cfg(test)]
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 #[cfg(feature = "store-test-support")]
 pub(crate) fn persist_compact_usage_listing(initial: &Map<String, Value>) {
@@ -42,21 +42,6 @@ impl QueryDiskEvidence {
         super::marker_fixture::self_referential_finished_symlink(&self.directory);
     }
 
-    pub(in crate::executor) fn assert_artifact_display(&self, actual: &Path) {
-        assert_eq!(actual, self.directory.join("artifacts"));
-    }
-
-    pub(in crate::executor) fn assert_artifact_json(&self, actual: &Value) {
-        assert_eq!(
-            actual,
-            self.directory.join("artifacts").to_string_lossy().as_ref()
-        );
-    }
-
-    pub(in crate::executor) fn assert_log_display(&self, actual: &Path) {
-        assert_eq!(actual, self.directory.join("log"));
-    }
-
     pub(in crate::executor) fn checkpoint_bytes(&self) -> Vec<u8> {
         std::fs::read(self.directory.join("state.json")).unwrap()
     }
@@ -77,13 +62,5 @@ impl QueryDiskEvidence {
 
     pub(in crate::executor) fn write_closed(&self) {
         super::marker_fixture::write_closed(&self.directory).unwrap();
-    }
-
-    pub(in crate::executor) fn assert_state_display(&self, actual: &Path) {
-        assert_eq!(actual, self.directory);
-    }
-
-    pub(in crate::executor) fn assert_other_state_display(&self, actual: &Path) {
-        assert_ne!(actual, self.directory);
     }
 }

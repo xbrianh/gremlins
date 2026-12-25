@@ -9,7 +9,7 @@ use crate::config;
 use crate::definition::StaticDefinition;
 use crate::executor::checkout::Checkout;
 use crate::executor::state;
-use crate::executor::state::contracts::{ArtifactRead, BindingSelection};
+use crate::executor::state::contracts::{ArtifactRead, BindingSelection, SuccessorWrite};
 use crate::executor::RunError;
 use crate::stage_spec::node::StageSpec;
 
@@ -71,10 +71,12 @@ pub(in crate::executor) fn prepare_rewind_destination(
 }
 
 /// The successor carries the run log, token usage and definition snapshot.
+const RESUME_CONFLICT: &str = "resume conflict: state changed since planning";
+
 const SUCCESSOR_COPIES: [state::contracts::NamespaceCopySlot; 3] = [
-    state::contracts::NamespaceCopySlot::SLOT_0,
-    state::contracts::NamespaceCopySlot::SLOT_1,
-    state::contracts::NamespaceCopySlot::SLOT_2,
+    state::contracts::NamespaceCopySlot::RUN_LOG,
+    state::contracts::NamespaceCopySlot::USAGE_ROWS,
+    state::contracts::NamespaceCopySlot::DEFINITION,
 ];
 
 pub(in crate::executor) async fn publish_rewind(
@@ -85,7 +87,7 @@ pub(in crate::executor) async fn publish_rewind(
 ) -> Result<Box<dyn state::contracts::StateStore + Send + Sync>, Box<dyn std::error::Error>> {
     let (snapshot, observed) = history::read_planning_pair(source)?;
     if &observed != expected {
-        return Err("resume conflict: state changed since planning".into());
+        return Err(RESUME_CONFLICT.into());
     }
     let outputs = observed
         .get(super::artifact_reads::OUTPUTS)
@@ -101,14 +103,18 @@ pub(in crate::executor) async fn publish_rewind(
             _ => Some(BindingSelection::Base { key: key.clone() }),
         })
         .collect();
-    source
+    match source
         .publish_successor(
             snapshot.version(),
             &selections,
             checkpoint,
             &SUCCESSOR_COPIES,
         )
-        .await
+        .await?
+    {
+        SuccessorWrite::Published(successor) => Ok(successor),
+        SuccessorWrite::Conflict => Err(RESUME_CONFLICT.into()),
+    }
 }
 
 /// Publish `fields` over the planned state if it is unchanged since planning.
@@ -118,7 +124,7 @@ pub(super) fn publish_resume(
     expected: &serde_json::Map<String, Value>,
     fields: &serde_json::Map<String, Value>,
 ) -> Result<(), String> {
-    let conflict = || "resume conflict: state changed since planning".to_owned();
+    let conflict = || RESUME_CONFLICT.to_owned();
     let (snapshot, observed) =
         history::read_planning_pair(store).map_err(|error| error.to_string())?;
     if &observed != expected {
@@ -127,7 +133,7 @@ pub(super) fn publish_resume(
     let mut destination = snapshot.decode_object().map_err(|e| e.to_string())?;
     destination.extend(fields.clone());
     let bytes = serde_json::to_vec(&destination).map_err(|e| e.to_string())?;
-    super::FINISHED_SLOT
+    super::MarkerSlot::FINISHED
         .delete(store)
         .map_err(|error| error.to_string())?;
     match store
@@ -403,8 +409,8 @@ impl Gremlin {
         let current_attempt = super::scalar_string(expected_state.get("attempt"));
         running.extend(serde_json::json!({
             "status": "running", "ended_at": null, "exit_code": null,
-            "pid": std::process::id(), "pid_recorded_at": state::now_stamp(),
-            "attempt": format!("{}-resume-{}", if current_attempt.is_empty() { "1" } else { &current_attempt }, state::token_hex(2)),
+            "pid": std::process::id(), "pid_recorded_at": crate::core::clock::now_stamp(),
+            "attempt": format!("{}-resume-{}", if current_attempt.is_empty() { "1" } else { &current_attempt }, crate::core::entropy::token_hex(2)),
         }).as_object().unwrap().clone());
 
         let resume_stage = if let Some(target) = requested_stage {
@@ -497,7 +503,7 @@ mod snapshot_tests {
             .unwrap());
         assert!(snapshot_has_bail(store.as_ref(), &snapshot).is_err());
         diagnostic.delete(store.as_ref()).unwrap();
-        let _obstruction = state::obstruct(&id, state::StoredObject::Diagnostic("1"));
+        let _obstruction = super::super::obstruct(&id, state::StoredObject::Diagnostic("1"));
         assert!(snapshot_has_bail(store.as_ref(), &snapshot).is_err());
     }
 
@@ -594,10 +600,7 @@ mod snapshot_tests {
         let error = publish_rewind(store.as_ref(), &expected, &[], &destination)
             .await
             .unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "resume conflict: state changed since planning"
-        );
+        assert_eq!(error.to_string(), RESUME_CONFLICT);
         assert_eq!(history::materialize(store.as_ref()), changed);
     }
 }

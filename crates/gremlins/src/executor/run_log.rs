@@ -81,11 +81,11 @@ impl RunLog {
 }
 
 async fn open(store: &Arc<dyn StateStore>) -> Result<(Box<dyn StreamWriter>, bool), StateError> {
-    let writer = AppendSlot::SLOT_0.append(store.as_ref()).await?;
+    let writer = AppendSlot::RUN_LOG.append(store.as_ref()).await?;
     let store = store.clone();
     let tail = tokio::task::spawn_blocking(move || {
-        let len = AppendSlot::SLOT_0.read(store.as_ref(), 0..0)?.len;
-        AppendSlot::SLOT_0.read(store.as_ref(), len.saturating_sub(1)..len)
+        let len = AppendSlot::RUN_LOG.read(store.as_ref(), 0..0)?.len;
+        AppendSlot::RUN_LOG.read(store.as_ref(), len.saturating_sub(1)..len)
     })
     .await
     .map_err(|e| StateError::Other(e.to_string()))??;
@@ -100,7 +100,9 @@ struct DisplayBatch {
 async fn visible_len(store: &Arc<dyn StateStore>) -> Result<u64, StateError> {
     let store = store.clone();
     tokio::task::spawn_blocking(move || {
-        AppendSlot::SLOT_0.read(store.as_ref(), 0..0).map(|c| c.len)
+        AppendSlot::RUN_LOG
+            .read(store.as_ref(), 0..0)
+            .map(|c| c.len)
     })
     .await
     .map_err(|e| StateError::Other(e.to_string()))?
@@ -114,7 +116,7 @@ async fn write_display(
     let offset = if let Some(start) = batch.start {
         // A failed write may have published any prefix, even before returning an error.
         // Reopen without sealing: these bytes belong to the batch we still own.
-        *writer = Some(AppendSlot::SLOT_0.append(store.as_ref()).await?);
+        *writer = Some(AppendSlot::RUN_LOG.append(store.as_ref()).await?);
         visible_len(store).await?.saturating_sub(start) as usize
     } else {
         if writer.is_none() {
@@ -367,7 +369,7 @@ mod tests {
                 let event = usage(n, 7);
                 let line = encode_usage_line(&event).unwrap().into_bytes();
                 log.durable_append(line.clone()).await.unwrap();
-                let bytes = AppendSlot::SLOT_0
+                let bytes = AppendSlot::RUN_LOG
                     .read(store.as_ref(), 0..u64::MAX)
                     .unwrap()
                     .bytes;
@@ -390,7 +392,7 @@ mod tests {
         a.unwrap();
         b.unwrap();
         assert!(log.durable_append(b"late\n".to_vec()).await.is_err());
-        let bytes = AppendSlot::SLOT_0
+        let bytes = AppendSlot::RUN_LOG
             .read(store.as_ref(), 0..u64::MAX)
             .unwrap()
             .bytes;
@@ -419,7 +421,7 @@ mod tests {
             ledger.totals(&[crate::events::CorrId::new()]).prompt_tokens,
             Some(112)
         );
-        AppendSlot::SLOT_0
+        AppendSlot::RUN_LOG
             .append(store.as_ref())
             .await
             .unwrap()
@@ -439,7 +441,7 @@ mod tests {
             ))
             .unwrap();
         let log = RunLog::start(store.clone(), "batch".into(), Some(subscription));
-        assert!(AppendSlot::SLOT_0
+        assert!(AppendSlot::RUN_LOG
             .read(store.as_ref(), 0..u64::MAX)
             .is_err());
         let seed = encode_usage_line(&usage(0, 7)).unwrap().into_bytes();
@@ -453,7 +455,7 @@ mod tests {
         drop(log);
         let writer = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
-                match AppendSlot::SLOT_0.append(store.as_ref()).await {
+                match AppendSlot::RUN_LOG.append(store.as_ref()).await {
                     Ok(writer) => break writer,
                     Err(StateError::Io(error))
                         if error.kind() == std::io::ErrorKind::WouldBlock =>
@@ -467,7 +469,7 @@ mod tests {
         .await
         .expect("run log worker did not release its writer");
         writer.close().await.unwrap();
-        let bytes = AppendSlot::SLOT_0
+        let bytes = AppendSlot::RUN_LOG
             .read(store.as_ref(), 0..u64::MAX)
             .unwrap()
             .bytes;
@@ -481,7 +483,7 @@ mod tests {
             Arc::new(crate::executor::state::temporary_store());
         let mut tail = encode_usage_line(&usage(0, 999)).unwrap().into_bytes();
         assert_eq!(tail.pop(), Some(b'\n'));
-        let mut seed = AppendSlot::SLOT_0.append(store.as_ref()).await.unwrap();
+        let mut seed = AppendSlot::RUN_LOG.append(store.as_ref()).await.unwrap();
         seed.write(&tail).await.unwrap();
         seed.close().await.unwrap();
         assert_eq!(
@@ -492,7 +494,7 @@ mod tests {
         let line = encode_usage_line(&usage(1, 7)).unwrap().into_bytes();
         log.durable_append(line.clone()).await.unwrap();
         log.close().await.unwrap();
-        let bytes = AppendSlot::SLOT_0
+        let bytes = AppendSlot::RUN_LOG
             .read(store.as_ref(), 0..u64::MAX)
             .unwrap()
             .bytes;

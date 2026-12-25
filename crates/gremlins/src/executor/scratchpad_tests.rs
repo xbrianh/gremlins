@@ -51,7 +51,7 @@ impl crate::clients::backend::Backend for InterruptedBackend {
 }
 
 fn install(script: &ScriptedModel) -> String {
-    let spec = format!("openai/scratchpad-{}", super::state::token_hex(8));
+    let spec = format!("openai/scratchpad-{}", crate::core::entropy::token_hex(8));
     install_test_backend(
         &ModelURI::parse(&spec).unwrap().to_string(),
         Arc::new(ScriptedBackend(script.clone())),

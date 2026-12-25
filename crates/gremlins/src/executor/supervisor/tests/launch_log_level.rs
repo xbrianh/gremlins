@@ -37,7 +37,7 @@ async fn launch_rejects_failed_options_write_before_registration() {
     let lock = registry.lock_inactive(&id).await.unwrap();
     let preparation = Gremlin::arrange_pipeline_preparation_for_test(gremlin, lock);
     let attempt = crate::executor::gremlin::Attempt::select(&id);
-    let _blocked = crate::executor::state::block_checkpoint_writes(&id);
+    let _blocked = crate::executor::gremlin::block_checkpoint_writes(&id);
     let response = launch_initialized_with_outcome(
         &registry,
         preparation,

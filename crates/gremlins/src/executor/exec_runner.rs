@@ -15,7 +15,6 @@ use crate::core::proc::{run_logged_commands, LineEvent, ProcError, ShellResult};
 use crate::definition::Exec;
 use crate::events::{emit_corr_event, CorrId};
 use crate::executor::checkout::Checkout;
-use crate::executor::state;
 use crate::executor::state::contracts::{ArtifactRead, StreamWriter};
 use crate::executor::vars;
 use crate::executor::RunError;
@@ -326,7 +325,7 @@ pub async fn run_shell(
         let (tx, mut rx) = mpsc::unbounded_channel::<LineEvent>();
         let task = tokio::spawn(async move {
             while let Some(ev) = rx.recv().await {
-                let ts = state::now_stamp_millis();
+                let ts = crate::core::clock::now_stamp_millis();
                 let event = crate::events::EventKind::ExecOutput {
                     is_stderr: ev.is_stderr,
                     text: ev.text,

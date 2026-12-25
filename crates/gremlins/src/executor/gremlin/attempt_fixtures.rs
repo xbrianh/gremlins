@@ -4,7 +4,7 @@ use std::{fmt, fs, path::Path};
 
 use serde_json::{json, Map, Value};
 
-use super::{Gremlin, ACTIVE_INVOCATIONS, CLOSED_SLOT, FINISHED_SLOT};
+use super::{Gremlin, MarkerSlot, ACTIVE_INVOCATIONS};
 use crate::executor::state::{
     self,
     contracts::{AppendSlot, CheckpointWrite, StateStore},
@@ -215,7 +215,7 @@ impl Attempt {
 
     pub(in crate::executor) fn assert_chat_bytes(&self, log: &[u8], conversation: &[u8]) {
         assert_eq!(
-            AppendSlot::SLOT_0
+            AppendSlot::RUN_LOG
                 .read(self.store.as_ref(), 0..u64::MAX)
                 .unwrap()
                 .bytes,
@@ -240,14 +240,14 @@ impl Attempt {
     }
 
     pub(in crate::executor) fn has_finished_marker(&self) -> bool {
-        FINISHED_SLOT
+        MarkerSlot::FINISHED
             .try_exists(self.store.as_ref())
             .expect("look up finished marker")
     }
 
     pub(in crate::executor) fn assert_closed_checkpoint(&self) {
         self.strict_checkpoint_object();
-        assert!(CLOSED_SLOT
+        assert!(MarkerSlot::CLOSED
             .try_exists(self.store.as_ref())
             .expect("look up closed marker"));
     }

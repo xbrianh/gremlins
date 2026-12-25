@@ -10,7 +10,7 @@ impl dyn super::contracts::StateStore + Send + Sync {
             .expect("canonicalize existing output parent");
         let probe = format!(
             "checkout-isolation-{}",
-            super::secure_token_hex(16).expect("generate isolation probe name")
+            crate::core::entropy::secure_token_hex(16).expect("generate isolation probe name")
         );
         assert!(
             self.publish_blob_if_absent(&probe, b"probe")
@@ -122,6 +122,11 @@ impl PreparationCopyObservation {
     pub(super) fn completed(self, destination: &std::path::Path) -> std::io::Result<()> {
         *self.0.evidence.lock().unwrap() = Some(std::fs::read(destination)?);
         Ok(())
+    }
+
+    /// Record the rewind test's payload from a staged artifact namespace.
+    pub(super) fn staged(self, artifacts: &std::path::Path) -> std::io::Result<()> {
+        self.completed(&artifacts.join("keep.bin"))
     }
 }
 

@@ -578,7 +578,6 @@ mod tests {
 
     use crate::definition::ExecutorStage;
     use crate::definition::StageSpec;
-    use crate::executor::state;
 
     async fn fixture(
         stages: Vec<StageSpec>,
@@ -1140,7 +1139,7 @@ mod tests {
         };
         use crate::log_record::LogRecord;
 
-        let parent = format!("log-parallel-{}", state::token_hex(8));
+        let parent = format!("log-parallel-{}", crate::core::entropy::token_hex(8));
         let child = format!("{parent}.fanout.1.child");
         let grandchild = format!("{child}.inner.1.grandchild");
         let gates = tempfile::tempdir().unwrap();

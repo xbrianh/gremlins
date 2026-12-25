@@ -33,10 +33,15 @@ impl Drop for Obstruction {
     }
 }
 
-/// Obstruct `object` of run `id`'s selected backing until the guard drops. The
-/// backend chooses how; callers name only the run and the object.
-pub(in crate::executor) fn obstruct(id: &str, object: StoredObject) -> Obstruction {
-    let path = selected(id).root.path().join(name(object).unwrap());
+/// Obstruct `object` of run `id`'s registered store, or else of attempt `key`,
+/// until the guard drops. The
+/// backend chooses how; callers name only the attempt and the object.
+pub(in crate::executor) fn obstruct(
+    id: &str,
+    key: Option<&str>,
+    object: StoredObject,
+) -> Obstruction {
+    let path = selected(id, key).root.path().join(name(object).unwrap());
     let saved = match std::fs::read(&path) {
         Ok(bytes) => Some(bytes),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -53,9 +58,10 @@ pub(in crate::executor) fn obstruct(id: &str, object: StoredObject) -> Obstructi
     Obstruction { path, saved }
 }
 
-/// Fail every checkpoint write of run `id` while reads still succeed, until
-/// the guard drops. Tolerates the run being removed meanwhile.
-pub(in crate::executor) fn block_checkpoint_writes(id: &str) -> impl Drop {
+/// Fail every checkpoint write of run `id`'s registered store, or else of attempt
+/// `key`, while reads still succeed, until the guard drops. Tolerates the run
+/// being removed meanwhile.
+pub(in crate::executor) fn block_checkpoint_writes(id: &str, key: Option<&str>) -> impl Drop {
     struct Blocked(PathBuf);
     impl Drop for Blocked {
         fn drop(&mut self) {
@@ -70,7 +76,7 @@ pub(in crate::executor) fn block_checkpoint_writes(id: &str) -> impl Drop {
             }
         }
     }
-    let lock = super::durable::lock_path(&selected(id).state_file());
+    let lock = super::durable::lock_path(&selected(id, key).state_file());
     match std::fs::remove_file(&lock) {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => panic!("{error}"),
         _ => {}
@@ -79,7 +85,6 @@ pub(in crate::executor) fn block_checkpoint_writes(id: &str) -> impl Drop {
     Blocked(lock)
 }
 
-/// Hold run `id`'s artifact registry so publications block before commit.
 fn name(object: StoredObject) -> Result<String, StateError> {
     Ok(match object {
         StoredObject::Diagnostic(suffix) => {
@@ -87,9 +92,11 @@ fn name(object: StoredObject) -> Result<String, StateError> {
         }
         StoredObject::Checkpoint => "state.json",
         StoredObject::UsageCheckpoint => {
-            super::blob_names::replacement_blob_name(ReservedBlob::SLOT_0)?
+            super::blob_names::replacement_blob_name(ReservedBlob::USAGE_CHECKPOINT)?
         }
-        StoredObject::UsageRows => super::blob_names::replacement_blob_name(ReservedBlob::SLOT_1)?,
+        StoredObject::UsageRows => {
+            super::blob_names::replacement_blob_name(ReservedBlob::USAGE_ROWS)?
+        }
         StoredObject::Log => RUN_LOG_BLOB,
         StoredObject::CommandLogs => "command_logs",
         StoredObject::Registry => super::blob_names::REGISTRY,
@@ -97,16 +104,13 @@ fn name(object: StoredObject) -> Result<String, StateError> {
     .into())
 }
 
-fn selected(id: &str) -> FileSystemStateStore {
+/// A registered test store, or else persisted attempt `key`.
+fn selected(id: &str, key: Option<&str>) -> FileSystemStateStore {
     if let Some(registered) = super::backend::open_registered(id) {
         return registered
             .unwrap()
             .expect("registered test store has a checkpoint");
     }
-    super::backend::family_observations(id)
-        .unwrap()
-        .max_by(|left, right| left.0.cmp(&right.0))
-        .expect("run has a persisted attempt")
-        .2
-        .into_managed_store()
+    let key = key.expect("Gremlin selects a persisted attempt");
+    super::attempt_fixture::location(id, key).into_managed_store()
 }

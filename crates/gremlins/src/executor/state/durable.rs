@@ -4,7 +4,6 @@ use crate::config;
 use serde_json::{Map, Value};
 use std::collections::HashSet;
 use std::fs::File;
-use std::io::Read;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
@@ -78,79 +77,8 @@ fn replace_fault(point: ReplaceFault) -> Result<(), StateError> {
     Ok(())
 }
 
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum BlobOperation {
-    Prepare,
-    Publish,
-    Delete,
-}
-
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum BlobFault {
-    BeforeLink,
-    BeforeDirectorySync(BlobOperation, &'static str),
-}
-
-#[cfg(test)]
-thread_local! {
-    static BLOB_FAULT: std::cell::Cell<Option<BlobFault>> = const { std::cell::Cell::new(None) };
-}
-
-#[cfg(test)]
-pub(super) fn with_blob_fault<T>(point: BlobFault, operation: impl FnOnce() -> T) -> T {
-    struct Restore(Option<BlobFault>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            BLOB_FAULT.with(|fault| fault.set(self.0));
-        }
-    }
-    let _restore = Restore(BLOB_FAULT.with(|fault| fault.replace(Some(point))));
-    operation()
-}
-
-#[cfg(test)]
-pub(super) fn blob_fault(point: BlobFault) -> std::io::Result<()> {
-    if BLOB_FAULT.with(|fault| fault.get() == Some(point)) {
-        return Err(std::io::Error::other(format!(
-            "injected blob durability failure: {point:?}"
-        )));
-    }
-    Ok(())
-}
-
-pub(super) fn sync_blob_directory(
-    root: &Path,
-    relative: &Path,
-    #[cfg(test)] operation: BlobOperation,
-) -> std::io::Result<()> {
-    let directory = File::open(root.join(relative))?;
-    sync_open_blob_directory(
-        &directory,
-        relative,
-        #[cfg(test)]
-        operation,
-    )
-}
-
-pub(super) fn sync_open_blob_directory(
-    directory: &File,
-    relative: &Path,
-    #[cfg(test)] operation: BlobOperation,
-) -> std::io::Result<()> {
-    #[cfg(not(test))]
-    let _ = relative;
-    #[cfg(test)]
-    BLOB_FAULT.with(|fault| {
-        if let Some(BlobFault::BeforeDirectorySync(expected, path)) = fault.get() {
-            if expected == operation && Path::new(path) == relative {
-                return blob_fault(BlobFault::BeforeDirectorySync(expected, path));
-            }
-        }
-        Ok(())
-    })?;
-    crate::core::durable::sync(directory)
+pub(super) fn sync_blob_directory(root: &Path, relative: &Path) -> std::io::Result<()> {
+    crate::core::durable::sync(&File::open(root.join(relative))?)
 }
 
 /// Caller holds the checkpoint writer lock. This never publishes a boundary.
@@ -230,7 +158,7 @@ fn durable_replace_with_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<(),
     let (_cleanup, _file) = (|| -> Result<_, StateError> {
         #[cfg(test)]
         replacement_probe(path, ReplaceFault::Start)?;
-        let tmp = path.with_extension(format!("{}.tmp", rand_hex(12)));
+        let tmp = path.with_extension(format!("{}.tmp", crate::core::entropy::token_hex(12)));
         let cleanup = RemoveOnDrop(tmp.clone());
         let mut file = std::fs::OpenOptions::new()
             .create_new(true)
@@ -264,7 +192,11 @@ fn durable_replace_with_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<(),
 
 /// The supplied attempt directory for `gremlin_id` under the state root.
 pub(super) fn attempt_dir_path(gremlin_id: &str, attempt: u32) -> PathBuf {
-    config::state_root().join(format!("{gremlin_id}-{attempt:04}"))
+    config::state_root().join(attempt_dir_name(gremlin_id, attempt))
+}
+
+pub(super) fn attempt_dir_name(gremlin_id: &str, attempt: u32) -> String {
+    format!("{gremlin_id}-{attempt:04}")
 }
 
 /// Exclusively create the first entry of a validated persisted family.
@@ -398,7 +330,7 @@ pub(super) fn physical_catalogue(
     })
     .map(|(key, path)| {
         let base = strip_attempt_suffix(&key);
-        let raw = read_state_json(Some(&path.join("state.json")));
+        let raw = read_state_json(&path.join("state.json"));
         (key, base, raw, path)
     })
 }
@@ -426,11 +358,8 @@ pub(super) fn read_optional_bytes(path: &Path) -> std::io::Result<Option<Vec<u8>
     }
 }
 
-pub(super) fn read_state_json(sf: Option<&Path>) -> Map<String, Value> {
-    let Some(p) = sf else {
-        return Map::new();
-    };
-    std::fs::read_to_string(p)
+pub(super) fn read_state_json(path: &Path) -> Map<String, Value> {
+    std::fs::read_to_string(path)
         .ok()
         .and_then(|t| serde_json::from_str(&t).ok())
         .unwrap_or_default()
@@ -443,7 +372,7 @@ pub(super) fn write_state(state_dir: &Path, data: &Map<String, Value>) -> Result
     let tmp = state_dir.join(format!(
         "state.json.{}.{}.tmp",
         std::process::id(),
-        rand_hex(4)
+        crate::core::entropy::token_hex(4)
     ));
     std::fs::write(&tmp, serde_json::to_string(data)?)?;
     std::fs::rename(&tmp, &sf)?;
@@ -522,23 +451,6 @@ pub(super) fn copy_dir_sync(src: &Path, dst: &Path) -> Result<(), std::io::Error
         }
     }
     Ok(())
-}
-
-pub(super) fn rand_hex(n_bytes: usize) -> String {
-    let mut buf = vec![0u8; n_bytes];
-    let filled = File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut buf))
-        .is_ok();
-    if !filled {
-        let seed = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        for (i, b) in buf.iter_mut().enumerate() {
-            *b = (seed >> ((i % 16) * 8)) as u8;
-        }
-    }
-    buf.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 #[cfg(test)]

@@ -107,7 +107,7 @@ impl NativeJournal {
 
     /// Read checkpoint and complete log records without updating projections.
     pub(crate) fn snapshot(store: &dyn StateStore) -> Result<Self, AccountingError> {
-        let bytes = match ReservedBlob::SLOT_0.read(store) {
+        let bytes = match ReservedBlob::USAGE_CHECKPOINT.read(store) {
             Ok(bytes) => Some(bytes),
             Err(StateError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(error.into()),
@@ -133,7 +133,7 @@ impl NativeJournal {
         durable_request: Option<&str>,
     ) -> Result<(), AccountingError> {
         let offset = self.scan_offset;
-        let chunk = match AppendSlot::SLOT_0.read(store, offset..u64::MAX) {
+        let chunk = match AppendSlot::RUN_LOG.read(store, offset..u64::MAX) {
             Ok(chunk) => chunk,
             Err(StateError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(())
@@ -222,10 +222,13 @@ impl NativeJournal {
     ) -> Result<RunUsage, AccountingError> {
         let mut replacements = Vec::new();
         if let Some(checkpoint) = prepared.checkpoint {
-            replacements.push(CheckpointReplacement::new(ReservedBlob::SLOT_0, checkpoint));
+            replacements.push(CheckpointReplacement::new(
+                ReservedBlob::USAGE_CHECKPOINT,
+                checkpoint,
+            ));
         }
         replacements.push(CheckpointReplacement::new(
-            ReservedBlob::SLOT_1,
+            ReservedBlob::USAGE_ROWS,
             prepared.rows,
         ));
         loop {

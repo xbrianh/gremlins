@@ -142,11 +142,11 @@ pub(super) fn catalogue() -> Vec<CatalogueEntry> {
     latest
         .into_iter()
         .filter_map(|(id, (_, snapshot, location))| {
-            if location.exists(super::CLOSED_SLOT) || snapshot.is_empty() {
+            if location.exists(super::MarkerSlot::CLOSED) || snapshot.is_empty() {
                 return None;
             }
             let finished_marker_absent =
-                matches!(location.try_exists(super::FINISHED_SLOT), Ok(false));
+                matches!(location.try_exists(super::MarkerSlot::FINISHED), Ok(false));
             let (display_state_dir, display_artifact_dir, display_blob) =
                 location.display_locations();
             Some(CatalogueEntry {
@@ -163,11 +163,16 @@ pub(super) fn catalogue() -> Vec<CatalogueEntry> {
 
 #[cfg(test)]
 pub(super) fn fixture_attempt_key(id: &str) -> String {
+    fixture_attempt(id).expect("select persisted fixture attempt")
+}
+
+/// The persisted attempt Gremlin would open for `id`, if any.
+#[cfg(test)]
+pub(super) fn fixture_attempt(id: &str) -> Option<String> {
     winner(
         id,
         state::fixture_family_observations(id).map(|(key, raw, _)| (key.clone(), raw, key)),
     )
-    .expect("select persisted fixture attempt")
 }
 
 #[cfg(feature = "store-test-support")]

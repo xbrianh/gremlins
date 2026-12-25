@@ -5,8 +5,7 @@ use crate::artifacts::uri::Uri;
 use crate::executor::state;
 use serde_json::{Map, Value};
 use state::contracts::{
-    place_captured_binding, CheckpointSnapshot, CheckpointWrite, DuplicateArtifact, StateError,
-    StateStore,
+    CheckpointSnapshot, CheckpointWrite, DuplicateArtifact, StateError, StateStore,
 };
 use std::collections::HashMap;
 use std::path::Path;
@@ -36,7 +35,7 @@ pub(super) async fn publish_captured_binding(
     uri: &Uri,
     binding: &str,
 ) -> Result<String, Box<dyn std::error::Error>> {
-    let placed = place_captured_binding(store, uri, binding).await?;
+    let placed = store.place_captured_binding(uri, binding).await?;
     register_placed(store, uri.to_string(), placed.clone()).await?;
     Ok(placed)
 }
@@ -94,7 +93,7 @@ pub(in crate::executor) async fn prepare_binding_namespace(
     super::check_gremlin_id(name)?;
     let (mut bindings, checkpoint) = source.checked_binding_inputs().await?;
     merge_outputs(&checkpoint, &mut bindings);
-    let staged = super::FINISHED_SLOT
+    let staged = super::MarkerSlot::FINISHED
         .stage_binding_namespace(source, name, bindings)
         .await?;
     let (base, _) = staged.checked_binding_inputs().await?;

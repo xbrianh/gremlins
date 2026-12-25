@@ -37,7 +37,7 @@ pub(in crate::executor::ownership::state) fn self_referential_finished_symlink(d
 
 #[cfg(test)]
 pub(in crate::executor::ownership::state) fn write_closed(directory: &Path) -> io::Result<()> {
-    fs::write(directory.join(MarkerSlot::SLOT_1.blob_name()), b"")
+    fs::write(directory.join(MarkerSlot::CLOSED.blob_name()), b"")
 }
 
 #[cfg(test)]

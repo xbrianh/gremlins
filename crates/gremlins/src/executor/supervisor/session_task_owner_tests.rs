@@ -106,7 +106,7 @@ async fn real_driver_race(panic: bool) {
     let lock = registry.lock_inactive(&id).await.unwrap();
     let model = format!(
         "model://anthropic/driver-race-{}",
-        crate::executor::state::token_hex(8)
+        crate::core::entropy::token_hex(8)
     );
     let (entered, mut entered_rx) = mpsc::unbounded_channel();
     let (release, released) = oneshot::channel();
@@ -407,7 +407,7 @@ async fn nested_stage_input_requires_exact_path() {
 
     let model = format!(
         "model://anthropic/nested-input-{}",
-        crate::executor::state::token_hex(8)
+        crate::core::entropy::token_hex(8)
     );
     install_test_backend(&model, Arc::new(InputBackend));
     let agent = AgentBuilder::new("plan")

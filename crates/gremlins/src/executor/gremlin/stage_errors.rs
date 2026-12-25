@@ -46,7 +46,8 @@ pub(in crate::executor) fn record(store: &dyn StateStore, class: &str, detail: &
     let Some(suffix) = current_suffix(store) else {
         return;
     };
-    let payload = serde_json::json!({"class": class, "detail": detail, "ts": state::now_iso()});
+    let payload =
+        serde_json::json!({"class": class, "detail": detail, "ts": crate::core::clock::now_iso()});
     let _ = state::DiagnosticSlot::new(&suffix)
         .publish_if_absent(store, payload.to_string().as_bytes());
 }

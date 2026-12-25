@@ -3,9 +3,7 @@
 use std::borrow::Cow;
 
 use super::LogRecord;
-use crate::{
-    events::EventKind, executor::state::stamp_from_epoch_millis, run_identity::relative_run,
-};
+use crate::{core::clock::stamp_from_epoch_millis, events::EventKind, run_identity::relative_run};
 
 struct TextLines<'a> {
     body: Cow<'a, str>,

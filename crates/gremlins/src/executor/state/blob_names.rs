@@ -8,10 +8,10 @@ pub(in crate::executor) fn checkpoint_entry_present(store: &dyn StateStore) -> b
     store.exists(CHECKPOINT)
 }
 
-pub(in crate::executor) fn read_checkpoint_bytes(
-    store: &dyn StateStore,
-) -> Result<Vec<u8>, StateError> {
-    store.read_blob(CHECKPOINT)
+/// Remove the checkpoint around its writer lock, for loss scenarios only.
+#[cfg(test)]
+pub(in crate::executor) fn delete_checkpoint(store: &dyn StateStore) -> Result<(), StateError> {
+    damaging(|| store.delete_blob(CHECKPOINT))
 }
 
 /// An opaque diagnostic address constructed from an executor-selected suffix.
@@ -43,10 +43,12 @@ impl DiagnosticSlot {
     }
 }
 
+const USAGE_CHECKPOINT: &str = "usage_checkpoint.json";
+
 pub(super) fn replacement_blob_name(blob: ReservedBlob) -> Result<&'static str, StateError> {
-    if blob == ReservedBlob::SLOT_0 {
-        Ok("usage_checkpoint.json")
-    } else if blob == ReservedBlob::SLOT_1 {
+    if blob == ReservedBlob::USAGE_CHECKPOINT {
+        Ok(USAGE_CHECKPOINT)
+    } else if blob == ReservedBlob::USAGE_ROWS {
         Ok(TOKEN_USAGE_JSONL)
     } else {
         Err(StateError::Other(
@@ -55,10 +57,32 @@ pub(super) fn replacement_blob_name(blob: ReservedBlob) -> Result<&'static str, 
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static DAMAGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `edit` with generic blob mutation admitted on checkpoint entries, for
+/// damage and loss scenarios only.
+#[cfg(test)]
+pub(super) fn damaging<R>(edit: impl FnOnce() -> R) -> R {
+    DAMAGE.set(true);
+    let result = edit();
+    DAMAGE.set(false);
+    result
+}
+
+fn damage_admitted() -> bool {
+    #[cfg(test)]
+    return DAMAGE.get();
+    #[cfg(not(test))]
+    false
+}
+
 /// Reserved storage remains readable, but generic mutation must not bypass its locks.
 pub(super) fn validate_blob_write_name(name: &str) -> Result<(), StateError> {
     validate_blob_name(name)?;
-    let reserved = super::history::journal_name(super::history::JOURNAL_SLOT)?;
+    let reserved = super::history::journal_name(super::contracts::ReservedStream::JOURNAL)?;
     let mut components = Path::new(name)
         .components()
         .filter(|component| !matches!(component, std::path::Component::CurDir));
@@ -70,6 +94,12 @@ pub(super) fn validate_blob_write_name(name: &str) -> Result<(), StateError> {
             Some("stream")
         } else if first.eq_ignore_ascii_case(REGISTRY) {
             Some("registry")
+        } else if [CHECKPOINT, USAGE_CHECKPOINT, TOKEN_USAGE_JSONL]
+            .iter()
+            .any(|entry| first.eq_ignore_ascii_case(entry))
+            && !damage_admitted()
+        {
+            Some("checkpoint entry")
         } else {
             None
         };

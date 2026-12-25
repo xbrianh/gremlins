@@ -39,7 +39,7 @@ impl Backend for BailBackend {
         let corr = &params.output_corr_id;
         if let Some(id) = &self.fail_accounting {
             // Start succeeded; make the subsequent durable write fail, not setup.
-            *self.blocked.lock().unwrap() = Some(crate::executor::state::obstruct(
+            *self.blocked.lock().unwrap() = Some(crate::executor::gremlin::obstruct(
                 id,
                 crate::executor::state::StoredObject::UsageCheckpoint,
             ));

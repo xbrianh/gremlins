@@ -5,7 +5,7 @@ use super::{spawn_test_actor, TestRegistry};
 use crate::events::{self, CorrId, EventKind, LogLevel, ReceiverHalf, RunLogLevel};
 use crate::executor::{
     gremlin::{log_policy_fixture, Gremlin, GremlinView},
-    state, supervisor,
+    supervisor,
 };
 use crate::test_support::Sandbox;
 use serde_json::json;
@@ -334,7 +334,7 @@ async fn resume_restores_policy_and_finish_and_stop_remove_only_exact_entry() {
     let original = gate.launch(&registry, Some("warn")).await;
     let response = supervisor::handle_stop(&json!({"id": original}), &registry).await;
     assert_eq!(response["type"], "ok", "{response}");
-    let parent = format!("gr-policy-{}", state::token_hex(8));
+    let parent = format!("gr-policy-{}", crate::core::entropy::token_hex(8));
     let child = format!("{parent}.child");
     log_policy_fixture::copy_stopped_attempt_to_child(&original, &child);
     events::set_run_log_level(&parent, RunLogLevel::Debug);
@@ -374,7 +374,7 @@ async fn resume_restores_policy_and_finish_and_stop_remove_only_exact_entry() {
 async fn chat_finish_closes_log_and_removes_exact_policy() {
     let sandbox = Sandbox::new();
     let (registry, _shutdown) = spawn_test_actor().await;
-    let parent = format!("chat-policy-{}", state::token_hex(8));
+    let parent = format!("chat-policy-{}", crate::core::entropy::token_hex(8));
     let id = format!("{parent}.child");
     let gremlin = crate::executor::gremlin::Gremlin::arrange_dotted_chat_log_policy(
         &id,
@@ -456,7 +456,7 @@ async fn failed_level_write_preserves_live_and_saved_policy() {
     let gate = Gate::new(&sandbox);
     let (registry, _shutdown) = spawn_test_actor().await;
     let id = gate.launch(&registry, Some("warn")).await;
-    let fault = crate::executor::state::block_checkpoint_writes(&id);
+    let fault = crate::executor::gremlin::block_checkpoint_writes(&id);
     let response =
         supervisor::ops::handle_log_level(&json!({"id": id, "level": "debug"}), &registry).await;
     drop(fault);

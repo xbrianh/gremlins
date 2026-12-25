@@ -779,7 +779,7 @@ impl RunRegistry {
             id: id.clone(),
             status: "running".to_string(),
             stage: stage_label.clone(),
-            started_at: state::now_stamp(),
+            started_at: crate::core::clock::now_stamp(),
         };
         insert_run_entry_inner(
             &mut runs,
@@ -846,7 +846,7 @@ impl RunRegistry {
             id: id.clone(),
             status: "running".to_string(),
             stage: "starting".to_string(),
-            started_at: state::now_stamp(),
+            started_at: crate::core::clock::now_stamp(),
         };
         let state_rx = insert_run_entry_inner(
             &mut runs,
@@ -935,7 +935,7 @@ impl RunRegistry {
                 id: id.to_owned(),
                 status: "running".into(),
                 stage: "chat".into(),
-                started_at: state::now_stamp(),
+                started_at: crate::core::clock::now_stamp(),
             },
         );
         emit_corr_event(

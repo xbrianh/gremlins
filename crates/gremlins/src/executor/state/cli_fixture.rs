@@ -1,6 +1,8 @@
 //! Physical CLI fixtures anchored to the subprocess sandbox's owner.
 use super::{
+    blob_names::CHECKPOINT,
     contracts::{MarkerSlot, FINISHED_MARKER, RUN_LOG_BLOB},
+    durable::attempt_dir_name,
     marker_fixture::write_finished_marker,
     validate_namespace_key,
 };
@@ -17,7 +19,7 @@ impl<'a> Location<'a> {
         validate_namespace_key(id).unwrap();
         Self {
             _root: root,
-            directory: root.path().join("state").join(format!("{id}-0001")),
+            directory: root.path().join("state").join(attempt_dir_name(id, 1)),
         }
     }
 
@@ -30,11 +32,11 @@ impl<'a> Location<'a> {
     }
 
     pub(crate) fn checkpoint(&self) -> Vec<u8> {
-        fs::read(self.directory.join("state.json")).unwrap()
+        fs::read(self.directory.join(CHECKPOINT)).unwrap()
     }
 
     pub(crate) fn checkpoint_diagnostic(&self) -> CheckpointDiagnostic {
-        CheckpointDiagnostic(fs::read_to_string(self.directory.join("state.json")))
+        CheckpointDiagnostic(fs::read_to_string(self.directory.join(CHECKPOINT)))
     }
 }
 
@@ -50,7 +52,7 @@ impl<'a> Seeded<'a> {
     }
 
     pub(crate) fn close(self) {
-        fs::write(self.0.directory.join(MarkerSlot::SLOT_1.blob_name()), b"").unwrap();
+        fs::write(self.0.directory.join(MarkerSlot::CLOSED.blob_name()), b"").unwrap();
     }
 
     pub(crate) fn install_definition(self, bytes: &[u8]) {
@@ -61,6 +63,10 @@ impl<'a> Seeded<'a> {
 pub(crate) struct FinishedLog<'a>(Location<'a>);
 
 impl<'a> FinishedLog<'a> {
+    pub(crate) fn into_location(self) -> Location<'a> {
+        self.0
+    }
+
     pub(crate) fn checkpoint(&self) -> Vec<u8> {
         self.0.checkpoint()
     }
@@ -86,7 +92,7 @@ impl fmt::Debug for CheckpointDiagnostic {
 pub(crate) fn seed_checkpoint<'a>(root: &'a TempDir, id: &str, bytes: &[u8]) -> Seeded<'a> {
     let location = Location::first(root, id);
     fs::create_dir_all(&location.directory).unwrap();
-    fs::write(location.directory.join("state.json"), bytes).unwrap();
+    fs::write(location.directory.join(CHECKPOINT), bytes).unwrap();
     Seeded(location)
 }
 
@@ -101,15 +107,4 @@ pub(crate) fn poll_finished_log(root: &TempDir) -> Option<FinishedLog<'_>> {
         }
     }
     None
-}
-
-pub(crate) fn poll_startup_log(root: &TempDir) -> Option<Location<'_>> {
-    fs::read_dir(root.path().join("state"))
-        .unwrap()
-        .filter_map(Result::ok)
-        .map(|entry| Location {
-            _root: root,
-            directory: entry.path(),
-        })
-        .find(Location::finished)
 }

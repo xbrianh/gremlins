@@ -3,18 +3,6 @@ use std::{fs, io::Write, path::PathBuf};
 
 use super::{attempt_dir_path, contracts::RUN_LOG_BLOB, validate_namespace_key};
 
-struct AppendWriter(fs::File);
-
-impl Write for AppendWriter {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.write(bytes)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.0.flush()
-    }
-}
-
 /// Authority over only one fixture's operational log and completion marker.
 pub struct ReplayLog {
     directory: PathBuf,
@@ -48,22 +36,18 @@ impl ReplayLog {
     }
 
     pub fn append_existing(&self) -> impl Write {
-        AppendWriter(
-            fs::OpenOptions::new()
-                .append(true)
-                .open(self.directory.join(RUN_LOG_BLOB))
-                .unwrap(),
-        )
+        fs::OpenOptions::new()
+            .append(true)
+            .open(self.directory.join(RUN_LOG_BLOB))
+            .unwrap()
     }
 
     pub fn append_create(&self) -> impl Write {
-        AppendWriter(
-            fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(self.directory.join(RUN_LOG_BLOB))
-                .unwrap(),
-        )
+        fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.directory.join(RUN_LOG_BLOB))
+            .unwrap()
     }
 }
 
@@ -123,11 +107,7 @@ pub(crate) fn seed_deleted(checkpoint: &[u8]) -> (ReplayLog, ReplayCleanup) {
     disposable("gr-deleted", checkpoint)
 }
 
-pub(crate) fn seed_unfinished(checkpoint: &[u8]) -> (ReplayLog, ReplayCleanup) {
-    disposable("gr-replay-test", checkpoint)
-}
-
-pub(crate) fn seed_completed(checkpoint: &[u8]) -> (ReplayLog, ReplayCleanup) {
+pub(crate) fn seed_replay_run(checkpoint: &[u8]) -> (ReplayLog, ReplayCleanup) {
     disposable("gr-replay-test", checkpoint)
 }
 
@@ -187,13 +167,11 @@ pub struct RunReplayLog {
 
 impl RunReplayLog {
     pub fn append_create(&self) -> impl Write {
-        AppendWriter(
-            fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&self.log)
-                .unwrap(),
-        )
+        fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.log)
+            .unwrap()
     }
 
     pub fn read_to_string(&self) -> String {
@@ -201,11 +179,10 @@ impl RunReplayLog {
     }
 }
 
-pub(crate) fn capture_run(id: &str, log: PathBuf) -> RunReplayLog {
+pub(crate) fn capture_run(id: &str) -> RunReplayLog {
     require_sandbox();
     validate_namespace_key(id).unwrap();
-    assert_eq!(log, attempt_dir_path(id, 1).join(RUN_LOG_BLOB));
     RunReplayLog {
-        log: std::path::absolute(log).unwrap(),
+        log: std::path::absolute(attempt_dir_path(id, 1).join(RUN_LOG_BLOB)).unwrap(),
     }
 }

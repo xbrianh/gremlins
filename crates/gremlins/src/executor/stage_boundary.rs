@@ -93,7 +93,7 @@ impl StageInvocation {
         worker: Option<&Gremlin>,
         model: Option<String>,
     ) -> Self {
-        let stage_run_id = super::state::token_hex(16);
+        let stage_run_id = crate::core::entropy::token_hex(16);
         let mut corr_id = CorrId::new()
             .with_run(run_id)
             .with_stage(name)
@@ -188,7 +188,7 @@ mod tests {
     async fn original_boundaries_retain_model_context_when_logs_are_off() {
         use crate::events::{remove_run_log_level, set_run_log_level, RunLogLevel};
 
-        let run = format!("boundary-context-{}", super::super::state::token_hex(16));
+        let run = format!("boundary-context-{}", crate::core::entropy::token_hex(16));
         let (_subscription, mut events) = crate::events::subscribe_run(&run);
         set_run_log_level(&run, RunLogLevel::Off);
         let (_sandbox, worker) = GremlinBuilder::new([]).id(&run).build();
@@ -226,7 +226,7 @@ mod tests {
     fn only_agent_boundaries_get_model_context() {
         for stage in [agent_stage(), ExecutorStage::Done] {
             let (_sandbox, worker) = GremlinBuilder::new([])
-                .id(&format!("boundary-{}", super::super::state::token_hex(16)))
+                .id(&format!("boundary-{}", crate::core::entropy::token_hex(16)))
                 .build();
             let invocation = StageInvocation::new_with_model(
                 &worker,
@@ -256,7 +256,7 @@ mod tests {
 
     #[tokio::test]
     async fn invocation_corr_id_carries_stage_type() {
-        let run = format!("stage-type-{}", super::super::state::token_hex(16));
+        let run = format!("stage-type-{}", crate::core::entropy::token_hex(16));
         let (_subscription, mut events) = crate::events::subscribe_run(&run);
         let invocation = StageInvocation::enter(&run, "worker", "exec");
         assert_eq!(invocation.corr_id().stage_type(), Some("exec"));
@@ -293,7 +293,7 @@ mod tests {
         use std::sync::mpsc;
 
         let (_sandbox, worker) = GremlinBuilder::new([])
-            .id(&format!("guards-{}", super::super::state::token_hex(16)))
+            .id(&format!("guards-{}", crate::core::entropy::token_hex(16)))
             .build();
         worker.arrange_guard_pipeline_cursor();
         let guards: Vec<_> = (0..8)
@@ -343,7 +343,7 @@ mod tests {
     #[tokio::test]
     async fn failed_persistence_still_emits_matching_active_and_inactive_boundaries() {
         let dir = tempfile::tempdir().unwrap();
-        let run = format!("failed-persistence-{}", super::super::state::token_hex(16));
+        let run = format!("failed-persistence-{}", crate::core::entropy::token_hex(16));
         let (worker, initial, evidence) = GremlinBuilder::new([]).id(&run).failed_boundary(&dir);
         let (_subscription, mut events) = crate::events::subscribe_run(&run);
         let guard = StageInvocation::new(&worker, "pipeline/worker", "agent", Some("turn-token"));

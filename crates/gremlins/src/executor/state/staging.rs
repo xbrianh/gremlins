@@ -1,5 +1,6 @@
 //! Durable payload copies for output publication.
-use super::contracts::{check_writer, is_file_artifact, StateError};
+use super::artifacts::is_file_artifact;
+use super::contracts::{check_writer, StateError};
 use super::filesystem::FileSystemStateStore;
 use crate::core::durable::sync;
 use std::fs::File;

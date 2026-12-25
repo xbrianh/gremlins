@@ -57,7 +57,7 @@ fn spawn_session_for(
 
 /// Create a session task and return its id and mailbox handle.
 async fn create_session(registry: &TestRegistry) -> (String, SessionTaskHandle) {
-    let session_id = format!("sess-{}", crate::executor::state::token_hex(8));
+    let session_id = format!("sess-{}", crate::core::entropy::token_hex(8));
     let state_root = std::env::temp_dir().join(format!("gremlins-session-{session_id}"));
     let task = spawn_session_for(Arc::clone(registry), &state_root, &session_id);
     (session_id, task)
@@ -1550,7 +1550,7 @@ async fn global_socket_rejects_log_and_keeps_connection_open() {
             socket::read_json_line(&mut read).await.unwrap().unwrap(),
             super::error_response("unknown op: \"log\"")
         );
-        let barrier_id = format!("gr-log-barrier-{}", crate::executor::state::token_hex(8));
+        let barrier_id = format!("gr-log-barrier-{}", crate::core::entropy::token_hex(8));
         crate::events::emit_corr_event(
             &crate::events::CorrId::new().with_run(&barrier_id),
             crate::events::EventKind::LogLine {

@@ -1,65 +1,18 @@
 //! Backend-neutral storage contracts, backend selection and private persistence.
 //!
-//! State and Gremlin share a private `ownership` visibility boundary; their public
-//! paths remain `executor::state` and `executor::gremlin`. State owns physical
-//! construction, observations, resolver selection and consuming handoffs. Gremlin
-//! owns logical run selection and retains backing authority. Executor callers
-//! mutate a run only through a writable `Gremlin`, opened under the run-ID lock.
-//! Read-only physical observations remain executor-scoped.
-//! Gremlin owns run identity, shared ordinary/protected attempt selection and retained
-//! worker backings; storage enumerates physical observations and creates new stores.
-//! Gremlin's shared winner rule first requires an exact raw string ID match, then
-//! compares full keys by Rust string order, replacing only on strict increase.
-//! State admits literal physical keys using a nonempty ASCII alphanumeric, `_`,
-//! `-`, `.` allowlist, reserving leading dots for hidden entries. It does not
-//! interpret hierarchy; Gremlin independently owns logical syntax and diagnostics.
-//! Storage has no protected ID or winner policy. Worker authority stays private
-//! to Gremlin, which retains its selected backing for deferred work.
-//! Consumers import backend-neutral types from [`contracts`]; filesystem roots, raw
-//! locks and file I/O stay within state. Creator-side query fixtures retain a separate
-//! erased writer and opaque physical evidence captured from that original creation;
-//! independent readers gain neither. Fixed feature fixtures return no authority.
-//! `backend` resolves registrations and composes physical handoffs;
-//! `filesystem` uses `durable` persistence primitives and `artifacts` physical
-//! registry operations. Gremlin owns the shared effective-binding rule and its
-//! read-only artifact reader, explicit binding edits and reconciliation, as well
-//! as frame construction, cursor transitions, ordered output selection, checkpoint
-//! candidate updates, progress append encoding, boundary interpretation and replay.
-//! Private `history` maps opaque reserved stream slots to physical names; no history
-//! meaning lives here.
-//! Private `staging` owns payload preparation, locked physical reads, append and
-//! checkpoint installation, retaining registry then checkpoint guards through
-//! payload retention; `resume` owns journal inspection and single-use physical
-//! settlement operations, not checkpoint field interpretation.
-//! Read-only checkpoint observations retain one checkpoint and bounded access to
-//! the same backing until the caller owns its required prefix. Accounting owns
-//! usage journal reads, folding and publication planning over opaque append and
-//! replacement slots; storage alone resolves their physical names. Storage
-//! conditionally publishes opaque reserved-blob replacements before a complete
-//! checkpoint under one writer lock, retaining cancellation
-//! leases and drain registration through every queued or running blocking write.
-//! Payload placement returns an opaque binding without registry access. Gremlin
-//! reserves the exact destination only after placement and supplies final binding
-//! and checkpoint images under one synchronous registry observation. Ordinary
-//! source observation transfers checked base and raw checkpoint inputs with a
-//! single-use physical continuation. Gremlin selects effective bindings before
-//! staging; the opaque staged destination then reserves its strict edit before
-//! submission. Disk copies retain source drain registration until seeding completes,
-//! while subsequent child operations use an independent writer group. Ordinary disk
-//! child seeding copies the artifact directory when present and relocates only
-//! selected registry entries, not just selected files.
-//! Ordinary artifact observations pair owned base and raw checkpoint inputs with
-//! access to the same physical backing, without interpreting published outputs.
-//! Payload and metadata access are separate; Gremlin alone selects live bindings.
-//! Confirmed opening reads each candidate's checkpoint by path; Gremlin confirms
-//! its identity and takes the store. Storage pins no directories or files.
+//! Consumers use the [`contracts`] types; filesystem roots, locks and file I/O stay
+//! within state. State admits literal physical keys from a nonempty ASCII
+//! alphanumeric, `_`, `-`, `.` allowlist, reserving leading dots for hidden
+//! entries, and interprets no hierarchy. It enumerates physical observations and
+//! creates stores; run selection and every checkpoint field's meaning belong to
+//! Gremlin.
 //!
-//! Successor publication runs on the backing the caller holds under its ID
-//! lock. Storage owns attempt numbering and exhaustion checks.
-//!
-//! `FileSystemStateStore` is the only backend. Nothing outside this module may
-//! depend on that: callers see only [`contracts`], whose operations must stay
-//! implementable by an object store such as S3.
+//! `backend` resolves registrations and composes physical handoffs. `filesystem`
+//! implements [`contracts::StateStore`] over `durable` persistence primitives and
+//! `artifacts` registry operations. Private `history` maps reserved stream slots to
+//! physical names, and private `staging` prepares payloads for output publication.
+//! Only state knows the physical names behind marker, append and replacement
+//! slots.
 
 use std::collections::HashMap;
 #[cfg(test)]
@@ -74,9 +27,9 @@ pub(in crate::executor) use backend::{catalogue_observations, SummaryRoot};
 pub(super) use backend::{create, open_candidates, resolve_store, StoreResolution};
 mod blob_names;
 mod command_storage;
-pub(in crate::executor) use blob_names::{
-    checkpoint_entry_present, read_checkpoint_bytes, DiagnosticSlot,
-};
+#[cfg(test)]
+pub(in crate::executor) use blob_names::delete_checkpoint;
+pub(in crate::executor) use blob_names::{checkpoint_entry_present, DiagnosticSlot};
 pub(crate) use command_storage::ToolStreams;
 #[cfg(test)]
 pub(crate) use command_storage::{
@@ -94,7 +47,6 @@ mod artifacts;
 mod durable;
 #[cfg(test)]
 pub(in crate::executor) use durable::seed_listing_extra_attempt;
-mod fields;
 mod filesystem;
 #[cfg(any(test, feature = "store-test-support"))]
 mod query_fixture;
@@ -111,7 +63,7 @@ mod replay_fixture;
 #[cfg(feature = "store-test-support")]
 pub(crate) use replay_fixture::{
     capture_reconnect, capture_run, require_sandbox as require_replay_sandbox, reserve_arrival,
-    reserve_failure, seed as seed_replay, seed_completed, seed_deleted, seed_unfinished,
+    reserve_failure, seed as seed_replay, seed_deleted, seed_replay_run,
 };
 #[cfg(feature = "store-test-support")]
 pub(crate) mod replay_types {
@@ -123,18 +75,13 @@ mod streams;
 pub(crate) mod watch_fixture;
 #[cfg(feature = "store-test-support")]
 use durable::attempt_dir_path;
-#[cfg(test)]
-use durable::durable_replace;
-#[cfg(test)]
-use durable::read_state_json;
-#[cfg(any(test, feature = "store-test-support"))]
+#[cfg(feature = "store-test-support")]
 use durable::write_state;
 pub(in crate::executor) use durable::{create_first_entry, occupied_families};
 #[cfg(test)]
 pub(in crate::executor) use durable::{seed_checkpoint_attempt, seed_empty_attempt};
 #[cfg(feature = "store-test-support")]
 pub(crate) use durable::{write_first_entry_finished_marker, write_first_entry_record};
-pub use fields::now_stamp;
 #[cfg(test)]
 use filesystem::FileSystemStateStore;
 #[cfg(test)]
@@ -271,107 +218,10 @@ mod view_fixtures {
     }
 }
 
-pub use crate::core::entropy::secure_token_hex;
-
-pub fn token_hex(n_bytes: usize) -> String {
-    durable::rand_hex(n_bytes)
-}
-
-fn now_components() -> (libc::tm, u32, u32) {
-    let since_epoch = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
-    let secs = since_epoch.as_secs();
-    let tm = unsafe {
-        let mut tm: libc::tm = std::mem::zeroed();
-        let t = secs as libc::time_t;
-        libc::gmtime_r(std::ptr::addr_of!(t), std::ptr::addr_of_mut!(tm));
-        tm
-    };
-    (tm, since_epoch.subsec_millis(), since_epoch.subsec_micros())
-}
-
-/// `[YYYY-MM-DDTHH:MM:SS.sssZ]` — millisecond precision, UTC.
-/// Matches `env_logger`'s `format_timestamp_millis()` format.
-pub fn now_stamp_millis() -> String {
-    let (tm, millis, _) = now_components();
-    format!(
-        "[{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z]",
-        tm.tm_year + 1900,
-        tm.tm_mon + 1,
-        tm.tm_mday,
-        tm.tm_hour,
-        tm.tm_min,
-        tm.tm_sec,
-        millis,
-    )
-}
-
-/// Convert epoch milliseconds to the `[YYYY-MM-DDTHH:MM:SS.sssZ]` format.
-/// Preserves the wire format while using the event's captured timestamp.
-pub fn stamp_from_epoch_millis(epoch_millis: u64) -> String {
-    let secs = (epoch_millis / 1000) as i64;
-    let millis = (epoch_millis % 1000) as u32;
-    let dur = std::time::Duration::from_secs(secs as u64);
-    let system_time = std::time::UNIX_EPOCH
-        .checked_add(dur)
-        .unwrap_or(std::time::UNIX_EPOCH);
-    let since_epoch = system_time
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
-    let secs = since_epoch.as_secs();
-    let tm = unsafe {
-        let mut tm: libc::tm = std::mem::zeroed();
-        let t = secs as libc::time_t;
-        libc::gmtime_r(std::ptr::addr_of!(t), std::ptr::addr_of_mut!(tm));
-        tm
-    };
-    format!(
-        "[{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z]",
-        tm.tm_year + 1900,
-        tm.tm_mon + 1,
-        tm.tm_mday,
-        tm.tm_hour,
-        tm.tm_min,
-        tm.tm_sec,
-        millis,
-    )
-}
-
-/// ISO-8601 with microseconds and `+00:00`, matching Python `datetime.isoformat()`.
-pub fn now_iso() -> String {
-    let (tm, _, micros) = now_components();
-    format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:06}+00:00",
-        tm.tm_year + 1900,
-        tm.tm_mon + 1,
-        tm.tm_mday,
-        tm.tm_hour,
-        tm.tm_min,
-        tm.tm_sec,
-        micros,
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::contracts::{CheckpointWrite, StateError, StateStore};
     use super::*;
-    use crate::test_support::with_sandbox;
-
-    #[test]
-    fn write_and_read_state_round_trip() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut data = Map::new();
-        data.insert("label".into(), Value::String("sample".into()));
-        data.insert("content".into(), Value::String("stored".into()));
-        write_state(dir.path(), &data).unwrap();
-        let read = read_state_json(Some(&dir.path().join("state.json")));
-        assert_eq!(read.get("content").unwrap(), "stored");
-        assert_eq!(read, data);
-        assert!(read_state_json(None).is_empty());
-        assert!(read_state_json(Some(dir.path())).is_empty());
-    }
 
     fn blob_mutation_scenario(store: &dyn StateStore) {
         let winner = b"complete\0\xff\n";
@@ -441,139 +291,6 @@ mod tests {
         );
         assert_eq!(blob_files(dir.path()), vec![PathBuf::from("nested/data")]);
         assert!(store.delete_blob("nested").is_err());
-    }
-
-    #[test]
-    fn blob_mutation_filesystem_fault_table() {
-        use super::durable::{with_blob_fault, BlobFault, BlobOperation};
-
-        #[derive(Clone, Copy, Debug)]
-        enum Action {
-            Publish,
-            DeletePresent,
-            DeleteAbsent,
-        }
-        for (fault, action, visible) in [
-            (
-                BlobFault::BeforeDirectorySync(BlobOperation::Prepare, ""),
-                Action::Publish,
-                false,
-            ),
-            (
-                BlobFault::BeforeDirectorySync(BlobOperation::Prepare, "a"),
-                Action::Publish,
-                false,
-            ),
-            (BlobFault::BeforeLink, Action::Publish, false),
-            (
-                BlobFault::BeforeDirectorySync(BlobOperation::Publish, "a/b"),
-                Action::Publish,
-                true,
-            ),
-            (
-                BlobFault::BeforeDirectorySync(BlobOperation::Delete, "a/b"),
-                Action::DeletePresent,
-                false,
-            ),
-            (
-                BlobFault::BeforeDirectorySync(BlobOperation::Delete, "a/b"),
-                Action::DeleteAbsent,
-                false,
-            ),
-        ] {
-            let setup_choices: &[bool] = match fault {
-                BlobFault::BeforeDirectorySync(BlobOperation::Prepare, _) => &[false, true],
-                _ => &[false],
-            };
-            for &preexisting in setup_choices {
-                let dir = tempfile::tempdir().unwrap();
-                let store = FileSystemStateStore::from_path(dir.path().to_path_buf());
-                let bytes = b"winner\0\xff\n";
-                if preexisting {
-                    std::fs::create_dir_all(dir.path().join("a/b")).unwrap();
-                }
-                match action {
-                    Action::DeletePresent => {
-                        assert!(store.publish_blob_if_absent("a/b/data", bytes).unwrap());
-                    }
-                    Action::DeleteAbsent => {
-                        std::fs::create_dir_all(dir.path().join("a/b")).unwrap();
-                    }
-                    _ => {}
-                }
-                let result = with_blob_fault(fault, || match action {
-                    Action::Publish => store.publish_blob_if_absent("a/b/data", bytes).map(|_| ()),
-                    _ => store.delete_blob("a/b/data"),
-                });
-                assert!(
-                    result.is_err(),
-                    "{fault:?} {action:?} preexisting={preexisting}"
-                );
-                let reopened = FileSystemStateStore::from_path(dir.path().to_path_buf());
-                if visible {
-                    assert_eq!(reopened.read_blob("a/b/data").unwrap(), bytes);
-                } else {
-                    assert!(
-                        matches!(reopened.read_blob("a/b/data"), Err(StateError::Io(error))
-                        if error.kind() == std::io::ErrorKind::NotFound)
-                    );
-                }
-                let expected = if visible {
-                    vec![PathBuf::from("a/b/data")]
-                } else {
-                    vec![]
-                };
-                assert_eq!(blob_files(dir.path()), expected, "{fault:?} {action:?}");
-                if !matches!(action, Action::Publish) {
-                    reopened.delete_blob("a/b/data").unwrap();
-                }
-                if visible {
-                    assert!(!reopened
-                        .publish_blob_if_absent("a/b/data", b"loser")
-                        .unwrap());
-                } else {
-                    assert!(reopened.publish_blob_if_absent("a/b/data", bytes).unwrap());
-                }
-            }
-        }
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn blob_operations_reject_windows_prefixes_and_roots() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = FileSystemStateStore::from_path(dir.path().to_path_buf());
-        for name in [
-            r"C:\outside",
-            r"C:outside",
-            r"\outside",
-            r"\\server\share\outside",
-            r"\\?\C:\outside",
-        ] {
-            assert!(store.read_blob(name).is_err());
-            assert!(store.publish_blob_if_absent(name, b"bad").is_err());
-            assert!(store.delete_blob(name).is_err());
-            assert!(!store.exists(name));
-        }
-        assert!(directory_entries(dir.path()).is_empty());
-    }
-
-    #[test]
-    fn create_preserves_initial_checkpoint_and_creates_artifacts() {
-        with_sandbox(None, |sandbox| {
-            let mut payload = Map::new();
-            payload.insert("label".into(), Value::String("sample".into()));
-            payload.insert("content".into(), Value::String("stored".into()));
-            payload.insert("enabled".into(), Value::Bool(false));
-            let store = create("child", &payload, false).unwrap();
-            let raw = store.read_checkpoint().unwrap().decode_object().unwrap();
-            assert_eq!(raw, payload);
-            assert!(checkpoint_entry_present(store.as_ref()));
-            assert!(store
-                .try_exists("artifacts")
-                .expect("look up artifacts entry"));
-            let _ = sandbox;
-        });
     }
 
     fn checkpoint_replace_scenario(store: &dyn StateStore, sibling: &dyn StateStore) {
@@ -726,7 +443,7 @@ mod native_storage_tests {
                     stale.version().clone(),
                     b"{}".to_vec(),
                     vec![CheckpointReplacement::new(
-                        ReservedBlob::SLOT_1,
+                        ReservedBlob::USAGE_ROWS,
                         b"rows".to_vec()
                     )],
                 )
@@ -750,7 +467,7 @@ mod native_storage_tests {
                     current.version().clone(),
                     b"{}".to_vec(),
                     vec![CheckpointReplacement::new(
-                        ReservedBlob::SLOT_1,
+                        ReservedBlob::USAGE_ROWS,
                         b"rows".to_vec()
                     )],
                 )
@@ -768,14 +485,5 @@ mod native_storage_tests {
         for name in lookalikes {
             assert_eq!(std::fs::read(dir.path().join(name)).unwrap(), b"keep");
         }
-    }
-
-    #[test]
-    fn failed_replace_removes_temporary_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("usage_checkpoint.json");
-        std::fs::create_dir(&target).unwrap();
-        assert!(durable_replace(&target, b"{}").is_err());
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 }

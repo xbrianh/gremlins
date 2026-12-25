@@ -901,7 +901,7 @@ mod tests {
         use serde_json::json;
         use tokio::io::{AsyncBufReadExt, BufReader};
 
-        let suffix = crate::executor::state::token_hex(8);
+        let suffix = crate::core::entropy::token_hex(8);
         let spec = format!("openai/skill-message-{suffix}");
         let sandbox =
             crate::test_support::Sandbox::with_config(Some(&format!("tui-model: {spec}\n")));
@@ -1101,7 +1101,7 @@ mod tests {
         use serde_json::json;
         use tokio::io::{AsyncBufReadExt, BufReader};
 
-        let suffix = crate::executor::state::token_hex(8);
+        let suffix = crate::core::entropy::token_hex(8);
         let spec = format!("openai/skill-cancel-{suffix}");
         let sandbox =
             crate::test_support::Sandbox::with_config(Some(&format!("tui-model: {spec}\n")));

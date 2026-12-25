@@ -62,7 +62,7 @@ impl RegisteredObservation {
                 &tree,
                 store.state_uri_display().into(),
                 store.artifact_uri_display().into(),
-                AppendSlot::SLOT_0.display(store.as_ref()).into(),
+                AppendSlot::RUN_LOG.display(store.as_ref()).into(),
                 super::stage_errors::current(store.as_ref()),
             ))
         };
@@ -97,7 +97,7 @@ impl<S> GremlinView<S> {
     /// Open the live, seekable run log. A run that has not logged returns NotFound;
     /// a removed run returns a run-state error instead.
     pub fn open_log(&self) -> Result<StreamReader, StateError> {
-        match AppendSlot::SLOT_0.reader(self.store.clone()) {
+        match AppendSlot::RUN_LOG.reader(self.store.clone()) {
             Err(StateError::Io(error))
                 if error.kind() == std::io::ErrorKind::NotFound
                     && !state::checkpoint_entry_present(self.store.as_ref()) =>
@@ -251,10 +251,10 @@ fn validate_state_tree(
     tree: &Map<String, Value>,
 ) -> Result<(), RunError> {
     if tree.is_empty() {
-        let blob = state::read_checkpoint_bytes(store).map_err(|error| {
+        let checkpoint = store.read_checkpoint().map_err(|error| {
             RunError::Message(format!("failed to read run state for {id:?}: {error}"))
         })?;
-        let value: Value = serde_json::from_slice(&blob).map_err(|error| {
+        let value: Value = serde_json::from_slice(checkpoint.bytes()).map_err(|error| {
             RunError::Message(format!("invalid run state JSON for {id:?}: {error}"))
         })?;
         let detail = if value.is_object() {

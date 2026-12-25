@@ -46,7 +46,7 @@ async fn soft_interrupt_before_stage_emits_interrupted_terminal() {
     use tokio::sync::watch;
 
     let sandbox = crate::test_support::Sandbox::new();
-    let suffix = crate::executor::state::token_hex(8);
+    let suffix = crate::core::entropy::token_hex(8);
     let (shutdown, _) = watch::channel(false);
     let registry = Arc::new(RunRegistry::new(shutdown));
     let model = crate::model_uri::ModelURI::parse("openai/gpt-4").unwrap();
@@ -100,7 +100,7 @@ async fn soft_interrupt_before_stage_emits_interrupted_terminal() {
 
 #[test]
 fn bookkeeping_subscription_is_lossless_and_detached_drain_is_finite() {
-    let id = format!("turn-bookkeeping-{}", crate::executor::state::token_hex(16));
+    let id = format!("turn-bookkeeping-{}", crate::core::entropy::token_hex(16));
     let (subscriber, mut rx) = subscribe_run(&id);
     let corr = CorrId::new().with_run(&id);
     for _ in 0..128 {
@@ -161,7 +161,7 @@ async fn background_notices_follow_chat_turn_delivery_and_discard() {
     };
 
     let sandbox = crate::test_support::Sandbox::new();
-    let suffix = crate::executor::state::token_hex(8);
+    let suffix = crate::core::entropy::token_hex(8);
     let model = crate::model_uri::ModelURI::parse(&format!("openai/notices-{suffix}")).unwrap();
     let prompts = Arc::new(std::sync::Mutex::new(Vec::new()));
     crate::clients::client::install_test_backend(
@@ -318,7 +318,7 @@ async fn background_notices_follow_wake_delivery() {
     use serde_json::json;
     use tokio::io::{AsyncBufReadExt, BufReader};
 
-    let suffix = crate::executor::state::token_hex(8);
+    let suffix = crate::core::entropy::token_hex(8);
     let model_spec = format!("openai/notices-{suffix}");
     let sandbox =
         crate::test_support::Sandbox::with_config(Some(&format!("tui-model: {model_spec}\n")));
@@ -581,7 +581,7 @@ async fn chat_profile_scout_model_is_used_and_reset_on_reused_and_resumed_turns(
     use serde_json::json;
     use tokio::io::{AsyncBufReadExt, BufReader};
 
-    let suffix = crate::executor::state::token_hex(8);
+    let suffix = crate::core::entropy::token_hex(8);
     let parent_spec = format!("openai/chat-parent-{suffix}");
     let scout_spec = format!("openai/chat-scout-{suffix}");
     let sandbox = Sandbox::with_config(Some(&format!(
@@ -700,7 +700,7 @@ async fn chat_reloads_tool_output_limit_on_next_turn_without_recreating_gremlin(
     use serde_json::json;
     use tokio::io::{AsyncBufReadExt, BufReader};
 
-    let suffix = crate::executor::state::token_hex(8);
+    let suffix = crate::core::entropy::token_hex(8);
     let spec = format!("openai/chat-limits-{suffix}");
     let settings = |cap| format!("tui-model: {spec}\nmax-tool-output-bytes: {cap}\n");
     let sandbox = Sandbox::with_config(Some(&settings(256)));
@@ -783,7 +783,7 @@ async fn chat_scratchpad_persists_until_next_request_enables_clearing() {
     use serde_json::json;
     use tokio::io::{AsyncBufReadExt, BufReader};
 
-    let suffix = crate::executor::state::token_hex(8);
+    let suffix = crate::core::entropy::token_hex(8);
     let spec = format!("openai/chat-scratchpad-{suffix}");
     let settings = format!("tui-model: {spec}\n");
     let sandbox = Sandbox::with_config(Some(&settings));
@@ -876,7 +876,7 @@ async fn chat_worker_inherits_user_and_project_hooks_in_requested_root() {
     use serde_json::json;
     use tokio::io::{AsyncBufReadExt, BufReader};
 
-    let suffix = crate::executor::state::token_hex(8);
+    let suffix = crate::core::entropy::token_hex(8);
     let spec = format!("openai/chat-worker-hooks-{suffix}");
     let sandbox = Sandbox::with_config(Some(&format!("tui-model: {spec}\n")));
     // The requested project differs from both the sandbox and the process cwd.
@@ -1001,7 +1001,7 @@ async fn chat_turn_uses_request_projects_tui_model() {
     use serde_json::json;
     use tokio::io::{AsyncBufReadExt, BufReader};
 
-    let suffix = crate::executor::state::token_hex(8);
+    let suffix = crate::core::entropy::token_hex(8);
     let spec = format!("openai/project-chat-{suffix}");
     let sandbox = crate::test_support::Sandbox::with_config(Some("tui-model: openai/user-chat\n"));
     let project = sandbox.join("request-project");
@@ -1123,7 +1123,7 @@ async fn discarded_submission_restores_compaction_observation_for_next_prompt() 
         }
     }
 
-    let suffix = crate::executor::state::token_hex(8);
+    let suffix = crate::core::entropy::token_hex(8);
     let spec = format!("openai/discard-compaction-{suffix}");
     let sandbox = Sandbox::with_config(Some(&format!(
         "tui-model: {spec}\ncompaction:\n  chat-threshold-tokens: 10\n"
@@ -1211,7 +1211,7 @@ async fn default_chat_text_answer_completes_once() {
     use serde_json::json;
     use tokio::io::{AsyncBufReadExt, BufReader};
 
-    let suffix = crate::executor::state::token_hex(8);
+    let suffix = crate::core::entropy::token_hex(8);
     let spec = format!("openai/text-chat-{suffix}");
     let sandbox = Sandbox::with_config(Some(&format!("tui-model: {spec}\n")));
     let script = named_mock(

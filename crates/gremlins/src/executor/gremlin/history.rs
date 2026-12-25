@@ -19,7 +19,7 @@ pub(in crate::executor) fn prepare(
     };
     let mut bytes = serde_json::to_vec(entry)?;
     bytes.push(b'\n');
-    let append = CheckpointAppend::new(ReservedStream::SLOT_0, committed, bytes);
+    let append = CheckpointAppend::new(ReservedStream::JOURNAL, committed, bytes);
     state.insert(CHECKPOINT.into(), append.checked_end()?.into());
     Ok(append)
 }
@@ -42,7 +42,7 @@ pub(in crate::executor) fn read_planning_pair(
     let snapshot = store.read_checkpoint()?;
     let mut state = snapshot.decode_object()?;
     let bytes = match replay_boundary(&state)? {
-        Some(end) => ReservedStream::SLOT_0.read_prefix(store, end)?,
+        Some(end) => ReservedStream::JOURNAL.read_prefix(store, end)?,
         None => Vec::new(),
     };
     materialize_bytes(&mut state, &bytes)?;
@@ -64,7 +64,7 @@ pub(in crate::executor) fn materialize(store: &dyn StateStore) -> Map<String, Va
         return Map::new();
     };
     let bytes = replay_boundary(&state).and_then(|boundary| match boundary {
-        Some(end) => ReservedStream::SLOT_0.read_prefix(store, end),
+        Some(end) => ReservedStream::JOURNAL.read_prefix(store, end),
         None => Ok(Vec::new()),
     });
     if bytes

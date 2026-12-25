@@ -22,7 +22,6 @@ use std::sync::Arc;
 use crate::config;
 
 use crate::executor::socket;
-use crate::executor::state;
 
 use super::run_registry::RunRegistry;
 use super::session::run_session_listener;
@@ -45,7 +44,7 @@ pub(crate) async fn handle_create_session(
     let (session_id, session_handle) = {
         let mut registry = sessions.lock().unwrap();
         loop {
-            let candidate = format!("sess-{}", state::token_hex(8));
+            let candidate = format!("sess-{}", crate::core::entropy::token_hex(8));
             if !registry.contains_key(&candidate) {
                 let handle: SessionTaskHandle = spawn_session_task(
                     state_root.clone(),

@@ -1,11 +1,7 @@
 //! Physical Watch fixture installation and checked byte replacement.
 use super::{attempt_dir_path, write_state};
 use serde_json::{Map, Value};
-use std::{
-    fs,
-    io::Write,
-    path::{Path, PathBuf},
-};
+use std::{fs, io::Write, path::PathBuf};
 
 use super::{
     blob_names::replacement_blob_name,
@@ -20,14 +16,8 @@ fn first_entry(id: &str) -> PathBuf {
     attempt_dir_path(id, 1)
 }
 
-fn worker_entry(id: &str, status_directory: &Path) -> PathBuf {
+pub(crate) fn append_worker_log(id: &str, bytes: &[u8]) {
     let target = first_entry(id);
-    assert_eq!(target, status_directory, "Watch fixture worker target");
-    target
-}
-
-pub(crate) fn append_worker_log(id: &str, status_directory: &Path, bytes: &[u8]) {
-    let target = worker_entry(id, status_directory);
     fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -37,14 +27,15 @@ pub(crate) fn append_worker_log(id: &str, status_directory: &Path, bytes: &[u8])
         .expect("append Watch worker log");
 }
 
-pub(crate) fn overwrite_worker_history(id: &str, status_directory: &Path, bytes: &[u8]) {
-    let target = worker_entry(id, status_directory);
+pub(crate) fn overwrite_worker_history(id: &str, bytes: &[u8]) {
+    let target = first_entry(id);
     fs::write(target.join(RUN_LOG_BLOB), bytes).expect("replace Watch worker history");
 }
 
-pub(crate) fn corrupt_worker_companion(id: &str, status_directory: &Path, bytes: &[u8]) {
-    let target = worker_entry(id, status_directory);
-    let companion = replacement_blob_name(ReservedBlob::SLOT_0).expect("accounting companion slot");
+pub(crate) fn corrupt_worker_companion(id: &str, bytes: &[u8]) {
+    let target = first_entry(id);
+    let companion =
+        replacement_blob_name(ReservedBlob::USAGE_CHECKPOINT).expect("accounting companion slot");
     fs::write(target.join(companion), bytes).expect("corrupt Watch accounting companion");
 }
 
@@ -64,11 +55,8 @@ fn read_checkpoint(target: PathBuf) -> (Vec<u8>, CheckpointReplacement) {
     (bytes, CheckpointReplacement { checkpoint })
 }
 
-pub(crate) fn read_worker_checkpoint(
-    id: &str,
-    status_directory: &Path,
-) -> (Vec<u8>, CheckpointReplacement) {
-    read_checkpoint(worker_entry(id, status_directory))
+pub(crate) fn read_worker_checkpoint(id: &str) -> (Vec<u8>, CheckpointReplacement) {
+    read_checkpoint(first_entry(id))
 }
 
 pub(crate) fn read_listing_checkpoint(id: &str) -> (Vec<u8>, CheckpointReplacement) {

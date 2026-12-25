@@ -103,11 +103,11 @@ impl Gremlin {
             "project_root": project_root.to_string_lossy(),
             "workdir": "",
             "status": "running",
-            "started_at": state::now_stamp(),
+            "started_at": crate::core::clock::now_stamp(),
             "model": default_model.to_string(),
             "stage": "chat",
             "pid": std::process::id(),
-            "pid_recorded_at": state::now_stamp(),
+            "pid_recorded_at": crate::core::clock::now_stamp(),
             "attempt": "",
             "exit_code": null,
             "definition_path": "",
@@ -359,12 +359,15 @@ fn validate_launch(
 
 fn generate_launch_candidate(definition_name: &str, ephemeral: bool) -> GremlinId {
     if !ephemeral {
-        return GremlinId(format!("{definition_name}-{}", state::token_hex(2)));
+        return GremlinId(format!(
+            "{definition_name}-{}",
+            crate::core::entropy::token_hex(2)
+        ));
     }
     static SEEN: std::sync::Mutex<Option<std::collections::HashSet<String>>> =
         std::sync::Mutex::new(None);
     loop {
-        let candidate = format!("{definition_name}-{}", state::token_hex(8));
+        let candidate = format!("{definition_name}-{}", crate::core::entropy::token_hex(8));
         let mut seen = SEEN.lock().unwrap();
         if seen
             .get_or_insert_with(Default::default)
@@ -456,7 +459,10 @@ fn create_launch_state(
         Value::String(workdir_str.to_string()),
     );
     initial.insert("status".to_string(), Value::String("running".to_string()));
-    initial.insert("started_at".to_string(), Value::String(state::now_stamp()));
+    initial.insert(
+        "started_at".to_string(),
+        Value::String(crate::core::clock::now_stamp()),
+    );
     initial.insert("description".to_string(), Value::String(String::new()));
     initial.insert("parent_id".to_string(), Value::String(String::new()));
     initial.insert("definition_args".to_string(), Value::Array(Vec::new()));
@@ -469,7 +475,7 @@ fn create_launch_state(
     initial.insert("pid".to_string(), Value::from(std::process::id() as i64));
     initial.insert(
         "pid_recorded_at".to_string(),
-        Value::from(state::now_stamp()),
+        Value::from(crate::core::clock::now_stamp()),
     );
     initial.insert("stage_inputs".to_string(), Value::Object(inputs));
     initial.insert("attempt".to_string(), Value::String(String::new()));
@@ -597,7 +603,7 @@ impl Gremlin {
         let observation = super::Attempt::select(self.id());
         self.assert_attempt(&observation);
         observation.assert_first_attempt();
-        let mut log = state::contracts::AppendSlot::SLOT_0
+        let mut log = state::contracts::AppendSlot::RUN_LOG
             .append(self.state.as_ref())
             .await
             .unwrap();

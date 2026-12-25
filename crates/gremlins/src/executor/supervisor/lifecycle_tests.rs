@@ -5,7 +5,7 @@ use crate::executor::test_harness::GremlinBuilder;
 
 #[tokio::test]
 async fn record_run_error_publishes_one_error_log() {
-    let id = format!("run-error-{}", state::token_hex(8));
+    let id = format!("run-error-{}", crate::core::entropy::token_hex(8));
     let (_sandbox, gremlin) = GremlinBuilder::new([]).id(&id).build();
     let corr = CorrId::new().with_run(&id);
     let (_sub, mut rx) = init_bus()
@@ -207,7 +207,7 @@ async fn writer_records_nonusage_events_with_dispatch_metadata_and_dot_descendan
     use crate::events::{emit_corr_event_with_context, EventContext};
     use crate::log_record::LogRecord;
 
-    let id = format!("log-records-{}", state::token_hex(8));
+    let id = format!("log-records-{}", crate::core::entropy::token_hex(8));
     let corr = CorrId::new()
         .with_run(&id)
         .with_stage("stage")
@@ -268,7 +268,7 @@ async fn writer_records_nonusage_events_with_dispatch_metadata_and_dot_descendan
     }
     assert!(persistence_flags.next().is_none(), "missing dispatches");
     let content = String::from_utf8(
-        state::contracts::AppendSlot::SLOT_0
+        state::contracts::AppendSlot::RUN_LOG
             .read(store.as_ref(), 0..u64::MAX)
             .unwrap()
             .bytes,
@@ -313,7 +313,7 @@ async fn independent_writers_persist_self_and_dot_descendants_once_without_relay
     use crate::events::{emit_corr_event_with_context, EventContext};
     use crate::log_record::LogRecord;
 
-    let parent_id = format!("log-tree-{}", state::token_hex(8));
+    let parent_id = format!("log-tree-{}", crate::core::entropy::token_hex(8));
     let child_id = format!("{parent_id}.child");
     let grandchild_id = format!("{child_id}.grandchild");
     let ids = [parent_id, child_id, grandchild_id];
@@ -373,7 +373,7 @@ async fn independent_writers_persist_self_and_dot_descendants_once_without_relay
 
     for (level, store) in stores.iter().enumerate() {
         let content = String::from_utf8(
-            state::contracts::AppendSlot::SLOT_0
+            state::contracts::AppendSlot::RUN_LOG
                 .read(store.as_ref(), 0..u64::MAX)
                 .unwrap()
                 .bytes,
@@ -396,7 +396,7 @@ async fn independent_writers_persist_self_and_dot_descendants_once_without_relay
 
 #[tokio::test]
 async fn log_writer_close_drains_and_joins() {
-    let id = format!("log-close-{}", state::token_hex(8));
+    let id = format!("log-close-{}", crate::core::entropy::token_hex(8));
     let store = std::sync::Arc::new(state::temporary_store());
     let (sub, rx) = init_bus()
         .subscribe(SubscriberRegistration::lossless(
@@ -417,7 +417,7 @@ async fn log_writer_close_drains_and_joins() {
     writer.close().await.unwrap();
     clone.close().await.unwrap();
     let content = String::from_utf8(
-        state::contracts::AppendSlot::SLOT_0
+        state::contracts::AppendSlot::RUN_LOG
             .read(store.as_ref(), 0..u64::MAX)
             .unwrap()
             .bytes,

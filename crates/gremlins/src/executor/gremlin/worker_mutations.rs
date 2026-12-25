@@ -5,7 +5,6 @@ use serde_json::{Map, Value};
 use super::checkpoint_edit::{edit_checkpoint, Change};
 use super::{stage_errors, Gremlin};
 use crate::events::RunLogLevel;
-use crate::executor::state;
 use crate::executor::state::contracts::StateError;
 
 fn object_entry<'a>(
@@ -33,7 +32,7 @@ impl Gremlin {
                 .map(str::to_owned);
             let attempt = reused
                 .clone()
-                .unwrap_or_else(|| format!("{stage}-{}", state::token_hex(4)));
+                .unwrap_or_else(|| format!("{stage}-{}", crate::core::entropy::token_hex(4)));
             tree.insert("attempt".into(), attempt.into());
             Ok::<_, StateError>(Change::Write(reused))
         });

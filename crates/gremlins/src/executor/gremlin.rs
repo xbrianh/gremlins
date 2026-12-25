@@ -26,8 +26,6 @@
 //! redirect the harness's own paths.
 
 const ACTIVE_INVOCATIONS: &str = "active_invocations";
-const FINISHED_SLOT: MarkerSlot = MarkerSlot::SLOT_0;
-const CLOSED_SLOT: MarkerSlot = MarkerSlot::SLOT_1;
 
 #[cfg(test)]
 mod artifact_contract_tests;
@@ -90,6 +88,18 @@ pub(in crate::executor) use parallel_run_fixtures::{
 mod attempt_fixtures;
 #[cfg(test)]
 pub(in crate::executor) use attempt_fixtures::Attempt;
+
+/// Obstruct `object` of the attempt Gremlin would open for `id`, until the guard drops.
+#[cfg(test)]
+pub(in crate::executor) fn obstruct(id: &str, object: state::StoredObject) -> state::Obstruction {
+    state::obstruct(id, discovery::fixture_attempt(id).as_deref(), object)
+}
+
+/// Fail checkpoint writes of the attempt Gremlin would open for `id`, until the guard drops.
+#[cfg(test)]
+pub(in crate::executor) fn block_checkpoint_writes(id: &str) -> impl Drop {
+    state::block_checkpoint_writes(id, discovery::fixture_attempt(id).as_deref())
+}
 mod primitives;
 #[cfg(test)]
 mod rewind_contract_tests;
@@ -1044,7 +1054,7 @@ impl Gremlin {
         store: &dyn StateStore,
         exit_code: i32,
     ) -> Result<(), StateError> {
-        if FINISHED_SLOT
+        if MarkerSlot::FINISHED
             .try_exists(store)
             .map_err(|error| terminal_error("terminal publication preflight", error))?
         {
@@ -1052,7 +1062,7 @@ impl Gremlin {
                 "terminal publication preflight: run {id} already has a finished marker"
             )));
         }
-        let ended_at = state::now_stamp();
+        let ended_at = crate::core::clock::now_stamp();
         checkpoint_edit::edit_checkpoint(store, |tree| {
             tree.remove(ACTIVE_INVOCATIONS);
             tree.insert(
@@ -1064,7 +1074,7 @@ impl Gremlin {
             Ok::<_, StateError>(checkpoint_edit::Change::Write(()))
         })
         .map_err(|error| terminal_error("terminal state patch", error))?;
-        let published = FINISHED_SLOT
+        let published = MarkerSlot::FINISHED
             .publish_if_absent(store, b"")
             .map_err(|error| terminal_error("terminal marker publication", error))?;
         if !published {
@@ -1161,7 +1171,7 @@ impl Gremlin {
 }
 
 fn is_finished(store: &dyn StateStore) -> bool {
-    FINISHED_SLOT.exists(store)
+    MarkerSlot::FINISHED.exists(store)
 }
 
 fn stored_exit_code(store: &dyn StateStore) -> Option<i64> {
@@ -1243,7 +1253,7 @@ impl Gremlin {
     /// Successful recovery requires publication, not merely terminal fields.
     pub(in crate::executor) fn has_published_success(&self) -> bool {
         self.exit_code() == Some(0)
-            && FINISHED_SLOT
+            && MarkerSlot::FINISHED
                 .read(self.state.as_ref())
                 .is_ok_and(|marker| marker.is_empty())
     }
@@ -1313,7 +1323,7 @@ impl Gremlin {
 
     /// Admit relaunch on this retained backing.
     pub(in crate::executor) fn admit_relaunch(&mut self) -> Result<(), RunError> {
-        FINISHED_SLOT
+        MarkerSlot::FINISHED
             .delete(self.state.as_ref())
             .map_err(RunError::State)
     }
@@ -1729,7 +1739,7 @@ mod tests {
         assert_eq!(view.id().as_str(), "gr-log-reader");
         assert!(matches!(view.open_log(), Err(StateError::Io(error))
             if error.kind() == std::io::ErrorKind::NotFound));
-        let mut writer = AppendSlot::SLOT_0
+        let mut writer = AppendSlot::RUN_LOG
             .append(gremlin.state.as_ref())
             .await
             .unwrap();
@@ -2498,7 +2508,7 @@ mod tests {
         assert!(!fx.workdir.exists(), "workspace should be gone");
         assert!(state_exists(fx.state.as_ref()), "state should remain");
         assert!(
-            MarkerSlot::SLOT_1.exists(fx.state.as_ref()),
+            MarkerSlot::CLOSED.exists(fx.state.as_ref()),
             "closed marker should be present"
         );
     }

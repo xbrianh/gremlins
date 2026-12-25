@@ -674,7 +674,7 @@ mod tests {
     };
     use crate::executor::gremlin::Attempt;
     use crate::executor::gremlin::{GremlinStatus, GremlinView};
-    use crate::executor::state;
+
     use crate::executor::test_harness::{exec, GremlinBuilder};
     use crate::test_support::{assert_contains, drain_events, drain_log_lines, Subscription};
 
@@ -1254,7 +1254,7 @@ mod tests {
     // --- agent ---
 
     async fn assert_guard_skips_failing_agent(guard: &str) {
-        let spec = format!("openai/guard-skips-{}", state::token_hex(8));
+        let spec = format!("openai/guard-skips-{}", crate::core::entropy::token_hex(8));
         crate::clients::client::install_test_backend(
             &model(&spec).to_string(),
             std::sync::Arc::new(crate::test_support::ClosureBackend::new(
@@ -1778,7 +1778,10 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
     }
 
     fn missing_output_agent(prompt: &str) -> StageSpec {
-        let spec = format!("openai/missing-output-{}", state::token_hex(8));
+        let spec = format!(
+            "openai/missing-output-{}",
+            crate::core::entropy::token_hex(8)
+        );
         crate::clients::client::install_test_backend(
             &model(&spec).to_string(),
             std::sync::Arc::new(crate::test_support::ClosureBackend::new(

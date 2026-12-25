@@ -159,7 +159,8 @@ rewind instead publishes a successor attempt through `publish_rewind`: Gremlin
 rereads the source, checks it still matches the planned snapshot and selects
 which bindings to carry. `publish_successor` stages the successor fully and
 promotes it atomically only if the source checkpoint still has the version
-Gremlin read. A mismatch fails; nothing replans or retries. The successor
+Gremlin read. A mismatch returns `Conflict`, which Gremlin reports as a resume
+conflict; nothing replans or retries. The successor
 carries the run log, token usage and definition snapshot, and no completion
 marker.
 

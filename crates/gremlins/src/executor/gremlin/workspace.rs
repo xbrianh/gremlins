@@ -477,7 +477,7 @@ impl WorkspaceTeardown {
     pub(super) async fn clean(self, remove_state_dir: bool) {
         // Mark closed before touching anything: a run that vanished without a
         // marker reads as a crash, not an intentional cleanup.
-        if let Err(error) = super::CLOSED_SLOT.publish_if_absent(self.store.as_ref(), &[]) {
+        if let Err(error) = super::MarkerSlot::CLOSED.publish_if_absent(self.store.as_ref(), &[]) {
             log::warn!("clean: could not touch closed marker: {error}");
         }
 
@@ -972,7 +972,7 @@ mod shell_tests {
     async fn test_run_shell_succeeds_when_log_dir_cannot_be_created() {
         let (_sandbox, worker) = GremlinBuilder::new([]).random_id().build();
         let pin = Attempt::select(worker.id().as_str());
-        let obstruction = crate::executor::state::obstruct(
+        let obstruction = crate::executor::gremlin::obstruct(
             worker.id().as_str(),
             crate::executor::state::StoredObject::CommandLogs,
         );
@@ -996,6 +996,6 @@ mod shell_tests {
         let result = run_shell(&prepared, writer).await.unwrap();
         assert!(result.output.contains("ok"));
 
-        assert!(pin.has_exec_log("exec-_________etc_passwd.log"));
+        assert!(pin.has_exec_log("exec-%2E%2E%2F%2E%2E%2F%2E%2E%2Fetc%2Fpasswd.log"));
     }
 }

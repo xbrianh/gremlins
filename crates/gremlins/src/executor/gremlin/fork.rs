@@ -7,7 +7,6 @@ use serde_json::{Map, Value};
 use super::{inherit, validate_gremlin_id, Gremlin, GremlinId, RewindSeed, WorkDir};
 use crate::config;
 use crate::definition::GremlinDefinition;
-use crate::executor::state;
 use crate::executor::state::contracts::{CheckpointWrite, StateStore};
 use crate::executor::{str_field, RunError};
 
@@ -165,7 +164,7 @@ impl Gremlin {
                 let path = config::work_root().join(format!(
                     "{}-{}",
                     child_gremlin_id.as_str(),
-                    state::token_hex(4)
+                    crate::core::entropy::token_hex(4)
                 ));
                 std::fs::create_dir_all(&path).map_err(|e| {
                     RunError::Message(format!(

@@ -60,7 +60,7 @@ impl GremlinBuilder {
     fluent_setters! {
         land(stage: Option<StageSpec>) => land = stage;
         model(model: &str) => model = model.into();
-        random_id() => id = format!("gr-test-{}", state::secure_token_hex(16).unwrap());
+        random_id() => id = format!("gr-test-{}", crate::core::entropy::secure_token_hex(16).unwrap());
         bootstrap(value: Bootstrap) => bootstrap = value;
         env(value: HashMap<String, String>) => env = value;
         inputs(value: HashMap<String, String>) => inputs = value;
@@ -114,7 +114,7 @@ impl GremlinBuilder {
             .unwrap();
         let selected = super::discovery::required(&self.id).unwrap();
         let evidence = BoundaryEvidence {
-            obstruction: state::obstruct(&self.id, state::StoredObject::Checkpoint),
+            obstruction: super::obstruct(&self.id, state::StoredObject::Checkpoint),
             store,
             _registration: registration,
         };
@@ -266,7 +266,7 @@ pub(crate) fn state_store(gremlin: &Gremlin) -> Arc<dyn StateStore + Send + Sync
 }
 
 pub(crate) fn usage_rows(gremlin: &Gremlin) -> Vec<serde_json::Value> {
-    let bytes = state::contracts::ReservedBlob::SLOT_1
+    let bytes = state::contracts::ReservedBlob::USAGE_ROWS
         .read(gremlin.state.as_ref())
         .unwrap();
     let text = String::from_utf8(bytes).unwrap();
@@ -334,14 +334,14 @@ impl ResumeFixture {
     }
 
     pub(in crate::executor) fn write_finished(&self, bytes: &[u8]) -> Result<(), StateError> {
-        super::FINISHED_SLOT.delete(self.store.as_ref())?;
-        super::FINISHED_SLOT
+        super::MarkerSlot::FINISHED.delete(self.store.as_ref())?;
+        super::MarkerSlot::FINISHED
             .publish_if_absent(self.store.as_ref(), bytes)
             .map(drop)
     }
 
     pub(in crate::executor) fn read_finished(&self) -> Result<Vec<u8>, StateError> {
-        super::FINISHED_SLOT.read(self.store.as_ref())
+        super::MarkerSlot::FINISHED.read(self.store.as_ref())
     }
 
     pub(in crate::executor) fn write_diagnostic(

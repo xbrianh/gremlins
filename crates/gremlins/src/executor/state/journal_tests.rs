@@ -1,17 +1,22 @@
 //! Checkpoint replacement with a reserved journal append.
+use super::contracts::ReservedStream;
 use super::contracts::{CheckpointAppend, CheckpointWrite, StateStore};
 use super::durable::{with_replace_fault, ReplaceFault};
 use super::filesystem::FileSystemStateStore;
-use super::history::{journal_name, JOURNAL_SLOT};
+use super::history::journal_name;
 
 fn journal(store: &dyn StateStore) -> Vec<u8> {
     store
-        .read_blob(journal_name(JOURNAL_SLOT).unwrap())
+        .read_blob(journal_name(ReservedStream::JOURNAL).unwrap())
         .unwrap()
 }
 
 fn append(committed: &[u8], suffix: &[u8]) -> CheckpointAppend {
-    CheckpointAppend::new(JOURNAL_SLOT, committed.len() as u64, suffix.to_vec())
+    CheckpointAppend::new(
+        ReservedStream::JOURNAL,
+        committed.len() as u64,
+        suffix.to_vec(),
+    )
 }
 
 fn seeded() -> (tempfile::TempDir, FileSystemStateStore) {
@@ -22,7 +27,7 @@ fn seeded() -> (tempfile::TempDir, FileSystemStateStore) {
 }
 
 #[tokio::test]
-async fn reserved_journal_and_registry_reject_generic_mutation() {
+async fn reserved_entries_reject_generic_mutation() {
     let (_directory, store) = seeded();
     for name in [
         "progress-history.jsonl",
@@ -35,6 +40,9 @@ async fn reserved_journal_and_registry_reject_generic_mutation() {
         "registry.json",
         "./REGISTRY.JSON",
         "registry.json/part",
+        "state.json",
+        "usage_checkpoint.json",
+        "token_usage.jsonl",
     ] {
         assert!(
             store.publish_blob_if_absent(name, b"bypass").is_err(),
@@ -44,7 +52,7 @@ async fn reserved_journal_and_registry_reject_generic_mutation() {
         assert!(store.append_stream(name).await.is_err(), "{name}");
     }
     assert!(!store
-        .try_exists(journal_name(JOURNAL_SLOT).unwrap())
+        .try_exists(journal_name(ReservedStream::JOURNAL).unwrap())
         .unwrap());
 }
 
@@ -84,15 +92,18 @@ fn append_lands_only_with_its_checkpoint() {
         CheckpointWrite::Applied
     );
     assert_eq!(sibling.read_checkpoint().unwrap().bytes(), br#"{"n":2}"#);
-    assert_eq!(JOURNAL_SLOT.read_prefix(&sibling, 7).unwrap(), b"winner\n");
+    assert_eq!(
+        ReservedStream::JOURNAL.read_prefix(&sibling, 7).unwrap(),
+        b"winner\n"
+    );
     let stream = store
-        .read_stream(journal_name(JOURNAL_SLOT).unwrap(), 0..u64::MAX)
+        .read_stream(journal_name(ReservedStream::JOURNAL).unwrap(), 0..u64::MAX)
         .unwrap();
     assert_eq!(stream.bytes, b"winner\nnext\n");
     assert_eq!(stream.len, 12);
 
     let before = store.read_checkpoint().unwrap();
-    let beyond = CheckpointAppend::new(JOURNAL_SLOT, 13, b"loser\n".to_vec());
+    let beyond = CheckpointAppend::new(ReservedStream::JOURNAL, 13, b"loser\n".to_vec());
     assert!(store
         .replace_checkpoint_with_append(before.version(), br#"{"n":3}"#, &beyond)
         .is_err());

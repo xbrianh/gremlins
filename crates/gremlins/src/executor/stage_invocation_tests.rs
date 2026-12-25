@@ -3,7 +3,6 @@ use super::{
     gremlin::Gremlin,
     run::{run_chat_stage, run_stage},
     stage_boundary::StageInvocation,
-    state,
     supervisor::run_registry::RunRegistry,
     test_harness::{exec, GremlinBuilder},
 };
@@ -352,7 +351,10 @@ fn agent(name: &str, spec: &str) -> StageSpec {
 }
 fn backend(name: &str, outcome: Outcome, chat: bool) -> (StageSpec, Arc<Notify>) {
     let release = Arc::new(Notify::new());
-    let spec = format!("model://anthropic/invocation-{}", state::token_hex(8));
+    let spec = format!(
+        "model://anthropic/invocation-{}",
+        crate::core::entropy::token_hex(8)
+    );
     let backend = ChatBackend {
         release: chat.then(|| release.clone()),
         outcome,

@@ -1,10 +1,10 @@
 //! Storage contracts shared by executor state backends.
 
 mod writers;
+pub(in crate::executor::ownership::state) use writers::check_writer;
 #[cfg(test)]
 pub(in crate::executor::ownership::state) use writers::live_test_lease;
 pub(in crate::executor) use writers::storage_work_scope;
-pub(in crate::executor::ownership::state) use writers::{check_writer, submit_blocking};
 pub use writers::{BlockingWriters, WriterLease};
 
 use std::collections::HashMap;
@@ -37,8 +37,8 @@ enum MarkerAddress {
 pub(in crate::executor) struct MarkerSlot(MarkerAddress);
 
 impl MarkerSlot {
-    pub(in crate::executor) const SLOT_0: Self = Self(MarkerAddress::Finished);
-    pub(in crate::executor) const SLOT_1: Self = Self(MarkerAddress::Closed);
+    pub(in crate::executor) const FINISHED: Self = Self(MarkerAddress::Finished);
+    pub(in crate::executor) const CLOSED: Self = Self(MarkerAddress::Closed);
 
     pub(in crate::executor::ownership::state) fn blob_name(self) -> &'static str {
         match self.0 {
@@ -125,7 +125,7 @@ pub struct CheckpointSnapshot {
 impl CheckpointSnapshot {
     /// Build a coherent snapshot from bytes observed by a backend.
     /// The matching precondition is derived internally from the same immutable bytes.
-    pub fn from_bytes(bytes: impl Into<Arc<[u8]>>) -> Self {
+    pub(in crate::executor::ownership::state) fn from_bytes(bytes: impl Into<Arc<[u8]>>) -> Self {
         Self {
             version: CheckpointVersion(bytes.into()),
         }
@@ -161,15 +161,15 @@ impl CheckpointVersion {
 pub struct NamespaceCopySlot(u8);
 
 impl NamespaceCopySlot {
-    pub(in crate::executor) const SLOT_0: Self = Self(0);
-    pub(in crate::executor) const SLOT_1: Self = Self(1);
-    pub(in crate::executor) const SLOT_2: Self = Self(2);
+    pub(in crate::executor) const RUN_LOG: Self = Self(0);
+    pub(in crate::executor) const USAGE_ROWS: Self = Self(1);
+    pub(in crate::executor) const DEFINITION: Self = Self(2);
 
     pub(super) fn blob_name(self) -> &'static str {
         match self {
-            Self::SLOT_0 => RUN_LOG_BLOB,
-            Self::SLOT_1 => TOKEN_USAGE_JSONL,
-            Self::SLOT_2 => DEFINITION_BLOB,
+            Self::RUN_LOG => RUN_LOG_BLOB,
+            Self::USAGE_ROWS => TOKEN_USAGE_JSONL,
+            Self::DEFINITION => DEFINITION_BLOB,
             _ => unreachable!("closed namespace copy slot"),
         }
     }
@@ -180,11 +180,11 @@ impl NamespaceCopySlot {
 pub(in crate::executor) struct AppendSlot(u8);
 
 impl AppendSlot {
-    pub(in crate::executor) const SLOT_0: Self = Self(0);
+    pub(in crate::executor) const RUN_LOG: Self = Self(0);
 
     fn blob_name(self) -> &'static str {
         match self {
-            Self::SLOT_0 => RUN_LOG_BLOB,
+            Self::RUN_LOG => RUN_LOG_BLOB,
             _ => unreachable!("closed append slot"),
         }
     }
@@ -221,8 +221,7 @@ impl AppendSlot {
 pub struct ReservedStream(u8);
 
 impl ReservedStream {
-    /// Opaque allocated slot, identifiable by equality rather than its value.
-    pub const SLOT_0: Self = Self(0);
+    pub const JOURNAL: Self = Self(0);
 
     /// Read at most `[0, end)`; a committed prefix is stable under the append protocol.
     pub(in crate::executor) fn read_prefix(
@@ -243,8 +242,8 @@ impl ReservedStream {
 pub struct ReservedBlob(u8);
 
 impl ReservedBlob {
-    pub const SLOT_0: Self = Self(0);
-    pub const SLOT_1: Self = Self(1);
+    pub const USAGE_CHECKPOINT: Self = Self(0);
+    pub const USAGE_ROWS: Self = Self(1);
 
     pub(in crate::executor) fn read(self, store: &dyn StateStore) -> Result<Vec<u8>, StateError> {
         store.read_blob(super::blob_names::replacement_blob_name(self)?)
@@ -262,11 +261,12 @@ impl ReservedBlob {
     ) -> Result<(), StateError> {
         self.delete(store)?;
         let name = super::blob_names::replacement_blob_name(self)?;
-        store.publish_blob_if_absent(name, bytes).map(drop)
+        super::blob_names::damaging(|| store.publish_blob_if_absent(name, bytes)).map(drop)
     }
 
     pub(in crate::executor) fn delete(self, store: &dyn StateStore) -> Result<(), StateError> {
-        store.delete_blob(super::blob_names::replacement_blob_name(self)?)
+        let name = super::blob_names::replacement_blob_name(self)?;
+        super::blob_names::damaging(|| store.delete_blob(name))
     }
 }
 
@@ -316,7 +316,8 @@ pub(super) fn validate_replacements(
     replacements: &[CheckpointReplacement],
 ) -> Result<(), StateError> {
     for (index, replacement) in replacements.iter().enumerate() {
-        if replacement.blob() != ReservedBlob::SLOT_0 && replacement.blob() != ReservedBlob::SLOT_1
+        if replacement.blob() != ReservedBlob::USAGE_CHECKPOINT
+            && replacement.blob() != ReservedBlob::USAGE_ROWS
         {
             return Err(StateError::Other(
                 "unknown reserved replacement blob".into(),
@@ -387,6 +388,14 @@ pub enum CheckpointWrite {
     Conflict,
 }
 
+/// The outcome of publishing a successor attempt.
+#[derive(Debug)]
+pub enum SuccessorWrite {
+    Published(Box<dyn StateStore + Send + Sync>),
+    /// The source checkpoint changed since the caller's read; nothing was published.
+    Conflict,
+}
+
 /// One ordered physical binding instruction for successor publication.
 #[derive(Debug, Clone)]
 pub enum BindingSelection {
@@ -406,60 +415,6 @@ impl BindingSelection {
             Self::Supplied { key, binding } => Some((key, binding)),
         }
     }
-}
-
-/// Whether `data_uri` points to a filesystem path that can be copied.
-///
-/// Returns `true` for absolute paths (`/…`).
-/// Returns `false` for non-file URIs (`http://`, `s3://`, `data:`, etc.).
-pub(in crate::executor::ownership::state) fn is_file_artifact(data_uri: &str) -> bool {
-    data_uri.starts_with('/')
-}
-
-pub(in crate::executor::ownership::state) const BINARY_DATA_URI_PREFIX: &str =
-    "data:application/octet-stream,";
-
-pub(in crate::executor::ownership::state) fn decode_binary_data_uri(
-    payload: &str,
-) -> std::io::Result<Vec<u8>> {
-    let invalid =
-        || std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid binary data URI");
-    let hex = |byte| match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    };
-    let mut bytes = Vec::with_capacity(payload.len() / 3);
-    for chunk in payload.as_bytes().chunks(3) {
-        if chunk.len() != 3 || chunk[0] != b'%' {
-            return Err(invalid());
-        }
-        let high = hex(chunk[1]).ok_or_else(invalid)?;
-        let low = hex(chunk[2]).ok_or_else(invalid)?;
-        bytes.push((high << 4) | low);
-    }
-    Ok(bytes)
-}
-
-/// Place one captured value without registry access or following its contents.
-/// The caller owns the single subsequent registration of the returned opaque binding.
-pub(in crate::executor) async fn place_captured_binding(
-    destination: &dyn StateStore,
-    uri: &Uri,
-    binding: &str,
-) -> Result<String, Box<dyn std::error::Error>> {
-    if is_file_artifact(binding) {
-        return destination.place_file(uri, Path::new(binding)).await;
-    }
-    if let Some(payload) = binding.strip_prefix(BINARY_DATA_URI_PREFIX) {
-        let bytes = decode_binary_data_uri(payload)?;
-        return destination.place_bytes(uri, &bytes).await;
-    }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::InvalidData,
-        "unsupported captured artifact binding",
-    )
-    .into())
 }
 
 // ---------------------------------------------------------------------------
@@ -527,7 +482,7 @@ pub const STREAM_PART_SIZE: usize = 1024 * 1024;
 /// before it returns, as `flush` would. Flushing early only makes bytes visible
 /// sooner. `flush` returns once all bytes written so far are visible to readers. `close`
 /// flushes, then gives up the stream. `sync` flushes and makes all prior bytes
-/// durable across power failure (including the directory entry on first sync).
+/// durable across power failure.
 /// Neither `flush` nor `close` promises
 /// durability. Dropping keeps flushed bytes and gives up the stream when any
 /// in-progress flush or sync ends. After a write, flush, or sync fails, every
@@ -680,11 +635,9 @@ pub trait DeletionCandidate: Send {
 /// backing without reselection, journal replay or checkpoint field interpretation.
 ///
 /// Generic mutations (`publish_blob_if_absent`, `delete_blob`, `append_stream`)
-/// reject the base registry and reserved stream before any side effects,
-/// even when absent. `blob_names` owns this physical reservation: after ordinary
-/// name validation, compare the first non-current-directory component using ASCII
-/// case-insensitive equality, including descendants but not unrelated nested names
-/// or similar prefixes. Generic reads and dedicated registry operations remain available.
+/// reject the base registry, the reserved stream, the checkpoint and its companions
+/// before any side effects, even when absent. Generic reads and the dedicated
+/// operations for those entries remain available.
 ///
 /// This is the whole storage seam. Every operation must stay implementable by an
 /// object store such as S3: keyed blobs, conditional whole-object replacement,
@@ -696,9 +649,9 @@ pub trait StateStore: Send + Sync + Debug {
     /// Wait for registered backing jobs, including queued writes whose calling
     /// futures were dropped or tasks aborted. Every backend registers before
     /// spawning; clones and stream writers share the backing's jobs.
-    /// Dropping the calling future cancels queued and post-lock mutation admission,
-    /// not an already admitted publication. Jobs release all captures, including
-    /// temporary backing ownership and stream locks, before drain can complete.
+    /// Dropping the calling future cancels a mutation not yet admitted, not an
+    /// already admitted publication. Jobs release everything they hold before
+    /// drain can complete.
     /// Wrappers must forward to the same backing; this is not a permanent close.
     async fn drain_writers(&self);
 
@@ -718,7 +671,7 @@ pub trait StateStore: Send + Sync + Debug {
     /// Missing or unreadable checkpoints are errors.
     fn read_checkpoint(&self) -> Result<CheckpointSnapshot, StateError>;
 
-    /// Validate and replace an object checkpoint under the state mutation lock.
+    /// Validate and atomically replace the object checkpoint.
     /// A stale version returns Conflict without writing; errors are not conflicts.
     /// Never creates a missing checkpoint or merges fields. A successful replacement
     /// is durable; an error after replacement may leave the complete new value visible.
@@ -729,9 +682,9 @@ pub trait StateStore: Send + Sync + Debug {
         replacement: &[u8],
     ) -> Result<CheckpointWrite, StateError>;
 
-    /// Compare under the state writer lock before touching the reserved stream.
-    /// On a match, reject a short committed prefix, truncate any uncommitted suffix,
-    /// append and durably sync it, then durably replace the checkpoint.
+    /// Compare the version before touching the reserved stream.
+    /// On a match, reject a short committed prefix, discard any uncommitted suffix,
+    /// append durably, then durably replace the checkpoint.
     /// Conflict changes neither value. Errors may leave a suffix or a visible new
     /// checkpoint; they are never conflicts and do not promise rollback.
     /// Generic blob/stream reads expose raw bytes, including uncommitted suffixes;
@@ -768,22 +721,20 @@ pub trait StateStore: Send + Sync + Debug {
     }
 
     /// Validate the name and atomically publish a complete blob without replacing a winner.
-    /// For an established persistent backing root, `Ok(true)` means the complete
-    /// bytes and name, including nested directory links under that root, have
-    /// passed durability barriers. Root provisioning belongs to its existing owner.
+    /// On a persistent backing, `Ok(true)` means the complete bytes are durably
+    /// published under the name.
     /// `Ok(false)` means only that another entry occupied the destination at the
     /// atomic create-if-absent decision; it neither replaces that entry nor
     /// certifies its durability. Failures return `StateError`, not a collision or
-    /// retry signal. A sync error after linking can leave publication visible with
+    /// retry signal. A durability error after publication can leave it visible with
     /// durability uncertain; no rollback or absence is promised.
     /// No isolation from concurrent deletion or replacement is promised.
     fn publish_blob_if_absent(&self, name: &str, bytes: &[u8]) -> Result<bool, StateError>;
 
     /// Validate the name and delete a blob; a missing blob is already deleted.
-    /// For an established persistent backing root, success means durable removal
-    /// or confirmed absence. An existing containing directory passes a durability
-    /// barrier even when the name was already absent. Failures return `StateError`,
-    /// not a retry signal. A sync error after unlinking can leave removal visible
+    /// On a persistent backing, success means durable removal or confirmed absence.
+    /// Failures return `StateError`, not a retry signal. A durability error after
+    /// removal can leave it visible
     /// with durability uncertain; no rollback or continued presence is promised.
     /// Concurrent writers are not isolated;
     /// success does not prevent later recreation.
@@ -792,7 +743,7 @@ pub trait StateStore: Send + Sync + Debug {
     // --- writes ---
 
     /// Conditionally publish complete companion blobs, then the complete checkpoint.
-    /// Under one state mutation lock, validate replacement/current object checkpoints
+    /// Exclusive of other checkpoint writers, validate replacement/current object checkpoints
     /// and reject duplicate or unknown blob identities before any cleanup or writes.
     /// Compare the current exact bytes with the version from the caller's read;
     /// never create a missing checkpoint, merge fields or interpret their meaning.
@@ -801,15 +752,14 @@ pub trait StateStore: Send + Sync + Debug {
     /// On a match, replace companions durably in vector order, then durably replace
     /// the checkpoint. Omitted companions remain unchanged; empty vectors and empty
     /// companion bytes are valid. Known slots are mapped by equality, not opaque values.
-    /// Persistent success includes file sync, atomic rename and directory sync for
-    /// each value.
+    /// On a persistent backing, success means each value is durable.
     /// This is ordered publication, not a multi-file atomic transaction: readers can
     /// observe intermediate values. Errors may leave any completed companions or a
     /// complete new checkpoint visible with uncertain durability; no rollback is
     /// promised, and errors must never be converted into conflicts or retried here.
     /// Every backend obeys the shared registration, admission
-    /// and drain rule in [`StateStore::drain_writers`], retaining backing ownership
-    /// and checking cancellation after acquiring the lock and before mutation.
+    /// and drain rule in [`StateStore::drain_writers`], checking cancellation once
+    /// it has exclusion and before mutation.
     /// Once admitted, do not check cancellation between companion writes or between
     /// the final companion and checkpoint: finish the ordered publication or return
     /// its storage error even if the calling future is dropped.
@@ -861,16 +811,15 @@ pub trait StateStore: Send + Sync + Debug {
 
     /// Place exact bytes under `uri`, returning the exact opaque binding without
     /// reading or editing the registry. Text callers own UTF-8 encoding. Placement
-    /// precedes writer reservation; later edit failure never undoes disk writes.
+    /// precedes the registry edit; a later edit failure never undoes placement.
     async fn place_bytes(
         &self,
         uri: &Uri,
         bytes: &[u8],
     ) -> Result<String, Box<dyn std::error::Error>>;
 
-    /// Place exact filesystem bytes under `uri`, without registry access.
-    /// The default reads bytes then delegates to `place_bytes`; filesystem
-    /// stores copy directly, preserving source permissions.
+    /// Place the bytes of a local file under `uri`, without registry access.
+    /// The default reads the file, then delegates to `place_bytes`.
     async fn place_file(
         &self,
         uri: &Uri,
@@ -879,6 +828,15 @@ pub trait StateStore: Send + Sync + Debug {
         let bytes = tokio::fs::read(source).await?;
         self.place_bytes(uri, &bytes).await
     }
+
+    /// Place the payload of a binding captured from a backing of this store's kind
+    /// under `uri`, without registry access or following its contents. The caller
+    /// owns the single subsequent registration of the returned opaque binding.
+    async fn place_captured_binding(
+        &self,
+        uri: &Uri,
+        binding: &str,
+    ) -> Result<String, Box<dyn std::error::Error>>;
 
     /// Create a child namespace whose registry holds `bindings`, with payloads
     /// stored on this backing copied into the child. Validate destination `name`
@@ -894,8 +852,8 @@ pub trait StateStore: Send + Sync + Debug {
     ) -> Result<Box<dyn StateStore>, Box<dyn std::error::Error>>;
 
     /// Publish the complete, independent successor attempt of this backing.
-    /// Fails without effect if this backing's checkpoint no longer matches
-    /// `expected` when the successor is ready. Read the base registry once:
+    /// Returns `Conflict` without effect if this backing's checkpoint no longer
+    /// matches `expected` when the successor is ready. Read the base registry once:
     /// absence is empty; malformed data and read failures are errors. Process
     /// selections in order; Base skips missing keys, Supplied uses only its
     /// opaque string. Each of `copies` is carried unchanged if present.
@@ -905,7 +863,7 @@ pub trait StateStore: Send + Sync + Debug {
         selections: &[BindingSelection],
         checkpoint: &[u8],
         copies: &[NamespaceCopySlot],
-    ) -> Result<Box<dyn StateStore + Send + Sync>, Box<dyn std::error::Error>>;
+    ) -> Result<SuccessorWrite, Box<dyn std::error::Error>>;
 
     /// Observe removable physical namespaces retained by this backing.
     /// Each entry is independent; observing or dropping it never mutates storage.

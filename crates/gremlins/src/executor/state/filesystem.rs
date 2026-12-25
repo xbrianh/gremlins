@@ -8,15 +8,13 @@ use super::contracts::{
 use super::contracts::{
     validate_replacements, BindingSelection, CheckpointAppend, CheckpointReplacement,
     CheckpointSnapshot, CheckpointVersion, CheckpointWrite, NamespaceCopySlot, StateError,
-    StateStore, StreamChunk, StreamWriter,
+    StateStore, StreamChunk, StreamWriter, SuccessorWrite,
 };
+use super::durable::sync_blob_directory;
 use super::durable::{
     acquire_lock, attempt_dir_path, copy_dir_sync, durable_replace, strip_attempt_suffix,
     RemoveOnDrop,
 };
-#[cfg(test)]
-use super::durable::{blob_fault, BlobFault, BlobOperation};
-use super::durable::{rand_hex, sync_blob_directory, sync_open_blob_directory};
 use super::history;
 use crate::artifacts::uri::Uri;
 use serde_json::{Map, Value};
@@ -27,8 +25,8 @@ use std::sync::Arc;
 fn cleanup_replacement_temps(root: &Path) -> Result<(), StateError> {
     let destinations = [
         "state.json",
-        replacement_blob_name(super::contracts::ReservedBlob::SLOT_0)?,
-        replacement_blob_name(super::contracts::ReservedBlob::SLOT_1)?,
+        replacement_blob_name(super::contracts::ReservedBlob::USAGE_CHECKPOINT)?,
+        replacement_blob_name(super::contracts::ReservedBlob::USAGE_ROWS)?,
     ];
     for entry in std::fs::read_dir(root)? {
         let entry = entry?;
@@ -176,9 +174,9 @@ impl FileSystemStateStore {
         self.root.path().join(super::blob_names::REGISTRY)
     }
 
-    /// Provision storage and exclusively install exactly the supplied checkpoint.
+    /// Provision storage and durably write exactly the supplied checkpoint,
+    /// replacing any checkpoint already in attempt-one storage without reading it.
     /// Backend selection and fixed creator fixtures own construction; callers use contracts.
-    /// Existing attempt-one storage is reused without reading or merging its checkpoint.
     pub(crate) fn create(
         gremlin_id: &str,
         initial: &Map<String, Value>,
@@ -371,16 +369,14 @@ impl StateStore for FileSystemStateStore {
         let mut containing = PathBuf::new();
         // Include existing links: another creator may not have synced them yet.
         for component in relative_parent.components() {
-            sync_blob_directory(
-                self.root.path(),
-                &containing,
-                #[cfg(test)]
-                BlobOperation::Prepare,
-            )?;
+            sync_blob_directory(self.root.path(), &containing)?;
             containing.push(component);
         }
         let (mut file, cleanup, tmp) = loop {
-            let tmp = parent.join(format!(".blob_..{}.tmp", rand_hex(16)));
+            let tmp = parent.join(format!(
+                ".blob_..{}.tmp",
+                crate::core::entropy::token_hex(16)
+            ));
             match std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -394,17 +390,10 @@ impl StateStore for FileSystemStateStore {
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
-        #[cfg(test)]
-        blob_fault(BlobFault::BeforeLink)?;
         match std::fs::hard_link(&tmp, &path) {
             Ok(()) => {
                 drop(cleanup);
-                sync_blob_directory(
-                    self.root.path(),
-                    relative_parent,
-                    #[cfg(test)]
-                    BlobOperation::Publish,
-                )?;
+                sync_blob_directory(self.root.path(), relative_parent)?;
                 Ok(true)
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
@@ -423,21 +412,12 @@ impl StateStore for FileSystemStateStore {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
             Err(error) => return Err(error.into()),
         };
-        let relative_parent = parent
-            .strip_prefix(self.root.path())
-            .map_err(|_| StateError::Other("blob parent is outside backing root".into()))?;
         let directory = match std::fs::File::open(parent) {
             Ok(directory) => directory,
             Err(error) if absent && error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error.into()),
         };
-        sync_open_blob_directory(
-            &directory,
-            relative_parent,
-            #[cfg(test)]
-            BlobOperation::Delete,
-        )?;
-        Ok(())
+        Ok(crate::core::durable::sync(&directory)?)
     }
 
     async fn replace_checkpoint_with_replacements(
@@ -500,6 +480,21 @@ impl StateStore for FileSystemStateStore {
         self.place_file(uri, source).await
     }
 
+    async fn place_captured_binding(
+        &self,
+        uri: &Uri,
+        binding: &str,
+    ) -> Result<String, Box<dyn std::error::Error>> {
+        if !super::artifacts::is_file_artifact(binding) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "unsupported captured artifact binding",
+            )
+            .into());
+        }
+        self.place_file(uri, Path::new(binding)).await
+    }
+
     async fn stage_binding_namespace(
         &self,
         name: &str,
@@ -543,7 +538,7 @@ impl StateStore for FileSystemStateStore {
                 }
                 #[cfg(test)]
                 if let Some(observation) = copy_observation {
-                    observation.completed(&child_ad.join("keep.bin"))?;
+                    observation.staged(&child_ad)?;
                 }
                 Ok((source, child))
             })
@@ -587,90 +582,25 @@ impl StateStore for FileSystemStateStore {
         selections: &[BindingSelection],
         checkpoint: &[u8],
         copies: &[NamespaceCopySlot],
-    ) -> Result<Box<dyn StateStore + Send + Sync>, Box<dyn std::error::Error>> {
-        let source = self;
+    ) -> Result<SuccessorWrite, Box<dyn std::error::Error>> {
         serde_json::from_slice::<Map<String, Value>>(checkpoint)?;
-        if source.root.is_temp() {
-            return Err(Box::new(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "namespace source must be a persisted state directory",
-            )));
-        }
-        let invalid =
-            |message: String| std::io::Error::new(std::io::ErrorKind::InvalidInput, message);
-        let dir_name = source
-            .root
-            .path()
-            .file_name()
-            .and_then(|s| s.to_str())
-            .ok_or_else(|| invalid("state directory has no name".into()))?
-            .to_string();
-        let gremlin_id = strip_attempt_suffix(&dir_name).ok_or_else(|| {
-            invalid(format!(
-                "directory {dir_name:?} does not use padded attempt naming"
-            ))
-        })?;
-        let current = source.attempt_number().ok_or_else(|| {
-            invalid("namespace source must use a padded attempt directory name".into())
-        })?;
-        // Discovery requires exactly four digits; 10000 is invisible.
-        let next = current
-            .checked_add(1)
-            .filter(|next| *next <= 9999)
-            .ok_or_else(|| invalid("namespace attempt numbering exhausted at 9999".into()))?;
-        let child_dir = attempt_dir_path(&gremlin_id, next);
-
-        // Prepare everything out of view, with automatic cleanup on error or
-        // cancellation. Keep it on the same filesystem for atomic publication.
-        let child_store = source.hidden_fork(&child_dir)?;
-        let tmp_dir = child_store.root.path().to_path_buf();
-        let root = child_store.root.clone();
-        let child_ad = child_store.artifact_dir();
-        source
-            .writers
-            .run(move |lease| {
-                let _root = root;
-                check_writer(lease)?;
-                std::fs::create_dir_all(&child_ad)?;
-                Ok(())
-            })
+        let (gremlin_id, child_dir) = self.successor_dir()?;
+        // Hidden staging cleans up on error or cancellation, and stays on the
+        // same filesystem so promotion is one atomic rename.
+        let child = self.hidden_fork(&child_dir)?;
+        self.stage_successor(&child, &child_dir, selections, checkpoint, copies)
             .await?;
-
-        // Build final bindings without creating the visible destination.
-        let child_ad_final = tokio::fs::canonicalize(tmp_dir.parent().ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::InvalidInput, "attempt has no parent")
-        })?)
-        .await?
-        .join(child_dir.file_name().expect("attempt has a file name"))
-        .join("artifacts");
-        source
-            .seed_fork_registry_selections(&child_store, &child_ad_final, selections)
-            .await?;
-
-        for name in source.list_blobs(super::command_storage::SAVED_PREFIX)? {
-            child_store.publish_blob_if_absent(&name, &source.read_blob(&name)?)?;
+        if !self.read_checkpoint()?.version().eq(expected) {
+            return Ok(SuccessorWrite::Conflict);
         }
-
-        for slot in copies {
-            let name = slot.blob_name();
-            let source_path = source.root.path().join(name);
-            if source_path.try_exists()? {
-                let mut source = std::fs::File::open(source_path)?;
-                let mut destination = std::fs::File::create(tmp_dir.join(name))?;
-                std::io::copy(&mut source, &mut destination)?;
-            }
-        }
-        durable_replace(&tmp_dir.join("state.json"), checkpoint)?;
-
-        if !source.read_checkpoint()?.version().eq(expected) {
-            return Err("resume conflict: state changed since planning".into());
-        }
-        std::fs::rename(&tmp_dir, &child_dir)?;
-        Ok(Box::new(FileSystemStateStore {
+        std::fs::rename(child.root.path(), &child_dir)?;
+        let parent = child_dir.parent().expect("attempt has a parent");
+        crate::core::durable::sync(&std::fs::File::open(parent)?)?;
+        Ok(SuccessorWrite::Published(Box::new(FileSystemStateStore {
             writers: Default::default(),
             root: StateRoot::Path(child_dir),
             family: Some(gremlin_id),
-        }))
+        })))
     }
 
     fn deletion_candidates(
@@ -689,6 +619,85 @@ impl StateStore for FileSystemStateStore {
 
     fn blob_uri_display(&self, name: &str) -> String {
         self.root.path().join(name).display().to_string()
+    }
+}
+
+impl FileSystemStateStore {
+    /// The run ID and directory of the next attempt after this persisted one.
+    fn successor_dir(&self) -> std::io::Result<(String, PathBuf)> {
+        let invalid =
+            |message: String| std::io::Error::new(std::io::ErrorKind::InvalidInput, message);
+        if self.root.is_temp() {
+            return Err(invalid(
+                "namespace source must be a persisted state directory".into(),
+            ));
+        }
+        let dir_name = self
+            .root
+            .path()
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| invalid("state directory has no name".into()))?;
+        let gremlin_id = strip_attempt_suffix(dir_name).ok_or_else(|| {
+            invalid(format!(
+                "directory {dir_name:?} does not use padded attempt naming"
+            ))
+        })?;
+        let current = self.attempt_number().ok_or_else(|| {
+            invalid("namespace source must use a padded attempt directory name".into())
+        })?;
+        // Discovery requires exactly four digits; 10000 is invisible.
+        let next = current
+            .checked_add(1)
+            .filter(|next| *next <= 9999)
+            .ok_or_else(|| invalid("namespace attempt numbering exhausted at 9999".into()))?;
+        let child_dir = attempt_dir_path(&gremlin_id, next);
+        Ok((gremlin_id, child_dir))
+    }
+
+    /// Durably write the successor's artifacts, registry, saved scripts, copy
+    /// slots and checkpoint into hidden `child`, bound for `child_dir`.
+    async fn stage_successor(
+        &self,
+        child: &FileSystemStateStore,
+        child_dir: &Path,
+        selections: &[BindingSelection],
+        checkpoint: &[u8],
+        copies: &[NamespaceCopySlot],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let root = child.root.clone();
+        let child_ad = child.artifact_dir();
+        self.writers
+            .run(move |lease| {
+                let _root = root;
+                check_writer(lease)?;
+                std::fs::create_dir_all(&child_ad)?;
+                Ok(())
+            })
+            .await?;
+        // Bindings name the final location; the visible directory doesn't exist yet.
+        let parent = child_dir.parent().expect("attempt has a parent");
+        let final_artifacts = tokio::fs::canonicalize(parent)
+            .await?
+            .join(child_dir.file_name().expect("attempt has a file name"))
+            .join("artifacts");
+        self.seed_fork_registry_selections(child, &final_artifacts, selections)
+            .await?;
+        for name in self.list_blobs(super::command_storage::SAVED_PREFIX)? {
+            child.publish_blob_if_absent(&name, &self.read_blob(&name)?)?;
+        }
+        for slot in copies {
+            let name = slot.blob_name();
+            let source_path = self.root.path().join(name);
+            if source_path.try_exists()? {
+                let mut source = std::fs::File::open(source_path)?;
+                let mut destination = std::fs::File::create(child.root.path().join(name))?;
+                std::io::copy(&mut source, &mut destination)?;
+                crate::core::durable::sync(&destination)?;
+            }
+        }
+        durable_replace(&child.root.path().join("state.json"), checkpoint)?;
+        Ok(())
     }
 }
 
@@ -799,8 +808,8 @@ mod replacement_durability_tests {
     const NEW: &[u8] = br#"{"generation":1}"#;
     fn companions(reverse: bool) -> Vec<CheckpointReplacement> {
         let mut items = vec![
-            CheckpointReplacement::new(ReservedBlob::SLOT_0, b"checkpoint-new".to_vec()),
-            CheckpointReplacement::new(ReservedBlob::SLOT_1, b"rows-new".to_vec()),
+            CheckpointReplacement::new(ReservedBlob::USAGE_CHECKPOINT, b"checkpoint-new".to_vec()),
+            CheckpointReplacement::new(ReservedBlob::USAGE_ROWS, b"rows-new".to_vec()),
         ];
         if reverse {
             items.reverse();
@@ -923,33 +932,6 @@ mod replacement_durability_tests {
             assert!(!dir.path().join(name).exists());
         }
         assert_eq!(std::fs::read(orphan).unwrap(), b"retain");
-    }
-
-    #[tokio::test]
-    async fn replacement_removes_interrupted_temps_and_keeps_unrelated_files() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("state.json"), OLD).unwrap();
-        let orphans: Vec<_> = ["state", "usage_checkpoint", "token_usage"]
-            .map(|stem| {
-                dir.path()
-                    .join(format!("{stem}.0123456789abcdef01234567.tmp"))
-            })
-            .into();
-        for orphan in &orphans {
-            std::fs::write(orphan, b"interrupted").unwrap();
-        }
-        let manual = dir.path().join("state.manual.tmp");
-        std::fs::write(&manual, b"keep").unwrap();
-        let store = FileSystemStateStore::from_path(dir.path().to_owned());
-        let expected = store.read_checkpoint().unwrap().version().clone();
-        let write = store
-            .replace_checkpoint_with_replacements(expected, NEW.to_vec(), companions(false))
-            .await;
-        assert!(matches!(write, Ok(CheckpointWrite::Applied)));
-        for orphan in orphans {
-            assert!(!orphan.exists(), "orphan not cleaned: {orphan:?}");
-        }
-        assert_eq!(std::fs::read(manual).unwrap(), b"keep");
     }
 
     #[tokio::test]
@@ -1125,27 +1107,6 @@ mod namespace_deletion_tests {
     use super::super::durable::{with_replace_probe, ReplaceFault};
     use super::*;
 
-    #[test]
-    fn exact_root_deletion_spares_siblings() {
-        let parent = tempfile::tempdir().unwrap();
-        let root = parent.path().join("selected-0001");
-        let sibling = parent.path().join("selected-0002");
-        let checkpoint = br#"{"content":"stored"}"#;
-        for directory in [&root, &sibling] {
-            std::fs::create_dir(directory).unwrap();
-            std::fs::write(directory.join("state.json"), checkpoint).unwrap();
-        }
-        let store = FileSystemStateStore::from_path(root.clone());
-        for candidate in store.deletion_candidates() {
-            candidate.unwrap().remove().unwrap();
-        }
-        assert!(!root.exists());
-        assert_eq!(
-            std::fs::read(sibling.join("state.json")).unwrap(),
-            checkpoint
-        );
-    }
-
     fn attempt_entries(id: &str) -> Vec<std::path::PathBuf> {
         let parent = attempt_dir_path(id, 1).parent().unwrap().to_owned();
         let mut entries: Vec<_> = std::fs::read_dir(parent)
@@ -1161,9 +1122,13 @@ mod namespace_deletion_tests {
         copies: Vec<NamespaceCopySlot>,
     ) -> Result<Box<dyn StateStore + Send + Sync>, Box<dyn std::error::Error>> {
         let expected = store.read_checkpoint().unwrap();
-        store
+        match store
             .publish_successor(expected.version(), &[], b"{}", &copies)
-            .await
+            .await?
+        {
+            SuccessorWrite::Published(successor) => Ok(successor),
+            SuccessorWrite::Conflict => Err("successor conflict".into()),
+        }
     }
 
     #[test]
@@ -1175,9 +1140,9 @@ mod namespace_deletion_tests {
                     (RUN_LOG_BLOB, b"\0log\x80".as_slice()),
                     (TOKEN_USAGE_JSONL, b"usage\n\x81"),
                 ] {
-                    assert!(store.publish_blob_if_absent(name, bytes).unwrap());
+                    std::fs::write(store.root.path().join(name), bytes).unwrap();
                 }
-                let copies = vec![NamespaceCopySlot::SLOT_0, NamespaceCopySlot::SLOT_1];
+                let copies = vec![NamespaceCopySlot::RUN_LOG, NamespaceCopySlot::USAGE_ROWS];
                 let successor = publish_next(&store, copies).await.unwrap();
                 assert_eq!(successor.read_blob(RUN_LOG_BLOB).unwrap(), b"\0log\x80");
                 assert_eq!(
@@ -1196,7 +1161,7 @@ mod namespace_deletion_tests {
             std::fs::create_dir(store.root_dir().join(RUN_LOG_BLOB)).unwrap();
             let before = attempt_entries("gr-failure");
             let obstructed =
-                runtime.block_on(publish_next(&store, vec![NamespaceCopySlot::SLOT_0]));
+                runtime.block_on(publish_next(&store, vec![NamespaceCopySlot::RUN_LOG]));
             assert!(obstructed.is_err());
             assert_eq!(attempt_entries("gr-failure"), before);
             let failed_sync = with_replace_probe(

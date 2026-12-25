@@ -1,3 +1,4 @@
+pub(crate) mod clock;
 pub mod discovery;
 pub(crate) mod durable;
 pub(crate) mod entropy;

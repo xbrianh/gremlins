@@ -88,7 +88,7 @@ async fn concurrent_gremlins_keep_snapshotted_tool_output_caps_after_config_relo
     };
     let small_script = script("small-limits");
     let large_script = script("large-limits");
-    let suffix = crate::executor::state::token_hex(8);
+    let suffix = crate::core::entropy::token_hex(8);
     let small_spec = format!("openai/small-limits-{suffix}");
     let large_spec = format!("openai/large-limits-{suffix}");
     for (spec, script) in [(&small_spec, &small_script), (&large_spec, &large_script)] {

@@ -32,7 +32,7 @@ fn markdown_run(sandbox: &Sandbox, run: &mut Gremlin, spec: &str, hook: &str) {
 fn install(script: &ScriptedModel) -> String {
     let spec = format!(
         "openai/markdown-hooks-{}",
-        crate::executor::state::token_hex(8)
+        crate::core::entropy::token_hex(8)
     );
     install_test_backend(
         &ModelURI::parse(&spec).unwrap().to_string(),

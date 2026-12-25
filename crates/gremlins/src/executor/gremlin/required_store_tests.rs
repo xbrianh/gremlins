@@ -110,7 +110,7 @@ fn stage_error_selection_and_strict_read_contracts() {
     DiagnosticSlot::new("old")
         .publish_if_absent(store.as_ref(), br#"{"detail":"historical"}"#)
         .unwrap();
-    store.delete_blob("state.json").unwrap();
+    state::delete_checkpoint(store.as_ref()).unwrap();
     assert_eq!(
         stage_errors::read(store.as_ref(), "old").unwrap().unwrap()["detail"],
         "historical"

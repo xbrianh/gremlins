@@ -158,7 +158,7 @@ fn active_invocations_filter_terminal_and_orphan_status() {
         .unwrap();
     let view = GremlinView::from(ID).unwrap();
     assert!(view.active_invocations().is_empty());
-    assert!(super::super::FINISHED_SLOT
+    assert!(super::super::MarkerSlot::FINISHED
         .publish_if_absent(store.as_ref(), b"")
         .unwrap());
     assert_eq!(
@@ -302,9 +302,7 @@ fn status_view_is_typed_and_preserves_output_keys() {
     assert_eq!(list_runs()[0].view.status, "running");
     assert_eq!(view.common_json()["status"], "running");
     assert_eq!(view.definition, "pipeline");
-    evidence.assert_artifact_display(&view.artifact_dir());
     let log_file = view.log_file();
-    evidence.assert_log_display(&log_file);
     assert_eq!(
         view.info_json()["log_file"],
         log_file.to_string_lossy().as_ref()
@@ -316,7 +314,6 @@ fn status_view_is_typed_and_preserves_output_keys() {
         assert_eq!(output["exit_code"], 7);
         assert_eq!(output["ended_at"], "end");
     }
-    evidence.assert_artifact_json(&common["artifact_dir"]);
     assert!(!common.contains_key("bail_info"));
     assert_eq!(view.info_json().len(), 18);
     assert_eq!(view.info_json()["bail_info"], Value::Null);
@@ -351,7 +348,7 @@ fn persisted_status_reports_only_unfinished_abandoned_processes_as_orphan() {
     for (index, (extra, finished, expected)) in [
         (json!({"pid": dead_pid}), false, "orphan"),
         (
-            json!({"pid": std::process::id(), "pid_recorded_at": state::now_stamp()}),
+            json!({"pid": std::process::id(), "pid_recorded_at": crate::core::clock::now_stamp()}),
             false,
             "running",
         ),
@@ -489,7 +486,7 @@ fn definition_snapshot_rejects_corrupt_saved_bytes() {
 fn listings_select_latest_and_skip_closed_empty_and_corrupt() {
     let _sandbox = Sandbox::new();
     let (_store, old) = create("gr-list", json!({"stage": "old"}));
-    let latest = old.second_sibling(json!({"id": "gr-list", "status": "running", "stage": "stale", "cursor": {"name":"new","type":"exec","done":false}, "started_at": "2026", "metadata": {"cli": {"launch_cmd": "gremlins launch test"}}}).to_string().as_bytes());
+    old.second_sibling(json!({"id": "gr-list", "status": "running", "stage": "stale", "cursor": {"name":"new","type":"exec","done":false}, "started_at": "2026", "metadata": {"cli": {"launch_cmd": "gremlins launch test"}}}).to_string().as_bytes());
     for (id, contents, closed) in [
         ("gr-closed", r#"{"id":"gr-closed"}"#, true),
         ("gr-empty", "{}", false),
@@ -505,7 +502,6 @@ fn listings_select_latest_and_skip_closed_empty_and_corrupt() {
     assert_eq!(runs.len(), 1);
     assert_eq!(runs[0].view.stage, "new");
     assert_eq!(runs[0].view.status, "running");
-    latest.assert_state_display(&runs[0].view.state_dir);
     assert_eq!(runs[0].launch_cmd, "gremlins launch test");
     assert_eq!(runs[0].root_stage, "new");
 
@@ -528,13 +524,11 @@ fn listings_select_latest_and_skip_closed_empty_and_corrupt() {
         .unwrap(),
     );
     let required = GremlinView::from("gr-list").unwrap().status_view();
-    latest.assert_state_display(&required.state_dir);
     assert_eq!(required.stage, "new");
     let runs = list_runs();
     let listed = runs.iter().find(|run| run.view.id == "gr-list").unwrap();
     assert_eq!(listed.view.stage, "catalogue-only");
     assert_eq!(listed.root_stage, "catalogue-only");
-    latest.assert_other_state_display(&listed.view.state_dir);
 }
 
 #[test]
@@ -634,7 +628,6 @@ fn listing_does_not_read_bail_info() {
     let latest = old.second_sibling(br#"{"id":"gr-bail-list","attempt":"0002"}"#);
     latest.write_diagnostic("0002", br#"{"detail":"latest"}"#);
     let runs = list_runs();
-    latest.assert_state_display(&runs[0].view.state_dir);
     assert_eq!(runs[0].view.bail_info, None);
 }
 

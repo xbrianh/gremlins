@@ -78,7 +78,7 @@ impl WorkspaceAppend {
 
     fn labeled(kind: &str, label: &str) -> Self {
         Self {
-            name: format!("command_logs/{kind}-{}.log", sanitize_label(label)),
+            name: format!("command_logs/{kind}-{}.log", encode_label(label)),
         }
     }
 
@@ -90,17 +90,19 @@ impl WorkspaceAppend {
     }
 }
 
-fn sanitize_label(label: &str) -> String {
-    label
-        .chars()
-        .map(|character| match character {
-            _ if character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.') => {
-                character
-            }
-            _ => '_',
-        })
-        .collect::<String>()
-        .replace("..", "__")
+/// Escape every byte outside `[A-Za-z0-9_-]` as `%XX`, so distinct labels never
+/// share a log and no label forms a traversal.
+fn encode_label(label: &str) -> String {
+    use std::fmt::Write;
+    let mut encoded = String::with_capacity(label.len());
+    for byte in label.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-') {
+            encoded.push(byte as char);
+        } else {
+            write!(encoded, "%{byte:02X}").expect("format label byte");
+        }
+    }
+    encoded
 }
 
 /// Retains only command-stream authority on the originally selected backing.

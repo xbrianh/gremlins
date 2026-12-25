@@ -97,7 +97,7 @@ impl SummaryRoot {
         id: &str,
     ) -> impl Iterator<Item = (String, Map<String, Value>, SummaryLocation)> {
         super::durable::physical_family_at(&self.0, id).map(|(key, path)| {
-            let raw = super::durable::read_state_json(Some(&path.join("state.json")));
+            let raw = super::durable::read_state_json(&path.join("state.json"));
             (key, raw, SummaryLocation(path))
         })
     }
@@ -134,7 +134,7 @@ pub(super) fn family_observations(
     let family = id.to_owned();
     Ok(Box::new(super::durable::physical_family(id).map(
         move |(key, path)| {
-            let raw = super::durable::read_state_json(Some(&path.join("state.json")));
+            let raw = super::durable::read_state_json(&path.join("state.json"));
             (
                 key,
                 raw,

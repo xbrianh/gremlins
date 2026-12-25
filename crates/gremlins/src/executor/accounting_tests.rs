@@ -781,7 +781,7 @@ fn recovery_preserves_usage_after_loss_of_a_flushed_display_tail() {
     store.account_event(&first).unwrap();
     let prefix = dir.log().unwrap();
     fixture_block_on(async {
-        let mut stream = AppendSlot::SLOT_0.append(store.as_ref()).await.unwrap();
+        let mut stream = AppendSlot::RUN_LOG.append(store.as_ref()).await.unwrap();
         // This display-only tail is visible, but has not crossed a sync barrier.
         stream
             .write(format!("{}\n", "display".repeat(200)).as_bytes())
@@ -1288,7 +1288,7 @@ async fn interleaved_executions_keep_paths_and_preserve_cmd_state() {
         .count();
     assert_eq!(notifications, 4);
     let log = String::from_utf8(
-        AppendSlot::SLOT_0
+        AppendSlot::RUN_LOG
             .read(store.as_ref(), 0..u64::MAX)
             .unwrap()
             .bytes,
@@ -1296,7 +1296,8 @@ async fn interleaved_executions_keep_paths_and_preserve_cmd_state() {
     .unwrap();
     assert_eq!(log.lines().count(), 4);
     let journal: Value =
-        serde_json::from_slice(&ReservedBlob::SLOT_0.read(store.as_ref()).unwrap()).unwrap();
+        serde_json::from_slice(&ReservedBlob::USAGE_CHECKPOINT.read(store.as_ref()).unwrap())
+            .unwrap();
     let records = journal["records"].as_array().unwrap();
     assert_eq!(records.len(), 4);
     for entry in records {
@@ -1310,7 +1311,7 @@ async fn interleaved_executions_keep_paths_and_preserve_cmd_state() {
         assert_eq!(projection_path(&entry.corr_id).unwrap(), expected);
     }
     let projected: Vec<Value> =
-        String::from_utf8(ReservedBlob::SLOT_1.read(store.as_ref()).unwrap())
+        String::from_utf8(ReservedBlob::USAGE_ROWS.read(store.as_ref()).unwrap())
             .unwrap()
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
@@ -1373,9 +1374,10 @@ async fn compaction_then_agent_turn_persists_one_turn_and_both_requests() {
         assert_eq!(summary["cached_input_tokens"], 40);
         assert_eq!(summary["cache_creation_input_tokens"], 10);
     }
-    let journal =
-        serde_json::from_slice::<Value>(&ReservedBlob::SLOT_0.read(store.as_ref()).unwrap())
-            .unwrap();
+    let journal = serde_json::from_slice::<Value>(
+        &ReservedBlob::USAGE_CHECKPOINT.read(store.as_ref()).unwrap(),
+    )
+    .unwrap();
     let records = journal["records"].as_array().unwrap();
     assert_eq!(records.len(), 2);
     assert_ne!(
