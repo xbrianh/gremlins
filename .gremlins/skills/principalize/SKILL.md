@@ -1,0 +1,82 @@
+---
+name: principalize
+description: Review code from scratch, as it stands rather than as a diff, against this project's design principles and conventions, and report bugs, broken principles, code that keeps the letter of a rule but not its spirit, unneeded tests and double coverage as a structured report. Use when the user runs /principalize or asks for a de novo review of a branch, module or the whole codebase.
+argument-hint: "[paths…] [--base <branch>]"
+---
+
+# principalize
+
+Review code as it is, not as it changed. Split the scope into units one reviewer can read whole, review each unit against the project's rules, look across units for what no single reviewer can see, verify the findings, and write a structured report. **Don't edit code.** The only exception is a temporary test to confirm a bug in step 5, which you delete.
+
+## 1. Scope
+
+Run from the checkout to review. The arguments are paths, files or directories. Without paths, the scope is every module with a file the current branch changed against its merge base with `--base` (default `main`). Only file names are compared, so every module in scope is still reviewed in full. A module is a source file, its tests (`x_tests.rs`, `x/tests.rs`, `x/tests/`) and the `AGENTS.md` beside it.
+
+```sh
+R=target/principalize/$(git rev-parse --short HEAD)
+python3 .claude/skills/principalize/scripts/units.py [paths…] [--base main] --out $R
+```
+
+This writes `$R/units.json` and prints the units. Write `$R/meta.json` with `{"ref": "<branch> at <sha>", "scope": "<paths or 'modules changed against <base>'>", "units": <count>}`. Show the user the unit list and the total size before going on. If there are more than 20 units, ask whether to narrow the scope.
+
+## 2. Coverage evidence
+
+Tests are judged with coverage evidence from `/detest`. For each cargo package with Rust files in scope, start the coverage pass in the background as soon as the units are known:
+
+```sh
+python3 .claude/skills/detest/scripts/detest.py -p <package> [--filter <regex>]
+```
+
+Narrow `--filter` to the scope's modules when the scope is a small part of a large package. It prints a `report.md` path; `report.json` beside it holds every test's file, line, covered lines, clusters and containment. Hand that `report.json` path to the reviewers of units with tests. Don't wait for coverage before starting units without tests, and don't hold up the whole review for it. If a package's pass fails, say so in the report and judge its tests by reading.
+
+## 3. Review each unit
+
+Give each unit to one subagent (`general-purpose`), at most four at a time. Its prompt is the full text of `reviewer.md` in this skill's directory, followed by:
+
+- the unit's file list from `units.json`
+- the findings file to write: `$R/findings/<unit id>.json`
+- the coverage `report.json` path, if the unit has tests and the pass has finished
+
+Check each findings file when its subagent finishes:
+
+```sh
+python3 .claude/skills/principalize/scripts/report.py $R
+```
+
+The script exits with the file and index of the first finding that breaks the schema. Send the reviewer back to fix it; don't edit their findings yourself. A unit whose subagent fails or writes nothing gets one rerun; if that fails too, record the unit as unreviewed in the final message.
+
+## 4. Look across units
+
+Some defects only show across units. Do this pass yourself while the units run, and write `$R/findings/cross.json` in the same format.
+
+- **Seams.** For each seam named in the `AGENTS.md` files (`StateStore`, `Conversation`, `GremlinDefinition`, `Backend` and `ToolHandler`, `DaemonSession`, the message bus, the layers in `executor/`), run `.gremlins/bin/dependency_graph show <name>` from the repository root. Read every edge into the seam's internals from outside it.
+- **Ownership.** Find state or policy with more than one owner: the same decision made in two modules, two types that describe one thing, a field copied so two layers can each decide.
+- **Duplicated mechanisms.** Two parsers, two caches, two retry loops or two ways to name the same thing.
+- **Docs against code.** Each `AGENTS.md`, `DESIGN.md` and `README.md` section in scope must describe the code as it is today. Report claims the code contradicts, and narrative about earlier designs.
+- **Double coverage across files.** From the coverage reports, read every cross-file containment between tests in scope and decide whether the promises match.
+
+## 5. Verify
+
+Before the report goes to the user, check every `high` finding, and every `bug` of any severity, yourself:
+
+- Read the cited lines and the path between them. Drop a finding the code doesn't support. Correct a finding that is real but described wrongly.
+- A `bug` stays `confirmed` only if you can name the inputs and state that produce the wrong outcome. When a temporary test would settle it cheaply, write one, run it with `cargo nextest run -p <pkg> -E 'test(=<name>)'`, record the outcome in the finding's `issue`, and delete the test. `git status` must show the tree as you found it.
+- A `double-cover` finding stays only if you can say which caller-visible promise both tests state and where the surviving test checks it.
+- Merge findings from different units that describe one defect. Keep the one at the line that is wrong.
+
+Rewrite the findings files with your corrections, then render the report:
+
+```sh
+python3 .claude/skills/principalize/scripts/report.py $R
+```
+
+## 6. Report
+
+`$R/report.md` groups findings by category (bugs first), then by severity, and gives each an ID (`P001`…). `$R/findings.json` holds the same findings for tools. Tell the user:
+
+- the report path
+- the counts by category and severity
+- the `high` findings, one line each, with their IDs
+- any unit left unreviewed and any coverage pass that failed
+
+Let the user overrule findings. Don't start fixing anything unless asked.
