@@ -1,15 +1,15 @@
-"""The cargo workspace as detest sees it: targets, module tree, test code and test functions."""
+"""The cargo workspace as detest sees it: targets, test code and test functions."""
 
 from __future__ import annotations
 
 import json
 import re
 import subprocess
-from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
 
+from locations import Compiled
 from rustsrc import Source, item_end, matching, split_top_level
 
 MOD_DECL = re.compile(r"((?:#\[[^\]]*\]\s*)*)(?:pub(?:\([^)]*\))?\s+)?mod\s+((?:r#)?\w+)\s*;")
@@ -17,7 +17,6 @@ INLINE_MOD = re.compile(r"\bmod\s+(\w+)\s*\{")
 CFG_TEST = re.compile(r"#\[\s*cfg\s*\(([^\]]*)\)\s*\]")
 TEST_ATTR = re.compile(r"#\[\s*(?:\w+::)*test\b[^\]]*\]")
 PATH_ATTR = re.compile(r'path\s*=\s*"')
-FN_NAME = re.compile(r"\bfn\s+(\w+)")
 TEST_TARGET_KINDS = {"test", "bench", "example"}
 
 
@@ -39,7 +38,7 @@ class TestFn:
     line: int
     name: str
     body: tuple[int, int]
-    ids: list[str] = field(default_factory=list)
+    ids: list[str]
 
 
 class Workspace:
@@ -51,6 +50,7 @@ class Workspace:
         self.target_by_root = {t.src_path: t for t in self.targets}
         self.sources = {p: Source(p, p.read_text(errors="replace")) for p in self._rust_files()}
         self.children = {p: list(_module_decls(src, self._is_root(p))) for p, src in self.sources.items()}
+        self._test_fns: list[TestFn] = []
 
     def rel(self, path: Path) -> str:
         return str(path.relative_to(self.root))
@@ -81,39 +81,6 @@ class Workspace:
                          if include_tests or not is_test)
         return found
 
-    @cached_property
-    def module_paths(self) -> dict[Path, list[tuple[Path, list[str]]]]:
-        paths: dict[Path, list[tuple[Path, list[str]]]] = defaultdict(list)
-        for root in self.target_by_root:
-            self._walk_modules(paths, root, root, [])
-        while adopted := self._adopt_orphans(paths):
-            for path, parent, name in adopted:
-                for root, mods in list(paths[parent]):
-                    self._walk_modules(paths, path, root, mods + [name])
-        return paths
-
-    def _walk_modules(self, paths, start: Path, root: Path, mods: list[str]) -> None:
-        stack = [(start, mods)]
-        while stack:
-            path, mods = stack.pop()
-            if any(r == root for r, _ in paths[path]):
-                continue
-            paths[path].append((root, mods))
-            stack.extend((child, mods + names) for names, child, _ in self.children.get(path, []))
-
-    def _adopt_orphans(self, paths) -> list[tuple[Path, Path, str]]:
-        """Files declared where we can't see it (e.g. by a macro) take their module from the file system."""
-        adopted = []
-        for path in self.sources:
-            if paths.get(path) or path in self.target_by_root:
-                continue
-            name = path.parent.name if path.name == "mod.rs" else path.stem
-            folder = path.parent.parent if path.name == "mod.rs" else path.parent
-            parent = next((p for p in _parent_candidates(folder) if paths.get(p)), None)
-            if parent is not None:
-                adopted.append((path, parent, name))
-        return adopted
-
     def test_lines(self, path: Path) -> set[int]:
         return self._test_lines[path] if path in self._test_lines else set()
 
@@ -124,23 +91,33 @@ class Workspace:
     def is_test_code(self, path: Path, line: int) -> bool:
         return line in self.test_lines(path)
 
+    def locate(self, compiled: Compiled) -> None:
+        """Take the test functions from where the compiler put them."""
+        self._test_fns = [self._test_fn(name.rsplit("::", 1)[-1], path, first, last, ids)
+                          for (name, path, first, last), ids in sorted(compiled.items(), key=str)
+                          if path in self.sources]
+
+    def _test_fn(self, name: str, path: Path, first: int, last: int | None, ids: list[str]) -> TestFn:
+        """The `fn` item when the source spells it out, else the code a macro invocation supplied."""
+        src = self.sources[path]
+        if last is None:
+            named = re.compile(rf"\b{re.escape(name)}\b").search(src.masked)
+            start = named.start() if named else 0
+            return TestFn(path, src.line_of(start), name, (start, src.masked.find("\n", start)), ids)
+        start, end = src.line_start(first), src.line_start(last + 1)
+        item = re.compile(rf"\bfn\s+{re.escape(name)}\b").search(src.masked, start, end)
+        brace = src.masked.find("{", item.end(), end) if item else -1
+        if brace < 0:
+            return TestFn(path, first, name, (start, end), ids)
+        return TestFn(path, src.line_of(item.start()), name, (brace, matching(src.masked, brace)), ids)
+
     def test_fns(self) -> list[TestFn]:
-        fns = [fn for src in self.sources.values() for fn in _find_test_fns(src)]
-        for fn in fns:
-            fn.ids = self._ids_for(fn)
-        return fns
+        return self._test_fns
 
     def test_details(self) -> dict[str, dict]:
         return {i: {"file": self.rel(fn.path), "line": fn.line,
                     "body_lines": len(self.sources[fn.path].lines_between(*fn.body))}
                 for fn in self.test_fns() for i in fn.ids}
-
-    def _ids_for(self, fn: TestFn) -> list[str]:
-        chain = _inline_mod_chain(self.sources[fn.path], fn.body[0])
-        return [
-            self.target_by_root[root].test_id("::".join(mods + chain + [fn.name]))
-            for root, mods in self.module_paths.get(fn.path, [])
-        ]
 
 
 def _run(cmd: list[str], cwd: Path) -> str:
@@ -152,10 +129,6 @@ def _target(package: dict, target: dict) -> Target:
     kind = "lib" if kind in {"rlib", "dylib", "cdylib", "staticlib", "proc-macro"} else kind
     return Target(package["name"], kind, target["name"], Path(target["src_path"]).resolve(),
                   Path(package["manifest_path"]).parent)
-
-
-def _parent_candidates(folder: Path) -> list[Path]:
-    return [folder / "mod.rs", folder.with_suffix(".rs"), folder / "lib.rs", folder / "main.rs"]
 
 
 def _module_decls(src: Source, is_root: bool):
@@ -208,20 +181,6 @@ def _test_regions(src: Source, whole_file: bool) -> set[int]:
                 continue
             lines.update(src.lines_between(m.start(), item_end(src.masked, m.end())))
     return lines
-
-
-def _find_test_fns(src: Source) -> list[TestFn]:
-    fns = []
-    for m in TEST_ATTR.finditer(src.masked):
-        name = FN_NAME.search(src.masked, m.end())
-        if name is None:
-            continue
-        open_brace = src.masked.find("{", name.end())
-        if open_brace < 0:
-            continue
-        body = (open_brace, matching(src.masked, open_brace))
-        fns.append(TestFn(src.path, src.line_of(name.start()), name.group(1), body))
-    return fns
 
 
 def _inline_mod_chain(src: Source, offset: int) -> list[str]:

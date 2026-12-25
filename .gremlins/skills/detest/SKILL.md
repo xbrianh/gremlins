@@ -24,7 +24,7 @@ Take the scope from the arguments: a cargo package (`-p`), optionally narrowed w
 ## 2. Collect
 
 ```sh
-python3 .claude/skills/detest/scripts/detest.py --negatives-only -p <pkg>          # seconds: static scan only
+python3 .claude/skills/detest/scripts/detest.py --negatives-only -p <pkg>          # build and static scan only
 python3 .claude/skills/detest/scripts/detest.py -p <pkg> [--filter <regex>]         # slow: adds coverage
 ```
 

@@ -43,11 +43,14 @@ def llvm_tool(name: str) -> str:
     return str(path)
 
 
-def collect(ws: Workspace, packages: list[str], name_filter: str | None, jobs: int,
-            timeout: int, build_dir: Path, work_dir: Path) -> dict[str, dict]:
-    tools = {"profdata": llvm_tool("llvm-profdata"), "cov": llvm_tool("llvm-cov")}
+def tools() -> dict:
+    return {"profdata": llvm_tool("llvm-profdata"), "cov": llvm_tool("llvm-cov")}
+
+
+def collect(ws: Workspace, binaries: list[TestBinary], objects: list[str], tools: dict,
+            name_filter: str | None, jobs: int, timeout: int, build_dir: Path,
+            work_dir: Path) -> dict[str, dict]:
     ws.test_lines(ws.root)  # settle cached test regions before worker threads read them
-    binaries, objects = build(ws, packages, build_dir)
     names = [(b, t) for b in binaries for t in list_tests(b) if _wanted(t, name_filter)]
     queue = [Job(b, t, i) for i, (b, t) in enumerate(names)]
     clearing = _env_clearing_tests(ws)
