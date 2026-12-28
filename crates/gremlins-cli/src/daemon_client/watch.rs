@@ -14,7 +14,7 @@ impl Drop for ReaderGuard {
     }
 }
 
-pub(crate) async fn open(session: String, request: Value) -> Result<stream::Opened, String> {
+pub(crate) async fn open(session: String, request: Value) -> stream::OpenResult {
     if request["op"] != "watch" {
         return Err("passive stream requires watch".into());
     }
@@ -24,21 +24,28 @@ pub(crate) async fn open(session: String, request: Value) -> Result<stream::Open
         Some(ack) => validate_ack(&request, &ack),
         None => Err("connection closed before subscription acknowledgment".into()),
     };
-    if let Err(error) = result {
-        let reader = guard.0.take().unwrap();
-        reader.abort();
-        let _ = reader.await;
-        return Err(error);
+    match result {
+        Ok(()) => Ok((frames, guard.0.take().unwrap())),
+        Err(error) => {
+            let reader = guard.0.take().unwrap();
+            reader.abort();
+            let _ = reader.await;
+            Err(error)
+        }
     }
-    Ok((frames, guard.0.take().unwrap()))
 }
 
-fn validate_ack(request: &Value, ack: &Value) -> Result<(), String> {
+fn validate_ack(request: &Value, ack: &Value) -> Result<(), stream::OpenError> {
     if ack["type"] == "error" {
-        return Err(ack["message"]
+        let message = ack["message"]
             .as_str()
             .unwrap_or("subscription rejected")
-            .into());
+            .to_owned();
+        return Err(if ack["reason"] == "not_running" {
+            stream::OpenError::NotRunning(message)
+        } else {
+            stream::OpenError::Other(message)
+        });
     }
     let valid = match request["op"].as_str() {
         Some("watch") => {
@@ -51,7 +58,7 @@ fn validate_ack(request: &Value, ack: &Value) -> Result<(), String> {
     if valid {
         Ok(())
     } else {
-        Err(format!("unexpected subscription acknowledgment: {ack}"))
+        Err(format!("unexpected subscription acknowledgment: {ack}").into())
     }
 }
 

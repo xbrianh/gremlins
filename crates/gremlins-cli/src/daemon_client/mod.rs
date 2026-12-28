@@ -207,7 +207,7 @@ impl SessionTransport for SocketTransport {
         &self,
         session: String,
         request: Value,
-    ) -> BoxFuture<'_, Result<stream::Opened, String>> {
+    ) -> BoxFuture<'_, stream::OpenResult> {
         Box::pin(watch::open(session, request))
     }
     fn enqueue_input(

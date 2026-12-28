@@ -1236,7 +1236,10 @@ fn apply_watch_frame<B: ratatui::backend::Backend>(
     }
     // Connection notices are not persisted, so the log reader cannot restore
     // them; forward them so a disconnected tree is never shown as live.
-    if matches!(kind, "lagged" | "reconnecting" | "reconnected") {
+    if matches!(
+        kind,
+        "lagged" | "reconnecting" | "reconnected" | "watch_ended"
+    ) {
         live_area.push_watch_line(frame.to_string());
     }
 }
@@ -3324,6 +3327,45 @@ mod attachment_tests {
     }
 
     #[test]
+    fn active_watch_ended_routes_readable_notice_without_connection_error() {
+        let (mut app, mut live) = active_watch_fixture();
+        apply_watch_frame(
+            &mut app,
+            &mut live,
+            &serde_json::json!({"type":"watched"}),
+            7,
+            &Some(7),
+        );
+        let frame = serde_json::json!({
+            "type":"watch_ended",
+            "message":"watch ended without reconnect",
+            "raw_marker":"unrendered payload",
+        });
+        apply_watch_frame(&mut app, &mut live, &frame, 8, &Some(7));
+        let rendered = rendered_attachment(&mut live, &app);
+        assert!(!rendered.contains("watch_ended"), "{rendered}");
+        apply_watch_frame(&mut app, &mut live, &frame, 7, &Some(7));
+        let view = live.runs_view_mut().unwrap();
+        assert!(!view.watch_pending);
+
+        assert!(app.watch_follow_error.is_none());
+        assert_eq!(app.watch_following.as_deref(), Some("run"));
+        let rendered = rendered_attachment(&mut live, &app);
+        assert!(
+            rendered.contains("watch_ended: watch ended without reconnect"),
+            "{rendered}"
+        );
+        for raw in [
+            "raw_marker",
+            "unrendered payload",
+            "\"type\"",
+            "disconnected",
+        ] {
+            assert!(!rendered.contains(raw), "{rendered}");
+        }
+    }
+
+    #[test]
     fn active_watch_subscription_errors_render_readable_notices() {
         for kind in ["error", "transport_error"] {
             for (fields, expected) in [
@@ -3784,6 +3826,7 @@ mod attachment_tests {
             "lagged",
             "reconnecting",
             "reconnected",
+            "watch_ended",
             "transport_error",
             "error",
         ] {

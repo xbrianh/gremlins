@@ -4122,6 +4122,11 @@ mod tests {
                 "attachment restored",
                 "reconnected: attachment restored",
             ),
+            (
+                "watch_ended",
+                "attachment ended",
+                "watch_ended: attachment ended",
+            ),
         ] {
             let notice = serde_json::json!({"type": kind, "skipped": 7, "message": message});
             assert!(
@@ -4974,6 +4979,7 @@ mod tests {
             "lagged",
             "reconnecting",
             "reconnected",
+            "watch_ended",
             "transport_error",
             "error",
         ] {

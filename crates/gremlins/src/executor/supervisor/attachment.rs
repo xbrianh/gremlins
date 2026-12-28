@@ -77,6 +77,11 @@ async fn forward_watch(
             if let Some(frame) = frame {
                 writer.write_json_line(&frame).await?;
             }
+            if terminal {
+                writer
+                    .write_json_line(&serde_json::json!({"type": "watch_ended"}))
+                    .await?;
+            }
             Ok(terminal)
         }
         Recv::Lagged(skipped) => {
@@ -151,9 +156,9 @@ pub(crate) async fn handle_watch(
     };
     let id = filter.run().expect("validated watch id");
     if !registry.contains_run(id).await {
-        let _ = writer
-            .write_json_line(&error_response(&format!("gremlin {id} is not running")))
-            .await;
+        let mut response = error_response(&format!("gremlin {id} is not running"));
+        response["reason"] = serde_json::json!("not_running");
+        let _ = writer.write_json_line(&response).await;
         return;
     }
     let bus = crate::events::init_bus();

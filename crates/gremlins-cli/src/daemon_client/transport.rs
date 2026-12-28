@@ -4,7 +4,7 @@ mod bootstrap;
 
 use super::{
     pending::{PendingReplies, ReplyMode},
-    stream::Opened,
+    stream::{OpenResult, Opened},
     Execution, SessionEvent,
 };
 use gremlins::executor::socket;
@@ -60,11 +60,7 @@ pub(crate) trait SessionTransport: Send + Sync {
     fn state(&self) -> BoxFuture<'_, TransportState>;
     fn send(&self, request: Value, epoch: u64) -> BoxFuture<'_, Result<ReplyEnvelope, String>>;
     fn request(&self, control: bool, request: Value) -> BoxFuture<'_, Result<Value, String>>;
-    fn open_subscription(
-        &self,
-        session: String,
-        request: Value,
-    ) -> BoxFuture<'_, Result<Opened, String>>;
+    fn open_subscription(&self, session: String, request: Value) -> BoxFuture<'_, OpenResult>;
     fn enqueue_input(
         self: Arc<Self>,
         execution: Execution,
@@ -288,12 +284,6 @@ pub(crate) async fn open_stream(session: String, mut request: Value) -> Result<O
     let first = socket::read_json_line(&mut reader)
         .await?
         .ok_or("executor closed connection before stream acknowledgment")?;
-    if first["type"] == "error" {
-        return Err(first["message"]
-            .as_str()
-            .unwrap_or("stream request failed")
-            .to_owned());
-    }
     let (tx, rx) = mpsc::channel(CAPACITY);
     let task = tokio::spawn(async move {
         if tx.send(first).await.is_err() {

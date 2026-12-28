@@ -1,6 +1,6 @@
 //! In-memory wire transport shared by chat policy and session tests.
 use super::{
-    stream::Opened,
+    stream::OpenResult,
     transport::{BoxFuture, ReplyEnvelope, SessionTransport, TransportState},
     Execution,
 };
@@ -114,11 +114,7 @@ impl SessionTransport for FakeTransport {
             rx.await.map_err(|_| "connection lost".to_owned())?
         })
     }
-    fn open_subscription(
-        &self,
-        session: String,
-        request: Value,
-    ) -> BoxFuture<'_, Result<Opened, String>> {
+    fn open_subscription(&self, session: String, request: Value) -> BoxFuture<'_, OpenResult> {
         Box::pin(async move {
             let (reply, rx) = oneshot::channel();
             self.opens
@@ -178,7 +174,7 @@ impl SessionTransport for FakeTransport {
 pub(super) struct Opening {
     pub(super) session: String,
     pub(super) request: Value,
-    pub(super) reply: oneshot::Sender<Result<Opened, String>>,
+    pub(super) reply: oneshot::Sender<OpenResult>,
 }
 
 pub(super) async fn bounded<T>(future: impl Future<Output = T>) -> T {

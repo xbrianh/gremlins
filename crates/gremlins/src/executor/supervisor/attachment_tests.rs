@@ -358,6 +358,52 @@ async fn stream_watch_first_frame_is_watched_without_replay() {
         .unwrap()
         .unwrap();
 }
+#[tokio::test]
+async fn watches_end_with_daemon_announcement_before_eof() {
+    for selection in ["r:A", "r:A:s:x", "r:A:s:x:x:inv"] {
+        let filter = corr(selection);
+        let bus = Bus::new();
+        let accepts = filter.clone();
+        let (_sub, rx) = bus
+            .subscribe_filtered(
+                SubscriberRegistration::lag_tolerant(corr("r:A"), 16),
+                move |event| watch_accepts(event, &accepts),
+            )
+            .unwrap();
+        let (mut reader, server_read, writer) = watch_connection();
+        let task = tokio::spawn(async move {
+            stream_watch(server_read, &writer, &filter, rx).await;
+        });
+        assert_watched(&mut reader, selection).await;
+        let (identity, ending) = if selection == "r:A:s:x:x:inv" {
+            (
+                corr(selection),
+                EventKind::StageBoundary {
+                    stage: "x".into(),
+                    stage_run_id: "inv".into(),
+                    stage_type: "agent".into(),
+                    active: false,
+                },
+            )
+        } else {
+            (corr("r:A"), completed())
+        };
+        bus.emit(Dispatch::new(identity.clone(), ending.clone()));
+        if identity.matches_prefix(&corr(selection)) {
+            assert_record(&read_watch_frame(&mut reader).await, &identity, &ending);
+        }
+        assert_eq!(
+            read_watch_frame(&mut reader).await,
+            json!({"type": "watch_ended"})
+        );
+        assert!(within(socket::read_json_line(&mut reader))
+            .await
+            .unwrap()
+            .is_none());
+        within(task).await.unwrap();
+    }
+}
+
 async fn send(writer: &SharedWriter, filter: &CorrId, dispatch: Dispatch) -> bool {
     forward_watch(writer, filter, Recv::Event(dispatch))
         .await

@@ -233,7 +233,7 @@ scenario!(live_large_history_is_one_batch, async {
     assert_eq!(f.batch().await, catchup);
     assert_eq!(f.batch().await, vec![line(181)]);
     f.quiet().await;
-    send(&wire, &[terminal()]).await;
+    send(&wire, &[terminal(), json!({"type":"watch_ended"})]).await;
     f.frames(&[terminal(), json!("completed")]).await;
     f.close().await;
 });
@@ -362,13 +362,13 @@ scenario!(late_log_and_early_endings_hold_raw, async {
         match ending {
             0 => f.append(&[line(3), line(5)]),
             1 => f.log.finish(),
-            _ => send(&wire, &[terminal()]).await,
+            _ => send(&wire, &[terminal(), json!({"type":"watch_ended"})]).await,
         }
         assert_eq!(f.batch().await, lines(1..=2));
         f.frames(&held).await;
         if ending < 2 {
             f.quiet().await; // Neither disk EOF nor finished marker ends the live wire.
-            send(&wire, &[terminal()]).await;
+            send(&wire, &[terminal(), json!({"type":"watch_ended"})]).await;
         }
         f.frames(&[terminal(), json!("completed")]).await;
         f.close().await;
@@ -484,7 +484,7 @@ scenario!(
         assert_eq!(f.batch().await, expected);
         assert_eq!(f.batch().await, vec![line(121)]);
         f.quiet().await;
-        send(&wire, &[terminal()]).await;
+        send(&wire, &[terminal(), json!({"type":"watch_ended"})]).await;
         f.frames(&[terminal(), json!("completed")]).await;
         task.await.unwrap();
         f.session.close().await;

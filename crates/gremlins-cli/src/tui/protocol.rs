@@ -19,7 +19,8 @@ impl<'a> StreamFrame<'a> {
         }
         match value["type"].as_str() {
             Some(
-                kind @ ("lagged" | "reconnecting" | "reconnected" | "transport_error" | "error"),
+                kind @ ("lagged" | "reconnecting" | "reconnected" | "watch_ended"
+                | "transport_error" | "error"),
             ) => Self::Notice(kind),
             _ => Self::Other,
         }
@@ -64,6 +65,7 @@ mod tests {
             "lagged",
             "reconnecting",
             "reconnected",
+            "watch_ended",
             "transport_error",
             "error",
         ] {
