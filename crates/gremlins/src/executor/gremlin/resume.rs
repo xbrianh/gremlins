@@ -75,9 +75,9 @@ pub(in crate::executor) fn prepare_rewind_destination(
     serde_json::to_vec(&destination).map_err(|error| error.to_string())
 }
 
-/// The successor carries the run log, token usage and definition snapshot.
 const RESUME_CONFLICT: &str = "resume conflict: state changed since planning";
 
+/// The successor carries the run log, token usage and definition snapshot.
 const SUCCESSOR_COPIES: [state::contracts::NamespaceCopySlot; 3] = [
     state::contracts::NamespaceCopySlot::RUN_LOG,
     state::contracts::NamespaceCopySlot::USAGE_ROWS,

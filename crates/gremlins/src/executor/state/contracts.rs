@@ -5,7 +5,7 @@ pub(in crate::executor::ownership::state) use writers::check_writer;
 #[cfg(test)]
 pub(in crate::executor::ownership::state) use writers::live_test_lease;
 pub(in crate::executor) use writers::storage_work_scope;
-pub use writers::{BlockingWriters, WriterLease};
+pub(in crate::executor::ownership::state) use writers::{BlockingWriters, WriterLease};
 
 use std::collections::HashSet;
 use std::fmt::Debug;
@@ -622,8 +622,8 @@ pub trait StateStore: Send + Sync + Debug {
     fn read_blob(&self, name: &str) -> Result<Vec<u8>, StateError>;
 
     /// List store-relative blob names starting with `prefix`, sorted lexicographically.
-    /// Includes nested blobs, excludes publication temporary files, and returns an
-    /// empty list when nothing matches. An empty prefix lists all blobs.
+    /// Includes nested blobs but not unpublished entries, and returns an empty list
+    /// when nothing matches. An empty prefix lists all blobs.
     fn list_blobs(&self, prefix: &str) -> Result<Vec<String>, StateError>;
 
     /// Check presence of a named entry without opening or reading it.

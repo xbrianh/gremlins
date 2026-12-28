@@ -34,12 +34,10 @@ pub(crate) fn str_field(map: &Map<String, Value>, field: &str) -> String {
 
 /// Why a gremlin run failed.
 ///
-/// The variants are deliberately coarse: the run loop (M2/M3) reports a
-/// stage-level failure as [`StageFailed`](RunError::StageFailed), a bootstrap
-/// script that exits non-zero as [`BootstrapFailed`](RunError::BootstrapFailed),
-/// and a requested bail as [`Bail`](RunError::Bail) — the three outcomes the
-/// Python executor distinguished. The remaining variants carry through the
-/// lower layers' errors unchanged.
+/// The variants distinguish stage and bootstrap failures, requested bails,
+/// cancellation, and lower-layer I/O, state, accounting, or diagnostic errors.
+/// Stage failures identify the stage; accounting failures retain typed causes.
+/// Terminal publication and finalization wrappers preserve completion failures.
 #[derive(Debug, Error)]
 pub enum RunError {
     /// The definition asked to bail; the reason is the operator-facing message.
@@ -59,10 +57,6 @@ pub enum RunError {
         source: Option<Box<AccountingError>>,
     },
 
-    /// A git operation failed.
-    #[error("{message}")]
-    Git { message: String },
-
     /// A failure with no more specific home: a bad gremlin id, an unloadable
     /// definition, or a state directory that is missing or malformed.
     #[error("{0}")]
@@ -71,10 +65,6 @@ pub enum RunError {
     /// A filesystem or process failure.
     #[error(transparent)]
     Io(#[from] std::io::Error),
-
-    /// A model client failed.
-    #[error(transparent)]
-    Client(#[from] ClientError),
 
     /// The operator cancelled the agent loop.
     #[error("cancelled")]
@@ -146,9 +136,6 @@ impl RunError {
         match error {
             ClientError::Bail { reason } => Self::Bail { reason },
             ClientError::Cancelled => Self::Cancelled,
-            // Preserve the terminal error type rather than treating it as a
-            // stage failure eligible for retry.
-            error @ ClientError::HookFailed { .. } => Self::Client(error),
             other => Self::stage_failed(stage, other),
         }
     }

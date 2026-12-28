@@ -279,13 +279,11 @@ async fn run_stage_scoped(
             Err(RunError::StageFailed {
                 stage: _, message, ..
             })
-            | Err(RunError::Git { message })
             | Err(RunError::Message(message)) => Some(format!("error: {message}")),
             Err(RunError::BootstrapFailed { exit_code, stderr }) => Some(format!(
                 "error: bootstrap failed (exit {exit_code}): {stderr}"
             )),
             Err(RunError::Io(error)) => Some(format!("error: {error}")),
-            Err(RunError::Client(error)) => Some(format!("error: {error}")),
             Err(RunError::State(error)) => Some(format!("error: {error}")),
             Err(RunError::Accounting(error)) => Some(format!("error: {error}")),
             Err(RunError::Cancelled) => Some("error: cancelled".into()),

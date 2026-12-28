@@ -195,7 +195,7 @@ mod query_tests {
         let sandbox = Sandbox::new();
         let gremlin = launch_fixture(&sandbox);
         let id = gremlin.id().to_string();
-        gremlin.arrange_succeeded_query();
+        gremlin.arrange_done_query();
         let state_location = gremlin.status_view().state_dir.display().to_string();
         let (shutdown, _) = tokio::sync::watch::channel(false);
         let registry = Arc::new(RunRegistry::new(shutdown));
@@ -207,7 +207,7 @@ mod query_tests {
         assert_eq!(view.common_json()["exit_code"], 0);
         assert_eq!(view.state_dir.display().to_string(), state_location);
         let persisted = GremlinView::from(&id).unwrap().status_view();
-        assert_eq!(persisted.status, "succeeded");
+        assert_eq!(persisted.status, "done");
         assert_eq!(persisted.common_json()["exit_code"], 0);
         registry
             .handle_run_finished(

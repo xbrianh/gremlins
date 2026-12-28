@@ -199,25 +199,26 @@ impl Gremlin {
     /// assembly with daemon preparation, without taking a daemon ID lock.
     ///
     /// `definition_name` seeds the generated id (`<name>-<4-hex>`).
-    /// `definition` is the already-loaded [`GremlinDefinition`] (the CLI parses
-    /// it for arg validation); it is serialized into the hermetic snapshot but
-    /// the handle itself carries only a stub — [`Gremlin::init_runtime`] loads
-    /// the real definition when [`Gremlin::run`] is called.
+    /// `definition` is the already-loaded [`StaticDefinition`] (the CLI parses
+    /// it for arg validation). Serializable definitions are saved in a hermetic
+    /// snapshot and loaded by [`Gremlin::init_runtime`] when [`Gremlin::run`] is
+    /// called. Ephemeral definitions with native stages are retained in memory
+    /// instead; the handle carries a stub until runtime initialization.
     pub fn init(
         definition_name: &str,
         definition_path: &Path,
-        _definition: &StaticDefinition,
+        definition: &StaticDefinition,
         stage_inputs: &HashMap<String, String>,
         model_override: Option<&str>,
         config: &GremlinConfig,
         settings: std::sync::Arc<config::Config>,
     ) -> Result<Gremlin, RunError> {
-        let has_native_stage = validate_launch(definition_name, _definition, config)?;
+        let has_native_stage = validate_launch(definition_name, definition, config)?;
         let gremlin_id = reserve_launch(definition_name, config)?;
         Self::assemble_launch(
             gremlin_id,
             definition_path,
-            _definition,
+            definition,
             stage_inputs,
             model_override,
             config,
@@ -262,7 +263,7 @@ impl Gremlin {
     fn assemble_launch(
         gremlin_id: GremlinId,
         definition_path: &Path,
-        _definition: &StaticDefinition,
+        definition: &StaticDefinition,
         stage_inputs: &HashMap<String, String>,
         model_override: Option<&str>,
         config: &GremlinConfig,
@@ -288,7 +289,7 @@ impl Gremlin {
         )?;
 
         super::scripts::save_scripts(&definition_path, state.as_ref())?;
-        let mut definition = _definition.clone();
+        let mut definition = definition.clone();
         definition
             .resolve_models(&settings.stage_models(model_override))
             .map_err(|error| RunError::Message(error.to_string()))?;
@@ -338,7 +339,7 @@ impl Gremlin {
 
 fn validate_launch(
     definition_name: &str,
-    _definition: &StaticDefinition,
+    definition: &StaticDefinition,
     config: &GremlinConfig,
 ) -> Result<bool, RunError> {
     // Validate definition_name as a safe gremlin-id component before
@@ -348,7 +349,7 @@ fn validate_launch(
 
     // A native function cannot be persisted: only an in-process
     // (ephemeral) run may carry one, and it keeps the live definition.
-    let native_stage = _definition.native_check_stage();
+    let native_stage = definition.native_check_stage();
     if let (Some(stage), false) = (native_stage, config.ephemeral) {
         return Err(RunError::Message(format!(
             "stage {stage:?} has a native done check and cannot be launched from a persisted definition; use an ephemeral run"
@@ -415,7 +416,6 @@ fn create_launch_workspace(
     gremlin_id: &GremlinId,
     config: &GremlinConfig,
 ) -> Result<WorkDir, RunError> {
-    // 2. Create the workdir.
     let workdir = if config.ephemeral {
         let temp = tempfile::TempDir::new()
             .map_err(|e| RunError::Message(format!("failed to create temp workdir: {e}")))?;
@@ -439,7 +439,6 @@ fn create_launch_state(
     stage_inputs: &HashMap<String, String>,
     config: &GremlinConfig,
 ) -> Result<Arc<dyn StateStore + Send + Sync>, RunError> {
-    // 3. Create the selected backing with the complete initial checkpoint.
     let definition_path_str = definition_path.to_string_lossy().into_owned();
 
     let inputs: Map<String, Value> = stage_inputs

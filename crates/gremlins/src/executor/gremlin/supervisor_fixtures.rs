@@ -23,11 +23,8 @@ impl Gremlin {
         self.arrange_supervisor_checkpoint(&[("kind", json!("pipeline"))]);
     }
 
-    pub(in crate::executor) fn arrange_succeeded_query(&self) {
-        self.arrange_supervisor_checkpoint(&[
-            ("status", json!("succeeded")),
-            ("exit_code", json!(0)),
-        ]);
+    pub(in crate::executor) fn arrange_done_query(&self) {
+        self.arrange_supervisor_checkpoint(&[("status", json!("done")), ("exit_code", json!(0))]);
     }
 
     pub(in crate::executor) fn arrange_reaped_query(&self, pid: u32) {

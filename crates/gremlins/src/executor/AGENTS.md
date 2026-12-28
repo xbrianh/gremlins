@@ -44,7 +44,7 @@ take no lock.
 | `gremlin/conversations.rs` | Worker-owned chat/pipeline conversation scope, fresh-slot reset, restore, delta/replacement persistence and cancellation policy. |
 | `gremlin/bootstrap_outputs.rs` | Private bootstrap output checkout preparation, substitution aliases, regular-file validation and import on the worker's backing. |
 | `gremlin/resume.rs` | `Gremlin::prepare_resume`: resume planning, ordinary resume publication, and protected successor publication. |
-| `gremlin/snapshot.rs` | The run's definition snapshot: written once at creation, read by workers, views and export. |
+| `gremlin/snapshot.rs` | The run's definition snapshot: written at creation, replaced only when a retried fork recreates its child, read by workers, views and export. |
 | `gremlin/fork.rs` | Child construction for a destination ID whose lock the caller holds, model/client selection, inherited state and missing-field defaults, and definition snapshot. |
 | `gremlin/workspace.rs` | Workspace copying, fork and clean commands, and workspace removal. |
 | `gremlin/stage_errors.rs` | Private Gremlin-owned stage-error selection, first-writer record policy, best-effort current status, strict explicit-suffix resume reads, and authorized bail retirement over physical storage primitives. |
@@ -149,8 +149,8 @@ committed history:
   run must be stopped or have a recorded bail.
 - The saved cursor is validated, even for rewinds.
 
-Resume never changes the definition snapshot. `definition.json` is written once,
-when the run or fork child is created; only state surgery changes it later.
+Resume never changes the definition snapshot. `definition.json` is written at
+creation and replaced only when a retried fork recreates its child.
 
 Ordinary resume publishes on the same worker and backing: it rereads the
 checkpoint, fails if it no longer matches the planned snapshot, deletes the
@@ -183,7 +183,7 @@ Every stage can have a `skip_if_exists` guard. Once-only stages are admitted
 durably before work, and resumed admitted stages don't recheck their guard.
 Repeating sequences check the guard before and after each pass.
 `Gremlin::skip_guard_exists` tries the loop-expanded key, then with
-`artifact://` prepended; lookup errors count as absent.
+`artifact://` prepended; a lookup error fails the stage.
 
 Launch resolves models (`StaticDefinition::resolve_models`, with the settings
 rules from `Config::stage_models`) and writes them into the definition snapshot.
@@ -215,10 +215,11 @@ Private `gremlin/worker_mutations.rs` owns metadata edits:
 go through `edit_checkpoint`.
 
 Each top-level stage turn asks Gremlin once to prepare its attempt. A saved
-attempt that starts with `<stage>-` is reused verbatim; otherwise Gremlin
-allocates `<stage>-<eight hex characters>`. Only after a successful replacement
-does reuse clear that attempt's bail record. Attempt setup failures warn and
-never fail the stage.
+attempt is reused verbatim only if it is `<stage>-<eight hex characters>`,
+optionally followed by one or more `-resume-<four hex characters>` suffixes.
+Otherwise Gremlin allocates `<stage>-<eight hex characters>`. Only after a
+successful replacement does reuse clear that attempt's bail record. Attempt
+setup failures warn and never fail the stage.
 
 ### Stage-error records
 
@@ -442,10 +443,7 @@ nowhere finer. The rules:
   runs' own writes: the live worker is the only writer while it is registered.
 
 Do not add claim, lease, ticket, reservation, generation or "authority" types on
-top of this, nor per-operation busy signals. A branch once grew thousands of lines
-of such machinery (inactive-run claims, chat attempts and revocations, workspace tickets
-and busy rejection, allocation holds) that protected nothing the ID lock did not
-already protect, and it introduced a deadlock that needed more machinery to fix.
+top of this, nor per-operation busy signals.
 If a new race appears, first check that the writer holds a `Gremlin` opened under
 the ID lock; widen what the lock covers before inventing a finer-grained one.
 
@@ -510,13 +508,9 @@ and spawns `gremlins serve <fd>`; the child reconstructs the lock from the fd.
 - **Framework keys are runtime-injected.** `cwd` and `base_ref` (and other
   `FRAMEWORK_KEYS`) are stripped from user options before substitution.
   See `stage_spec/constants.rs`.
-- **Attempts namespace artifacts.** `run.rs` appends a per-stage attempt
-  to `loop_iter` so retries get distinct artifact namespaces; it is
-  restored immediately after the stage so the next stage sees the base
-  value.
-- **Done markers are resume-stable.** `parallel.rs` strips the per-stage
-  attempt suffix from `loop_iter` before computing the group scope, so
-  completed children are recognized after resume.
+- **Repeating sequences scope `loop_iter`.** `run_sequence` saves the incoming
+  `loop_iter` before the loop. Each pass sets `loop_iter` to that saved value
+  plus `~<sequence>~<iteration>`. Normal loop exit restores the saved value.
 - **Environment rules.** `resolve_env` seeds the `GREMLIN*` system variables
   for the run ID, project root and workdir before sourcing `bootstrap.env`,
   then re-asserts them on top — bootstrap can shape the environment but cannot
@@ -562,7 +556,7 @@ and spawns `gremlins serve <fd>`; the child reconstructs the lock from the fd.
 - `BootstrapFailed` — a bootstrap command exited non-zero.
 - `StageFailed` — a stage failed, named for the operator; post-client accounting failures retain a boxed `AccountingError` source, while ordinary stage failures have no source.
 - `Accounting` — accounting's typed request conflict, transparent storage/shared causes, direct JSON error or plain diagnostic. Accounting alone owns request identity; storage retains physical `StateError` causes, including shared RunLog failures.
-- `Git`, `Message`, `Io`, `Client`, `State` — independent lower-layer errors passed through unchanged.
+- `Message`, `Io`, `State` — independent diagnostics and lower-layer errors passed through unchanged.
 - `TerminalPublication` and `Finalization` — executor wrappers retaining typed causes. Conflict lookup traverses accounting and attributed stages through these wrappers, never storage or diagnostic text. Completion preserves stage attribution only for matching present request IDs; compound or terminal finish failures take precedence.
 
 Leaf runners additionally have their own error types (`AgentError`,

@@ -7,6 +7,18 @@ use super::{stage_errors, Gremlin};
 use crate::events::RunLogLevel;
 use crate::executor::state::contracts::StateError;
 
+fn owns_attempt(stage: &str, attempt: &str) -> bool {
+    let Some(suffix) = attempt
+        .strip_prefix(stage)
+        .and_then(|rest| rest.strip_prefix('-'))
+    else {
+        return false;
+    };
+    let mut parts = suffix.split("-resume-");
+    let is_hex = |part: &str, len| part.len() == len && part.bytes().all(|b| b.is_ascii_hexdigit());
+    parts.next().is_some_and(|part| is_hex(part, 8)) && parts.all(|part| is_hex(part, 4))
+}
+
 fn object_entry<'a>(
     object: &'a mut Map<String, Value>,
     key: &str,
@@ -24,11 +36,7 @@ impl Gremlin {
             let reused = tree
                 .get("attempt")
                 .and_then(Value::as_str)
-                .filter(|attempt| {
-                    attempt
-                        .strip_prefix(stage)
-                        .is_some_and(|suffix| suffix.starts_with('-'))
-                })
+                .filter(|attempt| owns_attempt(stage, attempt))
                 .map(str::to_owned);
             let attempt = reused
                 .clone()
@@ -127,6 +135,23 @@ mod tests {
             .unwrap()
             .starts_with("review-"));
         assert!(stage_errors::read(store, &build).unwrap().is_some());
+
+        worker.prepare_stage_attempt("review-code");
+        let review_code = saved(&worker)["attempt"].as_str().unwrap().to_owned();
+        worker.record_stage_error("other", "review-code failure");
+        worker.prepare_stage_attempt("review");
+        let review = saved(&worker)["attempt"].as_str().unwrap().to_owned();
+        let suffix = review.strip_prefix("review-").unwrap();
+        assert_eq!(suffix.len(), 8);
+        assert!(suffix.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert!(stage_errors::read(store, &review_code).unwrap().is_some());
+
+        let resumed_build = format!("{build}-resume-1a2b");
+        worker.edit_fixture_checkpoint(&[("attempt", json!(resumed_build))], &[]);
+        worker.record_stage_error("other", "resumed build failure");
+        worker.prepare_stage_attempt("build");
+        assert_eq!(saved(&worker)["attempt"], resumed_build);
+        assert!(stage_errors::read(store, &resumed_build).unwrap().is_none());
     }
 
     #[test]

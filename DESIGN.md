@@ -386,15 +386,28 @@ outside `state/` may rely on paths, directories, renames, locks or file modes
 behind it, and display strings are never used as locators. When a caller needs
 more, the trait gains an S3-feasible operation.
 
-Storage holds bytes; Gremlin gives them meaning. A run's effective artifacts are
-its base registry merged with the output overrides recorded in its checkpoint,
-and that merge lives in one place (`gremlin/artifact_reads.rs`). `ArtifactRead`
-(`data_uri` and `content`) is the narrow reader shared by the run's own reader
-and by checkout.
+Storage holds key-addressed payloads; Gremlin gives them meaning. Each payload
+is addressed by its own `artifact://scope/key` URI within an attempt. Gremlin
+owns the checkpoint's sorted `artifacts` list, the sole publication record.
+Payload presence alone does not publish a key: unlisted payloads cannot be read
+through `ArtifactReader`, enumerated by `keys()` or checked out.
+`gremlin/artifact_reads.rs` interprets that list on the retained backing.
+`ArtifactRead` exposes only `contains` and `content`, shared by the run's reader
+and checkout. `contains` tests publication independently of payload availability;
+reading a listed key with no payload fails with `MissingArtifact`.
+
+Physical payload I/O lives in `executor/state/artifacts.rs`. State never
+interprets the checkpoint's `artifacts` field. `write_artifact` durably writes a
+file or byte source under its key and returns no payload location.
+Gremlin implements direct publication in two steps: write the payload, then
+conditionally add its key to the checkpoint. Republishing a listed key rewrites
+its payload. Stage outputs use the combined keys-and-cursor publication described
+in §4.2.
 
 Named blobs are whole values: `publish_blob_if_absent` never replaces an
 existing blob, and stores hand out no file handles. A run's definition is the
-`definition.json` blob written once when the run is created.
+`definition.json` blob saved at creation; a retried fork may replace the snapshot
+when recreating its child. Ordinary resume never rewrites it.
 
 Command output goes to append-only streams. A stream only grows and has one live
 writer; `flush` makes bytes visible to concurrent `read_stream` range reads.
@@ -443,47 +456,56 @@ marker; the registry then reports a failed run, never success.
 
 The store has two consumers with different needs:
 
-- **Agent stages** must be constrained. An agent that can see every artifact
-  in the registry can read files it was never meant to see. Section 3 says
+- **Agent stages** must be constrained. An agent that can see every published
+  artifact can read files it was never meant to see. Section 3 says
   each agent gets exactly the information it needs and nothing else. To
   enforce this, agent stages receive a **checkout** — an executor-owned
   temporary workspace admitting only the stage's declared artifact keys.
 - **Exec stages** also use a checkout. They run shell commands and need
   filesystem access to artifacts. The checkout gives them a scoped directory
   containing only their declared inputs.
-- **Bootstrap and header bindings** populate the main store without stage
-  publication. Header `bind.<argument>` declarations bind source artifacts.
-  Bootstrap `outputs.<name>` declarations in its `config` fence substitute
-  private temporary checkout slots, not persistent registry paths. The checkout
+- **Bootstrap and header inputs** populate the main store through direct
+  payload writes followed by checkpoint key publication. Header `bind.<argument>`
+  declarations supply source artifacts. Bootstrap `outputs.<name>` declarations
+  in its `config` fence substitute private temporary checkout slots. The checkout
   stays alive through `launch` and `cmds`; only after both succeed are produced
   regular files imported into the main store, only where launch commands run,
   not in parallel children. Missing required outputs fail; absent optional outputs
-  remain unregistered. Later consumers use artifact bindings, not saved slot
-  paths. These are deterministic mechanical operations, not agentic stages.
+  remain unpublished. Later consumers use artifact keys, not saved slot paths.
+  These are deterministic mechanical operations, not agentic stages.
 
 ### 4.2 Checkout as the canonical entry point for stages
 
 `Checkout::new(&reader, &keys)` validates the entire request before allocating
-files or exporting bytes. It rejects unsafe paths and prepares exact-key
-slots using URI paths beneath its canonical private artifacts directory.
-It borrows the committed reader without retaining it and calls its `copy_bound_to`
-exactly once per distinct key.
-Bound payloads are copied byte-for-byte; an unbound key leaves an admitted
-output path but creates neither a placeholder file nor a binding. Missing
-bound files and other export failures fail construction and drop the workspace.
+files or exporting bytes. It rejects unsafe or overlapping paths and prepares
+exact-key slots beneath its canonical private artifacts directory. It borrows
+the published reader without retaining it and copies each distinct published
+key's payload byte-for-byte. An unpublished key gets an admitted output path
+but no placeholder file. Missing published payloads and other export failures
+fail construction and drop the workspace.
 
-Admission and registration are separate. `path_for_uri` returns an admitted
-slot; `keys`, `data_uri` and `localized_file` expose only actual bindings.
-Writing a slot does not register it. Local `commit` checks admission, accepts
-an identical binding and rejects conflicting rebinding. `commit_agent` /
-`commit_exec` verify outputs and return the exact produced-key list.
+Admission and local registration are separate. `path_for_uri` returns an admitted
+slot; `keys` and `ArtifactRead::contains` expose only locally registered keys.
+Bare-URI interpolation uses checkout's explicit key-to-local-path map; content
+interpolation uses `ArtifactRead::content`. Writing a slot does not register it.
+Local `commit` requires the key's prepared path. `commit_agent` / `commit_exec`
+verify outputs and return the exact produced-key list.
 
-After a successful local commit, Gremlin publishes exactly the produced keys,
-together with cursor completion, in one storage installation. It doesn't
-republish inputs or other checkout bindings.
+Gremlin publishes stage outputs in two steps:
+
+1. Read the checkpoint and select output keys, then durably write each selected
+   payload by key with `write_artifact`.
+2. Conditionally commit those keys to `artifacts` together with cursor completion
+   and the progress-history entry through `replace_checkpoint_with_append`.
+
+The checkpoint commit is the publication point, not the payload write. A version
+conflict rereads the checkpoint and repeats selection and writes; payloads left
+unlisted remain unpublished. Primitive outputs reject already published keys;
+parallel branch publication skips occupied primary or alias keys. Publication
+uses exactly the selected produced keys, not inputs or other checkout contents.
 
 Agent and exec artifact paths, including the agent's injected `artifact_dir`,
-point into this private workspace rather than the main artifact directory.
+point into this private workspace, never into the run's backing storage.
 Checkout admission restricts artifact lookup and registration; it is not an
 OS sandbox for arbitrary shell commands.
 

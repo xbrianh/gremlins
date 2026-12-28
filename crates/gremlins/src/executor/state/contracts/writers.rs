@@ -68,12 +68,12 @@ async fn submit_blocking<R: Send + 'static>(
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct BlockingWriters {
+pub(in crate::executor::ownership::state) struct BlockingWriters {
     registrations: Arc<tokio::sync::RwLock<()>>,
 }
 
 /// Opaque cancellation admission for one registered blocking job.
-pub struct WriterLease(tokio::sync::oneshot::Sender<()>);
+pub(in crate::executor::ownership::state) struct WriterLease(tokio::sync::oneshot::Sender<()>);
 
 pub(in crate::executor::ownership::state) fn check_writer(
     lease: &WriterLease,
@@ -140,7 +140,7 @@ impl BlockingWriters {
     }
 
     /// Wait for this group's reservations and jobs without permanently closing it.
-    pub async fn drain(&self) {
+    pub(in crate::executor::ownership::state) async fn drain(&self) {
         drop(self.registrations.write().await);
     }
 }

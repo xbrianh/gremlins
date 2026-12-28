@@ -1,5 +1,5 @@
-//! The run's definition snapshot. It is written once, when the run is created.
-//! A run never rewrites it; only state surgery changes it afterwards.
+//! The run's definition snapshot, saved at creation.
+//! Only a retried fork recreating its child replaces it; ordinary resume never does.
 use crate::definition::{DefinitionError, StaticDefinition};
 use crate::executor::state::contracts::{StateError, StateStore, DEFINITION_BLOB};
 
