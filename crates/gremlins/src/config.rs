@@ -1493,8 +1493,7 @@ pub fn merge_task_models(
 /// 3. Enclosing composite stage's effective task-models
 ///
 /// Enclosing (call-site) overrides always take precedence over
-/// stage-level task-models, which may have been inflated with
-/// profile defaults that should not shadow explicit caller intent.
+/// stage-level task-models.
 ///
 /// Returns `None` when all layers are empty.
 pub fn merge_task_models_runtime(
@@ -1514,8 +1513,7 @@ pub fn merge_task_models_runtime(
         }
     }
     // Enclosing (call-site / wrapper) overrides always take precedence
-    // over stage-level task-models, which may have been inflated with
-    // profile defaults baked in by json_task_models.
+    // over stage-level task-models.
     if let Some(e) = enclosing {
         for (k, v) in e {
             merged.insert(k.clone(), v.clone());

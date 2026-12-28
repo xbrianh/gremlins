@@ -206,8 +206,7 @@ fn from_expanded_value(
     let raw_stages = stages_from_json(root)?;
 
     // Capture profile names from raw default-model sources before
-    // resolution. These determine which profile's `task-models`
-    // stages inherit when they don't supply their own model.
+    // resolution. The effective profile contributes definition task-model defaults.
     let json_default_profile: Option<String> = raw_json_default_model
         .as_ref()
         .and_then(|raw| config::profile_name(raw).map(|s| s.to_string()));
@@ -261,7 +260,7 @@ fn from_expanded_value(
         let mapping = raw
             .as_object()
             .ok_or_else(|| SchemaError::Generic("each stage must be a mapping".to_string()))?;
-        stages.push(stage_from_json(mapping, settings, effective_profile)?);
+        stages.push(stage_from_json(mapping, settings)?);
     }
 
     // Bootstrap.
@@ -292,9 +291,9 @@ fn from_expanded_value(
     // If the JSON already contains a `default_task_models` key (from a
     // previously expanded definition), use it directly — values are
     // already resolved.  Otherwise resolve the global
-    // `default-task-models` through profiles so the expanded output
-    // includes only concrete `provider/model[?k=v]` strings.
-    let default_task_models = json_default_task_models(root, settings)?;
+    // `default-task-models` and effective profile task-models through profiles
+    // so the expanded output includes only concrete `provider/model[?k=v]` strings.
+    let default_task_models = json_default_task_models(root, settings, effective_profile)?;
 
     let builder = DefinitionBuilder {
         name,
@@ -322,7 +321,6 @@ fn from_expanded_value(
 fn stage_from_json(
     mapping: &Map<String, Value>,
     settings: Option<&config::Config>,
-    effective_profile: Option<&str>,
 ) -> Result<StageSpec, StageError> {
     let name = mapping
         .get("name")
@@ -338,18 +336,15 @@ fn stage_from_json(
         .in_stage(&name));
     }
 
-    let result =
-        match stage_type {
-            "agent" => agent_from_json(mapping, &name, settings, effective_profile)
-                .map_err(StageError::from),
-            "exec" => exec_from_json(mapping, &name, settings, effective_profile)
-                .map_err(StageError::from),
-            "sequence" => sequence_from_json(mapping, &name, settings, effective_profile),
-            "parallel" => parallel_from_json(mapping, &name, settings, effective_profile),
-            other => {
-                Err(SchemaError::Generic(format!("stage {name:?}: unknown type {other:?}")).into())
-            }
-        };
+    let result = match stage_type {
+        "agent" => agent_from_json(mapping, &name, settings).map_err(StageError::from),
+        "exec" => exec_from_json(mapping, &name, settings).map_err(StageError::from),
+        "sequence" => sequence_from_json(mapping, &name, settings),
+        "parallel" => parallel_from_json(mapping, &name, settings),
+        other => {
+            Err(SchemaError::Generic(format!("stage {name:?}: unknown type {other:?}")).into())
+        }
+    };
     result.map_err(|error| error.in_stage(&name))
 }
 
@@ -552,24 +547,17 @@ fn validate_task_model_entry(key: &str, value: &str) -> Result<(), SchemaError> 
 ///
 /// When the stage's `model` references a profile (e.g. `profile/foo`),
 /// that profile's `task_models` are used as a base layer; the stage's own
-/// `task-models` entries win on key conflict.  When the stage has no
-/// `model` of its own but `effective_profile` names a profile (because
-/// the definition default-model, CLI --model, or settings.yaml
-/// default-model selected a profile), that profile's `task_models` also
-/// serve as the base layer.
+/// `task-models` entries win on key conflict. Effective default-profile
+/// task-models remain definition defaults rather than stage-local entries.
 fn json_task_models(
     mapping: &Map<String, Value>,
     settings: Option<&config::Config>,
-    effective_profile: Option<&str>,
 ) -> Result<Option<IndexMap<String, String>>, SchemaError> {
     let stage = json_string_map_ordered(mapping, "task-models")?;
 
-    // Resolve which profile (if any) contributes task-models as a base.
-    // Priority: the stage's own `model: profile/<name>` wins; otherwise the
-    // effective default-profile from the definition.
+    // Only the stage's own model profile contributes stage-local task-models.
     let profile_name: Option<String> = json_str(mapping, "model")
-        .and_then(|raw| config::profile_name(&raw).map(|name| name.to_string()))
-        .or_else(|| effective_profile.map(|s| s.to_string()));
+        .and_then(|raw| config::profile_name(&raw).map(|name| name.to_string()));
 
     let profile_task_models: Option<IndexMap<String, String>> = settings.and_then(|settings| {
         profile_name
@@ -621,7 +609,6 @@ fn agent_from_json(
     mapping: &Map<String, Value>,
     name: &str,
     settings: Option<&config::Config>,
-    effective_profile: Option<&str>,
 ) -> Result<StageSpec, SchemaError> {
     json_known_keys(
         mapping,
@@ -650,7 +637,7 @@ fn agent_from_json(
         }
     }
     let model = json_model(mapping, settings)?;
-    let task_models = json_task_models(mapping, settings, effective_profile)?;
+    let task_models = json_task_models(mapping, settings)?;
 
     let mut builder = AgentBuilder::new(name).skip_if_exists(json_skip_if_exists(mapping));
     for p in prompts {
@@ -703,7 +690,6 @@ fn exec_from_json(
     mapping: &Map<String, Value>,
     name: &str,
     settings: Option<&config::Config>,
-    effective_profile: Option<&str>,
 ) -> Result<StageSpec, SchemaError> {
     json_known_keys(
         mapping,
@@ -721,7 +707,7 @@ fn exec_from_json(
     let (interpolation_map, bind_map) = json_interpolation_nested(mapping)?;
     let options = json_options(mapping)?;
     let model = json_model(mapping, settings)?;
-    let task_models = json_task_models(mapping, settings, effective_profile)?;
+    let task_models = json_task_models(mapping, settings)?;
 
     let mut builder = ExecBuilder::new(name).skip_if_exists(json_skip_if_exists(mapping));
     for (k, v) in interpolation_map {
@@ -748,7 +734,6 @@ fn sequence_from_json(
     mapping: &Map<String, Value>,
     name: &str,
     settings: Option<&config::Config>,
-    effective_profile: Option<&str>,
 ) -> Result<StageSpec, StageError> {
     json_known_keys(
         mapping,
@@ -779,7 +764,7 @@ fn sequence_from_json(
     };
     let skip_if_exists = json_skip_if_exists(mapping);
     let model = json_model(mapping, settings)?;
-    let task_models = json_task_models(mapping, settings, effective_profile)?;
+    let task_models = json_task_models(mapping, settings)?;
 
     // Interval from top-level key.  Only accepts numbers (JSON integers
     // coerce to f64 via as_f64).  Reject non-numeric values with a
@@ -797,7 +782,7 @@ fn sequence_from_json(
         },
     };
 
-    let body = json_children(mapping, "body", settings, effective_profile)?;
+    let body = json_children(mapping, "body", settings)?;
 
     let mut builder = SequenceBuilder::new(name)
         .max_iterations(max_iterations)
@@ -823,7 +808,6 @@ fn parallel_from_json(
     mapping: &Map<String, Value>,
     name: &str,
     settings: Option<&config::Config>,
-    effective_profile: Option<&str>,
 ) -> Result<StageSpec, StageError> {
     json_known_keys(
         mapping,
@@ -879,9 +863,9 @@ fn parallel_from_json(
     };
     let skip_if_exists = json_skip_if_exists(mapping);
     let model = json_model(mapping, settings)?;
-    let task_models = json_task_models(mapping, settings, effective_profile)?;
+    let task_models = json_task_models(mapping, settings)?;
 
-    let body = json_children(mapping, "body", settings, effective_profile)?;
+    let body = json_children(mapping, "body", settings)?;
 
     // Parse fork and join specs
     let fork = json_fork_join(mapping, "fork")?;
@@ -936,7 +920,6 @@ fn json_children(
     mapping: &Map<String, Value>,
     key: &str,
     settings: Option<&config::Config>,
-    effective_profile: Option<&str>,
 ) -> Result<Vec<StageSpec>, StageError> {
     let Some(raw) = mapping.get(key).filter(|v| !v.is_null()) else {
         return Ok(Vec::new());
@@ -949,7 +932,7 @@ fn json_children(
         let child_map = entry.as_object().ok_or_else(|| {
             SchemaError::Generic("each child stage must be a mapping".to_string())
         })?;
-        children.push(stage_from_json(child_map, settings, effective_profile)?);
+        children.push(stage_from_json(child_map, settings)?);
     }
     fill_builder_names(&mut children)?;
     Ok(children)
@@ -1059,6 +1042,7 @@ fn stages_from_json(root: &Map<String, Value>) -> Result<Vec<Value>, SchemaError
 fn json_default_task_models(
     root: &Map<String, Value>,
     settings: Option<&config::Config>,
+    effective_profile: Option<&str>,
 ) -> Result<Option<IndexMap<String, String>>, SchemaError> {
     if let Some(raw) = root.get("default_task_models").filter(|v| !v.is_null()) {
         let map = raw.as_object().ok_or_else(|| {
@@ -1102,24 +1086,29 @@ fn json_default_task_models(
         return Ok(Some(result));
     }
 
-    // Otherwise, resolve the global default-task-models through profiles.
+    // Otherwise merge global defaults, then effective profile defaults.
+    // Resolve and validate each layer before later entries can override it.
     let settings = match settings {
         Some(settings) => settings,
         None => return Ok(None),
     };
-    let global = match settings.default_task_models() {
-        Some(g) => g,
-        None => return Ok(None),
-    };
+    let profile = effective_profile
+        .and_then(|name| settings.model_profiles().get(name))
+        .and_then(|profile| profile.task_models.as_ref());
     let mut resolved = IndexMap::new();
-    for (key, value) in global {
-        let resolved_value = resolve_model(value, settings).map_err(SchemaError::Generic)?;
-        validate_task_model_spec(&resolved_value).map_err(|message| {
-            SchemaError::Generic(format!(
-                "invalid default-task-models entry {key:?} ({resolved_value:?}): {message}"
-            ))
-        })?;
-        resolved.insert(key.clone(), resolved_value);
+    for layer in [settings.default_task_models(), profile]
+        .into_iter()
+        .flatten()
+    {
+        for (key, value) in layer {
+            let resolved_value = resolve_model(value, settings).map_err(SchemaError::Generic)?;
+            validate_task_model_spec(&resolved_value).map_err(|message| {
+                SchemaError::Generic(format!(
+                    "invalid default-task-models entry {key:?} ({resolved_value:?}): {message}"
+                ))
+            })?;
+            resolved.insert(key.clone(), resolved_value);
+        }
     }
     if resolved.is_empty() {
         Ok(None)
@@ -1283,6 +1272,8 @@ mod tests {
     // ------------------------------------------------------------------
 
     const PROFILE_SETTINGS: &str = r#"
+default-task-models:
+  Scout: openai/global-scout
 model-profiles:
   demo:
     model: openai/echo
@@ -1440,8 +1431,9 @@ model-profiles:
     }
 
     /// Shared assertions for profile-derived `task-models` inheritance and
-    /// hermetic baking: the profile's entries are preserved, stage entries win
-    /// on conflict, and the serialized definition contains only concrete specs
+    /// hermetic baking: default-profile entries stay in definition defaults,
+    /// stage-profile entries stay local, explicit stage entries win on conflict,
+    /// and the serialized definition contains only concrete specs
     /// and round-trips through `from_expanded_bytes` without settings.
     fn assert_profile_definition_round_trips(
         def: &StaticDefinition,
@@ -1453,11 +1445,20 @@ model-profiles:
         let stage = &def.stages[0];
         let task_models = stage
             .task_models()
-            .expect("profile task-models must be inherited");
-        assert_eq!(
-            task_models.get("Scout").map(String::as_str),
-            Some("openai/scout")
-        );
+            .expect("explicit stage task-models must be preserved");
+        let stage_scout = stage_model.map(|_| "openai/scout");
+        assert_eq!(task_models.get("Scout").map(String::as_str), stage_scout);
+        if stage_model.is_none() {
+            let defaults = def.default_task_models.as_ref().unwrap();
+            assert_eq!(
+                defaults.get("Scout").map(String::as_str),
+                Some("openai/scout")
+            );
+            assert_eq!(
+                defaults.get("Implement").map(String::as_str),
+                Some("openai/implement")
+            );
+        }
         assert_eq!(
             task_models.get("Implement").map(String::as_str),
             Some("openai/stage-implement")
@@ -1489,13 +1490,14 @@ model-profiles:
             .expect("baked definition must reload without settings");
         assert_eq!(reloaded.default_model().unwrap().to_string(), default_model);
 
+        assert_eq!(reloaded.default_task_models, def.default_task_models);
         let reloaded_stage = &reloaded.stages[0];
         let reloaded_task_models = reloaded_stage
             .task_models()
             .expect("reloaded definition must keep profile task-models");
         assert_eq!(
             reloaded_task_models.get("Scout").map(String::as_str),
-            Some("openai/scout")
+            stage_scout
         );
         assert_eq!(
             reloaded_task_models.get("Implement").map(String::as_str),
@@ -1519,7 +1521,7 @@ model-profiles:
         let mapping = json_val
             .as_object()
             .expect("to_json must produce an object");
-        let round_tripped = stage_from_json(mapping, Some(&settings), None)
+        let round_tripped = stage_from_json(mapping, Some(&settings))
             .expect("stage_from_json must accept to_json output");
         assert_eq!(
             stage,
@@ -1535,11 +1537,11 @@ model-profiles:
         let settings = config::Config::default();
         for bad in [serde_json::json!("  "), serde_json::json!(3)] {
             let m = serde_json::json!({"type":"agent","name":"a","prompt":["p"],"options":{"done_check":bad}});
-            let err = stage_from_json(m.as_object().unwrap(), Some(&settings), None);
+            let err = stage_from_json(m.as_object().unwrap(), Some(&settings));
             assert!(err.is_err());
         }
         let m = serde_json::json!({"type":"agent","name":"a","prompt":["p"],"options":{"done_check":"true"}});
-        let stage = stage_from_json(m.as_object().unwrap(), Some(&settings), None).unwrap();
+        let stage = stage_from_json(m.as_object().unwrap(), Some(&settings)).unwrap();
         assert_round_trip(&stage);
     }
 
@@ -1637,7 +1639,7 @@ model-profiles:
         );
         m.insert("body".to_string(), Value::Array(vec![Value::Object(child)]));
         // String interval must produce a SchemaError.
-        let err = stage_from_json(&m, Some(&config::Config::default()), None).unwrap_err();
+        let err = stage_from_json(&m, Some(&config::Config::default())).unwrap_err();
         let msg = format!("{err}");
         assert!(
             msg.contains("interval"),
@@ -1679,7 +1681,7 @@ model-profiles:
             }),
         );
         m.insert("body".to_string(), Value::Array(vec![Value::Object(child)]));
-        let stage = stage_from_json(&m, Some(&config::Config::default()), None)
+        let stage = stage_from_json(&m, Some(&config::Config::default()))
             .expect("numeric interval should parse");
         let json = stage.to_json();
         let mapping = json.as_object().unwrap();
@@ -1739,7 +1741,7 @@ model-profiles:
                     "options": {"cmds": ["true"]}
                 }]
             });
-            let result = stage_from_json(value.as_object().unwrap(), None, None);
+            let result = stage_from_json(value.as_object().unwrap(), None);
             if name == "Group_1-A" {
                 assert!(result.is_ok(), "{result:?}");
             } else {
@@ -1775,7 +1777,7 @@ model-profiles:
             tc.insert(bad_key.to_string(), Value::String("openai/mini".into()));
             m.insert("task-models".to_string(), Value::Object(tc));
 
-            let err = stage_from_json(&m, Some(&config::Config::default()), None)
+            let err = stage_from_json(&m, Some(&config::Config::default()))
                 .expect_err("an unknown task-models key must be rejected");
             let msg = err.to_string();
             assert!(
@@ -1797,7 +1799,7 @@ model-profiles:
             task_models.insert("Scout".to_string(), Value::String(spec.into()));
             mapping.insert("task-models".to_string(), Value::Object(task_models));
 
-            let err = json_task_models(&mapping, None, None)
+            let err = json_task_models(&mapping, None)
                 .expect_err("an invalid task-models spec must fail at definition load");
             let msg = err.to_string();
             assert!(
@@ -1822,7 +1824,7 @@ model-profiles:
                 Value::Object(task_models),
             );
 
-            let err = json_default_task_models(&root, None)
+            let err = json_default_task_models(&root, None, None)
                 .expect_err("an invalid default_task_models spec must fail at definition load");
             let msg = err.to_string();
             assert!(
@@ -1861,6 +1863,48 @@ model-profiles:
                 msg.contains("Scout") && msg.contains(spec),
                 "error must name the offending key and spec, got: {msg}"
             );
+        }
+    }
+
+    #[test]
+    fn default_profile_task_models_yield_to_agent_overrides_in_groups() {
+        for group in ["sequence", "parallel"] {
+            let definition = serde_json::json!({
+                "default_model": "profile/demo",
+                "stages": [{
+                    "name": "group",
+                    "type": group,
+                    "body": [
+                        {
+                            "name": "custom",
+                            "type": "agent",
+                            "prompt": ["hello"],
+                            "task-models": {"Scout": "anthropic/x"}
+                        },
+                        {"name": "default", "type": "agent", "prompt": ["hello"]}
+                    ]
+                }]
+            });
+            let (_sandbox, mut def) =
+                load_with_profile_settings(&definition.to_string(), None, None);
+            def.resolve_models(&config::Config::load().unwrap().stage_models(None))
+                .unwrap();
+            let body = match &def.stages[0] {
+                StageSpec::Sequence { body, .. } | StageSpec::Parallel { body, .. } => body,
+                _ => unreachable!(),
+            };
+            for (agent, expected) in body.iter().zip(["anthropic/x", "openai/scout"]) {
+                assert_eq!(
+                    agent
+                        .task_models()
+                        .unwrap()
+                        .get("Scout")
+                        .map(String::as_str),
+                    Some(expected),
+                    "{group}: {}",
+                    agent.name()
+                );
+            }
         }
     }
 
@@ -1906,11 +1950,12 @@ model-profiles:
 "#;
         let definition = r#"
 {
-  "default_model": "profile/demo",
+  "default_model": "openai/default",
   "stages": [
     {
       "name": "plan",
       "type": "agent",
+      "model": "profile/demo",
       "prompt": ["hello\n"],
       "task-models": {
         "Scout": "openai/scout"
