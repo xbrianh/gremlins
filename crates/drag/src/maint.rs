@@ -559,7 +559,6 @@ async fn run_maint_agent(
         .map_err(|e| CompAgentError::Fatal(format!("invalid model: {e}")))?;
 
     let stage = AgentBuilder::new("score-maint")
-        .option("src", "")
         .prompt(prompt.to_string())
         .output("maintainability", output("artifact://maintainability"))
         .model(model_uri.clone())
@@ -705,6 +704,12 @@ fn compute_dir_cache_key(
     Ok(hasher.finalize().to_hex()[..16].to_string())
 }
 
+/// Normalize partial entries so incomplete raw data is treated as a cache miss.
+fn normalize_maint_cache_entry(mut entry: MaintCacheEntry) -> MaintCacheEntry {
+    entry.estimates = entry.raw_estimates.len();
+    entry
+}
+
 /// Load the maintainability JSONL cache file.
 fn load_maint_cache(path: &Path) -> Result<HashMap<String, MaintCacheEntry>, String> {
     if !path.exists() {
@@ -733,7 +738,7 @@ fn load_maint_cache(path: &Path) -> Result<HashMap<String, MaintCacheEntry>, Str
                         // rather than merging estimates from different
                         // models.
                         if existing.model != entry.model {
-                            slot.insert(entry);
+                            slot.insert(normalize_maint_cache_entry(entry));
                             continue;
                         }
                         let needed = entry.estimates.saturating_sub(existing.raw_estimates.len());
@@ -743,14 +748,7 @@ fn load_maint_cache(path: &Path) -> Result<HashMap<String, MaintCacheEntry>, Str
                         existing.estimates = existing.raw_estimates.len();
                     }
                     std::collections::hash_map::Entry::Vacant(slot) => {
-                        // Normalize `estimates` to the actual raw count
-                        // so a partial entry from an interrupted run
-                        // (e.g. estimates=3 but only 1 raw_estimate
-                        // written before crash) is treated as a cache
-                        // miss rather than accepted with incomplete data.
-                        let mut entry = entry;
-                        entry.estimates = entry.raw_estimates.len();
-                        slot.insert(entry);
+                        slot.insert(normalize_maint_cache_entry(entry));
                     }
                 }
             }
@@ -1122,6 +1120,34 @@ mod tests {
         assert_eq!(loaded.raw_estimates[0].get("modularity"), Some(&3));
         assert_eq!(loaded.dir, "test-dir");
         assert_eq!(loaded.model, "openai/gpt-4o");
+    }
+
+    #[test]
+    fn maint_cache_model_change_partial_entry_is_a_cache_miss() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let cache_path = tmp.path().join("maint-cache.jsonl");
+        let requested_estimates = 3;
+        let complete = MaintCacheEntry {
+            key: "b33fdeadb33fdead".to_string(),
+            dir: "test-dir".to_string(),
+            model: "model-a".to_string(),
+            estimates: requested_estimates,
+            raw_estimates: vec![HashMap::from([("modularity".to_string(), 3)]); 3],
+        };
+        append_maint_cache_entry(&cache_path, &complete).expect("append complete model A");
+        let partial = MaintCacheEntry {
+            model: "model-b".to_string(),
+            raw_estimates: vec![HashMap::from([("modularity".to_string(), 1)])],
+            ..complete
+        };
+        append_maint_cache_entry(&cache_path, &partial).expect("append partial model B");
+
+        let map = load_maint_cache(&cache_path).expect("load cache");
+        assert_eq!(map.len(), 1);
+        let loaded = map.get(&partial.key).expect("same cache key");
+        assert_eq!(loaded.model, partial.model);
+        assert_eq!(loaded.raw_estimates, partial.raw_estimates);
+        assert_eq!(loaded.estimates, 1);
     }
 
     #[test]
