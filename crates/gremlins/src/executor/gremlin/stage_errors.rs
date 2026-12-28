@@ -11,6 +11,10 @@ fn current_suffix(store: &dyn StateStore) -> Option<String> {
         .read_checkpoint()
         .and_then(|snapshot| snapshot.decode_object())
         .ok()?;
+    suffix(&checkpoint)
+}
+
+pub(super) fn suffix(checkpoint: &Map<String, Value>) -> Option<String> {
     match checkpoint.get("attempt") {
         Some(Value::String(suffix)) if !suffix.is_empty() => Some(suffix.clone()),
         Some(Value::Number(number)) => Some(number.to_string()),

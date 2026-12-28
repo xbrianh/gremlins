@@ -10,7 +10,7 @@ use crate::definition::StaticDefinition;
 use crate::executor::checkout::Checkout;
 use crate::executor::state;
 use crate::executor::state::contracts::{ArtifactRead, SuccessorWrite};
-use crate::executor::RunError;
+use crate::executor::{str_field, RunError};
 use crate::stage_spec::node::StageSpec;
 
 /// A validated branch seed. Only the resume owner interprets its payload.
@@ -369,7 +369,7 @@ impl Gremlin {
 
         let expected_state = history::read_planning_state(gremlin.state.as_ref())
             .map_err(|error| format!("gremlin {id}: failed to read planning state: {error}"))?;
-        let status = super::scalar_string(expected_state.get("status"));
+        let status = str_field(&expected_state, "status");
         if status == "running" {
             return Err(format!("gremlin {id} is already running — use stop first"));
         }
@@ -394,11 +394,11 @@ impl Gremlin {
             .map_err(|error| format!("gremlin {id}: {error}"))?;
 
         let mut running = serde_json::Map::new();
-        let current_attempt = super::scalar_string(expected_state.get("attempt"));
+        let current_attempt = stage_errors::suffix(&expected_state).unwrap_or_else(|| "1".into());
         running.extend(serde_json::json!({
             "status": "running", "ended_at": null, "exit_code": null,
             "pid": std::process::id(), "pid_recorded_at": crate::core::clock::now_stamp(),
-            "attempt": format!("{}-resume-{}", if current_attempt.is_empty() { "1" } else { &current_attempt }, crate::core::entropy::token_hex(2)),
+            "attempt": format!("{}-resume-{}", current_attempt, crate::core::entropy::token_hex(2)),
         }).as_object().unwrap().clone());
 
         let resume_stage = if let Some(target) = requested_stage {
@@ -417,10 +417,8 @@ impl Gremlin {
             let keys = plan.keys;
             let mut rewind_state = expected_state.clone();
             rewind_state.extend(running.clone());
-            rewind_state.insert("stage".into(), Value::String(target.clone()));
-            rewind_state.insert("exit_code".into(), Value::Null);
-            rewind_state.insert("ended_at".into(), Value::Null);
             rewind_state.remove("parallel_attempts");
+            rewind_state.remove("stage");
             rewind_state.insert("cursor".into(), plan.cursor);
             rewind_state.insert("progress_history".into(), plan.history);
             gremlin = gremlin
@@ -437,7 +435,7 @@ impl Gremlin {
                 .map_err(|e| format!("gremlin {id}: failed to publish resume state: {e}"))?;
             stage
         };
-        let definition_name = super::scalar_string(expected_state.get("kind"));
+        let definition_name = str_field(&expected_state, "kind");
         Ok((gremlin, resume_stage, definition_name))
     }
 }
@@ -446,10 +444,9 @@ fn snapshot_has_bail(
     store: &dyn state::contracts::StateStore,
     snapshot: &serde_json::Map<String, Value>,
 ) -> Result<bool, String> {
-    let attempt = super::scalar_string(snapshot.get("attempt"));
-    if attempt.is_empty() {
+    let Some(attempt) = stage_errors::suffix(snapshot) else {
         return Ok(false);
-    }
+    };
     stage_errors::read(store, &attempt).map(|error| error.is_some())
 }
 
@@ -484,6 +481,22 @@ mod snapshot_tests {
         assert!(!snapshot_has_bail(store.as_ref(), &snapshot).unwrap());
         let _obstruction = super::super::obstruct(&id, state::StoredObject::Diagnostic("1"));
         assert!(snapshot_has_bail(store.as_ref(), &snapshot).is_err());
+    }
+
+    #[test]
+    fn snapshot_bail_lookup_selects_numeric_attempt_zero() {
+        let store = state::temporary_store();
+        let snapshot = serde_json::json!({"attempt": 0})
+            .as_object()
+            .unwrap()
+            .clone();
+        let empty = store.read_checkpoint().unwrap();
+        store
+            .replace_checkpoint(empty.version(), &serde_json::to_vec(&snapshot).unwrap())
+            .unwrap();
+        assert!(!snapshot_has_bail(&store, &snapshot).unwrap());
+        stage_errors::record(&store, "other", "attempt zero");
+        assert!(snapshot_has_bail(&store, &snapshot).unwrap());
     }
 
     #[tokio::test]
@@ -525,7 +538,7 @@ mod snapshot_tests {
         // Bail lookup and all planning fields remain tied to the original attempt.
         assert!(snapshot_has_bail(store.as_ref(), &expected).unwrap());
         assert!(stage_errors::current(store.as_ref()).is_none());
-        assert_eq!(super::super::scalar_string(expected.get("attempt")), "1");
+        assert_eq!(stage_errors::suffix(&expected).as_deref(), Some("1"));
         assert_eq!(expected["kind"], "pipeline");
         let fields = serde_json::json!({"status": "running"})
             .as_object()

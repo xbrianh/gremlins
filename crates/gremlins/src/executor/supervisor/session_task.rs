@@ -344,7 +344,16 @@ impl SessionState {
         else {
             return Ok(None);
         };
-        Gremlin::effective_chat_model(&id, self.chat_gremlins.get(&id), registry).await
+        if let Some(worker) = self.chat_gremlins.get(&id) {
+            if let Some(model) = worker.recorded_model_label()? {
+                return Ok(Some(model));
+            }
+        }
+        let Some(view) = registry.get_run_view(&id).await else {
+            return Ok(None);
+        };
+        let model = view.status_view()?.model;
+        Ok((!model.is_empty()).then_some(model))
     }
 }
 

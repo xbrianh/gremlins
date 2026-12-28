@@ -255,8 +255,6 @@ fn confirmed_store(id: &GremlinId) -> Result<ConfirmedStore, RunError> {
 fn scalar_string(value: Option<&Value>) -> String {
     match value {
         Some(Value::String(value)) => value.clone(),
-        Some(Value::Number(value)) if value.as_f64() != Some(0.0) => value.to_string(),
-        Some(Value::Bool(true)) => "True".into(),
         _ => String::new(),
     }
 }
@@ -746,21 +744,8 @@ impl Gremlin {
         &self.id
     }
 
-    pub(in crate::executor) async fn effective_chat_model(
-        session_key: &str,
-        parked: Option<&Self>,
-        registry: &crate::executor::supervisor::run_registry::RunRegistry,
-    ) -> Result<Option<String>, RunError> {
-        if let Some(worker) = parked {
-            if let Some(model) = recorded_model_label(worker.state.as_ref())? {
-                return Ok(Some(model));
-            }
-        }
-        let Some(view) = registry.get_run_view(session_key).await else {
-            return Ok(None);
-        };
-        let model = view.status_view()?.model;
-        Ok((!model.is_empty()).then_some(model))
+    pub(in crate::executor) fn recorded_model_label(&self) -> Result<Option<String>, StateError> {
+        recorded_model_label(self.state.as_ref())
     }
 }
 
@@ -1164,12 +1149,7 @@ impl Gremlin {
             &status_checkpoint(self.state.as_ref()),
             self.state.as_ref(),
         );
-        view.project_root = self.project_root.clone();
-        view.workdir = self
-            .workdir
-            .as_ref()
-            .map(|w| w.path().to_path_buf())
-            .unwrap_or_default();
+        view.workdir = self.workdir().map(Path::to_path_buf).unwrap_or_default();
         view.bail_info = stage_errors::current(self.state.as_ref());
         view
     }
@@ -1329,7 +1309,7 @@ impl Gremlin {
     ) -> Result<Gremlin, RunError> {
         let gremlin_id = validate_gremlin_id(id).map_err(RunError::Message)?;
         let selected_store = Arc::<dyn StateStore + Send + Sync>::from(store);
-        let project_root = view::project_root_from_tree(&raw);
+        let project_root = status::project_root(&raw);
         let recorded_path = str_field(&raw, "definition_path");
         let workdir = str_field(&raw, "workdir");
 
@@ -1718,32 +1698,6 @@ mod tests {
         assert_eq!(view.exit_code(), Some(17));
         gremlin.admit_relaunch().unwrap();
         assert!(!view.is_finished(), "finished checks must not be cached");
-    }
-
-    #[test]
-    fn recorded_model_labels_match_across_backings() {
-        fn scenario(store: &dyn StateStore) {
-            for (value, expected) in [
-                (serde_json::json!(true), Some("True")),
-                (serde_json::json!(-7), Some("-7")),
-                (serde_json::json!(0), None),
-            ] {
-                let snapshot = store.read_checkpoint().unwrap();
-                let mut tree = snapshot.decode_object().unwrap();
-                tree.insert("model".into(), value);
-                assert_eq!(
-                    store
-                        .replace_checkpoint(snapshot.version(), &serde_json::to_vec(&tree).unwrap())
-                        .unwrap(),
-                    CheckpointWrite::Applied,
-                );
-                assert_eq!(recorded_model_label(store).unwrap().as_deref(), expected);
-            }
-        }
-
-        let _sandbox = Sandbox::new();
-        let filesystem = state::create("gr-model-labels", &Map::new(), false).unwrap();
-        scenario(filesystem.as_ref());
     }
 
     #[tokio::test]

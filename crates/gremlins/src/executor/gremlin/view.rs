@@ -4,16 +4,14 @@ use super::{
     validate_gremlin_id, ActiveInvocation, DefinitionSnapshotError, GremlinId, GremlinStatus,
     UsageLedger,
 };
-use crate::config;
 use crate::definition::StaticDefinition;
 use crate::executor::accounting::AccountingError;
 use crate::executor::state;
 use crate::executor::state::contracts::{
     AppendSlot, ArtifactRead, StateError, StateStore, StreamReader,
 };
-use crate::executor::{str_field, RunError};
+use crate::executor::RunError;
 use serde_json::{Map, Value};
-use std::path::PathBuf;
 use std::sync::Arc;
 
 /// Read-only access to an exact backing, without mutation or runtime capability.
@@ -222,18 +220,8 @@ pub(super) fn persisted_status(
     tree: &Map<String, Value>,
 ) -> GremlinStatus {
     let mut status = GremlinStatus::persisted(id, tree, store);
-    status.project_root = project_root_from_tree(tree);
     status.bail_info = super::stage_errors::current(store);
     status
-}
-
-pub(super) fn project_root_from_tree(tree: &Map<String, Value>) -> PathBuf {
-    let recorded = str_field(tree, "project_root");
-    if recorded.is_empty() {
-        config::project_root()
-    } else {
-        PathBuf::from(recorded)
-    }
 }
 
 type OpenedRunState = (

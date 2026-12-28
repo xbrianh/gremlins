@@ -152,6 +152,20 @@ fn active_invocations_filter_terminal_and_orphan_status() {
 }
 
 #[test]
+fn empty_project_root_defaults_consistently_in_listings_and_persisted_status() {
+    let _sandbox = Sandbox::new();
+    let id = "gr-project-root";
+    let (_store, _evidence) = create(id, json!({"project_root": ""}));
+    let persisted = GremlinView::from(id).unwrap().status_view();
+    let listed = list_runs()
+        .into_iter()
+        .find(|run| run.view.id == id)
+        .unwrap();
+    assert_eq!(persisted.project_root, crate::config::project_root());
+    assert_eq!(listed.view.project_root, persisted.project_root);
+}
+
+#[test]
 fn status_view_is_typed_and_preserves_output_keys() {
     let _sandbox = Sandbox::new();
     let (store, evidence) = create(

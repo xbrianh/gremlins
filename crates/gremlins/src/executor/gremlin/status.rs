@@ -111,6 +111,15 @@ pub(super) fn definition_name(tree: &Map<String, Value>) -> String {
         .unwrap_or_else(|| str_field(tree, "kind"))
 }
 
+pub(super) fn project_root(tree: &Map<String, Value>) -> PathBuf {
+    let project_root = str_field(tree, "project_root");
+    if project_root.is_empty() {
+        crate::config::project_root()
+    } else {
+        project_root.into()
+    }
+}
+
 impl GremlinStatus {
     pub(super) fn persisted(id: &str, tree: &Map<String, Value>, store: &dyn StateStore) -> Self {
         Self::project(
@@ -144,7 +153,7 @@ impl GremlinStatus {
                 .map(str::to_owned)
                 .unwrap_or_else(|| str_field(tree, "stage")),
             definition,
-            project_root: str_field(tree, "project_root").into(),
+            project_root: project_root(tree),
             workdir: str_field(tree, "workdir").into(),
             state_dir,
             artifact_dir,
