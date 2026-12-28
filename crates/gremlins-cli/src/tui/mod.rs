@@ -659,11 +659,13 @@ fn apply_passive_watch_frame<B: ratatui::backend::Backend>(
         let terminal = matches!(kind, "done" | "ended")
             || (kind == "stage_boundary" && payload["active"] == false);
         if terminal {
-            app.conversations.set_execution(target.clone(), None);
-            app.set_conversation_status(target.clone(), ConversationStatus::Ended);
-            if attachment.target.as_ref() == Some(&target) {
-                attachment.release_input();
-                attachment.execution = None;
+            if target.stage_run_id().is_some() {
+                app.conversations.set_execution(target.clone(), None);
+                app.set_conversation_status(target.clone(), ConversationStatus::Ended);
+                if attachment.target.as_ref() == Some(&target) {
+                    attachment.release_input();
+                    attachment.execution = None;
+                }
             }
         } else if (attachment.target.as_ref() != Some(&target) || attachment.execution.is_none())
             && app.conversation_status(&target) != ConversationStatus::Ended
@@ -1091,9 +1093,9 @@ fn handle_store_result<B: ratatui::backend::Backend>(
         store_queries::ResultEvent::WatchTries {
             subscription,
             id,
-            tries,
+            result,
         } => {
-            app.apply_watch_tries(watch_follow.store_id == Some(subscription), &id, tries);
+            app.apply_watch_tries(watch_follow.store_id == Some(subscription), &id, result);
         }
         store_queries::ResultEvent::Output { target, lines } => {
             live_area.with_target_transcript(&target, |transcript, _| {
@@ -2128,7 +2130,8 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                 }
             }
             // ── Crossterm events ──────────────────────────────
-            Some(ev) = ct_rx.recv() => {
+            ev = ct_rx.recv() => {
+                let ev = ev.ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "terminal input channel closed"))?;
                 match ev {
                     Event::Key(key) if key.kind == KeyEventKind::Press => match key.code {
                         KeyCode::Char('r')
@@ -2936,12 +2939,13 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
             }
 
             // ── Daemon events ─────────────────────────────────
-            Some(session_event) = async {
+            session_event = async {
                 match pending_session_event.take() {
                     Some(event) => Some(event),
                     None => event_rx.recv().await,
                 }
             } => {
+                let session_event = session_event.ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "daemon event channel closed"))?;
                 let session_event = match handle_watch_coordinator_event(
                     session_event, &mut app, live_area, session, &mut watch_follow,
                     &store_tx, &mut status_reads, &mut watch_seeds, &mut watch_log, &watch_log_tx,
@@ -3713,6 +3717,25 @@ mod attachment_tests {
         assert_count(&mut live, &app, "routed-token", 2);
         screen_app::select_conversation(&mut live, &mut app, identity);
         assert_count(&mut live, &app, "routed-token", 4);
+    }
+
+    #[test]
+    fn invocation_boundaries_do_not_end_the_selected_run() {
+        let (mut app, mut live, mut attachment, target) = passive_fixture();
+        for (stage, execution, active) in
+            [("review", "execution", false), ("finish", "later", true)]
+        {
+            let mut frame = record(
+                execution,
+                serde_json::json!({
+                    "type": "stage_boundary", "stage": stage, "stage_run_id": execution,
+                    "stage_type": "agent", "active": active
+                }),
+            );
+            frame["corr_id"] = serde_json::json!(format!("r:run:s:{stage}:x:{execution}:y:agent"));
+            passive_frame(&mut app, &mut live, &mut attachment, frame);
+            assert_ne!(app.conversation_status(&target), ConversationStatus::Ended);
+        }
     }
 
     #[test]

@@ -28,7 +28,7 @@ impl ChatPrefetchReader {
 
     /// Read the latest exact recorded identity, then observe its facts afresh.
     pub fn summary(&self, id: &str) -> Option<ChatAttemptSummary> {
-        let token = regex::Regex::new(r"\A[a-zA-Z][a-zA-Z0-9_]*[_-][a-fA-F0-9]{4}\z").ok()?;
+        let token = regex::Regex::new(r"\A[a-zA-Z][a-zA-Z0-9_-]*[_-][a-fA-F0-9]{4}\z").ok()?;
         if !token.is_match(id) {
             return None;
         }

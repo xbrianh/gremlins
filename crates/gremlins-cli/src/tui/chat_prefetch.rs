@@ -70,7 +70,7 @@ pub(crate) fn prefetch_context(text: &str, project_root: &str, deadline: Instant
 
 fn prefetch_gremlins(text: &str, deadline: Instant) -> Option<String> {
     // Match IDs created by Gremlin::init: <definition_name>-<4 hex digits>.
-    let re_persistent = regex::Regex::new(r"\b[a-zA-Z][a-zA-Z0-9_]*[_-][a-fA-F0-9]{4}\b").ok()?;
+    let re_persistent = regex::Regex::new(r"\b[a-zA-Z][a-zA-Z0-9_-]*[_-][a-fA-F0-9]{4}\b").ok()?;
 
     let mut seen = std::collections::HashSet::new();
     let mut ids: Vec<&str> = Vec::new();
@@ -368,13 +368,13 @@ mod tests {
 
         let deadline = Instant::now() + std::time::Duration::from_secs(5);
         let result = prefetch_gremlins(
-            "what about local-abc1? and local-abc1 again? and local-def4?",
+            "what about local-abc1? and local-abc1 again? and local-def4? and drag-optimizer-ab12?",
             deadline,
         );
 
         assert_eq!(
             result.as_deref(),
-            Some("### Gremlins\nlocal-abc1: status=done, stage=implement")
+            Some("### Gremlins\nlocal-abc1: status=done, stage=implement\ndrag-optimizer-ab12: status=done, stage=implement")
         );
     }
 

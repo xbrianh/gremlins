@@ -758,13 +758,15 @@ impl App {
         &mut self,
         subscription_ok: bool,
         id: &str,
-        tries: Option<serde_json::Value>,
+        result: Result<Option<serde_json::Value>, String>,
     ) {
         if !subscription_ok || self.watch_following.as_deref() != Some(id) {
             return;
         }
         if let Some(tree) = &mut self.watch_tree {
-            tree.set_tries(tries.as_ref());
+            if let Err(error) = tree.refresh_tries(result) {
+                self.watch_follow_error = Some(error);
+            }
         }
     }
 
@@ -897,8 +899,8 @@ impl App {
 
     /// Drop any active completion state and all path substitutions.
     ///
-    /// Used on input-bar resets (hard cancel, Esc, `/clear`, search entry,
-    /// submission) where the buffer is being replaced wholesale.
+    /// Used on input-bar resets (hard cancel, Esc, `/clear`, submission)
+    /// where the buffer is being replaced wholesale.
     pub fn clear_completion(&mut self) {
         self.completion = None;
         self.input.clear_substitutions();
@@ -1069,7 +1071,7 @@ impl App {
     /// The input bar becomes the incremental query editor; `input` holds
     /// the query string and `input_cursor` sits at its end.
     pub fn enter_search(&mut self) {
-        self.clear_completion();
+        self.dismiss_completion();
         let saved_input = std::mem::take(&mut self.input);
         self.input.clear();
         let saved_cursor = self.input_cursor;
@@ -1621,6 +1623,45 @@ mod tests {
         app.select_composer(app.session_chat_target());
         assert_eq!(app.input.text(), "x");
         assert_eq!(app.input_cursor, 1);
+    }
+
+    #[test]
+    fn cancel_search_preserves_completed_path_in_submission() {
+        let mut app = App::new();
+        let target = Target::invocation("run", "review", "invocation");
+        app.select_composer(target.clone());
+        app.conversations.set_execution(
+            target.clone(),
+            Some(Execution {
+                run_id: "run".into(),
+                stage_run_id: "invocation".into(),
+                nonce: 5,
+            }),
+        );
+        app.replace_input("review Cargo.to");
+        app.reset_cursor_to_end();
+        let completion =
+            super::super::completion::complete(app.input.text(), app.input_cursor, &[]).unwrap();
+        let candidate = completion.current().to_owned();
+        let absolute = completion.current_absolute().to_owned();
+        let span = completion.span.clone();
+        app.replace_input_span(span.clone(), candidate.clone());
+        app.add_input_substitution(span.start..span.start + candidate.len(), absolute.clone());
+        app.set_completion(completion);
+        let cursor = app.input_cursor;
+
+        app.enter_search();
+        app.search_push_char('x');
+        app.cancel_search();
+
+        assert_eq!(app.input.text(), "review Cargo.toml");
+        assert_eq!(app.input_cursor, cursor);
+        assert!(app.completion.is_none());
+        let ComposerAction::Correction { text, .. } = app.conversations.submit(&target, &app.input)
+        else {
+            panic!("expected correction");
+        };
+        assert_eq!(text, format!("review {absolute}"));
     }
 
     #[test]

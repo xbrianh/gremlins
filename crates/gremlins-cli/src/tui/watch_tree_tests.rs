@@ -545,3 +545,101 @@ async fn store_results() {
     session.close().await;
     server.abort();
 }
+
+#[test]
+fn failed_tries_refresh_preserves_loaded_metadata_without_retry() {
+    const CHILD: &str = "GREMLINS_TRIES_REFRESH_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let root = tempfile::tempdir().unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tui::watch_tree_tests::failed_tries_refresh_preserves_loaded_metadata_without_retry", "--nocapture"])
+            .env(CHILD, "1")
+            .env("GREMLINS_SANDBOX_ROOT", root.path())
+            .output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(failed_tries_refresh());
+}
+
+async fn failed_tries_refresh() {
+    gremlins::config::init_global().unwrap();
+    let definition = StaticDefinition::deserialize_owned(
+        &serde_json::to_vec(&json!({
+            "name":"saved", "default_model":"openai/true", "stages":[
+                {"name":"a", "type":"sequence", "body":[
+                    {"name":"fork", "type":"parallel", "body":[
+                        {"name":"x", "type":"exec", "options":{"cmds":["true"]}}]}]},
+                {"name":"b", "type":"sequence", "body":[
+                    {"name":"fork", "type":"parallel", "body":[
+                        {"name":"y", "type":"exec", "options":{"cmds":["true"]}}]}]}
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let (mut app, mut live) = fixture();
+    app.apply_watch_definition(true, "run", Ok(Box::new(definition)), store_queries::WatchHistory {
+            tries: Some(json!({"a/fork":{"group":"fork", "ordinal":1}, "b/fork":{"group":"fork", "ordinal":2}})),
+            ..Default::default()
+        });
+    let boundary = |run: &str| {
+        json!({"ts":1,"seq":1,
+            "corr_id":format!("r:{run}:s:x:x:inv:y:exec"),
+            "event":{"type":"stage_boundary","stage":"x","stage_run_id":"inv","stage_type":"exec","active":true}})
+    };
+    let follow = WatchFollow {
+        store_id: Some(7),
+        ..Default::default()
+    };
+    let tree = app.watch_tree.as_mut().unwrap();
+    tree.observe(&boundary("run.fork.3.unknown"));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    dispatch_watch_store_reads(&mut app, &follow, &tx);
+    let (subscription, id, result) = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let event = rx.recv().await.expect("store result channel closed");
+            if let store_queries::ResultEvent::WatchTries {
+                subscription,
+                id,
+                result,
+            } = event
+            {
+                break (subscription, id, result);
+            }
+        }
+    })
+    .await
+    .expect("tries refresh timed out");
+    assert_eq!(subscription, 7);
+    assert_eq!(id, "run");
+    assert!(result.is_err());
+    app.apply_watch_tries(true, &id, result);
+    let tree = app.watch_tree.as_mut().unwrap();
+    tree.observe(&boundary("run.fork.2.y"));
+    assert!(tree.rows.iter().any(|row| row.path == "run.fork.2.y"));
+    tree.observe(&boundary("run.fork.3.unknown"));
+    dispatch_watch_store_reads(&mut app, &follow, &tx);
+    drop(tx);
+    while let Some(event) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+    {
+        assert!(!matches!(
+            event,
+            store_queries::ResultEvent::WatchTries { .. }
+        ));
+    }
+    assert!(rendered(&app, &mut live).contains(
+        app.watch_follow_error
+            .as_deref()
+            .expect("visible tries read error")
+    ));
+}

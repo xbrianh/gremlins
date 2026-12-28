@@ -123,13 +123,17 @@ impl<S> GremlinView<S> {
     }
 
     /// Read current persisted parallel-group tries keyed by structural path.
-    pub fn parallel_tries(&self) -> Option<Value> {
-        self.store
-            .read_checkpoint()
-            .and_then(|snapshot| snapshot.decode_object())
-            .ok()?
+    pub fn parallel_tries(&self) -> Result<Option<Value>, RunError> {
+        Ok(self
+            .validated_checkpoint()?
             .remove("parallel_tries")
-            .filter(|tries| !tries.is_null())
+            .filter(|tries| !tries.is_null()))
+    }
+
+    fn validated_checkpoint(&self) -> Result<Map<String, Value>, RunError> {
+        let tree = super::strict_checkpoint(self.store.as_ref())?;
+        validate_state_tree(self.id.as_str(), &tree)?;
+        Ok(tree)
     }
 
     #[cfg(test)]
@@ -195,10 +199,16 @@ impl<S> GremlinView<S> {
     /// Read a fresh tree and checked marker presence from the selected backing.
     /// Only confirmed absence permits orphan classification; probe errors retain running.
     pub fn active_invocations(&self) -> Vec<ActiveInvocation> {
-        super::status::active_invocations(
-            &super::status_checkpoint(self.store.as_ref()),
+        self.try_active_invocations().unwrap_or_default()
+    }
+
+    /// Read current active invocations, preserving checkpoint read and validation failures.
+    pub fn try_active_invocations(&self) -> Result<Vec<ActiveInvocation>, RunError> {
+        let tree = self.validated_checkpoint()?;
+        Ok(super::status::active_invocations(
+            &tree,
             self.store.as_ref(),
-        )
+        ))
     }
 
     /// Read current native accounting without recovery, writes, or runtime initialization.

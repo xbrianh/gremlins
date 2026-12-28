@@ -1941,7 +1941,10 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
         let bad_pin = Attempt::select(&bad_id);
         let parent = fresh_pinned_view(&id, &pin);
         let cursor = parent.saved_cursor();
-        let tries = parent.parallel_tries().expect("recorded parallel tries");
+        let tries = parent
+            .parallel_tries()
+            .expect("parallel tries checkpoint must be readable")
+            .expect("recorded parallel tries");
         let status = parent.status_view();
         let first_attempt = status.attempt;
         assert!(
@@ -1993,7 +1996,10 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
         let parent = fresh_pinned_view(&id, &pin);
         assert_eq!(parent.saved_cursor(), cursor);
         assert_eq!(
-            parent.parallel_tries().expect("recorded parallel tries"),
+            parent
+                .parallel_tries()
+                .expect("parallel tries checkpoint must be readable")
+                .expect("recorded parallel tries"),
             tries
         );
         let status = parent.status_view();
@@ -2026,7 +2032,10 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
         let parent = fresh_pinned_view(&id, &pin);
         assert_eq!(parent.saved_cursor(), cursor);
         assert_eq!(
-            parent.parallel_tries().expect("recorded parallel tries"),
+            parent
+                .parallel_tries()
+                .expect("parallel tries checkpoint must be readable")
+                .expect("recorded parallel tries"),
             tries
         );
         let status = parent.status_view();

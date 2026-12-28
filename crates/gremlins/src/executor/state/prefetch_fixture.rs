@@ -2,7 +2,11 @@
 use super::{attempt_dir_path, DiagnosticSlot};
 use std::fs;
 
-pub(crate) fn seed_chat_prefetch_deduplicates_and_caps(checkpoint: &[u8], diagnostic: &[u8]) {
+pub(crate) fn seed_chat_prefetch_deduplicates_and_caps(
+    checkpoint: &[u8],
+    hyphenated: &[u8],
+    diagnostic: &[u8],
+) {
     let dir = attempt_dir_path("local-abc1", 1);
     fs::create_dir_all(dir.parent().expect("attempt parent")).expect("create fixture root");
     fs::create_dir(&dir).expect("create fresh completed Chat prefetch attempt");
@@ -10,6 +14,10 @@ pub(crate) fn seed_chat_prefetch_deduplicates_and_caps(checkpoint: &[u8], diagno
         .expect("write ignored Chat prefetch diagnostic");
     fs::write(dir.join("state.json"), checkpoint)
         .expect("write completed Chat prefetch checkpoint");
+    let dir = attempt_dir_path("drag-optimizer-ab12", 1);
+    fs::create_dir_all(&dir).expect("create hyphenated Chat prefetch attempt");
+    fs::write(dir.join("state.json"), hyphenated)
+        .expect("write hyphenated Chat prefetch checkpoint");
 }
 
 pub(crate) fn seed_chat_prefetch_degraded_by_bad_entry(

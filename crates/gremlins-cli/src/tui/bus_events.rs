@@ -501,7 +501,7 @@ mod bus_record_tests {
             &mut app.live_executions,
             request,
             &selector,
-            vec![stale.clone(), unseen.clone()]
+            Some(vec![stale.clone(), unseen.clone()])
         ));
         assert!(!app.live_executions.contains_key(&stale.key()));
         assert!(app.live_executions.contains_key(&unseen.key()));

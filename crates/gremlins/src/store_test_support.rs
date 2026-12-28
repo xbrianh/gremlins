@@ -206,8 +206,14 @@ pub fn seed_chat_prefetch_deduplicates_and_caps() {
         "class": "Bail", "detail": "must be ignored", "ts": "2025-01-01T00:00:00Z"
     }))
     .expect("encode ignored Chat prefetch diagnostic");
+    let hyphenated = serde_json::to_vec(&json!({
+        "id": "drag-optimizer-ab12", "status": "done", "stage": "implement",
+        "error": "", "attempt": 1
+    }))
+    .expect("encode hyphenated Chat prefetch checkpoint");
     crate::executor::state::prefetch_fixture::seed_chat_prefetch_deduplicates_and_caps(
         &checkpoint,
+        &hyphenated,
         &diagnostic,
     );
 }

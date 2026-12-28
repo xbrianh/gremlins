@@ -33,7 +33,7 @@ pub(super) enum ResultEvent {
     ActiveInvocations {
         request: super::watch_seed::Request,
         selector: Target,
-        executions: Vec<super::render_context::LiveExecution>,
+        executions: Option<Vec<super::render_context::LiveExecution>>,
     },
     WatchDefinition {
         subscription: u64,
@@ -57,7 +57,7 @@ pub(super) enum ResultEvent {
     WatchTries {
         subscription: u64,
         id: String,
-        tries: Option<Value>,
+        result: Result<Option<Value>, String>,
     },
     Output {
         target: Target,
@@ -167,7 +167,7 @@ fn watch_history(
     view: &GremlinView,
     definition: &gremlins::definition::StaticDefinition,
 ) -> WatchHistory {
-    let tries = view.parallel_tries();
+    let tries = view.parallel_tries().ok().flatten();
     let mut tree = super::stage_tree::StageTree::new(view.id().to_string());
     tree.load(definition);
     tree.set_tries(tries.as_ref());
@@ -211,17 +211,16 @@ pub(super) fn fetch_watch_tries(
 ) {
     let sender = sender.clone();
     tokio::task::spawn_blocking(move || {
-        let tries = store_read("parallel tries", || {
+        let result = store_read("parallel tries", || {
             GremlinView::from(&id)
-                .ok()
                 .and_then(|view| view.parallel_tries())
+                .map_err(|error| error.to_string())
         })
-        .ok()
-        .flatten();
+        .and_then(|result| result);
         let _ = sender.send(ResultEvent::WatchTries {
             subscription,
             id,
-            tries,
+            result,
         });
     });
 }

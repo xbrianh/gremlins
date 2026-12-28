@@ -261,6 +261,7 @@ pub(crate) struct StageTree {
     /// Child runs whose structural parent awaits fresher parallel metadata.
     unresolved: Vec<(String, Status)>,
     wants_tries: bool,
+    tries_failed: bool,
     pub(crate) usage: UsageRefresh,
     usage_cache: view::UsageCache,
     cached_row_scopes: RowScopes,
@@ -299,6 +300,7 @@ impl StageTree {
             live: HashSet::new(),
             unresolved: Vec::new(),
             wants_tries: false,
+            tries_failed: false,
             usage: UsageRefresh::default(),
             usage_cache: view::UsageCache::default(),
             cached_row_scopes: vec![(RowKey::Root, vec![CorrId::new().with_run(run_id.as_str())])],
@@ -475,6 +477,21 @@ impl StageTree {
         for (run, status) in std::mem::take(&mut self.unresolved) {
             self.apply_status(RowKey::Child(run), status, true);
         }
+    }
+
+    pub(crate) fn refresh_tries(
+        &mut self,
+        result: Result<Option<Value>, String>,
+    ) -> Result<(), String> {
+        match result {
+            Ok(tries) => self.set_tries(tries.as_ref()),
+            Err(error) => {
+                self.tries_failed = true;
+                self.wants_tries = false;
+                return Err(error);
+            }
+        }
+        Ok(())
     }
 
     /// True once per batch of children that could not be placed structurally.
@@ -914,7 +931,7 @@ impl StageTree {
                         None => self.unresolved.push((run.clone(), status)),
                     }
                 }
-                self.wants_tries = true;
+                self.wants_tries = !self.tries_failed;
                 return true;
             };
             {
