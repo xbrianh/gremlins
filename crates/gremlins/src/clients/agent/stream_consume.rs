@@ -9,9 +9,9 @@ use rig_core::streaming::{Item, StreamEvent};
 use crate::clients::cancel::CancelToken;
 use crate::clients::error::ClientError;
 use crate::clients::format::{apply_chunk, format_tool_call};
-use crate::events::EventKind;
+use crate::events::{EventKind, EventRoute};
 
-use super::agent_loop::{retry_backoff, LoopOpts, LoopState, StreamTurnOutcome, StreamTurnOutput};
+use super::agent_loop::{LoopOpts, LoopState, StreamTurnOutcome, StreamTurnOutput};
 use super::done_helpers::done_answer;
 use super::event_emit::emit_cancellable;
 use super::stream_diagnostics::stream_diagnostics;
@@ -44,6 +44,13 @@ fn chunk_event(chunk: &Item<StreamEvent>) -> Option<EventKind> {
     }
 }
 
+pub(super) async fn emit_stream_reset(
+    route: &EventRoute,
+    cancel: &CancelToken,
+) -> Result<(), ClientError> {
+    emit_cancellable(route, cancel, EventKind::StreamReset).await
+}
+
 /// Drive the model stream to completion: forward live deltas, accumulate
 /// assistant content, and handle cancellation, operator pause, idle
 /// timeout, and mid-stream retry from within the event loop.
@@ -53,10 +60,8 @@ pub(super) async fn consume_stream_events(
     mut response: UsageStream,
     cancel: &CancelToken,
     opts: &LoopOpts<'_>,
-    prefix: &str,
     idle_timeout: f64,
     nested: bool,
-    wants_events: bool,
     timeout_retry_backoff: &[f64],
     turn_retry_backoff: &[f64],
 ) -> Result<StreamTurnOutcome, ClientError> {
@@ -74,8 +79,8 @@ pub(super) async fn consume_stream_events(
         let item = tokio::select! {
             biased;
             _ = cancel.cancelled() => {
-                state.hook_log(&format!("agent_loop: cancelled mid-stream (label={})", prefix));
-                state.hook_log(&format!("{prefix}exit: cancelled mid-stream"));
+                state.hook_log("agent_loop: cancelled mid-stream");
+                state.hook_log("exit: cancelled mid-stream");
                 drop(response);
                 return Err(ClientError::Cancelled);
             }
@@ -102,28 +107,10 @@ pub(super) async fn consume_stream_events(
                 if first_token.is_some() {
                     state.discard_saved_answer();
                 }
-                if state.timeout_retries < timeout_retry_backoff.len() {
-                    let wait = timeout_retry_backoff[state.timeout_retries];
-                    state.timeout_retries += 1;
-                    state.hook_log(&format!(
-                        "agent_loop: idle timeout on turn {} (attempt {}), backing off {wait}s",
-                        state.turn_num, state.timeout_retries
-                    ));
-                    state.hook_log(&format!("{prefix}retry: idle timeout, backing off {wait}s"));
-                    drop(response);
-                    if retry_backoff(cancel, wait).await {
-                        state.hook_log(&format!(
-                            "agent_loop: cancelled during timeout backoff (label={})",
-                            prefix
-                        ));
-                        state.hook_log(&format!("{prefix}exit: cancelled during timeout backoff"));
-                        return Err(ClientError::Cancelled);
-                    }
-                    return Ok(StreamTurnOutcome::RetryTimeout);
-                }
-                state.exhausted_timeout_retries = true;
-                state.timed_out = true;
-                return Ok(StreamTurnOutcome::Break);
+                drop(response);
+                return state
+                    .handle_idle_timeout(cancel, timeout_retry_backoff)
+                    .await;
             }
             Ok(None) => {
                 let partial = response.partial();
@@ -147,40 +134,10 @@ pub(super) async fn consume_stream_events(
                 break partial.usage;
             }
             Ok(Some(Err(e))) => {
-                if first_token.is_some() {
-                    state.discard_saved_answer();
-                }
-                if state.turn_retries < turn_retry_backoff.len()
-                    && crate::clients::cancel::is_retryable(&e, opts.classify_error)
-                {
-                    let wait = turn_retry_backoff[state.turn_retries];
-                    state.turn_retries += 1;
-                    state.hook_log(&format!(
-                        "agent_loop: retryable mid-stream error on turn {} (attempt {}), backing off {wait}s: {e}", state.turn_num, state.turn_retries
-                    ));
-                    state.hook_log(&format!(
-                        "{prefix}retry: transient error, backing off {wait}s"
-                    ));
-                    drop(response);
-                    if retry_backoff(cancel, wait).await {
-                        state.hook_log(&format!(
-                            "agent_loop: cancelled during retry backoff (label={})",
-                            prefix
-                        ));
-                        state.hook_log(&format!("{prefix}exit: cancelled during retry backoff"));
-                        return Err(ClientError::Cancelled);
-                    }
-                    if !nested {
-                        emit_cancellable(&state.route, cancel, EventKind::StreamReset).await?;
-                    }
-                    return Ok(StreamTurnOutcome::RetryModelError);
-                }
-                let retryable = crate::clients::cancel::is_retryable(&e, opts.classify_error);
-                if retryable {
-                    state.exhausted_turn_retries = true;
-                }
-                state.stream_error = Some(e);
-                return Ok(StreamTurnOutcome::Break);
+                drop(response);
+                return state
+                    .handle_stream_error(e, first_token, cancel, opts, nested, turn_retry_backoff)
+                    .await;
             }
             Ok(Some(Ok(chunk))) => {
                 let now = Instant::now();
@@ -188,7 +145,7 @@ pub(super) async fn consume_stream_events(
                     first_token = Some(now);
                 }
                 last_token = Some(now);
-                if wants_events {
+                if state.events_enabled() {
                     if let Some(event) = chunk_event(&chunk) {
                         emit_cancellable(&state.route, cancel, event).await?;
                     }

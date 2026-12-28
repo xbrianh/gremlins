@@ -427,7 +427,6 @@ async fn delegated_run(
             ),
             &cancel,
             &loop_opts(None),
-            "[plan]",
             2,
             5.0,
             false,
@@ -436,7 +435,6 @@ async fn delegated_run(
             0,
             InteractiveSession::unattached(),
             crate::conversation::new_blank_conversation("hi", false, None),
-            true,
             "",
         ),
     )

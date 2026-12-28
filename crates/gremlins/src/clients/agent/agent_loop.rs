@@ -32,26 +32,6 @@ use crate::events::{EventContext, EventKind, EventRoute, ModelCallUsage, ToolSta
 
 pub(crate) use super::run_context::{LoopOpts, RunContext};
 
-// ── Architecture ────────────────────────────────────────────────────────────
-// agent_loop.rs orchestrates a single agent turn-sequence:
-//
-//   LoopState::run_agent_loop_core           // main while-loop
-//     ├─ LoopState::stream_turn              // one model completion turn
-//     │   ├─ prepare_stream_request           // build messages
-//     │   ├─ launch_model_stream              // error-handling + retry
-//     │   └─ consume_stream_events            // stream output, interrupt, or retry
-//     └─ LoopState::execute_tools            // batch tool execution
-//         ├─ collect_tool_jobs                // validate + build ToolJob list
-//         ├─ dispatch_tool_jobs               // live starts/results with cancel
-//         └─ record_tool_results              // ordered history + prompt roll-forward
-//
-// Supporting types: ToolJob, StreamTurnOutcome,
-// LoopOpts, InteractiveSession, TurnFlow, etc.
-// ────────────────────────────────────────────────────────────────────────────
-pub(super) fn cancelled_error() -> ClientError {
-    ClientError::Cancelled
-}
-
 /// Sleep for the turn-level backoff, aborting early when the cancel token is
 /// set. Returns `true` if cancellation was observed (the caller must abandon
 /// the retry and unwind), `false` if the full backoff elapsed.
@@ -78,13 +58,11 @@ pub(super) struct LoopState {
     pub(super) transcript_start: usize,
     pub(super) transcript: Vec<Message>,
     pub(super) evidence: String,
-    pub(super) turns: usize,
     pub(super) turn_num: usize,
     pub(super) turn_retries: usize,
     pub(super) timeout_retries: usize,
     pub(super) timed_out: bool,
     pub(super) exhausted_turn_retries: bool,
-    pub(super) exhausted_timeout_retries: bool,
     pub(super) stream_error: Option<ProviderError>,
     pub(super) defer_done: bool,
     pub(super) usage: RequestFold,
@@ -97,7 +75,7 @@ pub(super) struct LoopState {
     pub(super) single_turn: bool,
     /// Structured event payload id, independent of `route.corr_id` routing.
     /// A nonempty value also enables live output.
-    pub(super) event_payload_id: String,
+    event_payload_id: String,
     pub(super) route: EventRoute,
 }
 
@@ -132,11 +110,6 @@ pub(super) enum StreamTurnOutcome {
     RetryTimeout,
     /// Caller should stop the loop (terminal stream error).
     Break,
-}
-
-/// Authorization to execute a turn after the execution-input boundary.
-enum InteractiveBoundary {
-    RunTurn,
 }
 
 /// Result of inspecting the assistant's tool calls for a Done signal.
@@ -192,13 +165,11 @@ impl LoopState {
             transcript_start,
             transcript: Vec::new(),
             evidence: String::new(),
-            turns: 0,
             turn_num: 0,
             turn_retries: 0,
             timeout_retries: 0,
             timed_out: false,
             exhausted_turn_retries: false,
-            exhausted_timeout_retries: false,
             stream_error: None,
             defer_done: false,
             usage: RequestFold::default(),
@@ -238,8 +209,12 @@ impl LoopState {
         self.saved_answer.take().filter(|_| eligible)
     }
 
+    pub(super) fn events_enabled(&self) -> bool {
+        !self.event_payload_id.is_empty()
+    }
+
     fn hook_emit(&self, level: crate::events::LogLevel, msg: &str) {
-        if !self.event_payload_id.is_empty() {
+        if self.events_enabled() {
             self.route.emit(EventKind::log_line(level, msg));
         } else {
             log::log!(log::Level::from(level), "{msg}");
@@ -253,7 +228,7 @@ impl LoopState {
 
     /// Match the destination's effective level before building expensive diagnostics.
     pub(super) fn hook_debug_enabled(&self) -> bool {
-        if self.event_payload_id.is_empty() {
+        if !self.events_enabled() {
             log::log_enabled!(log::Level::Debug)
         } else {
             self.route.corr_id.run().is_none_or(|run| {
@@ -279,10 +254,8 @@ impl LoopState {
         tool_defs: &[ToolDefinition],
         cancel: &CancelToken,
         opts: &LoopOpts<'_>,
-        prefix: &str,
         idle_timeout: f64,
         nested: bool,
-        wants_events: bool,
         chain: &str,
         turn_retry_backoff: &[f64],
         timeout_retry_backoff: &[f64],
@@ -293,7 +266,7 @@ impl LoopState {
         let builder = tokio::select! {
             biased;
             _ = cancel.cancelled() => {
-                return Err(cancelled_error());
+                return Err(ClientError::Cancelled);
             }
             b = self.prepare_stream_request(model, tool_defs, opts, nested, chain) => b?,
         };
@@ -316,31 +289,9 @@ impl LoopState {
                     self.usage.insert_if_absent(record);
                 }
                 drop(usage);
-                // Retryable (429/5xx) error before streaming began — back off
-                // and re-execute this same turn with history intact.
-                if self.turn_retries < turn_retry_backoff.len()
-                    && is_retryable(&e, opts.classify_error)
-                {
-                    let wait = turn_retry_backoff[self.turn_retries];
-                    self.turn_retries += 1;
-                    self.hook_log(&format!(
-                        "agent_loop: retryable stream error on turn {} (attempt {}), backing off {wait}s: {e}", self.turn_num, self.turn_retries
-                    ));
-                    self.hook_log(&format!(
-                        "{prefix}retry: transient error, backing off {wait}s"
-                    ));
-                    if retry_backoff(cancel, wait).await {
-                        self.hook_log(&format!("{prefix}exit: cancelled during retry backoff"));
-                        return Err(cancelled_error());
-                    }
-                    return Ok(StreamTurnOutcome::RetryModelError);
-                }
-                let retryable = is_retryable(&e, opts.classify_error);
-                if retryable {
-                    self.exhausted_turn_retries = true;
-                }
-                self.stream_error = Some(e);
-                return Ok(StreamTurnOutcome::Break);
+                return self
+                    .handle_stream_error(e, None, cancel, opts, nested, turn_retry_backoff)
+                    .await;
             }
         };
 
@@ -351,10 +302,8 @@ impl LoopState {
             response,
             cancel,
             opts,
-            prefix,
             idle_timeout,
             nested,
-            wants_events,
             timeout_retry_backoff,
             turn_retry_backoff,
         )
@@ -363,6 +312,65 @@ impl LoopState {
             self.usage.insert_if_absent(record);
         }
         outcome
+    }
+
+    pub(super) async fn handle_idle_timeout(
+        &mut self,
+        cancel: &CancelToken,
+        timeout_retry_backoff: &[f64],
+    ) -> Result<StreamTurnOutcome, ClientError> {
+        if self.timeout_retries < timeout_retry_backoff.len() {
+            let wait = timeout_retry_backoff[self.timeout_retries];
+            self.timeout_retries += 1;
+            self.hook_log(&format!(
+                "agent_loop: idle timeout on turn {} (attempt {}), backing off {wait}s",
+                self.turn_num, self.timeout_retries
+            ));
+            self.hook_log(&format!("retry: idle timeout, backing off {wait}s"));
+            if retry_backoff(cancel, wait).await {
+                self.hook_log("agent_loop: cancelled during timeout backoff");
+                self.hook_log("exit: cancelled during timeout backoff");
+                return Err(ClientError::Cancelled);
+            }
+            return Ok(StreamTurnOutcome::RetryTimeout);
+        }
+        self.timed_out = true;
+        Ok(StreamTurnOutcome::Break)
+    }
+
+    pub(super) async fn handle_stream_error(
+        &mut self,
+        error: ProviderError,
+        first_token: Option<Instant>,
+        cancel: &CancelToken,
+        opts: &LoopOpts<'_>,
+        nested: bool,
+        turn_retry_backoff: &[f64],
+    ) -> Result<StreamTurnOutcome, ClientError> {
+        if first_token.is_some() {
+            self.discard_saved_answer();
+        }
+        let retryable = is_retryable(&error, opts.classify_error);
+        if retryable && self.turn_retries < turn_retry_backoff.len() {
+            let wait = turn_retry_backoff[self.turn_retries];
+            self.turn_retries += 1;
+            self.hook_log(&format!(
+                "agent_loop: retryable stream error on turn {} (attempt {}), backing off {wait}s: {error}",
+                self.turn_num, self.turn_retries
+            ));
+            self.hook_log(&format!("retry: transient error, backing off {wait}s"));
+            if retry_backoff(cancel, wait).await {
+                self.hook_log("exit: cancelled during retry backoff");
+                return Err(ClientError::Cancelled);
+            }
+            if !nested {
+                super::stream_consume::emit_stream_reset(&self.route, cancel).await?;
+            }
+            return Ok(StreamTurnOutcome::RetryModelError);
+        }
+        self.exhausted_turn_retries = retryable;
+        self.stream_error = Some(error);
+        Ok(StreamTurnOutcome::Break)
     }
 
     /// Build the [`CompletionRequest`] for one model turn: assemble the request
@@ -431,19 +439,16 @@ impl LoopState {
         &mut self,
         tool_calls: &[ToolCall],
         tool_ctx: &AgentLoopRuntime,
-        prefix: &str,
         cancel: &CancelToken,
     ) -> Result<(), ClientError> {
         // Phase 1: collect + validate tool calls into owned jobs.
-        let jobs = self.collect_tool_jobs(tool_calls, prefix);
+        let jobs = self.collect_tool_jobs(tool_calls);
 
         // Phase 2: publish each start/completion live; collect in request order.
-        let outcomes = self
-            .dispatch_tool_jobs(&jobs, tool_ctx, prefix, cancel)
-            .await?;
+        let outcomes = self.dispatch_tool_jobs(&jobs, tool_ctx, cancel).await?;
 
         // Phase 3: fold the ordered batch before incorporating queued input.
-        self.record_tool_results(jobs, outcomes, prefix);
+        self.record_tool_results(jobs, outcomes);
 
         Ok(())
     }
@@ -451,19 +456,15 @@ impl LoopState {
     /// Validate the turn's tool calls and build the owned [`ToolJob`] list.
     /// Logs each tool call and enforces the per-message Task cap by marking
     /// over-cap jobs for rejection.
-    pub(super) fn collect_tool_jobs(
-        &mut self,
-        tool_calls: &[ToolCall],
-        prefix: &str,
-    ) -> Vec<ToolJob> {
+    pub(super) fn collect_tool_jobs(&mut self, tool_calls: &[ToolCall]) -> Vec<ToolJob> {
         let mut jobs: Vec<ToolJob> = Vec::new();
         let mut task_count: usize = 0;
         for tc in tool_calls {
             let args_json =
                 serde_json::to_string(&tc.function.arguments).unwrap_or_else(|_| "{}".into());
             let call = format_tool_call_parts(&tc.function.name, &tc.function.arguments_value());
-            if self.event_payload_id.is_empty() {
-                self.hook_log(&format!("{prefix}tool: {call}"));
+            if !self.events_enabled() {
+                self.hook_log(&format!("tool: {call}"));
             }
             jobs.push(ToolJob {
                 id: tc.id.to_string(),
@@ -498,7 +499,6 @@ impl LoopState {
         &mut self,
         jobs: &[ToolJob],
         tool_ctx: &AgentLoopRuntime,
-        prefix: &str,
         cancel: &CancelToken,
     ) -> Result<Vec<ToolOutcome>, ClientError> {
         let mut ctx = tool_ctx.clone();
@@ -559,14 +559,14 @@ impl LoopState {
                 // turn immediately. This is what lets run_chat_turn::finish
                 // re-insert the chat gremlin without waiting for every tool
                 // to complete.
-                self.hook_log(&format!("agent_loop: cancelled mid-tool (label={})", prefix));
-                self.hook_log(&format!("{prefix}exit: cancelled mid-tool"));
-                return Err(cancelled_error());
+                self.hook_log("agent_loop: cancelled mid-tool");
+                self.hook_log("exit: cancelled mid-tool");
+                return Err(ClientError::Cancelled);
             }
             _ = self.interactive.wait_execution_end() => {
-                self.hook_log(&format!("agent_loop: execution revoked mid-tool (label={})", prefix));
-                self.hook_log(&format!("{prefix}exit: interactive execution revoked mid-tool"));
-                return Err(cancelled_error());
+                self.hook_log("agent_loop: execution revoked mid-tool");
+                self.hook_log("exit: interactive execution revoked mid-tool");
+                return Err(ClientError::Cancelled);
             }
         };
 
@@ -575,15 +575,7 @@ impl LoopState {
 
     /// Fold full tool results into history in request order, independent of
     /// live completion order, and roll the prompt forward.
-    pub(super) fn record_tool_results(
-        &mut self,
-        jobs: Vec<ToolJob>,
-        outcomes: Vec<ToolOutcome>,
-        prefix: &str,
-    ) {
-        // Jobs and results are 1:1 and in request order; `job_count` stands in
-        // for `tool_calls.len()` when bumping the turn counter below.
-        let job_count = jobs.len();
+    pub(super) fn record_tool_results(&mut self, jobs: Vec<ToolJob>, outcomes: Vec<ToolOutcome>) {
         let mut result_msgs = Vec::new();
         for (job, outcome) in jobs.into_iter().zip(outcomes) {
             self.record_evidence(&job, &outcome);
@@ -591,8 +583,8 @@ impl LoopState {
                 self.conv.retain_content(item);
             }
             let output = outcome.text;
-            if self.event_payload_id.is_empty() {
-                self.hook_log(&format!("{prefix}result: {}", trunc(&output, 200)));
+            if !self.events_enabled() {
+                self.hook_log(&format!("result: {}", trunc(&output, 200)));
             }
             result_msgs.push(Message::tool_result(
                 CallId::from_wire(job.id.clone()),
@@ -600,11 +592,9 @@ impl LoopState {
                 output,
             ));
         }
-        self.turns += job_count;
         // Every tool result lands in history so the results stay adjacent to
         // the assistant tool_calls message.
         self.conv.finish_turn(result_msgs);
-        self.remaining_turns -= 1;
     }
 
     fn record_evidence(&mut self, job: &ToolJob, outcome: &ToolOutcome) {
@@ -625,23 +615,7 @@ impl LoopState {
     }
 
     /// A step granted mid-stream runs once before stopping here again.
-    async fn await_interactive_turn(
-        &mut self,
-        cancel: &CancelToken,
-        prefix: &str,
-    ) -> Result<InteractiveBoundary, ClientError> {
-        let boundary = self.await_interactive_gates(cancel, prefix).await?;
-        if matches!(boundary, InteractiveBoundary::RunTurn) {
-            self.pending_inbox_step = false;
-        }
-        Ok(boundary)
-    }
-
-    async fn await_interactive_gates(
-        &mut self,
-        cancel: &CancelToken,
-        _prefix: &str,
-    ) -> Result<InteractiveBoundary, ClientError> {
+    async fn await_interactive_turn(&mut self, cancel: &CancelToken) -> Result<(), ClientError> {
         // Preserve a step granted while incorporating interrupted input.
         if self.interactive.input_pending() || self.interactive.inbox_paused() {
             self.discard_saved_answer();
@@ -655,16 +629,13 @@ impl LoopState {
             )
             .await?;
         }
-        Ok(InteractiveBoundary::RunTurn)
+        self.pending_inbox_step = false;
+        Ok(())
     }
 
     /// Partial stream history has already been committed.
     /// Only now acknowledge the pause and accept the next operator command.
-    async fn pause_interrupted_turn(
-        &mut self,
-        cancel: &CancelToken,
-        _prefix: &str,
-    ) -> Result<(), ClientError> {
+    async fn pause_interrupted_turn(&mut self, cancel: &CancelToken) -> Result<(), ClientError> {
         if self.interactive.input_pending() || self.interactive.inbox_paused() {
             self.pending_inbox_step = inbox_boundary(
                 cancel,
@@ -678,33 +649,11 @@ impl LoopState {
         Ok(())
     }
 
-    /// Append the current assistant turn to the conversation history.
-    fn commit_turn_to_history(
-        &mut self,
-        text: &str,
-        reasoning_items: &[Reasoning],
-        tool_calls: &[ToolCall],
-        input_tokens: Option<u64>,
-        origin: Option<Origin>,
-    ) {
-        super::turn_flow::commit_turn_to_history(
-            self,
-            text,
-            reasoning_items,
-            tool_calls,
-            input_tokens,
-            origin,
-        )
-    }
-
     // ── summary / final helpers ───────────────────────────────
 
     /// Emit stage-end telemetry summary (always emitted, not gated by GREMLINS_TELEMETRY).
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn emit_summary(
         &self,
-        prefix: &str,
-        turns: usize,
         loop_start: Instant,
         total_prompt: Option<u64>,
         total_completion: Option<u64>,
@@ -712,6 +661,7 @@ impl LoopState {
         total_cache_creation: Option<u64>,
         total_reasoning: Option<u64>,
     ) {
+        let turns = self.turn_num;
         let wall = loop_start.elapsed();
         let total_prompt_u = total_prompt.unwrap_or(0);
         let total_completion_u = total_completion.unwrap_or(0);
@@ -755,18 +705,17 @@ impl LoopState {
             total_cache_creation.unwrap_or(0),
             reasoning_pct,
         );
-        self.hook_log(&format!("{prefix}{msg}"));
+        self.hook_log(&msg);
     }
 
-    pub(super) fn emit_final(&self, prefix: &str, turns: usize, suffix: &str) {
-        let msg = format!("final: turns={turns} cost=not-reported{suffix}");
-        self.hook_log(&format!("{prefix}{msg}"));
+    pub(super) fn emit_final(&self, suffix: &str) {
+        let msg = format!("final: turns={} cost=not-reported{suffix}", self.turn_num);
+        self.hook_log(&msg);
     }
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn emit_turn_metrics(
         &self,
-        prefix: &str,
         turn: usize,
         first_token: Option<Instant>,
         last_token: Option<Instant>,
@@ -829,7 +778,7 @@ impl LoopState {
             reasoning_tok,
             reasoning_byte_ratio,
         );
-        self.hook_log(&format!("{prefix}{msg}"));
+        self.hook_log(&msg);
     }
 }
 
@@ -970,8 +919,6 @@ pub(crate) async fn run_agent_loop(
     );
     tool_ctx.task_fn = Some(runner);
 
-    // Live output is routed by run id, independently of operator commands.
-    let wants_events = !event_payload_id.is_empty();
     let result = run_agent_loop_core(
         ctx.params.defer_done,
         std::mem::take(&mut ctx.params.usage_history),
@@ -983,7 +930,6 @@ pub(crate) async fn run_agent_loop(
         &tool_defs,
         &cancel,
         &opts,
-        "",
         max_turns,
         idle_timeout,
         false,
@@ -992,7 +938,6 @@ pub(crate) async fn run_agent_loop(
         ctx.completion_nudge_budget,
         interactive,
         ctx.prepopulated_conversation.clone(),
-        wants_events,
         "",
     )
     .await;
@@ -1065,8 +1010,7 @@ pub(crate) async fn run_agent_loop_nested(
     // raw provider ID (e.g. `call_0`) don't collide on the parent TUI's per-ID
     // live slots. Model history keeps the original IDs.
     nested_tool_ctx.id_prefix = format!("{task_id}.");
-    let wants_events = !nested_tool_ctx.event_payload_id.is_empty();
-    if wants_events {
+    if !nested_tool_ctx.event_payload_id.is_empty() {
         nested_tool_ctx.route.emit(EventKind::info(format!(
             "task: begin (max_turns={max_turns})"
         )));
@@ -1084,7 +1028,6 @@ pub(crate) async fn run_agent_loop_nested(
         &tool_defs,
         cancel,
         &opts,
-        "",
         max_turns,
         idle_timeout,
         true,
@@ -1093,11 +1036,10 @@ pub(crate) async fn run_agent_loop_nested(
         completion_nudge_budget,
         InteractiveSession::unattached(),
         prepopulated_conversation,
-        wants_events,
         task_id,
     )
     .await;
-    if wants_events {
+    if !nested_tool_ctx.event_payload_id.is_empty() {
         nested_tool_ctx.route.emit(EventKind::info("task: end"));
     } else {
         log::info!("task: end");
@@ -1151,7 +1093,6 @@ pub(crate) async fn run_agent_loop_core(
     tool_defs: &[ToolDefinition],
     cancel: &CancelToken,
     opts: &LoopOpts<'_>,
-    prefix: &str,
     max_turns: usize,
     idle_timeout: f64,
     nested: bool,
@@ -1160,7 +1101,6 @@ pub(crate) async fn run_agent_loop_core(
     completion_nudge_budget: usize,
     interactive: InteractiveSession,
     prepopulated_conversation: Box<dyn Conversation>,
-    wants_events: bool,
     chain: &str,
 ) -> Result<CompletedRun, ClientError> {
     let turn_retry_backoff = prepopulated_conversation
@@ -1197,18 +1137,15 @@ pub(crate) async fn run_agent_loop_core(
         nested,
         done,
         loop_start,
-        prefix,
     };
     while state.remaining_turns > 0 {
         if cancel.is_cancelled() {
-            log::info!("agent_loop: cancelled before turn (label={})", prefix);
-            state.hook_log(&format!("{prefix}exit: cancelled before turn"));
-            return Err(cancelled_error());
+            log::info!("agent_loop: cancelled before turn");
+            state.hook_log("exit: cancelled before turn");
+            return Err(ClientError::Cancelled);
         }
 
-        match state.await_interactive_turn(cancel, prefix).await? {
-            InteractiveBoundary::RunTurn => {}
-        }
+        state.await_interactive_turn(cancel).await?;
 
         // Snapshot before request construction so TTFT includes connection /
         // queue latency, not just server-side time-to-first-token.
@@ -1220,10 +1157,8 @@ pub(crate) async fn run_agent_loop_core(
                 tool_defs,
                 cancel,
                 opts,
-                prefix,
                 idle_timeout,
                 nested,
-                wants_events,
                 chain,
                 &turn_retry_backoff,
                 &timeout_retry_backoff,
@@ -1235,14 +1170,12 @@ pub(crate) async fn run_agent_loop_core(
                 reasoning_items,
             } => {
                 state.discard_saved_answer();
-                state.hook_log(&format!("agent_loop: paused mid-stream (label={prefix})"));
-                state.hook_log(&format!(
-                    "{prefix}pause: entering interactive mode (mid-stream)"
-                ));
+                state.hook_log("agent_loop: paused mid-stream");
+                state.hook_log("pause: entering interactive mode (mid-stream)");
                 state
                     .conv
                     .record_interrupted_response(text, &reasoning_items);
-                state.pause_interrupted_turn(cancel, prefix).await?;
+                state.pause_interrupted_turn(cancel).await?;
                 continue;
             }
             StreamTurnOutcome::RetryModelError => continue,
@@ -1302,11 +1235,12 @@ pub(crate) async fn run_agent_loop_core(
             });
         }
 
-        emit_turn_stats(prefix, state.turn_num, turn.turn_stats.as_ref(), &totals);
+        emit_turn_stats(state.turn_num, turn.turn_stats.as_ref(), &totals);
 
-        turn_flow::emit_turn_artifacts(&mut state, &turn, cancel, prefix, wants_events).await?;
+        turn_flow::emit_turn_artifacts(&mut state, &turn, cancel).await?;
 
         state.turn_num += 1;
+        state.remaining_turns -= 1;
         state.turn_retries = 0;
         state.timeout_retries = 0;
 
@@ -1327,7 +1261,8 @@ pub(crate) async fn run_agent_loop_core(
             }
         }
 
-        state.commit_turn_to_history(
+        turn_flow::commit_turn_to_history(
+            &mut state,
             &turn.text,
             &turn.reasoning_items,
             &turn.tool_calls,
@@ -1336,7 +1271,7 @@ pub(crate) async fn run_agent_loop_core(
         );
 
         state
-            .execute_tools(&turn.tool_calls, tool_ctx, prefix, cancel)
+            .execute_tools(&turn.tool_calls, tool_ctx, cancel)
             .await?;
     }
 
@@ -1348,11 +1283,9 @@ pub(crate) async fn run_agent_loop_core(
         } else {
             ""
         };
-        state.emit_final(prefix, state.turns, suffix);
+        state.emit_final(suffix);
         let totals = state.usage.local();
         state.emit_summary(
-            prefix,
-            state.turn_num,
             loop_start,
             totals.prompt_tokens,
             totals.completion_tokens,
@@ -1363,14 +1296,11 @@ pub(crate) async fn run_agent_loop_core(
     }
 
     if state.timed_out {
-        log::info!("agent_loop: exit (stream idle timeout, label={})", prefix);
-        log::info!("{prefix}exit: stream idle timeout");
-        if state.exhausted_timeout_retries {
-            log::error!(
-                "agent_loop: exhausted turn-level timeout retries, giving up (label={})",
-                prefix
-            );
-            log::info!("{prefix}exit: exhausted turn-level timeout retries");
+        state.hook_log("agent_loop: exit (stream idle timeout)");
+        state.hook_log("exit: stream idle timeout");
+        if state.timeout_retries > 0 {
+            state.hook_warn("agent_loop: exhausted turn-level timeout retries, giving up");
+            state.hook_log("exit: exhausted turn-level timeout retries");
             return Err(ClientError::RetryExhausted {
                 message: "exhausted turn-level timeout retries".into(),
             });
@@ -1379,16 +1309,15 @@ pub(crate) async fn run_agent_loop_core(
             message: "stream idle timeout".into(),
         });
     }
-    if let Some(err) = state.stream_error {
-        log::info!("agent_loop: exit (stream error, label={})", prefix);
-        log::info!("{prefix}exit: stream error");
+    if let Some(err) = state.stream_error.take() {
+        state.hook_log("agent_loop: exit (stream error)");
+        state.hook_log("exit: stream error");
         if state.exhausted_turn_retries {
-            log::error!(
-                "agent_loop: exhausted turn-level retries ({} attempts), giving up (label={}): {err}",
+            state.hook_warn(&format!(
+                "agent_loop: exhausted turn-level retries ({} attempts), giving up: {err}",
                 turn_retry_backoff.len() + 1,
-                prefix
-            );
-            log::info!("{prefix}exit: exhausted turn-level retries");
+            ));
+            state.hook_log("exit: exhausted turn-level retries");
             return Err(ClientError::RetryExhausted {
                 message: format!(
                     "exhausted turn-level retries ({} attempts): {err}",
@@ -1399,8 +1328,8 @@ pub(crate) async fn run_agent_loop_core(
         let classify = opts.classify_error.unwrap_or(default_classify);
         return Err(classify(err));
     }
-    log::info!("agent_loop: exit (exceeded max turns, label={})", prefix);
-    state.hook_log(&format!("{prefix}exit: exceeded max turns ({max_turns})"));
+    log::info!("agent_loop: exit (exceeded max turns)");
+    state.hook_log(&format!("exit: exceeded max turns ({max_turns})"));
     Err(ClientError::Runtime {
         message: format!("exceeded max turns ({max_turns})"),
     })
@@ -1409,16 +1338,15 @@ pub(crate) async fn run_agent_loop_core(
 /// Emit a structured per-turn token/cache log line for every completed turn.
 ///
 /// This is always logged regardless of the telemetry gate; timing and output
-/// byte-ratio extras live in the [`emit_turn_metrics`] path in `turn_flow.rs`.
-fn emit_turn_stats(prefix: &str, turn: usize, stats: Option<&TurnStats>, totals: &UsageStats) {
+/// byte-ratio extras live in [`LoopState::emit_turn_metrics`] in this module.
+fn emit_turn_stats(turn: usize, stats: Option<&TurnStats>, totals: &UsageStats) {
     let payload = serde_json::json!({
         "type": "turn_stats",
         "turn": turn,
         "stats": stats,
         "totals": totals,
     });
-    let msg = format!("{prefix}{payload}");
-    log::info!("{msg}");
+    log::info!("{payload}");
 }
 
 #[cfg(test)]
@@ -1901,6 +1829,77 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn completed_turns_exhaust_max_turns_without_tool_execution() {
+        for (name, events) in [
+            (
+                "mixed-done",
+                scripted_turn([
+                    write_call("write", "output.txt", "content"),
+                    done_call("done", "finished"),
+                ]),
+            ),
+            (
+                "reasoning-only",
+                scripted_turn([MockStreamEvent::reasoning("still thinking")]),
+            ),
+        ] {
+            let script = Scripted::new([events.clone(), events.clone(), events]);
+            let model = script.clone().erase(name);
+            let result = run_agent_loop_core(
+                false,
+                Vec::new(),
+                &model,
+                "go",
+                None,
+                None,
+                &test_tool_ctx(),
+                &[],
+                &CancelToken::new(),
+                &loop_opts(None),
+                3,
+                5.0,
+                false,
+                None,
+                0,
+                0,
+                InteractiveSession::unattached(),
+                new_blank_conversation("go", false, None),
+                "",
+            )
+            .await;
+            assert!(
+                matches!(result, Err(ClientError::Runtime { ref message }) if message == "exceeded max turns (3)"),
+                "{name}: {result:?}"
+            );
+            assert_eq!(script.requests().len(), 3, "{name}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn loop_idle_timeout_without_retries_returns_timeout() {
+        let mut fixture = LoopFixture::new();
+        fixture.idle_timeout(0.05);
+        fixture.conversation(Box::new(ConversationStub::new("hi").with_limits(
+            crate::config::RunLimits {
+                timeout_retry_backoff: vec![],
+                ..Default::default()
+            },
+        )));
+        let model = rig_core::driver::Model::new(
+            rig_core::test_utils::MockScript::default(),
+            PendingTransport,
+        )
+        .erase();
+        let result = fixture
+            .execute(model, "hi", CancelToken::new(), loop_opts(None))
+            .await;
+        assert!(
+            matches!(result, Err(ClientError::Timeout { .. })),
+            "{result:?}"
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn loop_idle_timeout_exhausts_timeout_retries() {
         let mut fixture = LoopFixture::new();
@@ -1916,7 +1915,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn loop_mid_tool_cancel_returns_runtime_without_waiting_for_tool() {
+    async fn loop_mid_tool_cancel_returns_cancelled_without_waiting_for_tool() {
         let fixture = LoopFixture::new();
         let process = ToolProcess::new(&fixture.path);
 
@@ -1943,7 +1942,7 @@ mod tests {
             .unwrap();
         assert_cancelled(result, "expected Cancelled");
 
-        // Dropping join_all must kill and reap the Bash child.
+        // Dropping the pending tool futures must kill and reap the Bash child.
         process.assert_reaped(pid).await;
     }
 
@@ -2419,10 +2418,14 @@ mod tests {
         let cancel = CancelToken::new();
         let handle =
             fixture.spawn_cancellable(fixture.model.clone().erase(), "boom", cancel.clone());
+        tokio::task::yield_now().await;
         tokio::time::advance(Duration::from_millis(500)).await;
+        tokio::task::yield_now().await;
         cancel.cancel();
-        tokio::time::advance(Duration::from_millis(500)).await;
-        let result = handle.await.unwrap();
+        let result = tokio::time::timeout(Duration::from_millis(500), handle)
+            .await
+            .expect("cancellation must finish before the backoff deadline")
+            .unwrap();
         assert_cancelled(result, "expected cancellation");
     }
 
@@ -3564,9 +3567,16 @@ mod tests {
 
     #[tokio::test]
     async fn max_tokens_propagates_to_nested_task() {
-        for model in task_request_models(Some(8192)).await {
-            assert_request_field(&model, |r| r.max_tokens, Some(8192));
-        }
+        let mut fixture = LoopFixture::new();
+        fixture.select_scout(None);
+        fixture.script([
+            scripted_turn([task_call("task", "Implement", "look")]),
+            reply_turn("child result", "child done"),
+            reply_turn("parent result", "parent done"),
+        ]);
+        fixture.run_with_opts("go", token_opts(Some(8192))).await;
+        fixture.assert_request_count(3, "parent and inheriting child must both run");
+        assert_request_field(&fixture.model, |r| r.max_tokens, Some(8192));
     }
 
     #[tokio::test]

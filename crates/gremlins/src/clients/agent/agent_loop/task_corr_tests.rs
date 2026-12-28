@@ -314,7 +314,6 @@ async fn nested_tasks_preserve_stage_correlation_and_route_by_launching_turn() {
             ),
             &cancel,
             &loop_opts(None),
-            "[plan]",
             3,
             5.0,
             false,
@@ -323,7 +322,6 @@ async fn nested_tasks_preserve_stage_correlation_and_route_by_launching_turn() {
             0,
             InteractiveSession::unattached(),
             crate::conversation::new_blank_conversation("hi", false, None),
-            true,
             "",
         ),
     )

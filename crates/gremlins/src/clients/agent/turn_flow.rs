@@ -25,7 +25,7 @@ use crate::clients::protocol::{CompletedRun, TurnStats, UsageStats};
 use crate::clients::tools::{self, AgentLoopRuntime};
 use crate::events::EventKind;
 
-use super::agent_loop::{cancelled_error, DoneDecision, EmptyTurnAction, LoopState};
+use super::agent_loop::{DoneDecision, EmptyTurnAction, LoopState};
 
 pub(super) struct CompletedTurn {
     pub(super) finish_reason: Option<rig_core::completion::FinishReason>,
@@ -47,7 +47,6 @@ pub(super) struct RunResolution<'a> {
     pub(super) nested: bool,
     pub(super) done: Option<&'a DoneAssessment>,
     pub(super) loop_start: Instant,
-    pub(super) prefix: &'a str,
 }
 
 fn completed_run(
@@ -152,7 +151,7 @@ async fn stop_reminder(
     }
     let reason = tokio::select! {
         biased;
-        _ = context.cancel.cancelled() => return Err(cancelled_error()),
+        _ = context.cancel.cancelled() => return Err(ClientError::Cancelled),
         reason = tools::run_stop_hooks(context.tool_ctx) => reason?,
     };
     let Some(reason) = reason else {
@@ -183,7 +182,6 @@ async fn accept_finish(
         nested,
         done,
         loop_start,
-        prefix,
     } = *context;
     let CompletedTurn {
         text,
@@ -263,10 +261,8 @@ async fn accept_finish(
     };
     let usage = state.usage.local();
     if !nested {
-        state.emit_final(prefix, state.turns, "");
+        state.emit_final("");
         state.emit_summary(
-            prefix,
-            state.turn_num,
             loop_start,
             usage.prompt_tokens,
             usage.completion_tokens,
@@ -280,7 +276,7 @@ async fn accept_finish(
         tokio::select! {
             biased;
             _ = cancel.cancelled() => {
-                return Err(cancelled_error());
+                return Err(ClientError::Cancelled);
             }
             _ = state.route.emit_async(EventKind::Done {
                 text: result_text.clone(),
@@ -311,7 +307,6 @@ pub(super) async fn handle_done_decision(
     turn: &CompletedTurn,
     context: &RunResolution<'_>,
 ) -> Result<DoneDecision, ClientError> {
-    let prefix = context.prefix;
     let CompletedTurn {
         text,
         reasoning_items,
@@ -363,12 +358,12 @@ pub(super) async fn handle_done_decision(
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
-            if state.event_payload_id.is_empty() {
+            if !state.events_enabled() {
                 let call = crate::clients::format::format_tool_call_parts(
                     done_tc.function.name.as_str(),
                     &done_tc.function.arguments_value(),
                 );
-                state.hook_log(&format!("{prefix}tool: {call}"));
+                state.hook_log(&format!("tool: {call}"));
             }
             return accept_finish(
                 state,
@@ -399,7 +394,6 @@ pub(super) async fn handle_empty_turn(
         nested,
         done,
         loop_start,
-        prefix,
     } = *context;
     let cwd = tool_ctx.command_context.cwd.as_deref();
     let input_tokens = turn.turn_usage.as_ref().and_then(|u| u.input_tokens);
@@ -520,10 +514,8 @@ pub(super) async fn handle_empty_turn(
     );
     let usage = state.usage.local();
     if !nested {
-        state.emit_final(prefix, state.turns, " (exhausted)");
+        state.emit_final(" (exhausted)");
         state.emit_summary(
-            prefix,
-            state.turn_num,
             loop_start,
             usage.prompt_tokens,
             usage.completion_tokens,
@@ -564,8 +556,6 @@ pub(super) async fn emit_turn_artifacts(
     state: &mut LoopState,
     turn: &CompletedTurn,
     cancel: &CancelToken,
-    prefix: &str,
-    wants_events: bool,
 ) -> Result<(), ClientError> {
     let CompletedTurn {
         text,
@@ -573,7 +563,7 @@ pub(super) async fn emit_turn_artifacts(
         turn_stats,
         ..
     } = turn;
-    if wants_events {
+    if state.events_enabled() {
         log::debug!(
             "agent_loop: broadcasting TurnComplete (turn={})",
             state.turn_num
@@ -596,7 +586,6 @@ pub(super) async fn emit_turn_artifacts(
     state.conv.record_prose(text);
 
     state.emit_turn_metrics(
-        prefix,
         state.turn_num,
         turn.first_token,
         turn.last_token,

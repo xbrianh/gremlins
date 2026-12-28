@@ -9,8 +9,6 @@ use crate::clients::cancel::CancelToken;
 use crate::clients::error::ClientError;
 use crate::stage_spec::done_check::{DoneCheck, DoneContext, DoneMessage, DoneOutput, DoneVerdict};
 
-use super::agent_loop::cancelled_error;
-
 /// Execution-local data for assessing a stage's `Done`.
 #[derive(Clone, Debug)]
 pub(crate) struct DoneAssessment {
@@ -182,7 +180,7 @@ pub(crate) async fn assess(
     let in_check = std::sync::atomic::AtomicBool::new(false);
     let assessment = async {
         if cancel.is_cancelled() {
-            return Err(cancelled_error());
+            return Err(ClientError::Cancelled);
         }
         let mut retained = None;
         if let Some(reminder) = missing_outputs(
@@ -208,7 +206,7 @@ pub(crate) async fn assess(
             return Ok(Assessment::Accept);
         };
         if cancel.is_cancelled() {
-            return Err(cancelled_error());
+            return Err(ClientError::Cancelled);
         }
         in_check.store(true, std::sync::atomic::Ordering::SeqCst);
         match check
@@ -280,13 +278,13 @@ pub(crate) async fn cancellable<T>(
             if !grace.is_zero() {
                 let _ = tokio::time::timeout(grace, &mut work).await;
             }
-            Err(cancelled_error())
+            Err(ClientError::Cancelled)
         }
         // Cancellation can also arrive during the work's final poll.
         result = &mut work => {
             if cancel.is_cancelled() {
                 signal.cancel();
-                Err(cancelled_error())
+                Err(ClientError::Cancelled)
             } else {
                 result
             }
