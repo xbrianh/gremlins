@@ -480,6 +480,25 @@ impl Gremlin {
     }
 }
 
+fn purge_confirmed(id: &GremlinId, store: &dyn StateStore) {
+    for candidate in store.deletion_candidates() {
+        let candidate = match candidate {
+            Ok(candidate) => candidate,
+            Err(error) => {
+                log::warn!("gremlin {id}: could not observe purge namespace: {error}");
+                continue;
+            }
+        };
+        if let Err(error) = super::confirmed_checkpoint(id, candidate.checkpoint()) {
+            log::warn!("gremlin {id}: retained ambiguous namespace: {error}");
+            continue;
+        }
+        if let Err(error) = candidate.remove() {
+            log::warn!("gremlin {id}: could not remove confirmed namespace: {error}");
+        }
+    }
+}
+
 impl WorkspaceTeardown {
     pub(super) async fn clean(self, remove_state_dir: bool) {
         // Mark closed before touching anything: a run that vanished without a
@@ -492,7 +511,9 @@ impl WorkspaceTeardown {
             self.run_clean_cmds(&self.clean_cmds).await;
         }
 
-        self.clean_workspace();
+        if let Some(workdir) = &self.workdir {
+            workdir.remove_workspace();
+        }
         if let super::WorkDir::Persistent(path) = &self.scratchpad {
             if let Err(error) = super::scratchpad::remove(&self.scratchpad) {
                 if error.kind() != std::io::ErrorKind::NotFound {
@@ -505,28 +526,7 @@ impl WorkspaceTeardown {
         }
 
         if remove_state_dir {
-            for candidate in self.store.deletion_candidates() {
-                let candidate = match candidate {
-                    Ok(candidate) => candidate,
-                    Err(error) => {
-                        log::warn!(
-                            "gremlin {}: could not observe purge namespace: {error}",
-                            self.id
-                        );
-                        continue;
-                    }
-                };
-                if let Err(error) = super::confirmed_checkpoint(&self.id, candidate.checkpoint()) {
-                    log::warn!("gremlin {}: retained ambiguous namespace: {error}", self.id);
-                    continue;
-                }
-                if let Err(error) = candidate.remove() {
-                    log::warn!(
-                        "gremlin {}: could not remove confirmed namespace: {error}",
-                        self.id
-                    );
-                }
-            }
+            purge_confirmed(&self.id, self.store.as_ref());
         }
     }
 
@@ -672,13 +672,12 @@ impl WorkspaceTeardown {
             }
         }
     }
+}
 
+impl WorkDir {
     /// Remove the workspace, best-effort.
-    fn clean_workspace(&self) {
-        let Some(workdir) = &self.workdir else {
-            return;
-        };
-        let path = workdir.path();
+    pub(super) fn remove_workspace(&self) {
+        let path = self.path();
         if path.exists() {
             if let Err(error) = std::fs::remove_dir_all(path) {
                 log::warn!(

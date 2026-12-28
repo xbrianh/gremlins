@@ -388,7 +388,7 @@ pub(crate) async fn run_agent_with_client(
                 || prepared.user_prompt(guidance.as_ref()),
                 &initial_retained_content,
             )
-            .await;
+            .await?;
     }
     result
 }

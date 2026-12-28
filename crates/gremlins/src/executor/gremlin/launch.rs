@@ -94,6 +94,26 @@ impl Gremlin {
         env: &HashMap<String, String>,
         cfg: Arc<config::Config>,
     ) -> Result<Gremlin, String> {
+        ModelClient::from_uri(default_model.clone())
+            .map_err(|e| format!("invalid default model '{default_model}': {e}"))?;
+        Self::create_chat_worker(
+            gremlin_id,
+            default_model,
+            system_prompt,
+            project_root,
+            env,
+            cfg,
+        )
+    }
+
+    fn create_chat_worker(
+        gremlin_id: GremlinId,
+        default_model: &ModelURI,
+        system_prompt: &str,
+        project_root: &Path,
+        env: &HashMap<String, String>,
+        cfg: Arc<config::Config>,
+    ) -> Result<Gremlin, String> {
         let project_root = project_root.to_path_buf();
 
         // Create the selected backing with the complete initial checkpoint.
@@ -124,8 +144,9 @@ impl Gremlin {
         .clone();
 
         Gremlin::initialize_progress(&mut initial);
-        let state = state::create(gremlin_id.as_str(), &initial, /* ephemeral */ false)
-            .map(Arc::from)
+        let scratchpad = super::scratchpad(&gremlin_id, false)
+            .map_err(|e| format!("failed to prepare scratchpad: {e}"))?;
+        let state = create_initial_state(&gremlin_id, &initial, false)
             .map_err(|e| format!("failed to write state: {e}"))?;
 
         Self::assemble_chat(
@@ -136,9 +157,11 @@ impl Gremlin {
             env,
             cfg,
             state,
+            scratchpad,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn assemble_chat(
         gremlin_id: GremlinId,
         default_model: &ModelURI,
@@ -147,16 +170,12 @@ impl Gremlin {
         env: &HashMap<String, String>,
         cfg: Arc<config::Config>,
         state: Arc<dyn StateStore + Send + Sync>,
+        scratchpad: WorkDir,
     ) -> Result<Gremlin, String> {
         let id = gremlin_id.as_str().to_owned();
         // Chat definitions are never serialized — skip the definition.json blob.
 
         let runtime_config = RuntimeConfig::snapshot(cfg);
-        ModelClient::from_uri(default_model.clone())
-            .map_err(|e| format!("invalid default model '{default_model}': {e}"))?;
-
-        let scratchpad = crate::executor::gremlin::scratchpad(&gremlin_id, false)
-            .map_err(|e| format!("failed to prepare scratchpad: {e}"))?;
 
         Ok(Gremlin {
             id: gremlin_id,
@@ -213,14 +232,19 @@ impl Gremlin {
         config: &GremlinConfig,
         settings: std::sync::Arc<config::Config>,
     ) -> Result<Gremlin, RunError> {
-        let has_native_stage = validate_launch(definition_name, definition, config)?;
+        let (definition, has_native_stage) = validate_launch(
+            definition_name,
+            definition,
+            model_override,
+            config,
+            &settings,
+        )?;
         let gremlin_id = reserve_launch(definition_name, config)?;
         Self::assemble_launch(
             gremlin_id,
             definition_path,
-            definition,
+            &definition,
             stage_inputs,
-            model_override,
             config,
             settings,
             has_native_stage,
@@ -239,7 +263,13 @@ impl Gremlin {
         config: &GremlinConfig,
         settings: Arc<config::Config>,
     ) -> Result<PreparedPipeline, RunError> {
-        let has_native_stage = validate_launch(definition_name, definition, config)?;
+        let (definition, has_native_stage) = validate_launch(
+            definition_name,
+            definition,
+            model_override,
+            config,
+            &settings,
+        )?;
         loop {
             let candidate = generate_launch_candidate(definition_name, config.ephemeral);
             let Some(lock) = reserve_daemon_candidate(registry, &candidate, config).await? else {
@@ -248,9 +278,8 @@ impl Gremlin {
             let gremlin = Self::assemble_launch(
                 candidate,
                 definition_path,
-                definition,
+                &definition,
                 stage_inputs,
-                model_override,
                 config,
                 settings,
                 has_native_stage,
@@ -265,7 +294,6 @@ impl Gremlin {
         definition_path: &Path,
         definition: &StaticDefinition,
         stage_inputs: &HashMap<String, String>,
-        model_override: Option<&str>,
         config: &GremlinConfig,
         settings: Arc<config::Config>,
         has_native_stage: bool,
@@ -276,6 +304,9 @@ impl Gremlin {
 
         let project_root = project_root_for(&definition_path);
 
+        let scratchpad = super::scratchpad(&gremlin_id, config.ephemeral).map_err(|error| {
+            RunError::Message(format!("failed to allocate scratchpad: {error}"))
+        })?;
         let workdir = create_launch_workspace(&gremlin_id, config)?;
         let workdir_str = workdir.path().to_string_lossy().into_owned();
 
@@ -286,26 +317,11 @@ impl Gremlin {
             &workdir_str,
             stage_inputs,
             config,
-        )?;
-
-        super::scripts::save_scripts(&definition_path, state.as_ref())?;
-        let mut definition = definition.clone();
-        definition
-            .resolve_models(&settings.stage_models(model_override))
-            .map_err(|error| RunError::Message(error.to_string()))?;
-        let runtime_config = RuntimeConfig::snapshot(settings);
-
-        write_launch_snapshot(&definition, has_native_stage, state.as_ref())?;
-
-        // Retain the source path so `definition.path()` identifies the
-        // definition before runtime initialization.
+        )
+        .inspect_err(|_| workdir.remove_workspace())?;
         let mut stub = StaticDefinition::stub();
         stub.path = definition_path.clone();
         let stub: Box<dyn GremlinDefinition> = Box::new(stub);
-
-        let scratchpad = super::scratchpad(&gremlin_id, config.ephemeral).map_err(|error| {
-            RunError::Message(format!("failed to allocate scratchpad: {error}"))
-        })?;
         let gremlin = Gremlin {
             scratchpad,
             id: gremlin_id,
@@ -318,7 +334,7 @@ impl Gremlin {
             scripts: None,
             loop_iter: "1".to_string(),
             stage_inputs: stage_inputs.clone(),
-            runtime_config,
+            runtime_config: RuntimeConfig::snapshot(settings),
             cancel_token: None,
             background_commands: None,
             interactive_sessions: None,
@@ -327,12 +343,24 @@ impl Gremlin {
             clean_cmds: Vec::new(),
             session_access: Default::default(),
             extra_sandbox_roots: config.extra_sandbox_roots.clone(),
-            native_definition: has_native_stage.then_some(definition),
+            native_definition: has_native_stage.then(|| definition.clone()),
             accounting: Default::default(),
             run_log: None,
             resume_cursor: None,
         };
 
+        let saved = super::scripts::save_scripts(
+            gremlin
+                .definition_path
+                .as_deref()
+                .expect("launch definition path"),
+            gremlin.state.as_ref(),
+        )
+        .and_then(|()| write_launch_snapshot(definition, has_native_stage, gremlin.state.as_ref()));
+        if let Err(error) = saved {
+            futures::executor::block_on(gremlin.clean(true));
+            return Err(error);
+        }
         Ok(gremlin)
     }
 }
@@ -340,8 +368,10 @@ impl Gremlin {
 fn validate_launch(
     definition_name: &str,
     definition: &StaticDefinition,
+    model_override: Option<&str>,
     config: &GremlinConfig,
-) -> Result<bool, RunError> {
+    settings: &config::Config,
+) -> Result<(StaticDefinition, bool), RunError> {
     // Validate definition_name as a safe gremlin-id component before
     // touching the filesystem. The hex suffix only adds alphanumeric
     // chars, so a valid name guarantees a valid candidate.
@@ -355,7 +385,12 @@ fn validate_launch(
             "stage {stage:?} has a native done check and cannot be launched from a persisted definition; use an ephemeral run"
         )));
     }
-    Ok(native_stage.is_some())
+    let has_native_stage = native_stage.is_some();
+    let mut definition = definition.clone();
+    definition
+        .resolve_models(&settings.stage_models(model_override))
+        .map_err(|error| RunError::Message(error.to_string()))?;
+    Ok((definition, has_native_stage))
 }
 
 fn generate_launch_candidate(definition_name: &str, ephemeral: bool) -> GremlinId {
@@ -484,8 +519,8 @@ fn create_launch_state(
     initial.insert("metadata".to_string(), Value::Object(Map::new()));
 
     Gremlin::initialize_progress(&mut initial);
-    let state = match state::create(gremlin_id.as_str(), &initial, config.ephemeral) {
-        Ok(s) => Arc::from(s),
+    let state = match create_initial_state(gremlin_id, &initial, config.ephemeral) {
+        Ok(s) => s,
         Err(error) => {
             return Err(RunError::Message(format!(
                 "failed to create state: {error}"
@@ -493,6 +528,27 @@ fn create_launch_state(
         }
     };
     Ok(state)
+}
+
+fn create_initial_state(
+    id: &GremlinId,
+    initial: &Map<String, Value>,
+    ephemeral: bool,
+) -> Result<Arc<dyn StateStore + Send + Sync>, state::contracts::StateError> {
+    state::create(id.as_str(), initial, ephemeral)
+        .map(Arc::from)
+        .inspect_err(|_| {
+            if !ephemeral {
+                match super::confirmed_store(id) {
+                    Ok((store, _)) => {
+                        super::discard_failed_initial_checkpoint(id, store.as_ref(), initial);
+                    }
+                    Err(error) => {
+                        log::warn!("gremlin {id}: could not observe failed creation: {error}")
+                    }
+                }
+            }
+        })
 }
 
 /// Save the run's definition snapshot before the handle is returned.
@@ -567,6 +623,7 @@ impl Gremlin {
             &env,
             cfg,
             state,
+            super::scratchpad(&validate_gremlin_id(&id).unwrap(), false).unwrap(),
         )
         .unwrap();
         (worker, disk)
@@ -610,5 +667,69 @@ impl Gremlin {
         log.close().await.unwrap();
         observation.write_conversation(b"conversation");
         move || observation.assert_chat_bytes(b"persisted log\n", b"conversation")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::builders::agent::AgentBuilder;
+    use crate::test_support::Sandbox;
+
+    fn registry() -> Arc<RunRegistry> {
+        Arc::new(RunRegistry::new(tokio::sync::watch::channel(false).0))
+    }
+
+    fn assert_no_launch_remains(prefix: &str) {
+        assert!(state::occupied_families(prefix).unwrap().is_empty());
+        assert!(!std::fs::read_dir(config::work_root())
+            .into_iter()
+            .flatten()
+            .any(|entry| entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(prefix)));
+    }
+
+    #[tokio::test]
+    async fn pipeline_creation_rejects_invalid_models_without_creating_a_run() {
+        let sandbox = Sandbox::with_config(Some("default-model-by-stage:\n  plan: invalid\n"));
+        let settings = Arc::new(config::Config::load().unwrap());
+        let mut definition = StaticDefinition::stub();
+        definition.stages = vec![AgentBuilder::new("plan").prompt("plan").build().unwrap()];
+        let config = GremlinConfig::default();
+        let path = sandbox.join(".gremlins/demo.json");
+        let inputs = HashMap::new();
+        for daemon in [false, true] {
+            let result = if daemon {
+                Gremlin::prepare_daemon(
+                    &registry(),
+                    "invalid-model",
+                    &path,
+                    &definition,
+                    &inputs,
+                    None,
+                    &config,
+                    settings.clone(),
+                )
+                .await
+                .map(|_| ())
+            } else {
+                Gremlin::init(
+                    "invalid-model",
+                    &path,
+                    &definition,
+                    &inputs,
+                    None,
+                    &config,
+                    settings.clone(),
+                )
+                .map(|_| ())
+            };
+            let error = result.unwrap_err();
+            assert!(error.to_string().contains("stage plan"), "{error}");
+            assert_no_launch_remains("invalid-model");
+        }
     }
 }

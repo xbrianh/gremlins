@@ -98,28 +98,6 @@ impl Gremlin {
         );
         let child_gremlin_id = Self::validate_fork_id(child_id, parent_id)?;
 
-        let child_workdir = self.create_child_workspace(&child_gremlin_id)?;
-        let child_workdir_str = child_workdir.path().to_string_lossy().into_owned();
-
-        let child_state = self
-            .write_fork_state(
-                &child_gremlin_id,
-                parent_id,
-                group_name,
-                child_key,
-                child_definition_path,
-                child_workdir_str,
-            )
-            .await?;
-        Self::persist_fork_snapshot(
-            child_state.as_ref(),
-            child_provider.as_ref(),
-            &child_workdir,
-        )
-        .await?;
-
-        log::debug!("fork: child {child_id} ready (parent {parent_id})");
-
         let scratchpad = super::scratchpad(
             &child_gremlin_id,
             matches!(&self.scratchpad, WorkDir::Temp(_)),
@@ -127,7 +105,28 @@ impl Gremlin {
         .map_err(|error| {
             RunError::Message(format!("failed to allocate child scratchpad: {error}"))
         })?;
-        Ok(Gremlin {
+        let child_workdir = self.create_child_workspace(&child_gremlin_id)?;
+        let child_state = match self
+            .write_fork_state(
+                &child_gremlin_id,
+                parent_id,
+                group_name,
+                child_key,
+                child_definition_path,
+                &child_workdir,
+                child_provider.as_ref(),
+            )
+            .await
+        {
+            Ok(store) => store,
+            Err(failure) => {
+                Self::cleanup_failed_fork(&child_gremlin_id, &child_workdir, failure.backing);
+                return Err(failure.error);
+            }
+        };
+
+        log::debug!("fork: child {child_id} ready (parent {parent_id})");
+        let child = Gremlin {
             scratchpad,
             session_access: Default::default(),
             id: child_gremlin_id,
@@ -156,7 +155,15 @@ impl Gremlin {
             accounting: Default::default(),
             run_log: None,
             resume_cursor: None,
-        })
+        };
+        Ok(child)
+    }
+
+    fn cleanup_failed_fork(id: &GremlinId, workdir: &WorkDir, backing: Option<FailedForkBacking>) {
+        workdir.remove_workspace();
+        if let Some((store, proposed)) = backing {
+            super::discard_failed_initial_checkpoint(id, store.as_ref(), &proposed);
+        }
     }
 
     fn create_child_workspace(&self, child_gremlin_id: &GremlinId) -> Result<WorkDir, RunError> {
@@ -214,8 +221,9 @@ impl Gremlin {
         group_name: &str,
         child_key: &str,
         child_definition_path: Option<&Path>,
-        child_workdir_str: String,
-    ) -> Result<Arc<dyn StateStore + Send + Sync>, RunError> {
+        child_workdir: &WorkDir,
+        child_provider: &dyn GremlinDefinition,
+    ) -> Result<Arc<dyn StateStore + Send + Sync>, ForkStateError> {
         let parent = self
             .state
             .read_checkpoint()
@@ -223,13 +231,8 @@ impl Gremlin {
             .map_err(|error| {
                 RunError::Message(format!("failed to read parent state for fork: {error}"))
             })?;
-        // Invalidate completion before copying payloads; initialize the child below.
-        let forked_store = crate::executor::gremlin::prepare_binding_namespace(
-            self.state.as_ref(),
-            child_gremlin_id.as_str(),
-        )
-        .await
-        .map_err(|error| RunError::Message(error.to_string()))?;
+        let inherited = super::artifact_reads::listed_keys(&parent).map_err(RunError::from)?;
+        let definition = Self::prepare_fork_snapshot(child_provider, child_workdir, &inherited)?;
 
         let mut child = Map::new();
         for (name, default) in [
@@ -259,10 +262,7 @@ impl Gremlin {
             "parallel_loop_iter".into(),
             Value::String(self.loop_iter.clone()),
         );
-        super::artifact_reads::set_listed_keys(
-            &mut child,
-            super::artifact_reads::listed_keys(&parent)?,
-        );
+        super::artifact_reads::set_listed_keys(&mut child, inherited);
         Self::initialize_progress(&mut child);
         child.insert(
             "id".to_string(),
@@ -288,7 +288,10 @@ impl Gremlin {
             }),
         );
         // Always write the child's own workspace path.
-        child.insert("workdir".to_string(), Value::String(child_workdir_str));
+        child.insert(
+            "workdir".to_string(),
+            Value::String(child_workdir.path().to_string_lossy().into_owned()),
+        );
 
         child.insert("status".to_string(), Value::String("running".to_string()));
         child.insert("pid".to_string(), Value::Null);
@@ -297,45 +300,92 @@ impl Gremlin {
         let failed = |e: &dyn std::fmt::Display| {
             RunError::Message(format!("failed to write child state: {e}"))
         };
-        let existing = forked_store.read_checkpoint().ok();
         let bytes = serde_json::to_vec(&child).map_err(|e| failed(&e))?;
-        let written = match &existing {
-            Some(snapshot) => forked_store.replace_checkpoint(snapshot.version(), &bytes),
-            None => forked_store.create_checkpoint(&bytes),
-        }
-        .map_err(|e| failed(&e))?;
-        if written != CheckpointWrite::Applied {
-            return Err(failed(&"checkpoint changed during fork"));
+        let forked_store = crate::executor::gremlin::prepare_binding_namespace(
+            self.state.as_ref(),
+            child_gremlin_id.as_str(),
+        )
+        .await
+        .map_err(|error| RunError::Message(error.to_string()))?;
+        let existing = match forked_store.read_checkpoint() {
+            Ok(snapshot) => Some(snapshot),
+            Err(super::StateError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                None
+            }
+            Err(error) => return Err(failed(&error).into()),
+        };
+        if let Some(existing) = existing {
+            if let Some(definition) = &definition {
+                super::snapshot::recreate(forked_store.as_ref(), definition)
+                    .map_err(RunError::from)?;
+            }
+            match forked_store.replace_checkpoint(existing.version(), &bytes) {
+                Ok(CheckpointWrite::Applied) => {}
+                Ok(CheckpointWrite::Conflict) => {
+                    return Err(failed(&"checkpoint changed during fork").into());
+                }
+                Err(error) => return Err(failed(&error).into()),
+            }
+        } else {
+            match forked_store.create_checkpoint(&bytes) {
+                Ok(CheckpointWrite::Conflict) => {
+                    return Err(failed(&"checkpoint changed during fork").into());
+                }
+                Err(error) => {
+                    return Err(ForkStateError {
+                        error: failed(&error),
+                        backing: Some((forked_store, child)),
+                    });
+                }
+                Ok(CheckpointWrite::Applied) => {}
+            }
+            if let Some(definition) = &definition {
+                if let Err(error) = super::snapshot::recreate(forked_store.as_ref(), definition) {
+                    return Err(ForkStateError {
+                        error: error.into(),
+                        backing: Some((forked_store, child)),
+                    });
+                }
+            }
         }
         let forked_store: Box<dyn StateStore + Send + Sync> = forked_store;
         Ok(Arc::from(forked_store))
     }
 
-    async fn persist_fork_snapshot(
-        child_state: &(dyn StateStore + Send + Sync),
+    fn prepare_fork_snapshot(
         child_provider: &dyn GremlinDefinition,
         child_workdir: &WorkDir,
-    ) -> Result<(), RunError> {
-        // A resumable child gets its branch-local program, not the parent's.
+        inherited: &std::collections::BTreeSet<String>,
+    ) -> Result<Option<Vec<u8>>, RunError> {
         // Ephemeral/native children retain their live provider instead.
-        if matches!(child_workdir, WorkDir::Persistent(_)) {
-            let snapshot = child_provider.serialize().map_err(|e| {
-                RunError::Message(format!("failed to serialize child definition: {e}"))
-            })?;
-            let mut expanded: Value =
-                serde_json::from_slice(&snapshot).map_err(|e| RunError::Message(e.to_string()))?;
-            let mut inherited_inputs = Self::select_child_inputs(
-                &crate::executor::gremlin::ArtifactReader::new(child_state),
-                &[],
-            )
-            .await?;
-            inherited_inputs.sort();
-            expanded["inherited_artifact_inputs"] = serde_json::to_value(inherited_inputs)
-                .map_err(|e| RunError::Message(e.to_string()))?;
-            let snapshot =
-                serde_json::to_vec(&expanded).map_err(|e| RunError::Message(e.to_string()))?;
-            super::snapshot::recreate(child_state, &snapshot)?;
+        if !matches!(child_workdir, WorkDir::Persistent(_)) {
+            return Ok(None);
         }
-        Ok(())
+        let snapshot = child_provider
+            .serialize()
+            .map_err(|e| RunError::Message(format!("failed to serialize child definition: {e}")))?;
+        let mut expanded: Value =
+            serde_json::from_slice(&snapshot).map_err(|e| RunError::Message(e.to_string()))?;
+        expanded["inherited_artifact_inputs"] =
+            serde_json::to_value(inherited).map_err(|e| RunError::Message(e.to_string()))?;
+        serde_json::to_vec(&expanded)
+            .map(Some)
+            .map_err(|e| RunError::Message(e.to_string()))
+    }
+}
+
+type FailedForkBacking = (Box<dyn StateStore + Send + Sync>, Map<String, Value>);
+
+struct ForkStateError {
+    error: RunError,
+    backing: Option<FailedForkBacking>,
+}
+
+impl From<RunError> for ForkStateError {
+    fn from(error: RunError) -> Self {
+        Self {
+            error,
+            backing: None,
+        }
     }
 }

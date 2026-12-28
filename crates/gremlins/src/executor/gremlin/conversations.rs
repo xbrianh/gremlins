@@ -149,7 +149,7 @@ impl Gremlin {
                 if let Some(turn) = scope.turn {
                     let messages = conversation.messages();
                     if conversation.compacted_prefix() || scope.baseline.replacement {
-                        if let Err(error) = persist_chat_conversation_replacement_with_context(
+                        persist_chat_conversation_replacement_with_context(
                             self.state.as_ref(),
                             turn,
                             &messages,
@@ -157,12 +157,10 @@ impl Gremlin {
                             conversation.retained_content(),
                         )
                         .await
-                        {
-                            log::warn!("chat: failed to persist compacted conversation: {error}");
-                        }
+                        .map_err(|error| RunError::Message(error.to_string()))?;
                     } else {
                         let diff = conversation_diff(&messages, &scope.baseline.prefix);
-                        if let Err(error) = persist_chat_conversation_turn_with_context(
+                        persist_chat_conversation_turn_with_context(
                             self.state.as_ref(),
                             turn,
                             &diff,
@@ -170,9 +168,7 @@ impl Gremlin {
                             conversation.retained_content(),
                         )
                         .await
-                        {
-                            log::warn!("chat: failed to persist conversation turn {turn}: {error}");
-                        }
+                        .map_err(|error| RunError::Message(error.to_string()))?;
                     }
                 }
             }
@@ -190,10 +186,10 @@ impl Gremlin {
         scope: &AgentConversation,
         render_prompt: impl FnOnce() -> String,
         retained: &[RetainedContent],
-    ) {
+    ) -> Result<(), RunError> {
         if scope.is_chat() {
             if let Some(turn) = scope.turn {
-                if let Err(error) = persist_chat_conversation_turn_with_context(
+                persist_chat_conversation_turn_with_context(
                     self.state.as_ref(),
                     turn,
                     &[Message::user(render_prompt())],
@@ -201,11 +197,10 @@ impl Gremlin {
                     retained,
                 )
                 .await
-                {
-                    log::warn!("chat: failed to persist conversation on cancel: {error}");
-                }
+                .map_err(|error| RunError::Message(error.to_string()))?;
             }
         }
+        Ok(())
     }
 }
 

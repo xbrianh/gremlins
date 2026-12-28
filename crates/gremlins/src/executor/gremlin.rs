@@ -224,6 +224,35 @@ fn confirmed_checkpoint(
     }
 }
 
+fn discard_failed_initial_checkpoint(
+    id: &GremlinId,
+    store: &dyn StateStore,
+    initial: &Map<String, Value>,
+) {
+    let mut matches = Vec::new();
+    for candidate in store.deletion_candidates() {
+        let candidate = match candidate {
+            Ok(candidate) => candidate,
+            Err(error) => {
+                log::warn!("gremlin {id}: could not observe failed creation: {error}");
+                continue;
+            }
+        };
+        match confirmed_checkpoint(id, candidate.checkpoint()) {
+            Ok(object) if &object == initial => matches.push(candidate),
+            Ok(_) => {}
+            Err(error) => log::warn!("gremlin {id}: retained unconfirmed creation: {error}"),
+        }
+    }
+    if matches.len() == 1 {
+        if let Err(error) = matches.pop().unwrap().remove() {
+            log::warn!("gremlin {id}: could not remove failed creation: {error}");
+        }
+    } else if matches.len() > 1 {
+        log::warn!("gremlin {id}: retained ambiguous failed creation");
+    }
+}
+
 type ConfirmedStore = (Box<dyn StateStore + Send + Sync>, Map<String, Value>);
 
 fn confirmed_store(id: &GremlinId) -> Result<ConfirmedStore, RunError> {

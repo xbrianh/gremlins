@@ -99,15 +99,22 @@ async fn persist_conversation_artifact(
     retained_content: &[RetainedContent],
     replacement: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let uri_string = conversation_uri(turn);
     let json = serde_json::to_string(&ConversationArtifact {
         messages,
         request_context: context,
         retained_content: retained_content.to_vec(),
         replacement,
     })
-    .map_err(|e| format!("chat: failed to serialize conversation artifact for turn {turn}: {e}"))?;
-    let uri = Uri::parse(&conversation_uri(turn))?;
-    crate::executor::gremlin::publish_bytes(store, &uri, json.as_bytes()).await
+    .map_err(|e| format!("chat: failed to serialize conversation artifact {uri_string}: {e}"))?;
+    let uri = Uri::parse(&uri_string).map_err(|e| {
+        format!("chat: failed to parse conversation artifact URI {uri_string}: {e}")
+    })?;
+    crate::executor::gremlin::publish_bytes(store, &uri, json.as_bytes())
+        .await
+        .map_err(|e| {
+            format!("chat: failed to publish conversation artifact {uri_string}: {e}").into()
+        })
 }
 
 /// Reclaim superseded payloads after a replacement turn has completed successfully.
