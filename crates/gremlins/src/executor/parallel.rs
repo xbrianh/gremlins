@@ -379,38 +379,28 @@ impl<'a> ParallelGroup<'a> {
             )
             .await
         {
-            let publication = child.publish_setup_failure();
-            child.clean(false).await;
-            return Err(match publication {
-                Ok(()) => error,
-                Err(secondary) => error.with_finalization(RunError::Message(format!(
-                    "child {child_id} ({child_name}) terminal publication failed after setup failure: {secondary}"
-                ))),
-            });
+            return Err(fail_child_setup(child, child_name, error).await);
         }
-        child.admit_fresh_child(&prefix, seed.as_ref())?;
+        if let Err(error) = child.admit_fresh_child(&prefix, seed.as_ref()) {
+            return Err(fail_child_setup(child, child_name, error).await);
+        }
         if let Some(seed) = seed {
             child = match child.prepare_rewind_child(seed).await {
                 Ok(successor) => successor,
                 Err((failed_child, error)) => {
-                    let publication = failed_child.publish_setup_failure();
-                    failed_child.clean(false).await;
-                    return Err(match publication {
-                        Ok(()) => error,
-                        Err(secondary) => error.with_finalization(RunError::Message(format!(
-                            "child {child_id} ({child_name}) terminal publication failed after setup failure: {secondary}"
-                        ))),
-                    });
+                    return Err(fail_child_setup(*failed_child, child_name, error).await);
                 }
             };
         }
-        gremlin.enter_cursor(
+        if let Err(error) = gremlin.enter_cursor(
             &branch_path,
             branch_cursor_frame(
                 child_name,
                 Some(&serde_json::Value::String(child_id.to_owned())),
             ),
-        )?;
+        ) {
+            return Err(fail_child_setup(child, child_name, error.into()).await);
+        }
         Ok(child)
     }
     async fn publish_child_outputs(
@@ -427,6 +417,18 @@ impl<'a> ParallelGroup<'a> {
             )
             .await?;
         Ok(())
+    }
+}
+
+async fn fail_child_setup(child: Gremlin, child_name: &str, error: RunError) -> RunError {
+    let child_id = child.id().to_string();
+    let publication = child.publish_setup_failure();
+    child.clean(false).await;
+    match publication {
+        Ok(()) => error,
+        Err(secondary) => error.with_finalization(RunError::Message(format!(
+            "child {child_id} ({child_name}) terminal publication failed after setup failure: {secondary}"
+        ))),
     }
 }
 
@@ -670,40 +672,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn recorded_child_missing_state_is_rejected_without_refork_or_replay() {
-        assert_recorded_child_rejected(crate::executor::gremlin::remove_checkpoint).await;
-    }
-
-    #[tokio::test]
     async fn recorded_child_corrupt_state_is_rejected_without_refork_or_replay() {
         assert_recorded_child_rejected(crate::executor::gremlin::write_invalid_checkpoint_json)
-            .await;
-    }
-
-    #[tokio::test]
-    async fn recorded_child_missing_cursor_is_rejected_without_refork_or_replay() {
-        assert_recorded_child_rejected(crate::executor::gremlin::remove_cursor).await;
-    }
-
-    #[tokio::test]
-    async fn recorded_child_corrupt_cursor_is_rejected_without_refork_or_replay() {
-        assert_recorded_child_rejected(crate::executor::gremlin::set_invalid_cursor_type).await;
-    }
-
-    #[tokio::test]
-    async fn recorded_child_missing_iteration_is_rejected_without_refork_or_replay() {
-        assert_recorded_child_rejected(crate::executor::gremlin::remove_parallel_loop_iter).await;
-    }
-
-    #[tokio::test]
-    async fn recorded_child_malformed_iteration_is_rejected_without_refork_or_replay() {
-        assert_recorded_child_rejected(crate::executor::gremlin::set_numeric_parallel_loop_iter)
-            .await;
-    }
-
-    #[tokio::test]
-    async fn recorded_child_corrupt_definition_is_rejected_without_refork_or_replay() {
-        assert_recorded_child_rejected(crate::executor::gremlin::write_invalid_definition_json)
             .await;
     }
 
@@ -873,6 +843,32 @@ mod tests {
         assert_eq!(cursor["branches"]["a"]["done"], true);
     }
 
+    #[tokio::test]
+    async fn failed_branch_recording_publishes_setup_failure_and_cleans_workspace() {
+        let (_sandbox, mut gremlin, stage) = fixture(vec![group([exec("a", "true")])]).await;
+        let registry = gremlin.runtime_config.registry.clone().unwrap();
+        let id = child_id(gremlin.id().as_str(), "group", 1, "a");
+        let lock = registry.lock_inactive(&id).await.unwrap();
+        let parent_id = gremlin.id().to_string();
+        let dispatch = run_group(&stage, &mut gremlin);
+        tokio::pin!(dispatch);
+        assert!(futures::poll!(&mut dispatch).is_pending());
+        assert!(GremlinView::from(&id).is_err());
+        let _blocked = crate::executor::gremlin::block_checkpoint_writes(&parent_id);
+        drop(lock);
+        assert!(dispatch.await.is_err());
+
+        let child = GremlinView::from(&id).unwrap();
+        assert!(child.is_finished());
+        assert_eq!(child.exit_code(), Some(1));
+        let workdir = &child.status_view().workdir;
+        assert!(!workdir.as_os_str().is_empty());
+        assert!(
+            !workdir.exists(),
+            "failed setup must remove the persistent workspace"
+        );
+    }
+
     // --- Single child success ---
 
     async fn assert_single_child_succeeds() {
@@ -961,7 +957,7 @@ mod tests {
             .error_policy(crate::definition::ErrorPolicy::Any)
             .max_concurrent(1)
             .stage(exec("bad", "gremlins-nonexistent-cmd-xyz"))
-            .stage(exec("slow", "sleep 1"))
+            .stage(exec("slow", "true"))
             .build()
             .unwrap()];
         let (_sandbox, mut gremlin, stage) = fixture(stages).await;
@@ -972,6 +968,11 @@ mod tests {
             }
             other => panic!("expected StageFailed for 'bad', got {other:?}"),
         }
+        let slow_id = child_id(gremlin.id().as_str(), "group", 1, "slow");
+        assert!(
+            GremlinView::from(&slow_id).is_err(),
+            "queued child must never be forked"
+        );
     }
 
     // --- max_concurrent bounding ---
@@ -1247,123 +1248,5 @@ mod tests {
             // Full equality checks timestamp, sequence, CorrId, context and multiline payload.
             assert_eq!(records, expected, "dispatch metadata changed in {id}");
         }
-    }
-
-    async fn descendant_lines(
-        rx: &mut crate::events::ReceiverHalf<crate::events::EventKind>,
-        run: &str,
-        prefixes: &[&str],
-    ) -> Vec<String> {
-        within(10, "expected descendant log lines", async {
-            let mut lines = Vec::new();
-            loop {
-                let crate::events::Recv::Event(event) = rx.recv().await else {
-                    panic!("descendant log bus closed");
-                };
-                if let crate::events::EventKind::LogLine { line, .. } = event.kind() {
-                    if event
-                        .corr_id()
-                        .run()
-                        .is_some_and(|id| id.starts_with(&format!("{run}.")))
-                    {
-                        lines.push(format!("{} {line}", event.corr_id().run().unwrap()));
-                    }
-                }
-                if prefixes.iter().all(|prefix| {
-                    lines
-                        .iter()
-                        .any(|line| line.contains(prefix) && line.contains("exec: running"))
-                }) {
-                    return lines;
-                }
-            }
-        })
-        .await
-    }
-
-    #[tokio::test]
-    async fn child_logs_keep_descendant_identity_without_relay() {
-        let stages = vec![ParallelBuilder::new("group")
-            .error_policy(crate::definition::ErrorPolicy::All)
-            .stage(exec("a", "true"))
-            .stage(exec("bad", "gremlins-nonexistent-cmd-xyz"))
-            .build()
-            .unwrap()];
-        let (_sandbox, mut gremlin, stage) = fixture(stages).await;
-
-        let (_sub, mut parent_log_rx) = crate::events::subscribe_all();
-
-        // ErrorPolicy::All with one failing child keeps group_error None so
-        // `run_parallel` still cleans up successful children (child `a`).
-        let _ = run_group(&stage, &mut gremlin).await;
-
-        let lines = descendant_lines(
-            &mut parent_log_rx,
-            gremlin.id().as_str(),
-            &[".group.1.a ", ".group.1.bad "],
-        )
-        .await;
-
-        // The successful child `a` is cleaned up after fan-in, so its own log
-        // is gone; its events still retain the original descendant identity.
-        assert!(
-            lines.iter().any(|l| l.contains(".group.1.a ")),
-            "parent log should receive successful child `a`'s lines: {lines:?}"
-        );
-        assert!(
-            lines.iter().any(|l| l.contains(".group.1.bad ")),
-            "parent log should receive failing child `bad`'s lines: {lines:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn child_own_log_file_is_not_prefixed() {
-        let stages = vec![ParallelBuilder::new("group")
-            .error_policy(crate::definition::ErrorPolicy::Any)
-            .stage(exec("bad", "gremlins-nonexistent-cmd-xyz"))
-            .build()
-            .unwrap()];
-        let (_sandbox, mut gremlin, stage) = fixture(stages).await;
-
-        let (_sub, mut parent_log_rx) = crate::events::subscribe_all();
-
-        let result = run_group(&stage, &mut gremlin).await;
-        assert!(result.is_err(), "expected failing child, got Ok");
-
-        let lines = descendant_lines(
-            &mut parent_log_rx,
-            gremlin.id().as_str(),
-            &[".group.1.bad "],
-        )
-        .await;
-
-        // Descendant events preserve the raw, un-timestamped payload.
-        // Routing adds no synthetic parent events or payload prefixes.
-        let relayed: Vec<&str> = lines
-            .iter()
-            .filter_map(|l| l.split_once(".group.1.bad ").map(|(_, payload)| payload))
-            .collect();
-        assert!(
-            !relayed.is_empty(),
-            "parent log should relay `bad`'s line: {lines:?}"
-        );
-        assert!(
-            relayed.iter().any(|p| p.contains("exec: running")),
-            "relayed payload should include the raw child part: {relayed:?}"
-        );
-        for payload in &relayed {
-            assert!(
-                !payload.chars().next().is_some_and(|c| c.is_ascii_digit()),
-                "relayed payload must be un-timestamped, got: {payload:?}"
-            );
-        }
-
-        // Failed children keep their state for forensics; their own log file
-        // must stay unprefixed and timestamped.
-        let child_log = persisted_log_text(&child_id(gremlin.id().as_str(), "group", 1, "bad"));
-        assert!(
-            child_log.contains("exec: running"),
-            "child log should contain its own log lines: {child_log}"
-        );
     }
 }

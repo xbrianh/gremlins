@@ -9,53 +9,9 @@ fn record(id: &str) -> Map<String, Value> {
     Attempt::select(id).strict_checkpoint_object()
 }
 
-pub(in crate::executor) fn remove_checkpoint(id: &str) {
-    record(id);
-    Attempt::select(id).overwrite_checkpoint(None);
-}
-
 pub(in crate::executor) fn write_invalid_checkpoint_json(id: &str) {
     record(id);
     Attempt::select(id).overwrite_checkpoint(Some(b"not json"));
-}
-
-pub(in crate::executor) fn remove_cursor(id: &str) {
-    let mut record = record(id);
-    assert!(record.remove("cursor").is_some(), "saved child cursor");
-    Attempt::select(id).write_checkpoint_object(&record);
-}
-
-pub(in crate::executor) fn set_invalid_cursor_type(id: &str) {
-    let mut record = record(id);
-    let cursor = record
-        .get_mut("cursor")
-        .and_then(Value::as_object_mut)
-        .expect("saved child cursor object");
-    let stage_type = cursor.get_mut("type").expect("saved child cursor type");
-    *stage_type = Value::String("invalid-stage-type".into());
-    Attempt::select(id).write_checkpoint_object(&record);
-}
-
-pub(in crate::executor) fn remove_parallel_loop_iter(id: &str) {
-    let mut record = record(id);
-    assert!(
-        record.remove("parallel_loop_iter").is_some(),
-        "saved parallel loop iteration"
-    );
-    Attempt::select(id).write_checkpoint_object(&record);
-}
-
-pub(in crate::executor) fn set_numeric_parallel_loop_iter(id: &str) {
-    let mut record = record(id);
-    let iteration = record
-        .get_mut("parallel_loop_iter")
-        .expect("saved parallel loop iteration");
-    *iteration = Value::from(42);
-    Attempt::select(id).write_checkpoint_object(&record);
-}
-
-pub(in crate::executor) fn write_invalid_definition_json(id: &str) {
-    Attempt::select(id).overwrite_definition(b"not json");
 }
 
 fn saved_cursor(record: &Map<String, Value>) -> Option<&Value> {

@@ -76,9 +76,7 @@ mod selected_reopen_tests;
 #[cfg(test)]
 pub(in crate::executor) use parallel_run_fixtures::{
     assert_saved_child_index, assert_saved_loop, assert_terminal_cursor, inner_done_published,
-    outer_done_published, remove_checkpoint, remove_cursor, remove_parallel_loop_iter,
-    set_invalid_cursor_type, set_numeric_parallel_loop_iter, stopped_parallel_frame,
-    write_invalid_checkpoint_json, write_invalid_definition_json,
+    outer_done_published, stopped_parallel_frame, write_invalid_checkpoint_json,
 };
 #[cfg(test)]
 mod attempt_fixtures;

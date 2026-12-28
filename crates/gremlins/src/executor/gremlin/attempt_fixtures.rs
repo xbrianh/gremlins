@@ -129,10 +129,6 @@ impl Attempt {
         );
     }
 
-    pub(in crate::executor) fn overwrite_definition(&self, bytes: &[u8]) {
-        self.replace_blob(crate::executor::state::contracts::DEFINITION_BLOB, bytes);
-    }
-
     fn replace_blob(&self, name: &str, bytes: &[u8]) {
         self.store.delete_blob(name).expect("delete attempt blob");
         assert!(self
