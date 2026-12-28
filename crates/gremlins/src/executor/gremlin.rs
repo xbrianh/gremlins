@@ -577,7 +577,8 @@ impl Gremlin {
                 &ArtifactReader::new(self.state.as_ref()),
                 None,
             )
-            .await;
+            .await
+            .unwrap();
         assertion(&messages, context.as_ref(), &retained);
     }
 

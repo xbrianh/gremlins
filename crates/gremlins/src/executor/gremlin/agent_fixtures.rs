@@ -154,7 +154,8 @@ impl Gremlin {
                     &crate::executor::gremlin::ArtifactReader::new(store.as_ref()),
                     None,
                 )
-                .await;
+                .await
+                .unwrap();
             assert_eq!(retained, expected_retained);
             assert_eq!(history.len(), 2);
             assert_eq!(history[0], Message::assistant(summary));

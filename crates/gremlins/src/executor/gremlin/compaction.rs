@@ -14,6 +14,12 @@ impl Gremlin {
         compaction_state: CompactionState,
         fallback_system: &'static str,
     ) -> Result<Option<CompactionReport>, String> {
+        let (history, context, retained_content) = read_chat_conversation_with_context(
+            &crate::executor::gremlin::ArtifactReader::new(self.state.as_ref()),
+            None,
+        )
+        .await
+        .map_err(|error| error.to_string())?;
         let model = self
             .definition
             .default_model()
@@ -21,11 +27,6 @@ impl Gremlin {
             .ok_or_else(|| "no default model configured for compaction".to_owned())?;
         let client = Client::from_uri(model)
             .map_err(|error| format!("failed to build backend for compaction: {error}"))?;
-        let (history, context, retained_content) = read_chat_conversation_with_context(
-            &crate::executor::gremlin::ArtifactReader::new(self.state.as_ref()),
-            None,
-        )
-        .await;
         let backend = client
             .get_or_build_backend()
             .map_err(|error| format!("failed to build backend for compaction: {error}"))?;
@@ -283,6 +284,32 @@ mod tests {
         );
         assert!(backend.0.lock().unwrap().is_empty());
         assert!(conv.request_context().is_none());
+    }
+
+    #[tokio::test]
+    async fn manual_compaction_preserves_turns_when_history_is_unreadable() {
+        use crate::executor::chat_conversation::conversation_uri;
+        use crate::executor::gremlin::obstruct;
+        use crate::executor::state;
+
+        let (_sandbox, mut gremlin) = crate::executor::test_harness::GremlinBuilder::new([])
+            .random_id()
+            .build();
+        let messages = [Message::user("question"), Message::assistant("answer")];
+        let _ = gremlin.arrange_short_chat(&messages).await;
+        let first = gremlin.saved_chat_conversation(1).await;
+        let second = gremlin.saved_chat_conversation(2).await;
+
+        let obstruction = obstruct(gremlin.id().as_str(), state::StoredObject::Checkpoint);
+        let error = gremlin
+            .compact_chat(CompactionState::default(), "test system")
+            .await
+            .unwrap_err();
+        assert!(error.contains(&conversation_uri(1)), "{error}");
+        drop(obstruction);
+
+        assert_eq!(gremlin.saved_chat_conversation(1).await, first);
+        assert_eq!(gremlin.saved_chat_conversation(2).await, second);
     }
 
     #[tokio::test]

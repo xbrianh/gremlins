@@ -5,6 +5,7 @@ use crate::clients::compaction::ResolvedRequestContext;
 use crate::clients::conversation::RetainedContent;
 use crate::executor::gremlin::{optional_content, ArtifactReader};
 use crate::executor::state::contracts::{ArtifactRead, StateStore};
+use crate::executor::RunError;
 use rig_core::completion::Message;
 
 type Conversation = (
@@ -154,7 +155,10 @@ pub(crate) async fn read_chat_conversation(
     store: &dyn ArtifactRead,
     max_turn: Option<usize>,
 ) -> Vec<Message> {
-    read_chat_conversation_with_context(store, max_turn).await.0
+    read_chat_conversation_with_context(store, max_turn)
+        .await
+        .unwrap()
+        .0
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -236,7 +240,7 @@ pub(crate) async fn restore_chat_snapshot(
 pub(crate) async fn read_chat_conversation_with_context(
     store: &dyn ArtifactRead,
     max_turn: Option<usize>,
-) -> Conversation {
+) -> Result<Conversation, RunError> {
     let mut retained_content = Vec::new();
     let mut all_msgs = Vec::new();
     let mut context = None;
@@ -245,30 +249,27 @@ pub(crate) async fn read_chat_conversation_with_context(
             break;
         }
         let uri = conversation_uri(t);
-        match optional_content(store, &uri).await {
-            Ok(Some(json)) => match decode_conversation_artifact(&json) {
-                Ok(artifact) => {
-                    if artifact.replacement {
-                        all_msgs.clear();
-                    }
-                    if artifact.replacement || !artifact.messages.is_empty() {
-                        context = artifact.request_context;
-                        retained_content = artifact.retained_content;
-                    }
-                    all_msgs.extend(artifact.messages);
-                }
-                Err(_) => {
-                    log::warn!("chat: conversation artifact {uri} unparseable; stopping walk");
-                    break;
-                }
-            },
-            Ok(None) => {
-                break;
-            }
-            Err(_) => continue,
+        let Some(json) = optional_content(store, &uri).await.map_err(|error| {
+            RunError::Message(format!(
+                "failed to read conversation artifact {uri}: {error}"
+            ))
+        })?
+        else {
+            break;
+        };
+        let artifact = decode_conversation_artifact(&json).map_err(|error| {
+            RunError::Message(format!("conversation artifact {uri} unparseable: {error}"))
+        })?;
+        if artifact.replacement {
+            all_msgs.clear();
         }
+        if artifact.replacement || !artifact.messages.is_empty() {
+            context = artifact.request_context;
+            retained_content = artifact.retained_content;
+        }
+        all_msgs.extend(artifact.messages);
     }
-    (all_msgs, context, retained_content)
+    Ok((all_msgs, context, retained_content))
 }
 
 #[cfg(test)]
@@ -442,7 +443,9 @@ mod tests {
         .unwrap();
 
         let (messages, context, content) =
-            read_chat_conversation_with_context(&ArtifactReader::new(store.as_ref()), None).await;
+            read_chat_conversation_with_context(&ArtifactReader::new(store.as_ref()), None)
+                .await
+                .unwrap();
         assert_eq!(messages, compacted);
         assert!(context.is_none());
         assert!(content.is_empty());
@@ -457,7 +460,9 @@ mod tests {
 
         clear_chat_turn_artifact(store.as_ref(), 2).await;
         let (messages, context, content) =
-            read_chat_conversation_with_context(&ArtifactReader::new(store.as_ref()), None).await;
+            read_chat_conversation_with_context(&ArtifactReader::new(store.as_ref()), None)
+                .await
+                .unwrap();
         assert_eq!(messages, original);
         assert_eq!(
             serde_json::to_value(context).unwrap(),
@@ -517,7 +522,9 @@ mod tests {
         assert!(artifact.retained_content.is_empty());
         assert!(!artifact.replacement);
         let (messages, context, content) =
-            read_chat_conversation_with_context(&ArtifactReader::new(store.as_ref()), None).await;
+            read_chat_conversation_with_context(&ArtifactReader::new(store.as_ref()), None)
+                .await
+                .unwrap();
         assert_eq!(messages, resumed);
         assert!(context.is_none());
         assert_eq!(content, retained);
@@ -557,6 +564,7 @@ mod tests {
         assert_eq!(
             read_chat_conversation_with_context(&ArtifactReader::new(store.as_ref()), None)
                 .await
+                .unwrap()
                 .0,
             resumed
         );
