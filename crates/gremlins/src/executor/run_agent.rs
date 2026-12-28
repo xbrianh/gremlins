@@ -103,7 +103,6 @@ pub(crate) async fn run_agent_with_client(
 
     let artifact_dir = checkout.artifact_dir().to_path_buf();
     prepared.cwd = gremlin.cwd().to_string_lossy().into_owned();
-    prepared.artifact_dir = artifact_dir.to_string_lossy().into_owned();
 
     // Ensure the checkout artifact directory exists so the agent's
     // local state store can create files under it.

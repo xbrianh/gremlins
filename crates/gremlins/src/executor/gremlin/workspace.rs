@@ -765,12 +765,9 @@ mod shell_tests {
     fn make_prepared(name: &str, cmds: Vec<&str>) -> ExecPrepared {
         ExecPrepared {
             name: name.to_string(),
-            interpolation_map: HashMap::new(),
-            output_paths: HashMap::new(),
-            output_uris: Vec::new(),
+            outputs: Vec::new(),
             cmds: cmds.into_iter().map(|s| s.to_string()).collect(),
             cwd: std::env::current_dir().unwrap(),
-            artifact_dir: Default::default(),
             timeout: Some(5.0),
             env: HashMap::new(),
             base_env: HashMap::new(),

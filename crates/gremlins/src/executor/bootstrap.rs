@@ -12,8 +12,8 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use crate::core::proc::{run_logged_commands, ProcError};
-use crate::core::text::{truncate, truncate_tail};
+use crate::core::proc::run_logged_commands;
+use crate::core::text::truncate_tail;
 use crate::executor::gremlin::Gremlin;
 use crate::executor::state::contracts::StreamWriter;
 use crate::executor::RunError;
@@ -105,34 +105,10 @@ pub async fn run_bootstrap(
                 stderr: tail,
             })
         }
-        Err(ProcError::CalledProcessError(rc, stdout, stderr)) => {
-            let detail = failure_detail(&stdout, &stderr);
-            let msg = format!("bootstrap failed (exit {rc}): {}", truncate(&detail, 2000));
-            log::error!("{msg}");
-            Err(RunError::BootstrapFailed {
-                exit_code: rc,
-                stderr: truncate(&detail, 500),
-            })
-        }
         Err(error) => Err(RunError::BootstrapFailed {
             exit_code: 1,
             stderr: error.to_string(),
         }),
-    }
-}
-
-/// The failure text for a non-zero bootstrap exit.
-///
-/// `stderr` is the interesting stream, but a command that fails silently on it
-/// still said something on stdout — and a stream carrying only whitespace says
-/// nothing at all, so it is no reason to ignore the other one.
-fn failure_detail(stdout: &[u8], stderr: &[u8]) -> String {
-    let stderr = String::from_utf8_lossy(stderr);
-    let trimmed = stderr.trim();
-    if trimmed.is_empty() {
-        String::from_utf8_lossy(stdout).trim().to_string()
-    } else {
-        trimmed.to_string()
     }
 }
 
@@ -248,22 +224,6 @@ mod tests {
     use crate::executor::test_harness::GremlinBuilder;
 
     use crate::schemas::bootstrap::{Bootstrap, InputSource, InputSources};
-
-    // --- failure detail ---
-
-    #[test]
-    fn failure_detail_prefers_stderr() {
-        assert_eq!(failure_detail(b"", b"boom\n"), "boom");
-        assert_eq!(failure_detail(b"chatter", b"boom"), "boom");
-    }
-
-    #[test]
-    fn failure_detail_falls_back_to_stdout() {
-        // An absent stderr and a whitespace-only one are equally silent.
-        assert_eq!(failure_detail(b"only stdout", b""), "only stdout");
-        assert_eq!(failure_detail(b"only stdout", b"\n\t  "), "only stdout");
-        assert_eq!(failure_detail(b"", b"\n"), "");
-    }
 
     // --- run_bootstrap ---
 

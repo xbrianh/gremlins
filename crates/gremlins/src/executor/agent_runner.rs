@@ -9,11 +9,10 @@ use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
-use crate::artifacts::loop_refs::replace_loop_references;
 use crate::artifacts::resolve::{resolve_interpolation_map, ResolveError};
-use crate::artifacts::uri::Uri;
 use crate::definition::Agent;
 use crate::executor::checkout::Checkout;
+use crate::executor::outputs::{resolve_outputs, PreparedOutput};
 use crate::executor::state::contracts::ArtifactRead;
 use crate::executor::vars;
 use crate::executor::RunError;
@@ -36,23 +35,13 @@ pub struct DoneCommand {
 }
 
 #[derive(Debug)]
-struct PreparedOutput {
-    key: String,
-    uri: String,
-    path: String,
-    optional: bool,
-}
-
-#[derive(Debug)]
 pub struct AgentPrepared {
     pub name: String,
     pub prompt: String,
     pub model: Option<String>,
     outputs: Vec<PreparedOutput>,
-    pub expected_artifact_paths: Vec<String>,
     pub cwd: String,
     pub(super) scratchpad: String,
-    pub artifact_dir: String,
     /// Whether the stage opted out of tool-path sandboxing via the hidden
     /// [`SANDBOX_ALLOW_ALL_KEY`] option.
     pub allow_all: bool,
@@ -150,69 +139,20 @@ pub(in crate::executor) async fn prepare_agent(
         source: e,
     })?;
 
-    let mut output_paths: HashMap<String, String> = HashMap::new();
-    let mut outputs = Vec::new();
-    for (raw_key, raw_uri_str) in &agent.outputs_map {
-        let k = vars::substitute_vars(raw_key, &str_opts, &interpolation_map, framework_subs);
-        let optional = k.ends_with('?');
-        let key = k.trim_end_matches('?').to_string();
-        if output_paths.contains_key(&key) {
-            return Err(AgentError::Generic {
-                name: name.clone(),
-                detail: format!("multiple outputs resolve to the same key {key:?}"),
-            });
-        }
-        let uri_str =
-            vars::substitute_vars(raw_uri_str, &str_opts, &interpolation_map, framework_subs);
-        let uri_str = replace_loop_references(&uri_str, loop_iter).ok_or_else(|| {
-            AgentError::Generic {
-                name: name.clone(),
-                detail: format!("output {key:?}: loop reference in {uri_str:?} has no pass in scope {loop_iter:?}"),
-            }
-        })?;
-        let uri = Uri::parse(&uri_str).map_err(|e| AgentError::Generic {
-            name: name.clone(),
-            detail: e.to_string(),
-        })?;
-        // Optional binds are skipped when a sibling already committed the URI.
-        // Check against the main state (the authority for what exists).
-        if !optional
-            && main_state
-                .contains(&uri_str)
-                .await
-                .map_err(|error| AgentError::Generic {
-                    name: name.clone(),
-                    detail: error.to_string(),
-                })?
-        {
-            return Err(AgentError::Generic {
-                name: name.clone(),
-                detail: format!("artifact {uri_str:?} is already produced — duplicate producer"),
-            });
-        }
-        let path = local_state
-            .path_for_uri(&uri)
-            .await
-            .map_err(|e| AgentError::Generic {
-                name: name.clone(),
-                detail: e.to_string(),
-            })?;
-        output_paths.insert(key.clone(), path.clone());
-        outputs.push(PreparedOutput {
-            key,
-            uri: uri_str,
-            path,
-            optional,
-        });
-    }
-
-    // Merge: bind output paths shadow interpolation keys on collision
-    let subst_vars: HashMap<String, String> = interpolation_map
-        .iter()
-        .chain(output_paths.iter())
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
-
+    let (outputs, subst_vars) = resolve_outputs(
+        &agent.outputs_map,
+        main_state,
+        local_state,
+        loop_iter,
+        &str_opts,
+        &interpolation_map,
+        framework_subs,
+    )
+    .await
+    .map_err(|detail| AgentError::Generic {
+        name: name.clone(),
+        detail,
+    })?;
     let template = agent.prompts.join("\n\n").trim_end().to_string();
     let prompt = vars::substitute_vars(&template, &str_opts, &subst_vars, framework_subs);
 
@@ -222,13 +162,6 @@ pub(in crate::executor) async fn prepare_agent(
         .get("model")
         .and_then(|v| v.as_str())
         .map(|raw| vars::substitute_vars(raw, &str_opts, &subst_vars, framework_subs));
-
-    // Only required outputs gate `Done`; optional ones may stay unwritten.
-    let expected_artifact_paths: Vec<String> = outputs
-        .iter()
-        .filter(|output| !output.optional)
-        .map(|output| output.path.clone())
-        .collect();
 
     // The gremlin's kind is "chat" (set programmatically by the chat builder,
     // never by authored Markdown `.gremlin.md` definitions), so containment
@@ -274,10 +207,8 @@ pub(in crate::executor) async fn prepare_agent(
         prompt,
         model,
         outputs,
-        expected_artifact_paths,
         cwd: String::new(),
         scratchpad: String::new(),
-        artifact_dir: String::new(),
         allow_all,
         system_prompt,
         done_check,
@@ -365,6 +296,7 @@ impl AgentPrepared {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::artifacts::uri::Uri;
     use crate::executor::gremlin::ArtifactReader;
     use crate::executor::state::contracts::StateStore;
     use crate::executor::state::temporary_store;
@@ -494,74 +426,6 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(err, AgentError::Resolve { .. }));
-    }
-
-    #[tokio::test]
-    async fn test_prepare_shared_loop_references_in_bind_uri() {
-        let store: Box<dyn StateStore + Send + Sync> = Box::new(temporary_store());
-        let mut agent = Agent {
-            name: "loop-output".to_string(),
-            prompts: vec!["{out}".to_string()],
-            options: HashMap::new(),
-            interpolation_map: HashMap::new(),
-            outputs_map: HashMap::new(),
-            project_guidance: true,
-            done_check: None,
-            tool_hooks: None,
-            retained_inputs: Vec::new(),
-        };
-        for (reference, scope, expected) in [
-            ("{loop_iter@0-0}", "1~outer~3~inner~2", "1~outer~3~inner~2"),
-            ("{loop_iter@1-0}", "1~outer~3~inner~2", "1~outer~3"),
-        ] {
-            agent.outputs_map =
-                HashMap::from([("out".to_string(), format!("artifact://{reference}/out.txt"))]);
-            let checkout = checkout_for_agent(&agent, store.as_ref(), scope, &HashMap::new()).await;
-            let prepared = prepare_agent(
-                &agent,
-                &ArtifactReader::new(store.as_ref()),
-                &checkout,
-                scope,
-                &HashMap::new(),
-            )
-            .await
-            .unwrap();
-            assert_eq!(
-                prepared.outputs[0].uri,
-                format!("artifact://{expected}/out.txt")
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn test_prepare_loop_iter_in_bind_uri() {
-        let store: Box<dyn StateStore + Send + Sync> = Box::new(temporary_store());
-        let agent = Agent {
-            name: "test".to_string(),
-            prompts: vec!["{out}".to_string()],
-            options: HashMap::new(),
-            interpolation_map: HashMap::new(),
-            outputs_map: HashMap::from([(
-                "out".to_string(),
-                "artifact://{loop_iter}/out.txt".to_string(),
-            )]),
-            project_guidance: true,
-            done_check: None,
-            tool_hooks: None,
-            retained_inputs: Vec::new(),
-        };
-        let fw = HashMap::new();
-        let checkout = checkout_for_agent(&agent, store.as_ref(), "1~my-agent~3", &fw).await;
-        let prepared = prepare_agent(
-            &agent,
-            &ArtifactReader::new(store.as_ref()),
-            &checkout,
-            "1~my-agent~3",
-            &fw,
-        )
-        .await
-        .unwrap();
-        assert_eq!(prepared.outputs[0].uri, "artifact://1~my-agent~3/out.txt");
     }
 
     #[tokio::test]

@@ -8,13 +8,12 @@ use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;
 
-use crate::artifacts::loop_refs::replace_loop_references;
 use crate::artifacts::resolve::{resolve_interpolation_map, ResolveError};
-use crate::artifacts::uri::Uri;
 use crate::core::proc::{run_logged_commands, LineEvent, ProcError, ShellResult};
 use crate::definition::Exec;
 use crate::events::{emit_corr_event, CorrId};
 use crate::executor::checkout::Checkout;
+use crate::executor::outputs::{resolve_outputs, PreparedOutput};
 use crate::executor::state::contracts::{ArtifactRead, StreamWriter};
 use crate::executor::vars;
 use crate::executor::RunError;
@@ -114,14 +113,9 @@ impl std::error::Error for ExecError {
 #[derive(Clone)]
 pub struct ExecPrepared {
     pub name: String,
-    pub interpolation_map: HashMap<String, String>,
-    /// bind key (trimmed, no `?`) → registered filesystem path, for command substitution.
-    pub(crate) output_paths: HashMap<String, String>,
-    /// (bind key, substituted URI, optional) for post-run verification.
-    pub(crate) output_uris: Vec<(String, String, bool)>,
+    pub(super) outputs: Vec<PreparedOutput>,
     pub cmds: Vec<String>,
     pub cwd: PathBuf,
-    pub artifact_dir: PathBuf,
     pub timeout: Option<f64>,
     /// The environment the commands run under.
     ///
@@ -173,57 +167,20 @@ pub(in crate::executor) async fn prepare_exec(
         source: e,
     })?;
 
-    let mut output_paths: HashMap<String, String> = HashMap::new();
-    let mut output_uris: Vec<(String, String, bool)> = Vec::new();
-    for (raw_key, raw_uri_str) in &exec.outputs_map {
-        let k = vars::substitute_vars(raw_key, &str_opts, &interpolation_map, framework_subs);
-        let optional = k.ends_with('?');
-        let key = k.trim_end_matches('?').to_string();
-        let uri_str =
-            vars::substitute_vars(raw_uri_str, &str_opts, &interpolation_map, framework_subs);
-        let uri_str = replace_loop_references(&uri_str, loop_iter).ok_or_else(|| {
-            ExecError::Generic {
-                name: name.clone(),
-                detail: format!("output {key:?}: loop reference in {uri_str:?} has no pass in scope {loop_iter:?}"),
-            }
-        })?;
-        let uri = Uri::parse(&uri_str).map_err(|e| ExecError::Generic {
-            name: name.clone(),
-            detail: e.to_string(),
-        })?;
-        // Optional binds are skipped when a sibling already committed the URI.
-        // Check against the main state (the authority for what exists).
-        if !optional
-            && main_state
-                .contains(&uri_str)
-                .await
-                .map_err(|error| ExecError::Generic {
-                    name: name.clone(),
-                    detail: error.to_string(),
-                })?
-        {
-            return Err(ExecError::Generic {
-                name: name.clone(),
-                detail: format!("artifact {uri_str:?} is already produced — duplicate producer"),
-            });
-        }
-        let path = local_state
-            .path_for_uri(&uri)
-            .await
-            .map_err(|e| ExecError::Generic {
-                name: name.clone(),
-                detail: e.to_string(),
-            })?;
-        output_paths.insert(key.clone(), path);
-        output_uris.push((key, uri_str, optional));
-    }
-
-    // Merge interpolation_map and output_paths (bind shadows interpolation)
-    let subst_vars: HashMap<String, String> = interpolation_map
-        .iter()
-        .chain(output_paths.iter())
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
+    let (outputs, subst_vars) = resolve_outputs(
+        &exec.outputs_map,
+        main_state,
+        local_state,
+        loop_iter,
+        &str_opts,
+        &interpolation_map,
+        framework_subs,
+    )
+    .await
+    .map_err(|detail| ExecError::Generic {
+        name: name.clone(),
+        detail,
+    })?;
 
     let raw_cmds: Vec<String> = exec
         .options
@@ -260,12 +217,9 @@ pub(in crate::executor) async fn prepare_exec(
 
     Ok(ExecPrepared {
         name: name.clone(),
-        interpolation_map,
-        output_paths,
-        output_uris,
+        outputs,
         cmds,
         cwd: PathBuf::new(),
-        artifact_dir: PathBuf::new(),
         timeout,
         env: HashMap::new(),
         base_env: HashMap::new(),
@@ -373,28 +327,27 @@ pub async fn run_shell(
 }
 
 /// Phase 3: register produced artifacts in the private workspace.
-/// Non-optional artifacts that are absent abort the stage, except bail URIs.
+/// All missing non-optional outputs fail the stage.
 pub(in crate::executor) async fn commit_exec(
     prepared: &ExecPrepared,
     local_state: &mut Checkout,
 ) -> Result<Vec<String>, ExecError> {
     let mut produced_keys = Vec::new();
-    for (key, uri_str, optional) in &prepared.output_uris {
-        let path = &prepared.output_paths[key];
-        let produced = tokio::fs::metadata(path).await.is_ok();
+    for output in &prepared.outputs {
+        let produced = tokio::fs::metadata(&output.path).await.is_ok();
         if produced {
             local_state
-                .commit(uri_str, path)
+                .commit(&output.uri, &output.path)
                 .await
                 .map_err(|e| ExecError::Generic {
                     name: prepared.name.clone(),
                     detail: e.to_string(),
                 })?;
-            produced_keys.push(uri_str.clone());
-        } else if !*optional {
+            produced_keys.push(output.uri.clone());
+        } else if !output.optional {
             return Err(ExecError::MissingArtifact {
                 name: prepared.name.clone(),
-                uri: uri_str.clone(),
+                uri: output.uri.clone(),
             });
         }
     }
@@ -404,6 +357,7 @@ pub(in crate::executor) async fn commit_exec(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::artifacts::uri::Uri;
     use crate::executor::gremlin::ArtifactReader;
     use crate::executor::state::contracts::StateStore;
     use crate::executor::state::temporary_store;
@@ -459,14 +413,14 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(
-                prepared.output_uris[0].1,
+                prepared.outputs[0].uri,
                 format!("artifact://{expected}/out.txt")
             );
         }
     }
 
     #[tokio::test]
-    async fn test_commit_exec_optional_bind_ignores_duplicate_registration() {
+    async fn test_prepare_exec_optional_bind_allows_existing_producer() {
         let store: Box<dyn StateStore + Send + Sync> = Box::new(temporary_store());
 
         // A sibling already committed this URI.
@@ -494,8 +448,8 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(prepared.output_uris[0].0, "out");
-        assert!(prepared.output_uris[0].2);
+        assert_eq!(prepared.outputs[0].key, "out");
+        assert!(prepared.outputs[0].optional);
 
         // Non-optional bind: still a duplicate-producer error.
         let non_optional_exec = Exec {
@@ -516,6 +470,48 @@ mod tests {
         .err()
         .expect("expected duplicate-producer error");
         assert!(matches!(err, ExecError::Generic { .. }));
+    }
+
+    #[tokio::test]
+    async fn test_prepare_exec_rejects_duplicate_resolved_output_keys() {
+        let store: Box<dyn StateStore + Send + Sync> = Box::new(temporary_store());
+        let exec = Exec {
+            name: "duplicate-output".to_string(),
+            options: HashMap::from([(
+                "cmds".to_string(),
+                serde_json::json!(["printf 'report' > {report}"]),
+            )]),
+            interpolation_map: HashMap::new(),
+            outputs_map: HashMap::from([
+                ("report".to_string(), "artifact://report.txt".to_string()),
+                (
+                    "{alias}?".to_string(),
+                    "artifact://optional-report.txt".to_string(),
+                ),
+            ]),
+        };
+        let fw = HashMap::from([("alias".to_string(), "report".to_string())]);
+        let checkout = checkout_for_exec(&exec, store.as_ref(), "", &fw).await;
+        let err = prepare_exec(
+            &exec,
+            &ArtifactReader::new(store.as_ref()),
+            &checkout,
+            "",
+            &fw,
+        )
+        .await
+        .err()
+        .expect("expected duplicate resolved output key error");
+        match err {
+            ExecError::Generic { name, detail } => {
+                assert_eq!(name, "duplicate-output");
+                assert_eq!(
+                    detail,
+                    "multiple outputs resolve to the same key \"report\""
+                );
+            }
+            other => panic!("expected generic output resolution error, got {other:?}"),
+        }
     }
 
     #[tokio::test]
@@ -590,7 +586,7 @@ mod tests {
         )
         .await
         .unwrap();
-        fs::write(&prepared.output_paths["out"], "data").unwrap();
+        fs::write(&prepared.outputs[0].path, "data").unwrap();
         let produced = commit_exec(&prepared, &mut checkout).await.unwrap();
         assert_eq!(produced, ["artifact://out.txt"]);
         assert!(checkout.contains("artifact://out.txt").await.unwrap());
@@ -601,8 +597,6 @@ mod tests {
     #[tokio::test]
     async fn test_run_shell_injection_payload_not_executed() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let artifact_dir = tmp.path().join("artifacts");
-        fs::create_dir_all(&artifact_dir).unwrap();
 
         // A payload with backticks and $() that would execute if the value
         // were interpolated literally into the shell command.
@@ -612,12 +606,9 @@ mod tests {
 
         let prepared = ExecPrepared {
             name: "injection-test".to_string(),
-            interpolation_map: HashMap::new(),
-            output_paths: HashMap::new(),
-            output_uris: Vec::new(),
+            outputs: Vec::new(),
             cmds: vec!["printf '%s' \"${GREMLINS_PR_TITLE}\"".to_string()],
             cwd: tmp.path().to_path_buf(),
-            artifact_dir: artifact_dir.clone(),
             timeout: Some(5.0),
             env: HashMap::new(),
             base_env: HashMap::new(),

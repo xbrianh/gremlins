@@ -176,6 +176,7 @@ mod ownership {
 }
 pub use ownership::{gremlin, state};
 pub(crate) mod model_resolution;
+mod outputs;
 pub mod parallel;
 mod project_guidance;
 pub mod run;
