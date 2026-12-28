@@ -15,8 +15,6 @@ pub(in crate::executor) enum PublicationBatch {
         outputs: Vec<(String, PathBuf)>,
         _checkout: Checkout,
     },
-    #[cfg(test)]
-    ResolvedPrimitive(Vec<(String, PathBuf)>),
     Branch(Vec<(String, String, Vec<u8>)>),
 }
 
@@ -66,11 +64,6 @@ type PublicationTarget = (String, Option<String>, ArtifactSource);
 fn publication_outputs(batch: &mut PublicationBatch) -> Vec<PublicationTarget> {
     match batch {
         PublicationBatch::Primitive { outputs, .. } => std::mem::take(outputs)
-            .into_iter()
-            .map(|(key, path)| (key, None, ArtifactSource::File(path)))
-            .collect(),
-        #[cfg(test)]
-        PublicationBatch::ResolvedPrimitive(outputs) => std::mem::take(outputs)
             .into_iter()
             .map(|(key, path)| (key, None, ArtifactSource::File(path)))
             .collect(),

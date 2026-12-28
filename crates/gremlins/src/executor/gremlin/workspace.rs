@@ -6,9 +6,10 @@ use serde_json::{Map, Value};
 
 use super::{system_env, Gremlin, GremlinId, WorkDir};
 use crate::core::proc::run_logged_commands;
-use crate::executor::state::contracts::{ArtifactRead, StateStore, StreamWriter};
+use crate::executor::state::contracts::{StateStore, StreamWriter};
 use crate::executor::state::WorkspaceAppend;
 use crate::executor::{vars, RunError};
+use crate::interpolation::{placeholder_keys, resolve_key};
 
 enum CommandLog<'a> {
     Exec(&'a str),
@@ -546,59 +547,47 @@ impl WorkspaceTeardown {
                 return;
             }
         };
-        let env = self.clean_command_env(scripts.path());
+        let mut env = self.clean_command_env(scripts.path());
+        env.extend(substitution_env.clone());
         self.execute_clean_commands(&substituted, &env, &substitution_env)
             .await;
     }
 
     async fn resolve_clean_artifacts(&self, cmds: &[String]) -> HashMap<String, String> {
-        // Resolve {key} → artifact content for each bare placeholder found.
-        let mut subst_vars: HashMap<String, String> = HashMap::new();
-        for cmd in cmds {
-            let bytes = cmd.as_bytes();
-            let mut i = 0;
-            while i < bytes.len() {
-                if bytes[i] != b'{' {
-                    i += 1;
-                    continue;
+        let keys: std::collections::BTreeSet<_> =
+            cmds.iter().flat_map(|cmd| placeholder_keys(cmd)).collect();
+        let reader = super::ArtifactReader::new(self.store.as_ref());
+        let published = match reader.snapshot().await {
+            Ok(keys) => keys,
+            Err(error) => {
+                for key in keys {
+                    log::warn!("clean: could not list artifacts for placeholder {key}: {error}");
                 }
-                // Skip ${...} — shell variables pass through unchanged.
-                if i > 0 && bytes[i - 1] == b'$' {
-                    i += 1;
-                    continue;
+                return HashMap::new();
+            }
+        };
+        let names: HashMap<_, _> = published
+            .keys()
+            .iter()
+            .filter_map(|uri| {
+                uri.strip_prefix("artifact://")
+                    .map(|name| (name.to_owned(), uri))
+            })
+            .collect();
+        let mut subst_vars = HashMap::new();
+        for key in keys {
+            let Some(name) = resolve_key(key, names.keys()) else {
+                continue;
+            };
+            match published.content(names[name]).await {
+                Ok(content) => {
+                    subst_vars.insert(key.to_owned(), content.trim_end_matches('\n').to_owned());
                 }
-                let start = i;
-                i += 1;
-                while i < bytes.len() && bytes[i] != b'}' {
-                    i += 1;
-                }
-                if i >= bytes.len() {
-                    break; // unclosed brace — stop scanning this command
-                }
-                let key = &cmd[start + 1..i];
-                i += 1; // skip '}'
-                if subst_vars.contains_key(key) {
-                    continue;
-                }
-                let uri_str = format!("artifact://{key}");
-                match ArtifactRead::content(
-                    &crate::executor::gremlin::ArtifactReader::new(self.store.as_ref()),
-                    &uri_str,
-                    None,
-                )
-                .await
-                {
-                    Ok(content) => {
-                        let trimmed = content.trim_end_matches('\n').to_string();
-                        subst_vars.insert(key.to_string(), trimmed);
-                    }
-                    Err(_) => {
-                        // Unknown key — leave as-is.
-                    }
+                Err(error) => {
+                    log::warn!("clean: could not read artifact for placeholder {key}: {error}");
                 }
             }
         }
-
         subst_vars
     }
 
@@ -759,6 +748,37 @@ mod shell_tests {
     use crate::executor::gremlin::Attempt;
     use crate::executor::test_harness::GremlinBuilder;
     use std::collections::HashMap;
+
+    #[tokio::test]
+    async fn clean_commands_resolve_artifact_aliases_and_preserve_shell_references() {
+        let (_sandbox, mut worker) = GremlinBuilder::new([])
+            .random_id()
+            .inputs(HashMap::from([
+                ("plan".into(), "published plan\n".into()),
+                ("home".into(), "not the shell home".into()),
+            ]))
+            .build();
+        worker
+            .bind_argument("plan", "artifact://child_plan")
+            .await
+            .unwrap();
+        worker
+            .bind_argument("home", "artifact://HOME")
+            .await
+            .unwrap();
+        let output = worker.project_root.join("clean-output");
+        worker.clean_cmds = vec![
+            "printf '%s\\n' \"{child-plan}\" '${HOME}' > \"$GREMLINS_PROJECT_ROOT/clean-output\""
+                .into(),
+        ];
+
+        worker.clean(false).await;
+
+        assert_eq!(
+            std::fs::read_to_string(output).unwrap(),
+            "published plan\n${HOME}\n"
+        );
+    }
 
     // --- run_shell header/footer framing ---
 

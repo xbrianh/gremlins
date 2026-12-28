@@ -13,6 +13,14 @@ pub(crate) fn is_shell_reference(text: &str, start: usize) -> bool {
     start > 0 && text.as_bytes()[start - 1] == b'$'
 }
 
+/// Return placeholder keys, excluding shell-style references.
+pub(crate) fn placeholder_keys(text: &str) -> impl Iterator<Item = &str> {
+    VAR_SUB_RE.captures_iter(text).filter_map(|captures| {
+        let token = captures.get(0).unwrap();
+        (!is_shell_reference(text, token.start())).then(|| captures.get(1).unwrap().as_str())
+    })
+}
+
 /// Resolve exact names first, then underscore and hyphen aliases.
 /// Mixed separators are interchangeable too. Ambiguous fallback matches are
 /// ordered lexically so resolution never depends on hash iteration order.

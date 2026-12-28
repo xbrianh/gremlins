@@ -284,18 +284,36 @@ async fn duplicate_rejects_entire_publication_and_preserves_cursor() {
         )
         .await
         .unwrap();
+        let keys = vec!["artifact://fresh".into(), "artifact://duplicate".into()];
+        let mut checkout = Checkout::new(&ArtifactReader::new(main.as_ref()), &keys)
+            .await
+            .unwrap();
+        let mut outputs = Vec::new();
+        for key in &keys {
+            let path = checkout
+                .path_for_uri(&Uri::parse(key).unwrap())
+                .await
+                .unwrap();
+            std::fs::write(&path, b"new").unwrap();
+            checkout.commit(key, &path).await.unwrap();
+            outputs.push((key.clone(), checkout.localized_file(key).await.unwrap()));
+        }
         let before = materialize_history(main.as_ref()).unwrap();
-        assert!(publish_outputs(
+        let error = publish_outputs(
             main.as_ref(),
-            PublicationBatch::ResolvedPrimitive(vec![
-                ("artifact://fresh".into(), "https://fresh".into()),
-                ("artifact://duplicate".into(), "https://new".into()),
-            ]),
+            PublicationBatch::Primitive {
+                outputs,
+                _checkout: checkout,
+            },
             &[],
             None,
         )
         .await
-        .is_err());
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "duplicate artifact: \"artifact://duplicate\""
+        );
         assert!(!ArtifactReader::new(main.as_ref())
             .contains("artifact://fresh")
             .await
@@ -359,7 +377,6 @@ async fn publication_ignores_permitted_but_unproduced_checkout_keys() {
 #[tokio::test]
 async fn all_outputs_and_sequence_advance_share_a_snapshot() {
     let main: Box<dyn StateStore> = Box::new(temporary_store());
-    let local = tempfile::tempdir().unwrap();
     commit_entry(
         main.as_ref(),
         &[],
@@ -367,17 +384,28 @@ async fn all_outputs_and_sequence_advance_share_a_snapshot() {
         "child_index":1,"child":{"name":"leaf","type":"agent","done":false}}),
     )
     .unwrap();
+    let keys = vec!["artifact://one".into(), "artifact://two".into()];
+    let mut checkout = Checkout::new(&ArtifactReader::new(main.as_ref()), &keys)
+        .await
+        .unwrap();
     let mut outputs = Vec::new();
-    for key in ["artifact://one", "artifact://two"] {
-        let path = local.path().join(key.strip_prefix("artifact://").unwrap());
+    for key in &keys {
+        let path = checkout
+            .path_for_uri(&Uri::parse(key).unwrap())
+            .await
+            .unwrap();
         std::fs::write(&path, key).unwrap();
-        outputs.push((key.into(), path));
+        checkout.commit(key, &path).await.unwrap();
+        outputs.push((key.clone(), checkout.localized_file(key).await.unwrap()));
     }
 
     let publishing_cursor = materialize_history(main.as_ref()).unwrap()["cursor"].clone();
     publish_outputs(
         main.as_ref(),
-        PublicationBatch::ResolvedPrimitive(outputs),
+        PublicationBatch::Primitive {
+            outputs,
+            _checkout: checkout,
+        },
         &["child".into()],
         None,
     )
@@ -400,9 +428,15 @@ async fn all_outputs_and_sequence_advance_share_a_snapshot() {
             key
         );
     }
+    let checkout = Checkout::new(&ArtifactReader::new(main.as_ref()), &[])
+        .await
+        .unwrap();
     publish_outputs(
         main.as_ref(),
-        PublicationBatch::ResolvedPrimitive(vec![]),
+        PublicationBatch::Primitive {
+            outputs: vec![],
+            _checkout: checkout,
+        },
         &[],
         None,
     )
@@ -433,14 +467,26 @@ async fn independent_branches_complete_without_lost_updates() {
         for name in ["left", "right"] {
             let main = main.clone();
             tasks.push(tokio::spawn(async move {
-                let file = tempfile::NamedTempFile::new().unwrap();
-                std::fs::write(file.path(), name).unwrap();
+                let key = format!("artifact://{name}");
+                let mut checkout = Checkout::new(
+                    &ArtifactReader::new(main.as_ref()),
+                    std::slice::from_ref(&key),
+                )
+                .await
+                .unwrap();
+                let path = checkout
+                    .path_for_uri(&Uri::parse(&key).unwrap())
+                    .await
+                    .unwrap();
+                std::fs::write(&path, name).unwrap();
+                checkout.commit(&key, &path).await.unwrap();
+                let outputs = vec![(key.clone(), checkout.localized_file(&key).await.unwrap())];
                 publish_outputs(
                     main.as_ref(),
-                    PublicationBatch::ResolvedPrimitive(vec![(
-                        format!("artifact://{name}"),
-                        file.path().to_owned(),
-                    )]),
+                    PublicationBatch::Primitive {
+                        outputs,
+                        _checkout: checkout,
+                    },
                     &["branches".into(), name.into()],
                     None,
                 )

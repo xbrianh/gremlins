@@ -3595,7 +3595,19 @@ mod attachment_tests {
     }
 
     pub(super) fn rendered_attachment(live: &mut TestArea, app: &App) -> String {
-        screen_app::compose(live, app, None).unwrap();
+        rendered_attachment_at(live, app, chrono::Utc::now())
+    }
+
+    fn rendered_attachment_at(
+        live: &mut TestArea,
+        app: &App,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> String {
+        live.bind_target(&app.selected_target);
+        let gremlin_count = app.gremlin_count_str();
+        let mut ctx = screen_app::render_context(app, &gremlin_count);
+        ctx.now = now;
+        live.compose_context(&ctx).unwrap();
         let buffer = live.backend().buffer();
         buffer
             .content
@@ -3854,7 +3866,8 @@ mod attachment_tests {
         ] {
             render_execution_frame(&mut live, &target, &record("execution", event));
         }
-        let before = rendered_attachment(&mut live, &app);
+        let now = chrono::Utc::now();
+        let before = rendered_attachment_at(&mut live, &app, now);
         let corr = "r:run:s:review:x:execution:y:exec"
             .parse::<gremlins::events::CorrId>()
             .unwrap()
@@ -3871,7 +3884,7 @@ mod attachment_tests {
                 frame["ts"] = serde_json::json!({"invalid":true});
                 assert!(gremlins::log_record::LogRecord::from_value(&frame).is_err());
                 render_execution_frame(&mut live, &target, &frame);
-                assert_eq!(rendered_attachment(&mut live, &app), before);
+                assert_eq!(rendered_attachment_at(&mut live, &app, now), before);
             }
         }
     }

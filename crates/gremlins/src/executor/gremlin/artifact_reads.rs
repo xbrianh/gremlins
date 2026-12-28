@@ -56,6 +56,13 @@ impl<'a> ArtifactReader<'a> {
         )
     }
 
+    pub(super) async fn snapshot(&self) -> Result<ArtifactSnapshot<'a>, StateError> {
+        Ok(ArtifactSnapshot {
+            store: self.store,
+            keys: self.keys().await?,
+        })
+    }
+
     async fn has_listed_key(&self, key: &str) -> Result<bool, StateError> {
         Ok(self.keys().await?.iter().any(|listed| listed == key))
     }
@@ -93,6 +100,28 @@ impl<'a> ArtifactReader<'a> {
             .cloned()
             .collect();
         self.store.regular_artifacts(&selected).await
+    }
+}
+
+pub(super) struct ArtifactSnapshot<'a> {
+    store: &'a dyn StateStore,
+    keys: Vec<String>,
+}
+
+impl ArtifactSnapshot<'_> {
+    pub(super) fn keys(&self) -> &[String] {
+        &self.keys
+    }
+
+    pub(super) async fn content(&self, uri: &str) -> Result<String, Box<dyn std::error::Error>> {
+        if self
+            .keys
+            .binary_search_by(|key| key.as_str().cmp(uri))
+            .is_err()
+        {
+            return Err(Box::new(MissingArtifact { key: uri.into() }));
+        }
+        decode_artifact_content(self.store.read_artifact(uri).await?, uri, None)
     }
 }
 

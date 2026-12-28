@@ -28,13 +28,10 @@
 /// Check for a runtime `{KEY}` reference, excluding shell `${KEY}` references.
 /// Runtime references accept either hyphens or underscores in key names.
 pub(crate) fn key_referenced_in_text(key: &str, text: &str) -> bool {
-    use crate::interpolation::{is_shell_reference, resolve_key, VAR_SUB_RE};
+    use crate::interpolation::{placeholder_keys, resolve_key};
 
     let name = key.to_owned();
-    VAR_SUB_RE.captures_iter(text).any(|captures| {
-        !is_shell_reference(text, captures.get(0).unwrap().start())
-            && resolve_key(&captures[1], std::iter::once(&name)).is_some()
-    })
+    placeholder_keys(text).any(|key| resolve_key(key, std::iter::once(&name)).is_some())
 }
 
 pub mod agent;
