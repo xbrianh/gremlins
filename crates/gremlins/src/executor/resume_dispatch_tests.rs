@@ -94,11 +94,12 @@ async fn nested_repeat_resumes_later_iteration_twice_without_replaying_committed
     assert_eq!(cursor["child"]["child_index"], 1);
     assert_eq!(cursor["child"]["child"]["name"], "leaf");
     validate_resume_cursor(&stages, &cursor).unwrap();
-    let keys_before = view.artifact_keys().await;
+    let keys_before = view.artifact_keys().await.unwrap();
     assert_eq!(keys_before, vec!["artifact://1~inner~1/result.txt"]);
     assert!(!view
         .artifact_keys()
         .await
+        .unwrap()
         .contains(&"artifact://1~inner~2/result.txt".to_string()));
     assert_eq!(count(root, "before"), 1);
     assert_eq!(count(root, "first"), 2);
@@ -110,10 +111,11 @@ async fn nested_repeat_resumes_later_iteration_twice_without_replaying_committed
     let stage = next(&mut resumed).await;
     interrupt(&stage, &mut resumed, root, 3).await;
     assert_eq!(view.saved_cursor(), cursor);
-    assert_eq!(view.artifact_keys().await, keys_before);
+    assert_eq!(view.artifact_keys().await.unwrap(), keys_before);
     assert!(!view
         .artifact_keys()
         .await
+        .unwrap()
         .contains(&"artifact://1~inner~2/result.txt".to_string()));
     assert_eq!(count(root, "first"), 2);
     assert_eq!(count(root, "before"), 1);
@@ -135,7 +137,7 @@ async fn nested_repeat_resumes_later_iteration_twice_without_replaying_committed
     ] {
         assert_eq!(count(root, name), expected, "{name}");
     }
-    let mut keys = view.artifact_keys().await;
+    let mut keys = view.artifact_keys().await.unwrap();
     keys.sort();
     assert_eq!(
         keys,
@@ -221,6 +223,7 @@ async fn committed_last_child_boundary_finishes_parent_without_replaying_child()
     assert!(view
         .artifact_keys()
         .await
+        .unwrap()
         .contains(&"artifact://committed.txt".to_string()));
     assert_eq!(view.saved_cursor()["done"], true);
 }
@@ -420,6 +423,7 @@ async fn missing_required_input_fails_before_command_and_can_resume_after_bindin
     assert!(!view
         .artifact_keys()
         .await
+        .unwrap()
         .contains(&"artifact://result.txt".to_string()));
     let mut still_missing = reopen(&gremlin, stages.clone(), root);
     let stage = next(&mut still_missing).await;
@@ -432,6 +436,7 @@ async fn missing_required_input_fails_before_command_and_can_resume_after_bindin
     assert!(!view
         .artifact_keys()
         .await
+        .unwrap()
         .contains(&"artifact://result.txt".to_string()));
     still_missing.arrange_provided_required_input().await;
     let mut resumed = reopen(&still_missing, stages, root);
@@ -443,6 +448,7 @@ async fn missing_required_input_fails_before_command_and_can_resume_after_bindin
     assert!(view
         .artifact_keys()
         .await
+        .unwrap()
         .contains(&"artifact://result.txt".to_string()));
     assert_eq!(view.saved_cursor()["done"], true);
 }

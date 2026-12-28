@@ -135,7 +135,7 @@ async fn routine_reads_skip_history_replay() {
     )
     .await
     .unwrap();
-    let entry = serde_json::json!({"cursor":{"name":"earlier"},"outputs":{}});
+    let entry = serde_json::json!({"cursor":{"name":"earlier"},"outputs":[]});
     let mut state = serde_json::json!({
         "attempt":"current",
         "cursor":{"name":"current"},
@@ -159,7 +159,7 @@ async fn routine_reads_skip_history_replay() {
 
     let before = history::REPLAYS.get();
     let reader = ArtifactReader::new(store.as_ref());
-    assert!(reader.contains("artifact://out").await);
+    assert!(reader.contains("artifact://out").await.unwrap());
     assert_eq!(
         reader
             .bound_regular_files(&["artifact://out".into()])

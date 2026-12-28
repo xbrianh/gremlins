@@ -22,7 +22,10 @@ impl Gremlin {
         store: &super::ArtifactReader<'_>,
         requested: &[String],
     ) -> Result<Vec<String>, RunError> {
-        let registered = store.keys().await;
+        let registered = store
+            .keys()
+            .await
+            .map_err(|error| RunError::Message(error.to_string()))?;
         if requested.is_empty() {
             return Ok(registered);
         }
@@ -40,7 +43,8 @@ impl Gremlin {
     pub(in crate::executor) async fn assert_registered_inputs(&self, expected: &[&str]) {
         let mut actual = crate::executor::gremlin::ArtifactReader::new(self.state.as_ref())
             .keys()
-            .await;
+            .await
+            .unwrap();
         actual.sort();
         assert_eq!(actual, expected);
     }
@@ -251,7 +255,7 @@ impl Gremlin {
         );
         super::artifact_reads::set_listed_keys(
             &mut child,
-            super::artifact_reads::listed_keys(&parent),
+            super::artifact_reads::listed_keys(&parent)?,
         );
         Self::initialize_progress(&mut child);
         child.insert(

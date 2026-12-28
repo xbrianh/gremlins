@@ -66,9 +66,9 @@ impl CommittedHistory {
         use serde_json::json;
 
         let entry = json!({"cursor":{"name":"work", "type":"exec", "done":true},
-            "outputs":{"artifact://result":"original"}});
+            "outputs":["artifact://original"]});
         let mut changed_entry = entry.clone();
-        changed_entry["outputs"]["artifact://result"] = json!("modified");
+        changed_entry["outputs"][0] = json!("artifact://modified");
         let mut changed_map = starting.clone();
         let mut recorded = starting;
         let append = prepare_history_append(&mut recorded, &entry).unwrap();

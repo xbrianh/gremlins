@@ -53,7 +53,7 @@ async fn published_bytes_persist_and_roundtrip() {
         let store: &dyn StateStore = &store;
         for bytes in [&[0x00, 0xFF, 0x41][..], &[][..], &[0xFE, 0x25][..]] {
             publish_bytes(store, &uri, bytes).await.unwrap();
-            assert!(ArtifactReader::new(store).contains(key).await);
+            assert!(ArtifactReader::new(store).contains(key).await.unwrap());
             assert_eq!(
                 store.read_checkpoint().unwrap().decode_object().unwrap()["artifacts"],
                 serde_json::json!([key])
@@ -94,7 +94,7 @@ async fn published_file_preserves_payload_and_permissions() {
         }
         publish_file(store, &uri, &src).await.unwrap();
         std::fs::remove_file(&src).unwrap();
-        assert!(ArtifactReader::new(store).contains(key).await);
+        assert!(ArtifactReader::new(store).contains(key).await.unwrap());
         assert_eq!(
             ArtifactReader::new(store)
                 .read_bound_bytes(key)
@@ -171,13 +171,18 @@ async fn test_content_reads_file_containing_uri_text() {
 }
 
 #[tokio::test]
-async fn test_keys_returns_registered_keys() {
-    let store: Box<dyn StateStore> = Box::new(temporary_store());
-    write_file(store.as_ref(), "a", "").await;
-    write_file(store.as_ref(), "b", "").await;
-    let mut keys = ArtifactReader::new(store.as_ref()).keys().await;
-    keys.sort();
-    assert_eq!(keys, vec!["artifact://a", "artifact://b"]);
+async fn artifact_key_lookups_reject_malformed_publication_list() {
+    let store = temporary_store();
+    write_file(&store, "a", "").await;
+    let snapshot = store.read_checkpoint().unwrap();
+    let mut state = snapshot.decode_object().unwrap();
+    state.insert("artifacts".into(), "corrupt".into());
+    store
+        .replace_checkpoint(snapshot.version(), &serde_json::to_vec(&state).unwrap())
+        .unwrap();
+    let reader = ArtifactReader::new(&store);
+    assert!(reader.keys().await.is_err());
+    assert!(reader.contains("artifact://a").await.is_err());
 }
 
 #[tokio::test]
@@ -217,7 +222,7 @@ async fn test_checkout_cases() {
             for (key, bytes) in files {
                 let uri = format!("artifact://{key}");
                 assert_eq!(
-                    checkout.contains(&uri).await,
+                    checkout.contains(&uri).await.unwrap(),
                     selected.contains(&key),
                     "{name}: registration {key}"
                 );
@@ -256,12 +261,11 @@ async fn test_checkout_cases() {
                 .commit(&denied.to_string(), output.to_str().unwrap())
                 .await
                 .is_err());
-            assert!(!checkout.contains(&denied.to_string()).await);
-            assert!(
-                !ArtifactReader::new(store)
-                    .contains(&denied.to_string())
-                    .await
-            );
+            assert!(!checkout.contains(&denied.to_string()).await.unwrap());
+            assert!(!ArtifactReader::new(store)
+                .contains(&denied.to_string())
+                .await
+                .unwrap());
             let mut after = checkout.keys().await;
             after.sort();
             assert_eq!(

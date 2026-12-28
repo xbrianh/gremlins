@@ -142,7 +142,7 @@ impl<S> GremlinView<S> {
     }
 
     /// Read currently registered produced artifact keys.
-    pub(in crate::executor) async fn artifact_keys(&self) -> Vec<String> {
+    pub(in crate::executor) async fn artifact_keys(&self) -> Result<Vec<String>, StateError> {
         crate::executor::gremlin::ArtifactReader::new(self.store.as_ref())
             .keys()
             .await

@@ -291,7 +291,7 @@ pub(crate) async fn persist_compacted_conversation_with_context(
         .await?;
 
     // Enumerate registered artifacts: turns are unbounded and may have gaps.
-    let keys = ArtifactReader::new(store).keys().await;
+    let keys = ArtifactReader::new(store).keys().await?;
     for key in keys {
         let Some(name) = key.strip_prefix("artifact://conversation/") else {
             continue;
@@ -501,6 +501,7 @@ mod tests {
         assert!(ArtifactReader::new(store.as_ref())
             .keys()
             .await
+            .unwrap()
             .contains(&conversation_uri(1)));
         let cleared = ArtifactRead::content(
             &ArtifactReader::new(store.as_ref()),

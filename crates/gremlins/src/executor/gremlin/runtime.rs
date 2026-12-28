@@ -25,20 +25,26 @@ impl Gremlin {
         Ok(())
     }
 
-    pub(in crate::executor) async fn skip_guard_exists(&self, text: &str, scope: &str) -> bool {
+    pub(in crate::executor) async fn skip_guard_exists(
+        &self,
+        text: &str,
+        scope: &str,
+    ) -> Result<bool, RunError> {
         let Some(key) = crate::artifacts::loop_refs::replace_loop_references(text, scope) else {
-            return false;
+            return Ok(false);
         };
         if key.is_empty() {
-            return false;
+            return Ok(false);
         }
         let store = self.state.as_ref();
-        crate::executor::gremlin::ArtifactReader::new(store)
+        Ok(crate::executor::gremlin::ArtifactReader::new(store)
             .contains(&key)
             .await
+            .map_err(|error| RunError::Message(error.to_string()))?
             || crate::executor::gremlin::ArtifactReader::new(store)
                 .contains(&format!("artifact://{key}"))
                 .await
+                .map_err(|error| RunError::Message(error.to_string()))?)
     }
 
     pub(in crate::executor) async fn run_applicable_bootstrap(
@@ -190,7 +196,7 @@ impl Gremlin {
                 &definition.bootstrap,
                 &self.stage_inputs,
             )
-            .await;
+            .await?;
         }
 
         let env = resolve_env(

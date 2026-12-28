@@ -26,7 +26,7 @@ async fn recorded_rewind_retains_published_child_artifact() {
     let prefix = json!({"name":"branch", "type":"sequence", "done":false,
         "iteration":1, "child_index":0,
         "child":{"name":"prefix", "type":"exec", "done":true}});
-    let history = json!([{"cursor":prefix, "outputs":{keep:null}}]);
+    let history = json!([{"cursor":prefix, "outputs":[keep]}]);
     let snapshot = json!({
         "id":id, "artifacts":[keep],
         "cursor":{"name":"branch", "type":"sequence", "done":true,

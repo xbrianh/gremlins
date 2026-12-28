@@ -162,11 +162,11 @@ fn retained_keys(
         .into_iter()
         .flatten()
     {
-        if let Some(outputs) = entry.get("outputs").and_then(Value::as_object) {
-            for key in outputs.keys() {
-                known.insert(key.clone());
+        if let Some(outputs) = entry.get("outputs").and_then(Value::as_array) {
+            for key in outputs.iter().filter_map(Value::as_str) {
+                known.insert(key.to_owned());
                 if before(stages, &entry["cursor"], cursor) {
-                    keep.insert(key.clone());
+                    keep.insert(key.to_owned());
                 } else {
                     keep.remove(key);
                 }
@@ -202,7 +202,7 @@ pub(in crate::executor) async fn plan(
     {
         return Err("no execution publication provenance to rewind".into());
     }
-    let registered = store.read_keys().await.map_err(|e| e.to_string())?;
+    let registered = store.keys().await.map_err(|e| e.to_string())?;
     let cursor = build_cursor(state, &path, &[]).await?;
     crate::executor::run::validate_resume_cursor(stages, &cursor)?;
     let keys = retained_keys(registered, stages, state, &cursor);
@@ -400,7 +400,7 @@ mod tests {
                 {"cursor": nested(2, 4, 91)},
                 {"cursor": frame("other", 2, 0, frame("inner", 3, 0,
                     json!({"name":"work", "iteration":92})))},
-                {"outputs": {}}
+                {"outputs":[]}
             ],
             "cursor": nested(3, 3, 93)
         });
@@ -434,8 +434,8 @@ mod tests {
             sequence("loop", vec![exec("target", "true")]),
         ];
         let state = json!({"progress_history": [
-            {"cursor": {"name":"gate"}, "outputs":{}},
-            {"cursor": frame("loop", 8, 0, json!({"name":"target"})), "outputs":{}}
+            {"cursor": {"name":"gate"}, "outputs":[]},
+            {"cursor": frame("loop", 8, 0, json!({"name":"target"})), "outputs":[]}
         ]});
         let prefix = retained_history(&stages, state.as_object().unwrap(), &json!({"name":"gate"}));
         let rewound = json!({"progress_history":prefix, "cursor":{"name":"gate"}});
@@ -532,8 +532,8 @@ mod tests {
             ])
             .map(str::to_owned);
         let state = json!({"progress_history": [
-            {"cursor":{"name":"early"}, "outputs":{"artifact://early":{}, "artifact://overwritten":{}}},
-            {"cursor":{"name":"target"}, "outputs":{"artifact://target":{}, "artifact://overwritten":{}}}
+            {"cursor":{"name":"early"}, "outputs":["artifact://early", "artifact://overwritten"]},
+            {"cursor":{"name":"target"}, "outputs":["artifact://target", "artifact://overwritten"]}
         ]});
         let keys = retained_keys(
             registered,

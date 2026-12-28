@@ -193,7 +193,15 @@ pub(in crate::executor) async fn prepare_exec(
         })?;
         // Optional binds are skipped when a sibling already committed the URI.
         // Check against the main state (the authority for what exists).
-        if !optional && main_state.contains(&uri_str).await {
+        if !optional
+            && main_state
+                .contains(&uri_str)
+                .await
+                .map_err(|error| ExecError::Generic {
+                    name: name.clone(),
+                    detail: error.to_string(),
+                })?
+        {
             return Err(ExecError::Generic {
                 name: name.clone(),
                 detail: format!("artifact {uri_str:?} is already produced — duplicate producer"),
@@ -533,7 +541,7 @@ mod tests {
         .unwrap();
         let err = commit_exec(&prepared, &mut checkout).await.unwrap_err();
         assert!(matches!(err, ExecError::MissingArtifact { .. }));
-        assert!(!checkout.contains("artifact://out.txt").await);
+        assert!(!checkout.contains("artifact://out.txt").await.unwrap());
     }
 
     #[tokio::test]
@@ -558,7 +566,7 @@ mod tests {
         .await
         .unwrap();
         commit_exec(&prepared, &mut checkout).await.unwrap();
-        assert!(!checkout.contains("artifact://out.txt").await);
+        assert!(!checkout.contains("artifact://out.txt").await.unwrap());
     }
 
     #[tokio::test]
@@ -585,7 +593,7 @@ mod tests {
         fs::write(&prepared.output_paths["out"], "data").unwrap();
         let produced = commit_exec(&prepared, &mut checkout).await.unwrap();
         assert_eq!(produced, ["artifact://out.txt"]);
-        assert!(checkout.contains("artifact://out.txt").await);
+        assert!(checkout.contains("artifact://out.txt").await.unwrap());
     }
 
     // --- run_shell integration: injection payloads are not executed ---

@@ -63,7 +63,7 @@ fn recorded_exec(sandbox: &Sandbox, name: &str, guarded: bool) -> Value {
 async fn artifact_snapshot(id: &str) -> BTreeMap<String, String> {
     let view = GremlinView::from(id).unwrap();
     let mut result = BTreeMap::new();
-    for key in view.artifact_keys().await {
+    for key in view.artifact_keys().await.unwrap() {
         result.insert(key.clone(), view.content(&key, None).await.unwrap());
     }
     result

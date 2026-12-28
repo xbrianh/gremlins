@@ -5,7 +5,7 @@ use std::io::{Error as IoError, ErrorKind};
 use std::path::{Component, Path, PathBuf};
 
 use super::gremlin::ArtifactReader;
-use super::state::contracts::{decode_artifact_content, ArtifactRead, MissingArtifact};
+use super::state::contracts::{decode_artifact_content, ArtifactRead, MissingArtifact, StateError};
 use crate::artifacts::uri::Uri;
 
 #[derive(Debug)]
@@ -149,8 +149,8 @@ fn checked_name(uri: &Uri) -> Result<PathBuf, IoError> {
 
 #[async_trait::async_trait]
 impl ArtifactRead for Checkout {
-    async fn contains(&self, key: &str) -> bool {
-        self.bindings.contains_key(key)
+    async fn contains(&self, key: &str) -> Result<bool, StateError> {
+        Ok(self.bindings.contains_key(key))
     }
 
     async fn content(&self, key: &str, json_path: Option<&str>) -> Result<String, Box<dyn Error>> {

@@ -495,9 +495,8 @@ pub enum ArtifactSource {
 #[async_trait::async_trait]
 pub trait ArtifactRead: Send + Sync {
     /// Whether the key is published, independently of payload availability.
-    /// A checkpoint lookup failure conservatively treats the key as occupied
-    /// for duplicate guards. This boolean probe must never authorize payload reads.
-    async fn contains(&self, key: &str) -> bool;
+    /// Checkpoint lookup and decoding failures are returned to the caller.
+    async fn contains(&self, key: &str) -> Result<bool, StateError>;
     async fn content(
         &self,
         uri: &str,

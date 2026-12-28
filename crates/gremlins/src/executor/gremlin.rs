@@ -505,7 +505,9 @@ mod result_assertions {
     impl DirectRunResult {
         pub(crate) async fn assert_artifact_registered(&self, key: &str, expected: bool) {
             assert_eq!(
-                ArtifactRead::contains(&ArtifactReader::new(self.store.as_ref()), key).await,
+                ArtifactRead::contains(&ArtifactReader::new(self.store.as_ref()), key)
+                    .await
+                    .unwrap(),
                 expected,
                 "artifact: {key}"
             );
@@ -601,7 +603,8 @@ impl Gremlin {
                 &ArtifactReader::new(self.state.as_ref()),
                 key
             )
-            .await,
+            .await
+            .unwrap(),
             expected,
             "artifact: {key}"
         );
@@ -1508,15 +1511,13 @@ fn project_root_for(definition_path: &Path) -> PathBuf {
 /// An empty value is skipped, matching the Python initializer this replaces: a
 /// stage input the operator left blank is indistinguishable from one they never
 /// supplied, and registering it would create an empty artifact that a later
-/// `skip_if_exists` check would read as satisfied. Failures are logged and
-/// skipped too — a stage input that cannot be written is worth complaining
-/// about, but it must not abort a launch, because the stage that wanted the
-/// artifact will report it precisely.
+/// `skip_if_exists` check would read as satisfied. Payload write failures are
+/// logged; checkpoint read, validation and publication failures fail launch.
 async fn register_stage_inputs(
     state: &dyn StateStore,
     bootstrap: &Bootstrap,
     stage_inputs: &HashMap<String, String>,
-) {
+) -> Result<(), RunError> {
     let source_keys: Vec<String> = bootstrap
         .source
         .as_ref()
@@ -1527,18 +1528,23 @@ async fn register_stage_inputs(
             continue;
         }
         let uri_str = format!("artifact://{key}");
-        if ArtifactReader::new(state).contains(&uri_str).await {
+        if ArtifactReader::new(state)
+            .contains(&uri_str)
+            .await
+            .map_err(|error| RunError::Message(error.to_string()))?
+        {
             continue;
         }
         match Uri::parse(&uri_str) {
             Ok(uri) => {
-                if let Err(error) = publish_bytes(state, &uri, value.as_bytes()).await {
-                    log::warn!("launch: could not register stage input {key:?}: {error}");
-                }
+                binding_edits::publish_stage_input(state, &uri, value.as_bytes())
+                    .await
+                    .map_err(|error| RunError::Message(error.to_string()))?;
             }
             Err(error) => log::warn!("launch: invalid stage input URI {uri_str:?}: {error}"),
         }
     }
+    Ok(())
 }
 
 /// A fork's identity field: the caller's value when non-empty, else the

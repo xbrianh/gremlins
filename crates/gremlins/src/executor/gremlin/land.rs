@@ -59,6 +59,7 @@ impl LandPreparation {
                 &key,
             )
             .await
+            .map_err(|error| RunError::Message(error.to_string()))?
             {
                 keys.push(key);
             }

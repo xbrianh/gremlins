@@ -35,7 +35,8 @@ impl ChatGptOutputObserver {
             assert!(
                 !crate::executor::gremlin::ArtifactReader::new(store.as_ref())
                     .contains(uri)
-                    .await,
+                    .await
+                    .unwrap(),
                 "premature commit of {uri}"
             );
         }

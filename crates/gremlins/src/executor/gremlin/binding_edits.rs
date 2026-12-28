@@ -27,13 +27,32 @@ async fn publish(
     source: ArtifactSource,
 ) -> Result<(), Box<dyn std::error::Error>> {
     store.write_artifact(uri, source).await?;
+    publish_key(store, uri)?;
+    Ok(())
+}
+
+pub(super) async fn publish_stage_input(
+    store: &dyn StateStore,
+    uri: &Uri,
+    bytes: &[u8],
+) -> Result<(), StateError> {
+    if let Err(error) = store
+        .write_artifact(uri, ArtifactSource::Bytes(bytes.to_vec()))
+        .await
+    {
+        log::warn!("launch: could not register stage input {uri}: {error}");
+        return Ok(());
+    }
+    publish_key(store, uri)
+}
+
+fn publish_key(store: &dyn StateStore, uri: &Uri) -> Result<(), StateError> {
     edit_checkpoint(store, |checkpoint| {
-        let mut keys = listed_keys(checkpoint);
+        let mut keys = listed_keys(checkpoint)?;
         keys.insert(uri.to_string());
         set_listed_keys(checkpoint, keys);
         Ok::<_, StateError>(Change::Write(()))
-    })?;
-    Ok(())
+    })
 }
 
 pub(in crate::executor) async fn prepare_binding_namespace(

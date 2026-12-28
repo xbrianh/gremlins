@@ -216,7 +216,7 @@ async fn run_stage_scoped(
         if !admitted {
             if gremlin
                 .skip_guard_exists(stage.skip_if_exists(), &gremlin.loop_iter)
-                .await
+                .await?
             {
                 emit_corr_event(
                     &invocation.corr_id(),
@@ -365,7 +365,7 @@ async fn run_sequence(
         // Guard before body: skip/stops if artifact exists.
         if !(admitted && iteration == start_iteration)
             && !skip_guard.is_empty()
-            && gremlin.skip_guard_exists(skip_guard, &loop_iter).await
+            && gremlin.skip_guard_exists(skip_guard, &loop_iter).await?
         {
             emit_corr_event(
                 &invocation.corr_id(),
@@ -418,7 +418,7 @@ async fn run_sequence(
         }
 
         // Guard after body: produced artifact stops loop.
-        if !skip_guard.is_empty() && gremlin.skip_guard_exists(skip_guard, &loop_iter).await {
+        if !skip_guard.is_empty() && gremlin.skip_guard_exists(skip_guard, &loop_iter).await? {
             let msg = "stopped (artifact produced)".to_string();
             emit_corr_event(&invocation.corr_id(), EventKind::info(msg));
             stopped = true;

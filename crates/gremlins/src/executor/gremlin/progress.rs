@@ -44,13 +44,10 @@ pub(in crate::executor) async fn publish_outputs(
                 .await
                 .map_err(|error| StateError::Other(error.to_string()))?;
         }
-        let mut keys = listed_keys(&state);
+        let mut keys = listed_keys(&state)?;
         keys.extend(chosen.iter().map(|(key, _)| key.clone()));
         set_listed_keys(&mut state, keys);
-        let outputs = chosen
-            .into_iter()
-            .map(|(key, _)| (key, Value::Null))
-            .collect();
+        let outputs = chosen.into_iter().map(|(key, _)| key).collect();
         let append = plan_completion(&mut state, cursor_path, outputs)?;
         check_cancelled(&cancellation)?;
         if store.replace_checkpoint_with_append(
@@ -88,7 +85,7 @@ fn select_outputs<'a>(
     state: &Map<String, Value>,
     targets: &'a [PublicationTarget],
 ) -> Result<Vec<(String, &'a ArtifactSource)>, StateError> {
-    let listed = listed_keys(state);
+    let listed = listed_keys(state)?;
     let mut accepted = std::collections::BTreeMap::new();
     for (primary, alias, source) in targets {
         if let Some(alias) = alias {
@@ -212,7 +209,7 @@ impl Gremlin {
     }
 
     pub(in crate::executor) fn complete_cursor(&self, path: &[String]) -> Result<(), StateError> {
-        self.commit_cursor_change(|current| Ok(((), plan_completion(current, path, Map::new())?)))
+        self.commit_cursor_change(|current| Ok(((), plan_completion(current, path, Vec::new())?)))
     }
 
     #[cfg(test)]
@@ -639,7 +636,7 @@ fn compact_cursor(cursor: &Value) -> Value {
     compact.into()
 }
 
-fn progress_entry(state: &Map<String, Value>, outputs: Map<String, Value>) -> Value {
+fn progress_entry(state: &Map<String, Value>, outputs: Vec<String>) -> Value {
     let cursor = compact_cursor(state.get("cursor").unwrap_or(&Value::Null));
     serde_json::json!({"cursor": cursor, "outputs": outputs})
 }
@@ -699,7 +696,7 @@ fn plan_entry(
         state.insert("cursor".into(), frame);
     }
     update_stage_timestamp(state, previous);
-    let entry = progress_entry(state, Map::new());
+    let entry = progress_entry(state, Vec::new());
     history::prepare(state, &entry)
 }
 
@@ -707,7 +704,7 @@ fn plan_entry(
 fn plan_completion(
     state: &mut Map<String, Value>,
     path: &[String],
-    outputs: Map<String, Value>,
+    outputs: Vec<String>,
 ) -> Result<CheckpointAppend, StateError> {
     let entry = progress_entry(state, outputs);
     let append = history::prepare(state, &entry)?;
@@ -743,7 +740,7 @@ pub(in crate::executor) fn commit_completion(
 ) -> Result<(), StateError> {
     let snapshot = store.read_checkpoint()?;
     let mut state = snapshot.decode_object()?;
-    let append = plan_completion(&mut state, path, Map::new())?;
+    let append = plan_completion(&mut state, path, Vec::new())?;
     assert!(matches!(
         store.replace_checkpoint_with_append(
             snapshot.version(),

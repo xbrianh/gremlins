@@ -87,7 +87,12 @@ pub async fn resolve_interpolation_map(
             let json_path = caps.get(2).map(|m| m.as_str());
             let content_raw = caps.get(3).is_some() || caps.get(4).is_some();
 
-            if optional && !artifacts.contains(&uri_str).await {
+            if optional
+                && !artifacts
+                    .contains(&uri_str)
+                    .await
+                    .map_err(|error| ResolveError::Other(Box::new(error)))?
+            {
                 log::debug!(
                     "resolve: {var:?} = content({uri_str:?})? -> (empty, artifact not registered)"
                 );
@@ -107,12 +112,6 @@ pub async fn resolve_interpolation_map(
                         trimmed.len()
                     );
                     result.insert(var.clone(), trimmed);
-                }
-                Err(_e) if optional => {
-                    log::debug!(
-                        "resolve: {var:?} = content({uri_str:?})? -> (empty, content failed)"
-                    );
-                    result.insert(var.clone(), String::new());
                 }
                 Err(e) => {
                     if let Some(ma) = e.downcast_ref::<MissingArtifact>() {

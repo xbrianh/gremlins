@@ -142,7 +142,7 @@ impl Gremlin {
         let backing = source.as_ref();
         let snapshot = history::read_planning_state(backing).map_err(|e| e.to_string())?;
         let keys = crate::executor::gremlin::ArtifactReader::new(backing)
-            .read_keys()
+            .keys()
             .await
             .map_err(|e| e.to_string())?;
         crate::executor::rewind::recorded_child_seed(id.as_str(), snapshot, keys, path).await
@@ -325,7 +325,9 @@ impl Gremlin {
                 .localized_file(&key)
                 .await
                 .map_err(|error| RunError::Message(error.to_string()))?;
-            if ArtifactRead::contains(&super::ArtifactReader::new(self.state.as_ref()), &key).await
+            if ArtifactRead::contains(&super::ArtifactReader::new(self.state.as_ref()), &key)
+                .await
+                .map_err(|error| RunError::Message(error.to_string()))?
             {
                 return Err(RunError::Message(
                     state::contracts::DuplicateArtifact { key }.to_string(),

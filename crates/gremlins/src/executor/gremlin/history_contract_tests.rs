@@ -50,7 +50,7 @@ fn full_trees_suppress_failed_replay_without_changing_checkpoints() {
 #[test]
 fn zero_history_boundary_preserves_inline_history_and_conditional_publication() {
     let filesystem = temporary_store();
-    let inline = serde_json::json!([{"cursor":{"name":"inline"},"outputs":{}}]);
+    let inline = serde_json::json!([{"cursor":{"name":"inline"},"outputs":[]}]);
     for complete in [false, true] {
         {
             let store: &dyn StateStore = &filesystem;
@@ -99,8 +99,8 @@ fn zero_history_boundary_preserves_inline_history_and_conditional_publication() 
 #[test]
 fn appended_history_replays_and_survives_resume() {
     let store = temporary_store();
-    let winner = json!({"cursor":{"name":"winner"},"outputs":{}});
-    let next = json!({"cursor":{"name":"next"},"outputs":{}});
+    let winner = json!({"cursor":{"name":"winner"},"outputs":[]});
+    let next = json!({"cursor":{"name":"next"},"outputs":[]});
     let mut committed = 0;
     for entry in [&winner, &next] {
         let current = store.read_checkpoint().unwrap();
@@ -147,7 +147,7 @@ fn publication_history_does_not_grow_state_checkpoint() {
     let store = temporary_store();
     for iteration in 0..1000 {
         let snapshot = store.read_checkpoint().unwrap();
-        let append = prepare_history_append(&mut state, &json!({"cursor":{"name":"loop","iteration":iteration},"outputs":{format!("artifact://{iteration}"):"binding"}})).unwrap();
+        let append = prepare_history_append(&mut state, &json!({"cursor":{"name":"loop","iteration":iteration},"outputs":[format!("artifact://{iteration}")]})).unwrap();
         assert_eq!(
             store
                 .replace_checkpoint_with_append(

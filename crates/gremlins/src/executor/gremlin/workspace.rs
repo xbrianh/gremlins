@@ -243,7 +243,10 @@ impl Gremlin {
             return Ok(());
         }
         let source = crate::executor::gremlin::ArtifactReader::new(child.teardown.store.as_ref());
-        let keys = source.keys().await;
+        let keys = source
+            .keys()
+            .await
+            .map_err(|error| RunError::Message(error.to_string()))?;
         let mut outputs = Vec::new();
         for key in keys {
             let bytes = source

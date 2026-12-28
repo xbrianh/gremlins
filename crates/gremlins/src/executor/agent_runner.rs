@@ -176,7 +176,15 @@ pub(in crate::executor) async fn prepare_agent(
         })?;
         // Optional binds are skipped when a sibling already committed the URI.
         // Check against the main state (the authority for what exists).
-        if !optional && main_state.contains(&uri_str).await {
+        if !optional
+            && main_state
+                .contains(&uri_str)
+                .await
+                .map_err(|error| AgentError::Generic {
+                    name: name.clone(),
+                    detail: error.to_string(),
+                })?
+        {
             return Err(AgentError::Generic {
                 name: name.clone(),
                 detail: format!("artifact {uri_str:?} is already produced — duplicate producer"),
@@ -813,7 +821,7 @@ mod tests {
         .unwrap();
         std::fs::write(&prepared.outputs[0].path, "").unwrap();
         commit_agent(&prepared, &mut checkout).await.unwrap();
-        assert!(checkout.contains("artifact://out.md").await);
+        assert!(checkout.contains("artifact://out.md").await.unwrap());
     }
 
     #[tokio::test]
@@ -849,8 +857,8 @@ mod tests {
         let err = commit_agent(&prepared, &mut checkout).await.unwrap_err();
         assert!(matches!(err, AgentError::MissingArtifact { key, .. } if key == "b"));
         // The file that was written is still committed.
-        assert!(checkout.contains("artifact://a.md").await);
-        assert!(!checkout.contains("artifact://b.md").await);
+        assert!(checkout.contains("artifact://a.md").await.unwrap());
+        assert!(!checkout.contains("artifact://b.md").await.unwrap());
     }
 
     #[tokio::test]
@@ -888,8 +896,8 @@ mod tests {
         std::fs::write(&required.path, "content").unwrap();
         let produced = commit_agent(&prepared, &mut checkout).await.unwrap();
         assert_eq!(produced, ["artifact://a.md"]);
-        assert!(checkout.contains("artifact://a.md").await);
-        assert!(!checkout.contains("artifact://b.md").await);
+        assert!(checkout.contains("artifact://a.md").await.unwrap());
+        assert!(!checkout.contains("artifact://b.md").await.unwrap());
     }
 
     #[tokio::test]

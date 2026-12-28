@@ -9,14 +9,21 @@ use std::path::Path;
 
 pub(in crate::executor) const ARTIFACTS: &str = "artifacts";
 
-pub(in crate::executor) fn listed_keys(state: &Map<String, Value>) -> BTreeSet<String> {
-    state
-        .get(ARTIFACTS)
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .map(str::to_owned)
+pub(in crate::executor) fn listed_keys(
+    state: &Map<String, Value>,
+) -> Result<BTreeSet<String>, StateError> {
+    let Some(value) = state.get(ARTIFACTS) else {
+        return Ok(BTreeSet::new());
+    };
+    let keys = value.as_array().ok_or_else(|| {
+        StateError::Other("invalid artifacts field: expected an array of strings".into())
+    })?;
+    keys.iter()
+        .map(|key| {
+            key.as_str().map(str::to_owned).ok_or_else(|| {
+                StateError::Other("invalid artifacts field: expected string entries".into())
+            })
+        })
         .collect()
 }
 
@@ -41,18 +48,16 @@ impl<'a> ArtifactReader<'a> {
         Self { store }
     }
 
-    pub(in crate::executor) async fn keys(&self) -> Vec<String> {
-        self.read_keys().await.unwrap_or_default()
-    }
-
-    pub(in crate::executor) async fn read_keys(&self) -> Result<Vec<String>, StateError> {
-        Ok(listed_keys(&self.store.read_checkpoint()?.decode_object()?)
-            .into_iter()
-            .collect())
+    pub(in crate::executor) async fn keys(&self) -> Result<Vec<String>, StateError> {
+        Ok(
+            listed_keys(&self.store.read_checkpoint()?.decode_object()?)?
+                .into_iter()
+                .collect(),
+        )
     }
 
     async fn has_listed_key(&self, key: &str) -> Result<bool, StateError> {
-        Ok(self.read_keys().await?.iter().any(|listed| listed == key))
+        Ok(self.keys().await?.iter().any(|listed| listed == key))
     }
 
     pub(super) async fn read_bound_bytes(
@@ -81,7 +86,7 @@ impl<'a> ArtifactReader<'a> {
         &self,
         keys: &[String],
     ) -> Result<HashSet<String>, Box<dyn std::error::Error>> {
-        let listed = self.read_keys().await?;
+        let listed = self.keys().await?;
         let selected: Vec<_> = keys
             .iter()
             .filter(|key| listed.contains(key))
@@ -93,14 +98,8 @@ impl<'a> ArtifactReader<'a> {
 
 #[async_trait::async_trait]
 impl ArtifactRead for ArtifactReader<'_> {
-    async fn contains(&self, key: &str) -> bool {
-        match self.has_listed_key(key).await {
-            Ok(present) => present,
-            Err(error) => {
-                log::warn!("cannot check artifact key {key:?}: {error}; treating it as occupied");
-                true
-            }
-        }
+    async fn contains(&self, key: &str) -> Result<bool, StateError> {
+        self.has_listed_key(key).await
     }
     async fn content(
         &self,

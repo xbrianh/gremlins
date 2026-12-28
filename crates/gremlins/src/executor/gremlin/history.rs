@@ -97,6 +97,14 @@ fn suppress_failed_replay(state: &mut Map<String, Value>) {
 }
 
 fn materialize_bytes(state: &mut Map<String, Value>, bytes: &[u8]) -> Result<(), StateError> {
+    if let Some(history) = state.get("progress_history") {
+        let entries = history
+            .as_array()
+            .ok_or_else(|| StateError::Other("invalid progress history".into()))?;
+        for entry in entries {
+            validate_entry(entry)?;
+        }
+    }
     let Some(committed) = boundary(state)? else {
         return Ok(());
     };
@@ -116,15 +124,23 @@ fn materialize_bytes(state: &mut Map<String, Value>, bytes: &[u8]) -> Result<(),
             .ok_or_else(|| StateError::Other("incomplete progress history entry".into()))?;
         for line in records.split(|byte| *byte == b'\n') {
             let entry: Value = serde_json::from_slice(line)?;
-            if !entry.get("cursor").is_some_and(Value::is_object)
-                || !entry.get("outputs").is_some_and(Value::is_object)
-            {
-                return Err(StateError::Other("invalid progress history entry".into()));
-            }
+            validate_entry(&entry)?;
             apply_history_entry(&mut candidate, entry)?;
         }
     }
     *state = candidate;
+    Ok(())
+}
+
+fn validate_entry(entry: &Value) -> Result<(), StateError> {
+    if !entry.get("cursor").is_some_and(Value::is_object)
+        || !entry
+            .get("outputs")
+            .and_then(Value::as_array)
+            .is_some_and(|outputs| outputs.iter().all(Value::is_string))
+    {
+        return Err(StateError::Other("invalid progress history entry".into()));
+    }
     Ok(())
 }
 
@@ -151,12 +167,12 @@ fn apply_history_entry(state: &mut Map<String, Value>, entry: Value) -> Result<(
         .as_array_mut()
         .ok_or_else(|| StateError::Other("invalid progress history".into()))?;
     let key = occurrence_key(&entry["cursor"]);
-    if entry["outputs"].as_object().is_some_and(Map::is_empty) {
+    if entry["outputs"].as_array().is_some_and(Vec::is_empty) {
         history.retain(|previous| {
             !previous
                 .get("outputs")
-                .and_then(Value::as_object)
-                .is_some_and(Map::is_empty)
+                .and_then(Value::as_array)
+                .is_some_and(Vec::is_empty)
                 || occurrence_key(&previous["cursor"]) != key
         });
     }
@@ -179,7 +195,7 @@ mod tests {
                 json!({"name":"loop","type":"sequence",
                 "iteration":iteration,"child_index":0}),
             );
-            let entry = json!({"cursor": state["cursor"], "outputs": {}});
+            let entry = json!({"cursor": state["cursor"], "outputs": []});
             for _ in 0..2 {
                 let append = prepare(&mut state, &entry).unwrap();
                 journal.extend_from_slice(append.suffix());

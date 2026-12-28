@@ -86,7 +86,7 @@ fn cursor_stage_changes_persist_timestamps() {
 #[test]
 fn history_retains_completed_nested_iteration_and_repeat_enters() {
     let main: Box<dyn StateStore> = Box::new(temporary_store());
-    let prior = json!({"cursor":{"name":"prior"},"outputs":{}});
+    let prior = json!({"cursor":{"name":"prior"},"outputs":[]});
     let predecessor = main.read_checkpoint().unwrap();
     let mut state = Map::new();
     state.insert("progress_history".into(), json!([prior.clone()]));
@@ -123,7 +123,7 @@ fn history_retains_completed_nested_iteration_and_repeat_enters() {
     assert_eq!(history[1]["cursor"]["child"]["iteration"], 8);
     assert!(history[1]["cursor"]["child"].get("scope").is_none());
     assert_eq!(history[2]["cursor"]["iteration"], 3);
-    assert!(history.iter().all(|entry| entry["outputs"] == json!({})));
+    assert!(history.iter().all(|entry| entry["outputs"] == json!([])));
     assert_eq!(snapshot["cursor"]["done"], true);
     assert!(snapshot["cursor"].get("child").is_none());
 }
@@ -190,12 +190,16 @@ async fn branch_publication_handles_primary_and_alias_collisions_and_is_idempote
     assert_eq!(snapshot[ARTIFACTS].as_array().unwrap().len(), 5);
     let history = snapshot["progress_history"].as_array().unwrap();
     assert_eq!(history.len(), 2);
-    assert_eq!(history[1]["outputs"].as_object().unwrap().len(), 3);
+    assert_eq!(history[1]["outputs"].as_array().unwrap().len(), 3);
     assert_eq!(history[1]["cursor"]["branches"]["child"]["done"], false);
-    assert!(history[1]["outputs"].get("artifact://skipped").is_none());
-    assert!(history[1]["outputs"]
-        .get("artifact://child/skipped")
-        .is_none());
+    assert!(!history[1]["outputs"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("artifact://skipped")));
+    assert!(!history[1]["outputs"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("artifact://child/skipped")));
     assert_eq!(
         ArtifactRead::content(
             &ArtifactReader::new(main.as_ref()),
@@ -233,11 +237,10 @@ async fn branch_publication_handles_primary_and_alias_collisions_and_is_idempote
         .unwrap(),
         "existing"
     );
-    assert!(
-        !ArtifactReader::new(main.as_ref())
-            .contains("artifact://skipped")
-            .await
-    );
+    assert!(!ArtifactReader::new(main.as_ref())
+        .contains("artifact://skipped")
+        .await
+        .unwrap());
     assert_eq!(
         ArtifactReader::new(main.as_ref())
             .content("artifact://child/skipped", None)
@@ -291,11 +294,10 @@ async fn duplicate_rejects_entire_publication_and_preserves_cursor() {
         )
         .await
         .is_err());
-        assert!(
-            !ArtifactReader::new(main.as_ref())
-                .contains("artifact://fresh")
-                .await
-        );
+        assert!(!ArtifactReader::new(main.as_ref())
+            .contains("artifact://fresh")
+            .await
+            .unwrap());
         assert_eq!(materialize_history(main.as_ref()), before);
     }
 }
@@ -385,7 +387,10 @@ async fn publication_ignores_permitted_but_unproduced_checkout_keys() {
             .unwrap(),
         "output"
     );
-    assert!(!ArtifactReader::new(main.as_ref()).contains(&keys[1]).await);
+    assert!(!ArtifactReader::new(main.as_ref())
+        .contains(&keys[1])
+        .await
+        .unwrap());
     assert_eq!(materialize_history(main.as_ref())["cursor"]["done"], true);
 }
 
@@ -424,7 +429,7 @@ async fn all_outputs_and_sequence_advance_share_a_snapshot() {
     let history = snapshot["progress_history"].as_array().unwrap();
     assert_eq!(history.len(), 2);
     assert_eq!(history[1]["cursor"], publishing_cursor);
-    assert_eq!(history[1]["outputs"].as_object().unwrap().len(), 2);
+    assert_eq!(history[1]["outputs"].as_array().unwrap().len(), 2);
     for key in ["artifact://one", "artifact://two"] {
         assert_eq!(
             ArtifactRead::content(&ArtifactReader::new(main.as_ref()), key, None)
@@ -447,7 +452,7 @@ async fn all_outputs_and_sequence_advance_share_a_snapshot() {
         completed["progress_history"][2]["cursor"],
         snapshot["cursor"]
     );
-    assert_eq!(completed["progress_history"][2]["outputs"], json!({}));
+    assert_eq!(completed["progress_history"][2]["outputs"], json!([]));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -487,13 +492,21 @@ async fn independent_branches_complete_without_lost_updates() {
         let snapshot = materialize_history(main.as_ref());
         assert_eq!(snapshot["cursor"]["branches"]["left"]["done"], true);
         assert_eq!(snapshot["cursor"]["branches"]["right"]["done"], true);
-        assert_eq!(ArtifactReader::new(main.as_ref()).keys().await.len(), 2);
+        assert_eq!(
+            ArtifactReader::new(main.as_ref())
+                .keys()
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
 
         let history = snapshot["progress_history"].as_array().unwrap();
         for name in ["left", "right"] {
-            assert!(history
-                .iter()
-                .any(|entry| entry["outputs"].get(format!("artifact://{name}")).is_some()));
+            assert!(history.iter().any(|entry| entry["outputs"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(format!("artifact://{name}")))));
         }
     }
 }

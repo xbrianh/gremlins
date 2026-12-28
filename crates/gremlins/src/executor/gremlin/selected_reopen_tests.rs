@@ -203,7 +203,7 @@ fn successor_success_cases() {
                     "{name}: parent invocations"
                 );
                 assert_eq!(
-                    ArtifactReader::new(forked.as_ref()).keys().await,
+                    ArtifactReader::new(forked.as_ref()).keys().await.unwrap(),
                     vec!["artifact://a".to_string()],
                     "{name}: keys"
                 );
@@ -221,7 +221,8 @@ fn successor_success_cases() {
                 assert!(
                     !ArtifactReader::new(forked.as_ref())
                         .contains("artifact://b")
-                        .await,
+                        .await
+                        .unwrap(),
                     "{name}: excluded key"
                 );
                 assert_eq!(

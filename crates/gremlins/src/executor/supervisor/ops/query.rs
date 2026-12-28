@@ -66,7 +66,10 @@ pub(crate) async fn handle_artifact(request: &Value, registry: &Arc<RunRegistry>
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     if list {
-        let keys = view.artifact_keys().await;
+        let keys = match view.artifact_keys().await {
+            Ok(keys) => keys,
+            Err(error) => return error_response(&format!("gremlin {id}: {error}")),
+        };
         return ok_response(serde_json::json!({ "id": id, "keys": keys }));
     }
 

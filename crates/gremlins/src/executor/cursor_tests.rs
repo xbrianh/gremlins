@@ -120,7 +120,7 @@ async fn publication_barrier(agent: bool, interrupt: bool) {
         let pending = view.saved_cursor();
         assert_eq!(pending["name"], "writer");
         assert_eq!(pending["type"], if agent { "agent" } else { "exec" });
-        let keys = view.artifact_keys().await;
+        let keys = view.artifact_keys().await.unwrap();
         assert!(!keys.contains(&"artifact://one.txt".to_owned()));
         assert!(!keys.contains(&"artifact://two.txt".to_owned()));
         if !interrupt {
@@ -133,7 +133,7 @@ async fn publication_barrier(agent: bool, interrupt: bool) {
     }
     if interrupt {
         assert_eq!(view.saved_cursor()["name"], "writer");
-        let keys = view.artifact_keys().await;
+        let keys = view.artifact_keys().await.unwrap();
         assert!(!keys.contains(&"artifact://one.txt".to_owned()));
         assert!(!keys.contains(&"artifact://two.txt".to_owned()));
         // Release the backend or command still running after the future was dropped.
@@ -143,7 +143,7 @@ async fn publication_barrier(agent: bool, interrupt: bool) {
         }
     } else {
         assert_eq!(view.saved_cursor()["done"], true);
-        let keys = view.artifact_keys().await;
+        let keys = view.artifact_keys().await.unwrap();
         assert!(keys.contains(&"artifact://one.txt".to_owned()));
         assert!(keys.contains(&"artifact://two.txt".to_owned()));
     }
@@ -198,7 +198,7 @@ async fn failed_writer_keeps_pending_leaf_and_no_outputs(agent: bool, cancel: bo
         result = &mut execution => panic!("primitive completed before barrier: {result:?}"),
         () = wait_for(&ready) => {}
     }
-    let keys = view.artifact_keys().await;
+    let keys = view.artifact_keys().await.unwrap();
     assert!(!keys.contains(&"artifact://one.txt".to_owned()));
     assert!(!keys.contains(&"artifact://two.txt".to_owned()));
     if cancel {
@@ -215,7 +215,7 @@ async fn failed_writer_keeps_pending_leaf_and_no_outputs(agent: bool, cancel: bo
     let pending = view.saved_cursor();
     assert_eq!(pending["name"], "writer");
     assert_eq!(pending["type"], if agent { "agent" } else { "exec" });
-    let keys = view.artifact_keys().await;
+    let keys = view.artifact_keys().await.unwrap();
     assert!(!keys.contains(&"artifact://one.txt".to_owned()));
     assert!(!keys.contains(&"artifact://two.txt".to_owned()));
 }
@@ -315,7 +315,7 @@ async fn duplicate_publication(agent: bool) {
         .unwrap();
     let view = GremlinView::from(gremlin.id().as_str()).unwrap();
     assert!(run_stage(&stage, &mut gremlin).await.is_err());
-    let keys = view.artifact_keys().await;
+    let keys = view.artifact_keys().await.unwrap();
     assert!(!keys.contains(&"artifact://one.txt".to_owned()));
     assert_eq!(view.saved_cursor()["name"], "writer");
 }
@@ -365,7 +365,7 @@ async fn missing_required_output_does_not_publish_sibling(agent: bool) {
             .expect("writer with a missing output must finish")
             .is_err()
     );
-    let keys = view.artifact_keys().await;
+    let keys = view.artifact_keys().await.unwrap();
     assert!(!keys.contains(&"artifact://one.txt".to_owned()));
     assert!(!keys.contains(&"artifact://two.txt".to_owned()));
     let pending = view.saved_cursor();
@@ -438,7 +438,7 @@ async fn retrying_failed_agent_publishes_outputs_and_completes_cursor() {
         "{result:?}"
     );
     run_stage(&stage, &mut gremlin).await.unwrap();
-    let keys = view.artifact_keys().await;
+    let keys = view.artifact_keys().await.unwrap();
     assert!(keys.contains(&"artifact://one.txt".to_owned()));
     assert!(keys.contains(&"artifact://two.txt".to_owned()));
     assert_eq!(view.saved_cursor()["done"], true);
