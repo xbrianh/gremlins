@@ -37,19 +37,15 @@ pub(in crate::executor) use artifact_reads::ArtifactReader;
 pub(crate) use artifact_reads::ArtifactReader;
 mod binding_edits;
 #[cfg(test)]
-use binding_edits::bind;
-#[cfg(test)]
 use binding_edits::prepare_binding_namespace;
 #[cfg(not(test))]
 pub(in crate::executor) use binding_edits::publish_bytes;
 #[cfg(test)]
 pub(crate) use binding_edits::publish_bytes;
 #[cfg(test)]
-use binding_edits::publish_captured_binding;
-#[cfg(test)]
 use binding_edits::publish_file;
 #[cfg(not(test))]
-use binding_edits::{prepare_binding_namespace, publish_captured_binding, publish_file};
+use binding_edits::{prepare_binding_namespace, publish_file};
 mod bootstrap_outputs;
 mod checkpoint_edit;
 mod conversations;
@@ -135,8 +131,6 @@ pub(in crate::executor) mod snapshot;
 #[cfg(test)]
 pub(in crate::executor) use resume::{prepare_rewind_destination, publish_rewind};
 mod discovery;
-#[cfg(test)]
-mod required_binding_tests;
 #[cfg(test)]
 mod required_store_tests;
 mod runtime;
@@ -511,29 +505,17 @@ mod result_assertions {
     impl DirectRunResult {
         pub(crate) async fn assert_artifact_registered(&self, key: &str, expected: bool) {
             assert_eq!(
-                ArtifactRead::data_uri(&ArtifactReader::new(self.store.as_ref()), key)
-                    .await
-                    .is_ok(),
+                ArtifactRead::contains(&ArtifactReader::new(self.store.as_ref()), key).await,
                 expected,
                 "artifact: {key}"
             );
         }
 
-        pub(in crate::executor) async fn assert_committed_file(&self, key: &str) {
-            let committed = ArtifactRead::data_uri(&ArtifactReader::new(self.store.as_ref()), key)
+        pub(crate) async fn assert_committed_file(&self, key: &str) {
+            ArtifactReader::new(self.store.as_ref())
+                .read_bound_bytes(key)
                 .await
-                .unwrap();
-            assert!(
-                Path::new(&committed).is_file(),
-                "committed artifact is not a file"
-            );
-        }
-
-        pub(crate) async fn assert_checkout_differs(&self, key: &str, original: &Path) {
-            let committed = ArtifactRead::data_uri(&ArtifactReader::new(self.store.as_ref()), key)
-                .await
-                .unwrap();
-            assert_ne!(committed, original.to_string_lossy());
+                .expect("committed artifact payload");
         }
     }
 }
@@ -613,48 +595,16 @@ impl Gremlin {
         }
     }
 
-    pub(in crate::executor) fn competing_rewind<'a>(
-        &'a self,
-        keep: &'a str,
-    ) -> impl std::future::Future<Output = impl Fn(&Self) + 'static> + 'a {
-        let baseline = history::materialize(self.state.as_ref());
-        async move {
-            let prepared = prepare_rewind_destination(&baseline).unwrap();
-            let successor = publish_rewind(self.state.as_ref(), &baseline, &[], &prepared)
-                .await
-                .unwrap();
-            publish_bytes(
-                successor.as_ref(),
-                &Uri::parse(keep).unwrap(),
-                b"new attempt",
-            )
-            .await
-            .unwrap();
-            materialized_equality(baseline)
-        }
-    }
-
     pub(in crate::executor) async fn assert_artifact_registered(&self, key: &str, expected: bool) {
         assert_eq!(
-            super::state::contracts::ArtifactRead::data_uri(
+            super::state::contracts::ArtifactRead::contains(
                 &ArtifactReader::new(self.state.as_ref()),
                 key
             )
-            .await
-            .is_ok(),
+            .await,
             expected,
             "artifact: {key}"
         );
-    }
-
-    pub(in crate::executor) async fn assert_artifact_binding(&self, key: &str, expected: &str) {
-        let actual = super::state::contracts::ArtifactRead::data_uri(
-            &ArtifactReader::new(self.state.as_ref()),
-            key,
-        )
-        .await
-        .unwrap();
-        assert_eq!(actual, expected, "artifact: {key}");
     }
 
     pub(in crate::executor) async fn assert_artifact_text(&self, uri: &str, expected: &str) {
@@ -1125,7 +1075,7 @@ impl Gremlin {
         id: &str,
         artifact: &str,
         content: &str,
-    ) -> Result<String, String> {
+    ) -> Result<(), String> {
         let state = discovery::required(id).map_err(|e| format!("gremlin {id}: {e}"))?;
         let status = scalar_string(raw_checkpoint(state.as_ref()).get("status"));
         if status != "done" && status != "stopped" {
@@ -1577,7 +1527,7 @@ async fn register_stage_inputs(
             continue;
         }
         let uri_str = format!("artifact://{key}");
-        if ArtifactReader::new(state).data_uri(&uri_str).await.is_ok() {
+        if ArtifactReader::new(state).contains(&uri_str).await {
             continue;
         }
         match Uri::parse(&uri_str) {

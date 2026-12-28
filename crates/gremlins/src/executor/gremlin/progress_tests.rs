@@ -1,7 +1,7 @@
 //! Cursor transitions and output publication on real backings.
 
-use super::artifact_reads::{ArtifactReader, OUTPUTS};
-use super::binding_edits::{bind, publish_bytes};
+use super::artifact_reads::{ArtifactReader, ARTIFACTS};
+use super::binding_edits::publish_bytes;
 use super::history::materialize as materialize_history;
 use super::progress::{commit_completion, commit_entry, publish_outputs, PublicationBatch};
 use crate::artifacts::uri::Uri;
@@ -141,13 +141,17 @@ async fn branch_publication_handles_primary_and_alias_collisions_and_is_idempote
         }}),
     )
     .unwrap();
-    bind(main.as_ref(), "artifact://existing", "https://old-alias")
-        .await
-        .unwrap();
-    bind(
+    publish_bytes(
         main.as_ref(),
-        "artifact://child/skipped",
-        "https://old-primary",
+        &Uri::parse("artifact://existing").unwrap(),
+        b"old-alias",
+    )
+    .await
+    .unwrap();
+    publish_bytes(
+        main.as_ref(),
+        &Uri::parse("artifact://child/skipped").unwrap(),
+        b"old-primary",
     )
     .await
     .unwrap();
@@ -162,7 +166,7 @@ async fn branch_publication_handles_primary_and_alias_collisions_and_is_idempote
         .unwrap();
         let key = format!("artifact://{key}");
         let source = ArtifactReader::new(local.as_ref())
-            .data_uri(&key)
+            .read_bound_bytes(&key)
             .await
             .unwrap();
         let primary = match key.as_str() {
@@ -183,10 +187,10 @@ async fn branch_publication_handles_primary_and_alias_collisions_and_is_idempote
     .unwrap();
     let snapshot = materialize_history(main.as_ref());
     assert_eq!(snapshot["cursor"]["branches"]["child"]["done"], true);
-    assert_eq!(snapshot[OUTPUTS].as_object().unwrap().len(), 3);
+    assert_eq!(snapshot[ARTIFACTS].as_array().unwrap().len(), 5);
     let history = snapshot["progress_history"].as_array().unwrap();
     assert_eq!(history.len(), 2);
-    assert_eq!(history[1]["outputs"], snapshot[OUTPUTS]);
+    assert_eq!(history[1]["outputs"].as_object().unwrap().len(), 3);
     assert_eq!(history[1]["cursor"]["branches"]["child"]["done"], false);
     assert!(history[1]["outputs"].get("artifact://skipped").is_none());
     assert!(history[1]["outputs"]
@@ -214,10 +218,10 @@ async fn branch_publication_handles_primary_and_alias_collisions_and_is_idempote
     );
     assert_eq!(
         ArtifactReader::new(main.as_ref())
-            .data_uri("artifact://existing")
+            .content("artifact://existing", None)
             .await
             .unwrap(),
-        "https://old-alias"
+        "old-alias"
     );
     assert_eq!(
         ArtifactRead::content(
@@ -229,16 +233,17 @@ async fn branch_publication_handles_primary_and_alias_collisions_and_is_idempote
         .unwrap(),
         "existing"
     );
-    assert!(ArtifactReader::new(main.as_ref())
-        .data_uri("artifact://skipped")
-        .await
-        .is_err());
+    assert!(
+        !ArtifactReader::new(main.as_ref())
+            .contains("artifact://skipped")
+            .await
+    );
     assert_eq!(
         ArtifactReader::new(main.as_ref())
-            .data_uri("artifact://child/skipped")
+            .content("artifact://child/skipped", None)
             .await
             .unwrap(),
-        "https://old-primary"
+        "old-primary"
     );
     drop(local);
     publish_outputs(main.as_ref(), PublicationBatch::Branch(vec![]), &path, None)
@@ -258,28 +263,6 @@ async fn branch_publication_handles_primary_and_alias_collisions_and_is_idempote
 }
 
 #[tokio::test]
-async fn branch_copy_failure_preserves_outputs_and_completion() {
-    let main: Box<dyn StateStore> = Box::new(temporary_store());
-    let missing = tempfile::tempdir().unwrap();
-    commit_entry(main.as_ref(), &[], json!({"type":"branch","done":false})).unwrap();
-    let before = materialize_history(main.as_ref());
-    assert!(publish_outputs(
-        main.as_ref(),
-        PublicationBatch::Branch(vec![(
-            "artifact://branch/missing".into(),
-            "artifact://missing".into(),
-            missing.path().join("absent").to_string_lossy().into_owned(),
-        )]),
-        &[],
-        None
-    )
-    .await
-    .is_err());
-    assert_eq!(materialize_history(main.as_ref()), before);
-    assert!(ArtifactReader::new(main.as_ref()).keys().await.is_empty());
-}
-
-#[tokio::test]
 async fn duplicate_rejects_entire_publication_and_preserves_cursor() {
     {
         let main: Box<dyn StateStore> = Box::new(temporary_store());
@@ -289,9 +272,13 @@ async fn duplicate_rejects_entire_publication_and_preserves_cursor() {
             json!({"name":"leaf", "type":"exec", "done":false}),
         )
         .unwrap();
-        bind(main.as_ref(), "artifact://duplicate", "https://old")
-            .await
-            .unwrap();
+        publish_bytes(
+            main.as_ref(),
+            &Uri::parse("artifact://duplicate").unwrap(),
+            b"old",
+        )
+        .await
+        .unwrap();
         let before = materialize_history(main.as_ref());
         assert!(publish_outputs(
             main.as_ref(),
@@ -304,10 +291,11 @@ async fn duplicate_rejects_entire_publication_and_preserves_cursor() {
         )
         .await
         .is_err());
-        assert!(ArtifactReader::new(main.as_ref())
-            .data_uri("artifact://fresh")
-            .await
-            .is_err());
+        assert!(
+            !ArtifactReader::new(main.as_ref())
+                .contains("artifact://fresh")
+                .await
+        );
         assert_eq!(materialize_history(main.as_ref()), before);
     }
 }
@@ -316,7 +304,7 @@ async fn duplicate_rejects_entire_publication_and_preserves_cursor() {
 async fn input_only_checkout_advances_without_republishing_input() {
     let main: Box<dyn StateStore> = Box::new(temporary_store());
     let input = "artifact://plan.md";
-    let original = publish_bytes(main.as_ref(), &Uri::parse(input).unwrap(), b"plan")
+    publish_bytes(main.as_ref(), &Uri::parse(input).unwrap(), b"plan")
         .await
         .unwrap();
     commit_entry(
@@ -334,7 +322,10 @@ async fn input_only_checkout_advances_without_republishing_input() {
     );
     publish_outputs(
         main.as_ref(),
-        PublicationBatch::Primitive(vec![], checkout),
+        PublicationBatch::Primitive {
+            outputs: vec![],
+            _checkout: checkout,
+        },
         &[],
         None,
     )
@@ -342,13 +333,13 @@ async fn input_only_checkout_advances_without_republishing_input() {
     .unwrap();
     let snapshot = materialize_history(main.as_ref());
     assert_eq!(snapshot["cursor"]["done"], true);
-    assert_eq!(snapshot[OUTPUTS], json!({}));
+    assert_eq!(snapshot[ARTIFACTS], json!([input]));
     assert_eq!(
         ArtifactReader::new(main.as_ref())
-            .data_uri(input)
+            .content(input, None)
             .await
             .unwrap(),
-        original
+        "plan"
     );
 }
 
@@ -375,11 +366,14 @@ async fn publication_ignores_permitted_but_unproduced_checkout_keys() {
     assert_eq!(checkout.keys().await, keys[..1]);
     let outputs = vec![(
         keys[0].clone(),
-        ArtifactRead::data_uri(&checkout, &keys[0]).await.unwrap(),
+        checkout.localized_file(&keys[0]).await.unwrap(),
     )];
     publish_outputs(
         main.as_ref(),
-        PublicationBatch::Primitive(outputs, checkout),
+        PublicationBatch::Primitive {
+            outputs,
+            _checkout: checkout,
+        },
         &[],
         None,
     )
@@ -391,17 +385,14 @@ async fn publication_ignores_permitted_but_unproduced_checkout_keys() {
             .unwrap(),
         "output"
     );
-    assert!(ArtifactReader::new(main.as_ref())
-        .data_uri(&keys[1])
-        .await
-        .is_err());
+    assert!(!ArtifactReader::new(main.as_ref()).contains(&keys[1]).await);
     assert_eq!(materialize_history(main.as_ref())["cursor"]["done"], true);
 }
 
 #[tokio::test]
 async fn all_outputs_and_sequence_advance_share_a_snapshot() {
     let main: Box<dyn StateStore> = Box::new(temporary_store());
-    let local: Box<dyn StateStore> = Box::new(temporary_store());
+    let local = tempfile::tempdir().unwrap();
     commit_entry(
         main.as_ref(),
         &[],
@@ -411,17 +402,11 @@ async fn all_outputs_and_sequence_advance_share_a_snapshot() {
     .unwrap();
     let mut outputs = Vec::new();
     for key in ["artifact://one", "artifact://two"] {
-        publish_bytes(local.as_ref(), &Uri::parse(key).unwrap(), key.as_bytes())
-            .await
-            .unwrap();
-        outputs.push((
-            key.to_owned(),
-            ArtifactReader::new(local.as_ref())
-                .data_uri(key)
-                .await
-                .unwrap(),
-        ));
+        let path = local.path().join(key.strip_prefix("artifact://").unwrap());
+        std::fs::write(&path, key).unwrap();
+        outputs.push((key.into(), path));
     }
+
     let publishing_cursor = materialize_history(main.as_ref())["cursor"].clone();
     publish_outputs(
         main.as_ref(),
@@ -435,21 +420,11 @@ async fn all_outputs_and_sequence_advance_share_a_snapshot() {
     assert_eq!(snapshot["cursor"]["child_index"], 2);
     assert_eq!(snapshot["cursor"]["iteration"], 2);
     assert!(snapshot["cursor"].get("child").is_none());
-    assert_eq!(snapshot[OUTPUTS].as_object().unwrap().len(), 2);
+    assert_eq!(snapshot[ARTIFACTS].as_array().unwrap().len(), 2);
     let history = snapshot["progress_history"].as_array().unwrap();
     assert_eq!(history.len(), 2);
     assert_eq!(history[1]["cursor"], publishing_cursor);
-    assert_eq!(history[1]["outputs"], snapshot[OUTPUTS]);
-    for key in ["artifact://one", "artifact://two"] {
-        let destination = history[1]["outputs"][key].as_str().unwrap();
-        assert_eq!(
-            destination,
-            ArtifactReader::new(main.as_ref())
-                .data_uri(key)
-                .await
-                .unwrap()
-        );
-    }
+    assert_eq!(history[1]["outputs"].as_object().unwrap().len(), 2);
     for key in ["artifact://one", "artifact://two"] {
         assert_eq!(
             ArtifactRead::content(&ArtifactReader::new(main.as_ref()), key, None)
@@ -491,11 +466,13 @@ async fn independent_branches_complete_without_lost_updates() {
         for name in ["left", "right"] {
             let main = main.clone();
             tasks.push(tokio::spawn(async move {
+                let file = tempfile::NamedTempFile::new().unwrap();
+                std::fs::write(file.path(), name).unwrap();
                 publish_outputs(
                     main.as_ref(),
                     PublicationBatch::ResolvedPrimitive(vec![(
                         format!("artifact://{name}"),
-                        format!("https://{name}"),
+                        file.path().to_owned(),
                     )]),
                     &["branches".into(), name.into()],
                     None,

@@ -58,14 +58,17 @@ async fn regression(nested: bool) {
             "echo run >> '{}'; printf stable-done > {{result}}",
             root.join("done").display()
         ))
-        .output("result", output("artifact://{cwd}/{loop_iter}/done.txt"))
+        .output(
+            "result",
+            output("artifact://workspace{cwd}/{loop_iter}/done.txt"),
+        )
         .build()
         .unwrap();
     let leaf = ExecBuilder::new("leaf")
         .interpolate("approval", "content(\"artifact://1~rounds~1/approved.txt\")?")
         .cmd(format!(
             "test {{approval}} = approved || exit 23; echo run >> '{0}/leaf'; if test $(wc -l < '{0}/leaf') -ge 2; then while test ! -f '{0}/release'; do sleep 0.02; done; fi; printf stable-leaf > {{result}}", root.display()))
-        .output("result", output("artifact://{cwd}/{loop_iter}/leaf.txt"))
+        .output("result", output("artifact://workspace{cwd}/{loop_iter}/leaf.txt"))
         .build().unwrap();
     let pending = if nested {
         ParallelBuilder::new("inner")
@@ -189,7 +192,7 @@ async fn regression(nested: bool) {
         }
         let child = GremlinView::from(&child_id).unwrap().status_view();
         format!(
-            "artifact://{}/1~rounds~{ordinal}/{name}.txt",
+            "artifact://workspace{}/1~rounds~{ordinal}/{name}.txt",
             child.workdir.display()
         )
     };

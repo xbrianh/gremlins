@@ -94,6 +94,7 @@ fn successor_success_cases() {
         ("non_hyphenated_id", "mygremlin", "first", "second"),
     ];
     for (name, id, initial_stage, target_stage) in cases {
+        let keys = ["artifact://a".to_string()];
         with_sandbox(None, |sandbox| {
             let rt = tokio::runtime::Runtime::new().unwrap();
             let (store, source, mut prepared) = rt.block_on(async {
@@ -152,7 +153,7 @@ fn successor_success_cases() {
                     );
                 }
 
-                let prepared = super::prepare_rewind_destination(&rewind).unwrap();
+                let prepared = super::prepare_rewind_destination(&rewind, &keys).unwrap();
                 (store, source, prepared)
             });
 
@@ -161,18 +162,10 @@ fn successor_success_cases() {
             }
 
             rt.block_on(async {
-                let forked = super::publish_rewind(
-                    store.as_ref(),
-                    &source,
-                    &["artifact://a".to_string()],
-                    &prepared,
-                )
-                .await
-                .unwrap();
+                let forked = super::publish_rewind(store.as_ref(), &source, &keys, &prepared)
+                    .await
+                    .unwrap();
 
-                if name == "preserved_keys" {
-                    assert_eq!(forked.read_checkpoint().unwrap().bytes(), prepared);
-                }
                 let child = forked
                     .read_checkpoint()
                     .expect("read published child checkpoint")
@@ -226,10 +219,9 @@ fn successor_success_cases() {
                     "{name}: content"
                 );
                 assert!(
-                    ArtifactReader::new(forked.as_ref())
-                        .data_uri("artifact://b")
-                        .await
-                        .is_err(),
+                    !ArtifactReader::new(forked.as_ref())
+                        .contains("artifact://b")
+                        .await,
                     "{name}: excluded key"
                 );
                 assert_eq!(

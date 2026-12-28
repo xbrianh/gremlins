@@ -239,20 +239,20 @@ impl Gremlin {
         name: &str,
     ) -> Result<(), RunError> {
         self.flush_accounting().await?;
-        // The registered job repeats this exact-path check under its physical locks.
         if super::progress::cursor_done(&super::raw_checkpoint(self.state.as_ref()), branch_path) {
             return Ok(());
         }
         let source = crate::executor::gremlin::ArtifactReader::new(child.teardown.store.as_ref());
         let keys = source.keys().await;
-        let outputs = Self::resolve_publication_sources(&source, &keys).await?;
-        let outputs = outputs
-            .into_iter()
-            .map(|(key, source)| {
-                let bare = key.strip_prefix("artifact://").unwrap_or(&key);
-                (format!("artifact://{name}/{bare}"), key, source)
-            })
-            .collect();
+        let mut outputs = Vec::new();
+        for key in keys {
+            let bytes = source
+                .read_bound_bytes(&key)
+                .await
+                .map_err(|error| RunError::Message(error.to_string()))?;
+            let bare = key.strip_prefix("artifact://").unwrap_or(&key);
+            outputs.push((format!("artifact://{name}/{bare}"), key, bytes));
+        }
         super::progress::publish_outputs(
             self.state.as_ref(),
             super::progress::PublicationBatch::Branch(outputs),

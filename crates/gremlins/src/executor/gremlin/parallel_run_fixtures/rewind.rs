@@ -21,8 +21,8 @@ impl Gremlin {
         .unwrap();
     }
 
-    pub(in crate::executor) async fn arrange_selected_rewind_source(&self) -> String {
-        let binding = crate::executor::gremlin::publish_bytes(
+    pub(in crate::executor) async fn arrange_selected_rewind_source(&self) {
+        crate::executor::gremlin::publish_bytes(
             self.state.as_ref(),
             &Uri::parse("artifact://keep.txt").unwrap(),
             b"source",
@@ -36,7 +36,13 @@ impl Gremlin {
         )
         .await
         .unwrap();
-        binding
+        crate::executor::gremlin::publish_bytes(
+            self.state.as_ref(),
+            &Uri::parse("artifact://inline.bin").unwrap(),
+            &[0, 255, 128, 65, 10],
+        )
+        .await
+        .unwrap();
     }
 
     pub(in crate::executor) fn assert_rewind_admission_checkpoint(

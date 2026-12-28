@@ -69,7 +69,7 @@ impl Gremlin {
     /// `None` to inherit the parent's persisted `definition_path`.
     ///
     /// Construction creates the child state directory, copies artifacts, seeds
-    /// artifact bindings, and writes initial state and the definition snapshot.
+    /// inherited artifact keys, and writes initial state and the definition snapshot.
     /// It does **not** populate the child workspace; the caller runs fork
     /// commands afterwards, then admits and optionally seeds a rewind before
     /// registration.
@@ -206,7 +206,14 @@ impl Gremlin {
         child_definition_path: Option<&Path>,
         child_workdir_str: String,
     ) -> Result<Arc<dyn StateStore + Send + Sync>, RunError> {
-        // Invalidate completion before copying bindings; initialize the child below.
+        let parent = self
+            .state
+            .read_checkpoint()
+            .and_then(|snapshot| snapshot.decode_object())
+            .map_err(|error| {
+                RunError::Message(format!("failed to read parent state for fork: {error}"))
+            })?;
+        // Invalidate completion before copying payloads; initialize the child below.
         let forked_store = crate::executor::gremlin::prepare_binding_namespace(
             self.state.as_ref(),
             child_gremlin_id.as_str(),
@@ -214,7 +221,6 @@ impl Gremlin {
         .await
         .map_err(|error| RunError::Message(error.to_string()))?;
 
-        let parent = super::raw_checkpoint(self.state.as_ref());
         let mut child = Map::new();
         for (name, default) in [
             ("attempt", Value::String(String::new())),
@@ -242,6 +248,10 @@ impl Gremlin {
         child.insert(
             "parallel_loop_iter".into(),
             Value::String(self.loop_iter.clone()),
+        );
+        super::artifact_reads::set_listed_keys(
+            &mut child,
+            super::artifact_reads::listed_keys(&parent),
         );
         Self::initialize_progress(&mut child);
         child.insert(

@@ -128,15 +128,18 @@ fn stage_error_selection_and_strict_read_contracts() {
 #[tokio::test]
 async fn routine_reads_skip_history_replay() {
     let store: Box<dyn StateStore> = Box::new(state::temporary_store());
-    let files = tempfile::tempdir().unwrap();
-    let output = files.path().join("override.bin");
-    std::fs::write(&output, b"published override").unwrap();
-    let binding = output.to_str().unwrap().to_owned();
+    super::publish_bytes(
+        store.as_ref(),
+        &crate::artifacts::uri::Uri::parse("artifact://out").unwrap(),
+        b"published output",
+    )
+    .await
+    .unwrap();
     let entry = serde_json::json!({"cursor":{"name":"earlier"},"outputs":{}});
     let mut state = serde_json::json!({
         "attempt":"current",
         "cursor":{"name":"current"},
-        "published_outputs":{"artifact://out":binding}
+        "artifacts":["artifact://out"]
     })
     .as_object()
     .unwrap()
@@ -156,7 +159,7 @@ async fn routine_reads_skip_history_replay() {
 
     let before = history::REPLAYS.get();
     let reader = ArtifactReader::new(store.as_ref());
-    assert_eq!(reader.data_uri("artifact://out").await.unwrap(), binding);
+    assert!(reader.contains("artifact://out").await);
     assert_eq!(
         reader
             .bound_regular_files(&["artifact://out".into()])

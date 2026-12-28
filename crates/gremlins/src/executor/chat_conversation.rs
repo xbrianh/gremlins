@@ -65,7 +65,7 @@ pub(crate) async fn persist_chat_conversation_turn(
     store: &dyn StateStore,
     turn: usize,
     messages: &[Message],
-) -> Result<String, Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     persist_chat_conversation_turn_with_context(store, turn, messages, None, &[]).await
 }
 
@@ -76,7 +76,7 @@ pub(crate) async fn persist_chat_conversation_turn_with_context(
     messages: &[Message],
     context: Option<ResolvedRequestContext>,
     retained_content: &[RetainedContent],
-) -> Result<String, Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     persist_conversation_artifact(store, turn, messages, context, retained_content, false).await
 }
 
@@ -86,7 +86,7 @@ pub(crate) async fn persist_chat_conversation_replacement_with_context(
     messages: &[Message],
     context: Option<ResolvedRequestContext>,
     retained_content: &[RetainedContent],
-) -> Result<String, Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     persist_conversation_artifact(store, turn, messages, context, retained_content, true).await
 }
 
@@ -97,7 +97,7 @@ async fn persist_conversation_artifact(
     context: Option<ResolvedRequestContext>,
     retained_content: &[RetainedContent],
     replacement: bool,
-) -> Result<String, Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let json = serde_json::to_string(&ConversationArtifact {
         messages,
         request_context: context,

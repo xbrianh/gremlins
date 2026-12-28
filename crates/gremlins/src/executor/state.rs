@@ -9,15 +9,15 @@
 //!
 //! `backend` resolves registrations and composes physical handoffs. `filesystem`
 //! implements [`contracts::StateStore`] over `durable` persistence primitives and
-//! `artifacts` registry operations. Private `history` maps reserved stream slots to
-//! physical names, and private `staging` prepares payloads for output publication.
+//! `artifacts` key-addressed payload operations. Private `history` maps reserved
+//! stream slots to physical names.
 //! Only state knows the physical names behind marker, append and replacement
 //! slots.
 
-use std::collections::HashMap;
 #[cfg(test)]
 use std::path::{Path, PathBuf};
 
+#[cfg(test)]
 use serde_json::{Map, Value};
 
 mod backend;
@@ -69,7 +69,6 @@ pub(crate) use replay_fixture::{
 pub(crate) mod replay_types {
     pub use super::replay_fixture::{ReplayCleanup, ReplayLog, RunReplayLog};
 }
-mod staging;
 mod streams;
 #[cfg(feature = "store-test-support")]
 pub(crate) mod watch_fixture;
@@ -137,14 +136,6 @@ fn validate_namespace_key(key: &str) -> Result<(), contracts::StateError> {
         )));
     }
     Ok(())
-}
-
-fn encode_registry(registry: HashMap<String, String>) -> Result<Vec<u8>, contracts::StateError> {
-    let object: Map<String, Value> = registry
-        .into_iter()
-        .map(|(key, binding)| (key, Value::String(binding)))
-        .collect();
-    Ok(serde_json::to_vec(&object)?)
 }
 
 #[cfg(test)]
@@ -367,7 +358,7 @@ mod tests {
     }
 
     #[test]
-    fn checkpoint_replace_filesystem_fault_table() {
+    fn checkpoint_replacement_filesystem_fault_table() {
         use super::durable::{with_replace_fault, ReplaceFault};
         for (fault, published) in [
             (ReplaceFault::BeforeRename, false),

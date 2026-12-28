@@ -1,29 +1,30 @@
-//! Live artifact selection on one retained physical backing.
-
-use std::collections::{HashMap, HashSet};
-use std::path::Path;
-
-use serde_json::{Map, Value};
+//! Published artifact selection on one retained backing.
 
 use crate::executor::state::contracts::{
     decode_artifact_content, ArtifactRead, MissingArtifact, StateError, StateStore,
 };
+use serde_json::{Map, Value};
+use std::collections::{BTreeSet, HashSet};
+use std::path::Path;
 
-pub(in crate::executor) const OUTPUTS: &str = "published_outputs";
+pub(in crate::executor) const ARTIFACTS: &str = "artifacts";
 
-pub(in crate::executor) fn merge_outputs(
-    state: &Map<String, Value>,
-    registry: &mut HashMap<String, String>,
-) {
-    if let Some(outputs) = state.get(OUTPUTS).and_then(Value::as_object) {
-        for (key, value) in outputs {
-            if let Some(binding) = value.as_str() {
-                registry.insert(key.clone(), binding.to_owned());
-            } else if value.is_null() {
-                registry.remove(key);
-            }
-        }
-    }
+pub(in crate::executor) fn listed_keys(state: &Map<String, Value>) -> BTreeSet<String> {
+    state
+        .get(ARTIFACTS)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect()
+}
+
+pub(super) fn set_listed_keys(state: &mut Map<String, Value>, keys: BTreeSet<String>) {
+    state.insert(
+        ARTIFACTS.into(),
+        Value::Array(keys.into_iter().map(Value::String).collect()),
+    );
 }
 
 pub(crate) struct ArtifactReader<'a> {
@@ -35,36 +36,33 @@ impl<'a> ArtifactReader<'a> {
     pub(in crate::executor) fn new(store: &'a dyn StateStore) -> Self {
         Self { store }
     }
-
     #[cfg(test)]
     pub(crate) fn new(store: &'a dyn StateStore) -> Self {
         Self { store }
     }
 
     pub(in crate::executor) async fn keys(&self) -> Vec<String> {
-        let (mut base, checkpoint) = self.store.lookup_inputs().await;
-        merge_outputs(&checkpoint, &mut base);
-        base.into_keys().collect()
+        self.read_keys().await.unwrap_or_default()
     }
 
-    pub(in crate::executor) async fn read_bindings(
-        &self,
-    ) -> Result<HashMap<String, String>, StateError> {
-        let (mut base, checkpoint) = self.store.checked_binding_inputs().await?;
-        merge_outputs(&checkpoint, &mut base);
-        Ok(base)
+    pub(in crate::executor) async fn read_keys(&self) -> Result<Vec<String>, StateError> {
+        Ok(listed_keys(&self.store.read_checkpoint()?.decode_object()?)
+            .into_iter()
+            .collect())
+    }
+
+    async fn has_listed_key(&self, key: &str) -> Result<bool, StateError> {
+        Ok(self.read_keys().await?.iter().any(|listed| listed == key))
     }
 
     pub(super) async fn read_bound_bytes(
         &self,
         key: &str,
     ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-        let ((mut base, checkpoint), access) = self.store.observe_payload().await?.into_parts();
-        merge_outputs(&checkpoint, &mut base);
-        let binding = base.get(key).ok_or_else(|| MissingArtifact {
-            key: key.to_owned(),
-        })?;
-        access.read_payload(key, binding).await
+        if !self.has_listed_key(key).await? {
+            return Err(Box::new(MissingArtifact { key: key.into() }));
+        }
+        self.store.read_artifact(key).await
     }
 
     pub(in crate::executor) async fn copy_bound_to(
@@ -72,12 +70,10 @@ impl<'a> ArtifactReader<'a> {
         key: &str,
         destination: &Path,
     ) -> Result<bool, Box<dyn std::error::Error>> {
-        let ((mut base, checkpoint), access) = self.store.observe_payload().await?.into_parts();
-        merge_outputs(&checkpoint, &mut base);
-        let Some(binding) = base.get(key) else {
+        if !self.has_listed_key(key).await? {
             return Ok(false);
-        };
-        access.copy_payload(binding, destination).await?;
+        }
+        self.store.copy_artifact_to(key, destination).await?;
         Ok(true)
     }
 
@@ -85,27 +81,27 @@ impl<'a> ArtifactReader<'a> {
         &self,
         keys: &[String],
     ) -> Result<HashSet<String>, Box<dyn std::error::Error>> {
-        let ((mut base, checkpoint), access) =
-            self.store.observe_file_metadata().await?.into_parts();
-        merge_outputs(&checkpoint, &mut base);
-        let selected = keys
+        let listed = self.read_keys().await?;
+        let selected: Vec<_> = keys
             .iter()
-            .filter_map(|key| base.get(key).map(|binding| (key.clone(), binding.clone())))
+            .filter(|key| listed.contains(key))
+            .cloned()
             .collect();
-        access.regular_files(keys, &selected).await
+        self.store.regular_artifacts(&selected).await
     }
 }
 
 #[async_trait::async_trait]
 impl ArtifactRead for ArtifactReader<'_> {
-    async fn data_uri(&self, key: &str) -> Result<String, MissingArtifact> {
-        let (mut base, checkpoint) = self.store.lookup_inputs().await;
-        merge_outputs(&checkpoint, &mut base);
-        base.remove(key).ok_or_else(|| MissingArtifact {
-            key: key.to_owned(),
-        })
+    async fn contains(&self, key: &str) -> bool {
+        match self.has_listed_key(key).await {
+            Ok(present) => present,
+            Err(error) => {
+                log::warn!("cannot check artifact key {key:?}: {error}; treating it as occupied");
+                true
+            }
+        }
     }
-
     async fn content(
         &self,
         uri: &str,

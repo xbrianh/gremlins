@@ -24,7 +24,7 @@ fn rejects_ambiguous_or_malformed_seeds() {
     invalid["rewind_seed"]["keys"] = json!(["a", "a"]);
     invalid["rewind_seed"]["source_snapshot"] = json!({
         "history": [],
-        "bindings": {"a": "/source/a", "b": "/source/b"},
+        "source": "recorded.child",
     });
     assert!(RewindSeed::parse(Some(&invalid), "branch").is_err());
 }
@@ -125,18 +125,8 @@ async fn retains_only_selected_source_artifacts_without_mutating_source() {
         .await
         .unwrap();
     let keep = "artifact://keep.txt";
-    let keep_binding = source.arrange_selected_rewind_source().await;
+    source.arrange_selected_rewind_source().await;
     let inline = "artifact://inline.bin";
-    let inline_bytes = [0x00, 0xff, 0x80, 0x41, 0x0a];
-    let inline_store = crate::executor::state::temporary_store();
-    let inline_binding = crate::executor::gremlin::publish_bytes(
-        &inline_store,
-        &crate::artifacts::uri::Uri::parse(inline).unwrap(),
-        &inline_bytes,
-    )
-    .await
-    .unwrap();
-    let competing_rewind = source.competing_rewind(keep);
     let child_id = format!("{}.new", parent.id());
     let lock = registry.lock_inactive(&child_id).await.unwrap();
     let mut child = parent
@@ -154,25 +144,19 @@ async fn retains_only_selected_source_artifacts_without_mutating_source() {
     let mut definition = child.definition.clone_box();
     let stage = definition.next_stage().await.unwrap();
     let seeded_cursor = cursor_frame(&stage);
-    source.assert_artifact_binding(keep, &keep_binding).await;
+    source.assert_artifact_text(keep, "source").await;
     let frame = json!({
         "name": "target", "type": "branch", "done": false,
         "rewind_seed": {
             "cursor": seeded_cursor,
             "keys": [keep, inline],
             "source_snapshot": {
-                "bindings": {
-                    keep: keep_binding,
-                    inline: inline_binding,
-                },
+                "source": source_id,
                 "history": [],
             },
         },
     });
     let seed = RewindSeed::parse(Some(&frame), "target").unwrap().unwrap();
-    // An independent rewind publishes a newer attempt under the same ID after
-    // planning. Dispatch must still use the original pinned bindings.
-    let assert_source_unchanged = competing_rewind.await;
     let (_, assert_admitted) = child.assert_rewind_admission_checkpoint();
     child.admit_fresh_child("outer/group", Some(&seed)).unwrap();
     assert_admitted(&child);
@@ -187,15 +171,10 @@ async fn retains_only_selected_source_artifacts_without_mutating_source() {
         .await;
     child.assert_artifact_text(keep, "source").await;
     assert_eq!(child.saved_cursor().unwrap(), seeded_cursor);
-    assert_source_unchanged(&source);
-    let latest = GremlinView::from(source.id().as_str()).unwrap();
-    assert_eq!(latest.content(keep, None).await.unwrap(), "new attempt");
     child.mutate_selected_rewind_child().await;
     let selected = GremlinView::from(&child_id).unwrap();
     assert_eq!(selected.content(keep, None).await.unwrap(), "changed");
     source.assert_artifact_text(keep, "source").await;
-    assert_eq!(latest.content(keep, None).await.unwrap(), "new attempt");
-    assert_source_unchanged(&source);
     drop(child);
     std::mem::drop(lock);
     drop(source);

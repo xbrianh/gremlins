@@ -54,12 +54,11 @@ impl LandPreparation {
         .await
         .map_err(|error| RunError::artifact_resolution(error, &exec.name))?;
         for key in inputs {
-            if ArtifactRead::data_uri(
+            if ArtifactRead::contains(
                 &crate::executor::gremlin::ArtifactReader::new(self.store.as_ref()),
                 &key,
             )
             .await
-            .is_ok()
             {
                 keys.push(key);
             }

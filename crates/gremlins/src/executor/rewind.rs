@@ -1,5 +1,5 @@
 //! Structural rewind planning against the persisted, hermetic stage tree.
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use serde_json::{json, Map, Value};
 
@@ -178,7 +178,7 @@ fn retained_keys(
         .into_iter()
         // Rewinds start the targeted agent fresh; ordinary recovery keeps its history.
         .filter(|key| Some(key) != reset.as_ref())
-        // Other unrecorded bindings are bootstrap inputs, regardless of their names.
+        // Other unrecorded artifacts are bootstrap inputs, regardless of their names.
         .filter(|key| !known.contains(key) || keep.contains(key))
         .collect();
     result.sort();
@@ -202,10 +202,10 @@ pub(in crate::executor) async fn plan(
     {
         return Err("no execution publication provenance to rewind".into());
     }
-    let bindings = store.read_bindings().await.map_err(|e| e.to_string())?;
+    let registered = store.read_keys().await.map_err(|e| e.to_string())?;
     let cursor = build_cursor(state, &path, &[]).await?;
     crate::executor::run::validate_resume_cursor(stages, &cursor)?;
-    let keys = retained_keys(bindings.into_keys(), stages, state, &cursor);
+    let keys = retained_keys(registered, stages, state, &cursor);
     let history = retained_history(stages, state, &cursor);
     Ok(RewindPlan {
         cursor,
@@ -294,8 +294,9 @@ async fn build_cursor(
 }
 
 pub(in crate::executor) async fn recorded_child_seed(
+    source: &str,
     snapshot: Map<String, Value>,
-    image: HashMap<String, String>,
+    registered: Vec<String>,
     path: &[&StageSpec],
 ) -> Result<(Value, Vec<String>, Value), String> {
     let stages = std::slice::from_ref(path[0]);
@@ -309,17 +310,9 @@ pub(in crate::executor) async fn recorded_child_seed(
         return Err("no source execution publication provenance".into());
     }
     let cursor = build_cursor(&snapshot, path, &[]).await?;
-    let keys = retained_keys(image.keys().cloned(), stages, &snapshot, &cursor);
+    let keys = retained_keys(registered, stages, &snapshot, &cursor);
     let history = retained_history(stages, &snapshot, &cursor);
-    let bindings: Map<String, Value> = keys
-        .iter()
-        .map(|key| (key.clone(), image[key].clone().into()))
-        .collect();
-    Ok((
-        cursor,
-        keys,
-        json!({"bindings": bindings, "history": history}),
-    ))
+    Ok((cursor, keys, json!({"source": source, "history": history})))
 }
 
 #[cfg(test)]
@@ -647,17 +640,5 @@ mod tests {
             .await
             .is_err());
         }
-        let _corrupt = crate::executor::gremlin::obstruct(
-            "gr-test",
-            crate::executor::state::StoredObject::Registry,
-        );
-        assert!(plan(
-            &ArtifactReader::new(store.as_ref()),
-            &stages,
-            state.as_object().unwrap(),
-            "outer.target"
-        )
-        .await
-        .is_err());
     }
 }

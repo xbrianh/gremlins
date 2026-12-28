@@ -157,10 +157,6 @@ async fn missing_checkpoint_is_not_an_empty_object() {
         );
         assert!(store.read_blob("state.json").is_err());
         assert!(store.read_stream("state.json", 0..u64::MAX).is_err());
-        let (base, checkpoint) = store.checked_binding_inputs().await.unwrap();
-        assert!(base.is_empty());
-        assert!(checkpoint.is_empty());
-        assert_eq!(store.lookup_inputs().await, (base, checkpoint));
         assert!(store
             .replace_checkpoint_with_replacements(
                 empty.version().clone(),
@@ -171,22 +167,6 @@ async fn missing_checkpoint_is_not_an_empty_object() {
             .is_err());
         assert!(!store.exists("state.json"));
         assert!(!store.exists("usage_checkpoint.json"));
-    }
-}
-
-#[tokio::test]
-async fn strict_binding_inputs_reject_damaged_registry() {
-    for damage in ["malformed", "dangling"] {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("state.json"), b"{}").unwrap();
-        let store = FileSystemStateStore::from_path(dir.path().to_owned());
-        let registry = store.registry_path();
-        match damage {
-            "malformed" => std::fs::write(&registry, b"{").unwrap(),
-            _ => std::os::unix::fs::symlink("missing-registry", &registry).unwrap(),
-        }
-        assert!(store.checked_binding_inputs().await.is_err(), "{damage}");
-        assert!(store.lookup_inputs().await.0.is_empty(), "{damage}");
     }
 }
 

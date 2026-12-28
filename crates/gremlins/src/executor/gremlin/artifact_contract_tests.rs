@@ -1,101 +1,47 @@
 //! Live artifact contracts on a temporary backing.
 
-use super::artifact_reads::OUTPUTS;
-use super::{bind, publish_bytes, publish_file, ArtifactReader};
+use super::{publish_bytes, publish_file, ArtifactReader};
 use crate::artifacts::uri::Uri;
 use crate::executor::checkout::Checkout;
-use crate::executor::state::contracts::{
-    ArtifactRead, CheckpointVersion, CheckpointWrite, StateStore,
-};
+use crate::executor::state::contracts::{ArtifactRead, ArtifactSource, StateStore};
 use crate::executor::state::temporary_store;
-use serde_json::{Map, Value};
 use std::collections::HashSet;
 
-fn assert_checkpoint_replaced(
-    store: &dyn StateStore,
-    predecessor: &CheckpointVersion,
-    checkpoint: &Map<String, Value>,
-) {
-    assert_eq!(
-        store
-            .replace_checkpoint(predecessor, &serde_json::to_vec(checkpoint).unwrap())
-            .unwrap(),
-        CheckpointWrite::Applied
-    );
-}
-
-async fn write_file(store: &dyn StateStore, name: &str, content: &str) -> String {
+async fn write_file(store: &dyn StateStore, name: &str, content: &str) {
     let uri = Uri::parse(&format!("artifact://{name}")).unwrap();
     publish_bytes(store, &uri, content.as_bytes())
         .await
-        .unwrap()
+        .unwrap();
 }
 
 #[tokio::test]
-async fn bound_regular_files_uses_only_registered_files_without_writes() {
+async fn regular_artifacts_uses_only_published_files_without_writes() {
     let store = temporary_store();
-    let files = tempfile::tempdir().unwrap();
     let keys = [
-        "nested/orphan",
-        "marker",
-        "deleted",
-        "directory",
-        "unbound",
-        "inline",
+        "artifact://orphan",
+        "artifact://published",
+        "artifact://missing",
     ]
-    .map(|name| format!("artifact://{name}"));
-    assert!(ArtifactReader::new(&store)
-        .bound_regular_files(&keys)
+    .map(str::to_owned);
+    store
+        .write_artifact(
+            &Uri::parse(&keys[0]).unwrap(),
+            ArtifactSource::Bytes(vec![]),
+        )
         .await
-        .unwrap()
-        .is_empty());
-    assert!(store.lookup_inputs().await.0.is_empty());
-    {
-        let backing: &dyn StateStore = &store;
-        assert!(ArtifactReader::new(backing)
-            .bound_regular_files(&[])
-            .await
-            .unwrap()
-            .is_empty());
-        let bindings = ["marker", "deleted"].map(|name| {
-            let path = files.path().join(name);
-            std::fs::write(&path, []).unwrap();
-            path.to_str().unwrap().to_owned()
-        });
-        let directory = files.path().to_str().unwrap().to_owned();
-        for (key, binding) in keys[1..4]
-            .iter()
-            .zip([&bindings[0], &bindings[1], &directory])
-        {
-            bind(backing, key, binding).await.unwrap();
-        }
-        bind(backing, &keys[5], "data:application/octet-stream,%00")
-            .await
-            .unwrap();
-        std::fs::remove_file(&bindings[1]).unwrap();
-        let before = store.lookup_inputs().await;
-        assert_eq!(
-            ArtifactReader::new(backing)
-                .bound_regular_files(&keys)
-                .await
-                .unwrap(),
-            HashSet::from([keys[1].clone()])
-        );
-        assert_eq!(store.lookup_inputs().await, before);
-    }
-    let inline = "artifact://long-inline".to_string();
-    bind(
-        &store,
-        &inline,
-        &format!("data:application/octet-stream,{}", "%00".repeat(100)),
-    )
-    .await
-    .unwrap();
-    assert!(ArtifactReader::new(&store)
-        .bound_regular_files(&[inline])
+        .unwrap();
+    publish_bytes(&store, &Uri::parse(&keys[1]).unwrap(), b"published")
         .await
-        .unwrap()
-        .is_empty());
+        .unwrap();
+    let before = store.read_checkpoint().unwrap();
+    assert_eq!(
+        ArtifactReader::new(&store)
+            .bound_regular_files(&keys)
+            .await
+            .unwrap(),
+        HashSet::from([keys[1].clone()])
+    );
+    assert_eq!(store.read_checkpoint().unwrap().bytes(), before.bytes());
 }
 
 #[tokio::test]
@@ -106,10 +52,11 @@ async fn published_bytes_persist_and_roundtrip() {
     {
         let store: &dyn StateStore = &store;
         for bytes in [&[0x00, 0xFF, 0x41][..], &[][..], &[0xFE, 0x25][..]] {
-            let binding = publish_bytes(store, &uri, bytes).await.unwrap();
+            publish_bytes(store, &uri, bytes).await.unwrap();
+            assert!(ArtifactReader::new(store).contains(key).await);
             assert_eq!(
-                ArtifactReader::new(store).data_uri(key).await.unwrap(),
-                binding
+                store.read_checkpoint().unwrap().decode_object().unwrap()["artifacts"],
+                serde_json::json!([key])
             );
             assert_eq!(
                 ArtifactReader::new(store)
@@ -120,68 +67,6 @@ async fn published_bytes_persist_and_roundtrip() {
             );
         }
     }
-}
-
-#[tokio::test]
-async fn test_commit_idempotent_same_path() {
-    async fn scenario(store: &dyn StateStore) {
-        let hidden = "artifact://hidden";
-        let overridden = "artifact://override";
-        bind(store, hidden, "opaque:original").await.unwrap();
-        bind(store, overridden, "opaque:base").await.unwrap();
-        bind(store, "artifact://unrelated", "opaque:retained")
-            .await
-            .unwrap();
-        let checkpoint = store.read_checkpoint().unwrap();
-        let mut state = checkpoint.decode_object().unwrap();
-        state.insert("unrelated".into(), serde_json::json!({"preserved": true}));
-        state.insert(
-            OUTPUTS.into(),
-            serde_json::json!({
-                (hidden): null, (overridden): "opaque:override", "artifact://ignored": 17
-            }),
-        );
-        assert_checkpoint_replaced(store, checkpoint.version(), &state);
-
-        bind(store, overridden, "opaque:override").await.unwrap();
-        let base = store.lookup_inputs().await.0;
-        assert_eq!(base[overridden], "opaque:override");
-        assert!(!base.contains_key(hidden));
-
-        let snapshot = store.read_checkpoint().unwrap();
-        let mut tombstoned = snapshot.decode_object().unwrap();
-        tombstoned[OUTPUTS][hidden] = Value::Null;
-        assert_checkpoint_replaced(store, snapshot.version(), &tombstoned);
-        let uri = Uri::parse(hidden).unwrap();
-        let placed = publish_bytes(store, &uri, b"\0\xff").await.unwrap();
-        bind(store, hidden, &placed).await.unwrap();
-        let error = bind(store, hidden, "opaque:conflicting").await.unwrap_err();
-        assert!(error.to_string().contains("duplicate artifact"));
-        assert!(error.to_string().contains(hidden));
-        bind(store, "artifact://new", "opaque:new").await.unwrap();
-        let base = store.lookup_inputs().await.0;
-        assert_eq!(base[hidden], placed);
-        assert_eq!(base["artifact://unrelated"], "opaque:retained");
-        assert_eq!(base["artifact://new"], "opaque:new");
-        let raw = store.read_checkpoint().unwrap().decode_object().unwrap();
-        assert_eq!(raw["unrelated"], state["unrelated"]);
-        assert_eq!(raw[OUTPUTS][hidden], placed);
-        assert_eq!(raw[OUTPUTS][overridden], "opaque:override");
-        assert!(raw[OUTPUTS]["artifact://ignored"].is_null());
-        assert!(!raw[OUTPUTS]
-            .as_object()
-            .unwrap()
-            .contains_key("artifact://new"));
-        assert_eq!(
-            ArtifactReader::new(store)
-                .read_bound_bytes(hidden)
-                .await
-                .unwrap(),
-            b"\0\xff"
-        );
-    }
-    let filesystem: Box<dyn StateStore> = Box::new(temporary_store());
-    scenario(filesystem.as_ref()).await;
 }
 
 #[tokio::test]
@@ -207,12 +92,9 @@ async fn published_file_preserves_payload_and_permissions() {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        let binding = publish_file(store, &uri, &src).await.unwrap();
+        publish_file(store, &uri, &src).await.unwrap();
         std::fs::remove_file(&src).unwrap();
-        assert_eq!(
-            ArtifactReader::new(store).data_uri(key).await.unwrap(),
-            binding
-        );
+        assert!(ArtifactReader::new(store).contains(key).await);
         assert_eq!(
             ArtifactReader::new(store)
                 .read_bound_bytes(key)
@@ -256,7 +138,7 @@ async fn test_content_with_json_path() {
     std::fs::write(&source, br#"{"a":{"b":"c"}}"#).unwrap();
     {
         let store: &dyn StateStore = &store;
-        bind(store, "artifact://data.json", source.to_str().unwrap())
+        publish_file(store, &Uri::parse("artifact://data.json").unwrap(), &source)
             .await
             .unwrap();
         assert_eq!(
@@ -286,26 +168,6 @@ async fn test_content_reads_file_containing_uri_text() {
         .unwrap(),
         "git://range/abc..def",
     );
-}
-
-#[tokio::test]
-async fn test_is_registered_true_after_file_deleted() {
-    let store = temporary_store();
-    let files = tempfile::tempdir().unwrap();
-    let binding = files.path().join("dead.txt");
-    std::fs::write(&binding, "data").unwrap();
-    bind(&store, "artifact://dead.txt", binding.to_str().unwrap())
-        .await
-        .unwrap();
-    assert!(ArtifactReader::new(&store)
-        .data_uri("artifact://dead.txt")
-        .await
-        .is_ok());
-    std::fs::remove_file(&binding).unwrap();
-    assert!(ArtifactReader::new(&store)
-        .data_uri("artifact://dead.txt")
-        .await
-        .is_ok());
 }
 
 #[tokio::test]
@@ -355,7 +217,7 @@ async fn test_checkout_cases() {
             for (key, bytes) in files {
                 let uri = format!("artifact://{key}");
                 assert_eq!(
-                    checkout.data_uri(&uri).await.is_ok(),
+                    checkout.contains(&uri).await,
                     selected.contains(&key),
                     "{name}: registration {key}"
                 );
@@ -394,11 +256,12 @@ async fn test_checkout_cases() {
                 .commit(&denied.to_string(), output.to_str().unwrap())
                 .await
                 .is_err());
-            assert!(checkout.data_uri(&denied.to_string()).await.is_err());
-            assert!(ArtifactReader::new(store)
-                .data_uri(&denied.to_string())
-                .await
-                .is_err());
+            assert!(!checkout.contains(&denied.to_string()).await);
+            assert!(
+                !ArtifactReader::new(store)
+                    .contains(&denied.to_string())
+                    .await
+            );
             let mut after = checkout.keys().await;
             after.sort();
             assert_eq!(

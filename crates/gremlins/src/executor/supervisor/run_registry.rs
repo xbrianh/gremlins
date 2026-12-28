@@ -457,7 +457,7 @@ impl RunRegistry {
         id: &str,
         artifact: &str,
         content: &str,
-    ) -> Result<String, String> {
+    ) -> Result<(), String> {
         let _lock = self
             .lock_for_mutation(id, || {
                 format!("gremlin {id} is running — cannot write artifacts to an active gremlin")

@@ -2,7 +2,6 @@ use super::contracts::{ReservedBlob, StateError, StateStore, TOKEN_USAGE_JSONL};
 use std::path::Path;
 
 pub(super) const CHECKPOINT: &str = "state.json";
-pub(super) const REGISTRY: &str = "registry.json";
 
 pub(in crate::executor) fn checkpoint_entry_present(store: &dyn StateStore) -> bool {
     store.exists(CHECKPOINT)
@@ -92,8 +91,6 @@ pub(super) fn validate_blob_write_name(name: &str) -> Result<(), StateError> {
     {
         let kind = if first.eq_ignore_ascii_case(reserved) {
             Some("stream")
-        } else if first.eq_ignore_ascii_case(REGISTRY) {
-            Some("registry")
         } else if [CHECKPOINT, USAGE_CHECKPOINT, TOKEN_USAGE_JSONL]
             .iter()
             .any(|entry| first.eq_ignore_ascii_case(entry))

@@ -79,9 +79,16 @@ impl Checkout {
         self.bindings.keys().cloned().collect()
     }
 
+    pub(super) fn local_paths(&self) -> &HashMap<String, String> {
+        &self.bindings
+    }
+
     /// Keep this checkout alive while using the returned local path.
     pub(super) async fn localized_file(&self, key: &str) -> Result<PathBuf, MissingArtifact> {
-        Ok(PathBuf::from(self.data_uri(key).await?))
+        self.bindings
+            .get(key)
+            .map(PathBuf::from)
+            .ok_or_else(|| MissingArtifact { key: key.into() })
     }
 
     pub(super) async fn commit(&mut self, key: &str, path: &str) -> Result<(), Box<dyn Error>> {
@@ -142,15 +149,12 @@ fn checked_name(uri: &Uri) -> Result<PathBuf, IoError> {
 
 #[async_trait::async_trait]
 impl ArtifactRead for Checkout {
-    async fn data_uri(&self, key: &str) -> Result<String, MissingArtifact> {
-        self.bindings
-            .get(key)
-            .cloned()
-            .ok_or_else(|| MissingArtifact { key: key.into() })
+    async fn contains(&self, key: &str) -> bool {
+        self.bindings.contains_key(key)
     }
 
     async fn content(&self, key: &str, json_path: Option<&str>) -> Result<String, Box<dyn Error>> {
-        let path = self.data_uri(key).await?;
+        let path = self.localized_file(key).await?;
         let bytes = tokio::fs::read(path)
             .await
             .map_err(|error| -> Box<dyn Error> {

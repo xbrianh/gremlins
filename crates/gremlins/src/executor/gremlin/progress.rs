@@ -2,23 +2,25 @@ use super::checkpoint_edit::{edit_checkpoint, Change};
 use super::*;
 use std::collections::{HashSet, VecDeque};
 
-use super::artifact_reads::{merge_outputs, OUTPUTS};
+use super::artifact_reads::{listed_keys, set_listed_keys};
 use crate::core::clock::now_stamp;
 use crate::executor::checkout::Checkout;
 use crate::executor::state::contracts::{
-    ArtifactRead, CancellationToken, CheckpointAppend, DuplicateArtifact,
+    ArtifactSource, CancellationToken, CheckpointAppend, DuplicateArtifact,
 };
 use futures::future::Either;
 
 pub(in crate::executor) enum PublicationBatch {
-    Primitive(Vec<(String, String)>, Checkout),
+    Primitive {
+        outputs: Vec<(String, PathBuf)>,
+        _checkout: Checkout,
+    },
     #[cfg(test)]
-    ResolvedPrimitive(Vec<(String, String)>),
-    Branch(Vec<(String, String, String)>),
+    ResolvedPrimitive(Vec<(String, PathBuf)>),
+    Branch(Vec<(String, String, Vec<u8>)>),
 }
 
-/// Copy payloads once, then commit their bindings and completion against a fresh
-/// checkpoint, replanning after a concurrent change.
+/// Choose outputs on each fresh checkpoint, write their payloads, then commit.
 pub(in crate::executor) async fn publish_outputs(
     store: &dyn StateStore,
     mut batch: PublicationBatch,
@@ -26,51 +28,90 @@ pub(in crate::executor) async fn publish_outputs(
     cancellation: Option<CancellationToken>,
 ) -> Result<(), StateError> {
     let branch = matches!(&batch, PublicationBatch::Branch(_));
-    let outputs = publication_outputs(&mut batch);
-    let sources: Vec<_> = outputs
-        .iter()
-        .map(|(_, _, source)| source.clone())
-        .collect();
-    check_cancelled(&cancellation)?;
-    let destinations = store.stage_payloads(&sources).await?;
-    let targets: Vec<_> = outputs
-        .into_iter()
-        .zip(destinations)
-        .map(|((primary, alias, source), destination)| (primary, alias, source, destination))
-        .collect();
+    let targets = publication_outputs(&mut batch);
     loop {
+        check_cancelled(&cancellation)?;
         let snapshot = store.read_checkpoint()?;
-        let state = snapshot.decode_object()?;
+        let mut state = snapshot.decode_object()?;
         if branch && cursor_done(&state, cursor_path) {
             return Ok(());
         }
-        let (registry, _) = store.checked_binding_inputs().await?;
-        let (append, bytes) = plan_publication(state, registry, targets.clone(), cursor_path)?;
+        let chosen = select_outputs(&state, &targets)?;
+        for (key, source) in &chosen {
+            let uri = Uri::parse(key).map_err(|error| StateError::Other(error.to_string()))?;
+            store
+                .write_artifact(&uri, (*source).clone())
+                .await
+                .map_err(|error| StateError::Other(error.to_string()))?;
+        }
+        let mut keys = listed_keys(&state);
+        keys.extend(chosen.iter().map(|(key, _)| key.clone()));
+        set_listed_keys(&mut state, keys);
+        let outputs = chosen
+            .into_iter()
+            .map(|(key, _)| (key, Value::Null))
+            .collect();
+        let append = plan_completion(&mut state, cursor_path, outputs)?;
         check_cancelled(&cancellation)?;
-        if store.replace_checkpoint_with_append(snapshot.version(), &bytes, &append)?
-            == CheckpointWrite::Applied
+        if store.replace_checkpoint_with_append(
+            snapshot.version(),
+            &serde_json::to_vec(&state)?,
+            &append,
+        )? == CheckpointWrite::Applied
         {
             return Ok(());
         }
     }
 }
 
-fn publication_outputs(batch: &mut PublicationBatch) -> Vec<(String, Option<String>, String)> {
-    let normalize_pairs = |pairs: &mut Vec<(String, String)>| {
-        std::mem::take(pairs)
-            .into_iter()
-            .map(|(key, source)| (key, None, source))
-            .collect::<Vec<_>>()
-    };
+type PublicationTarget = (String, Option<String>, ArtifactSource);
+
+fn publication_outputs(batch: &mut PublicationBatch) -> Vec<PublicationTarget> {
     match batch {
-        PublicationBatch::Primitive(outputs, _checkout) => normalize_pairs(outputs),
+        PublicationBatch::Primitive { outputs, .. } => std::mem::take(outputs)
+            .into_iter()
+            .map(|(key, path)| (key, None, ArtifactSource::File(path)))
+            .collect(),
         #[cfg(test)]
-        PublicationBatch::ResolvedPrimitive(outputs) => normalize_pairs(outputs),
+        PublicationBatch::ResolvedPrimitive(outputs) => std::mem::take(outputs)
+            .into_iter()
+            .map(|(key, path)| (key, None, ArtifactSource::File(path)))
+            .collect(),
         PublicationBatch::Branch(outputs) => std::mem::take(outputs)
             .into_iter()
-            .map(|(primary, alias, source)| (primary, Some(alias), source))
+            .map(|(key, alias, bytes)| (key, Some(alias), ArtifactSource::Bytes(bytes)))
             .collect(),
     }
+}
+
+fn select_outputs<'a>(
+    state: &Map<String, Value>,
+    targets: &'a [PublicationTarget],
+) -> Result<Vec<(String, &'a ArtifactSource)>, StateError> {
+    let listed = listed_keys(state);
+    let mut accepted = std::collections::BTreeMap::new();
+    for (primary, alias, source) in targets {
+        if let Some(alias) = alias {
+            if listed.contains(primary) || accepted.contains_key(primary) {
+                continue;
+            }
+            accepted.insert(primary.clone(), source);
+            if alias != primary && !listed.contains(alias) && !accepted.contains_key(alias) {
+                accepted.insert(alias.clone(), source);
+            }
+        } else {
+            if listed.contains(primary) {
+                return Err(StateError::Other(
+                    DuplicateArtifact {
+                        key: primary.clone(),
+                    }
+                    .to_string(),
+                ));
+            }
+            accepted.insert(primary.clone(), source);
+        }
+    }
+    Ok(accepted.into_iter().collect())
 }
 
 fn check_cancelled(cancellation: &Option<CancellationToken>) -> Result<(), StateError> {
@@ -121,7 +162,10 @@ impl Gremlin {
             let outputs = Self::resolve_publication_sources(&checkout, produced_keys).await?;
             publish_outputs(
                 store,
-                PublicationBatch::Primitive(outputs, checkout),
+                PublicationBatch::Primitive {
+                    outputs,
+                    _checkout: checkout,
+                },
                 &path,
                 self.cancel_token.clone(),
             )
@@ -152,16 +196,17 @@ impl Gremlin {
         path
     }
 
-    pub(super) async fn resolve_publication_sources<R: ArtifactRead + ?Sized>(
-        source: &R,
+    pub(super) async fn resolve_publication_sources(
+        source: &Checkout,
         keys: &[String],
-    ) -> Result<Vec<(String, String)>, StateError> {
+    ) -> Result<Vec<(String, PathBuf)>, StateError> {
         let mut outputs = Vec::with_capacity(keys.len());
         for key in keys {
-            let uri = ArtifactRead::data_uri(source, key)
+            let path = source
+                .localized_file(key)
                 .await
                 .map_err(|error| StateError::Other(error.to_string()))?;
-            outputs.push((key.clone(), uri));
+            outputs.push((key.clone(), path));
         }
         Ok(outputs)
     }
@@ -668,59 +713,6 @@ fn plan_completion(
     let append = history::prepare(state, &entry)?;
     complete_frame(state, path);
     Ok(append)
-}
-
-/// Combine accepted bindings and completion into one encoded checkpoint candidate.
-fn plan_publication(
-    mut state: Map<String, Value>,
-    registry: std::collections::HashMap<String, String>,
-    targets: Vec<(String, Option<String>, String, String)>,
-    path: &[String],
-) -> Result<(CheckpointAppend, Vec<u8>), StateError> {
-    let outputs = select_output_bindings(&mut state, registry, targets)?;
-    let append = plan_completion(&mut state, path, outputs)?;
-    Ok((append, serde_json::to_vec(&state)?))
-}
-
-fn select_output_bindings(
-    state: &mut Map<String, Value>,
-    mut registry: std::collections::HashMap<String, String>,
-    targets: Vec<(String, Option<String>, String, String)>,
-) -> Result<Map<String, Value>, StateError> {
-    merge_outputs(state, &mut registry);
-    let mut accepted = Map::new();
-    for (primary, alias, source, destination) in targets {
-        if let Some(alias) = alias {
-            if registry.contains_key(&primary) || accepted.contains_key(&primary) {
-                continue;
-            }
-            accepted.insert(primary.clone(), Value::String(destination.clone()));
-            if alias != primary && !registry.contains_key(&alias) && !accepted.contains_key(&alias)
-            {
-                accepted.insert(alias, Value::String(destination));
-            }
-        } else {
-            // Primitive duplicates are checked against the pre-batch bindings only.
-            if let Some(existing) = registry.get(&primary) {
-                return Err(StateError::Other(
-                    DuplicateArtifact {
-                        key: primary,
-                        existing: existing.clone(),
-                        incoming: source,
-                    }
-                    .to_string(),
-                ));
-            }
-            accepted.insert(primary, Value::String(destination));
-        }
-    }
-    let published = state
-        .entry(OUTPUTS)
-        .or_insert_with(|| Value::Object(Map::new()))
-        .as_object_mut()
-        .ok_or_else(|| StateError::Other("invalid published output map".into()))?;
-    published.extend(accepted.clone());
-    Ok(accepted)
 }
 
 /// Seed a fixture through the same checked entry publication used by workers.

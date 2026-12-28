@@ -33,10 +33,9 @@ impl ChatGptOutputObserver {
         let store = self.store.upgrade().expect("run still owns the state");
         for uri in self.outputs {
             assert!(
-                crate::executor::gremlin::ArtifactReader::new(store.as_ref())
-                    .data_uri(uri)
-                    .await
-                    .is_err(),
+                !crate::executor::gremlin::ArtifactReader::new(store.as_ref())
+                    .contains(uri)
+                    .await,
                 "premature commit of {uri}"
             );
         }

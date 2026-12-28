@@ -161,28 +161,17 @@ pub(in crate::executor) async fn prepare_exec(
     let name = &exec.name;
     let str_opts = vars::string_options(&exec.options);
 
-    // Split interpolation: content() entries resolved against main_state,
-    // bare-URI (filepath) entries resolved against local_state.
-    let (content_map, filepath_map) =
-        crate::artifacts::resolve::split_interpolation_map(&exec.interpolation_map);
-
-    let content_interpolated = resolve_interpolation_map(main_state, &content_map, loop_iter)
-        .await
-        .map_err(|e| ExecError::Resolve {
-            name: name.clone(),
-            source: e,
-        })?;
-
-    let filepath_interpolated = resolve_interpolation_map(local_state, &filepath_map, loop_iter)
-        .await
-        .map_err(|e| ExecError::Resolve {
-            name: name.clone(),
-            source: e,
-        })?;
-
-    // Merge: filepath shadows content on key collision.
-    let mut interpolation_map: HashMap<String, String> = content_interpolated;
-    interpolation_map.extend(filepath_interpolated);
+    let interpolation_map = resolve_interpolation_map(
+        main_state,
+        &exec.interpolation_map,
+        loop_iter,
+        local_state.local_paths(),
+    )
+    .await
+    .map_err(|e| ExecError::Resolve {
+        name: name.clone(),
+        source: e,
+    })?;
 
     let mut output_paths: HashMap<String, String> = HashMap::new();
     let mut output_uris: Vec<(String, String, bool)> = Vec::new();
@@ -204,7 +193,7 @@ pub(in crate::executor) async fn prepare_exec(
         })?;
         // Optional binds are skipped when a sibling already committed the URI.
         // Check against the main state (the authority for what exists).
-        if !optional && ArtifactRead::data_uri(main_state, &uri_str).await.is_ok() {
+        if !optional && main_state.contains(&uri_str).await {
             return Err(ExecError::Generic {
                 name: name.clone(),
                 detail: format!("artifact {uri_str:?} is already produced — duplicate producer"),
@@ -544,7 +533,7 @@ mod tests {
         .unwrap();
         let err = commit_exec(&prepared, &mut checkout).await.unwrap_err();
         assert!(matches!(err, ExecError::MissingArtifact { .. }));
-        assert!(checkout.data_uri("artifact://out.txt").await.is_err());
+        assert!(!checkout.contains("artifact://out.txt").await);
     }
 
     #[tokio::test]
@@ -569,7 +558,7 @@ mod tests {
         .await
         .unwrap();
         commit_exec(&prepared, &mut checkout).await.unwrap();
-        assert!(checkout.data_uri("artifact://out.txt").await.is_err());
+        assert!(!checkout.contains("artifact://out.txt").await);
     }
 
     #[tokio::test]
@@ -596,7 +585,7 @@ mod tests {
         fs::write(&prepared.output_paths["out"], "data").unwrap();
         let produced = commit_exec(&prepared, &mut checkout).await.unwrap();
         assert_eq!(produced, ["artifact://out.txt"]);
-        assert!(checkout.data_uri("artifact://out.txt").await.is_ok());
+        assert!(checkout.contains("artifact://out.txt").await);
     }
 
     // --- run_shell integration: injection payloads are not executed ---

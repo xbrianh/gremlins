@@ -138,28 +138,18 @@ pub(in crate::executor) async fn prepare_agent(
     let name = &agent.name;
     let str_opts = vars::string_options(&agent.options);
 
-    // Split interpolation: content() entries resolved against main_state,
-    // bare-URI (filepath) entries resolved against local_state.
-    let (content_map, filepath_map) =
-        crate::artifacts::resolve::split_interpolation_map(&agent.interpolation_map);
+    let interpolation_map = resolve_interpolation_map(
+        main_state,
+        &agent.interpolation_map,
+        loop_iter,
+        local_state.local_paths(),
+    )
+    .await
+    .map_err(|e| AgentError::Resolve {
+        name: name.clone(),
+        source: e,
+    })?;
 
-    let content_interpolated = resolve_interpolation_map(main_state, &content_map, loop_iter)
-        .await
-        .map_err(|e| AgentError::Resolve {
-            name: name.clone(),
-            source: e,
-        })?;
-
-    let filepath_interpolated = resolve_interpolation_map(local_state, &filepath_map, loop_iter)
-        .await
-        .map_err(|e| AgentError::Resolve {
-            name: name.clone(),
-            source: e,
-        })?;
-
-    // Merge: filepath shadows content on key collision.
-    let mut interpolation_map: HashMap<String, String> = content_interpolated;
-    interpolation_map.extend(filepath_interpolated);
     let mut output_paths: HashMap<String, String> = HashMap::new();
     let mut outputs = Vec::new();
     for (raw_key, raw_uri_str) in &agent.outputs_map {
@@ -186,7 +176,7 @@ pub(in crate::executor) async fn prepare_agent(
         })?;
         // Optional binds are skipped when a sibling already committed the URI.
         // Check against the main state (the authority for what exists).
-        if !optional && ArtifactRead::data_uri(main_state, &uri_str).await.is_ok() {
+        if !optional && main_state.contains(&uri_str).await {
             return Err(AgentError::Generic {
                 name: name.clone(),
                 detail: format!("artifact {uri_str:?} is already produced — duplicate producer"),
@@ -394,11 +384,11 @@ mod tests {
 
     // ---- prepare_agent tests ----
 
-    async fn register_file(store: &dyn StateStore, name: &str, content: &str) -> String {
+    async fn register_file(store: &dyn StateStore, name: &str, content: &str) {
         let uri = Uri::parse(&format!("artifact://{name}")).unwrap();
         crate::executor::gremlin::publish_bytes(store, &uri, content.as_bytes())
             .await
-            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]
@@ -823,7 +813,7 @@ mod tests {
         .unwrap();
         std::fs::write(&prepared.outputs[0].path, "").unwrap();
         commit_agent(&prepared, &mut checkout).await.unwrap();
-        assert!(checkout.data_uri("artifact://out.md").await.is_ok());
+        assert!(checkout.contains("artifact://out.md").await);
     }
 
     #[tokio::test]
@@ -859,8 +849,8 @@ mod tests {
         let err = commit_agent(&prepared, &mut checkout).await.unwrap_err();
         assert!(matches!(err, AgentError::MissingArtifact { key, .. } if key == "b"));
         // The file that was written is still committed.
-        assert!(checkout.data_uri("artifact://a.md").await.is_ok());
-        assert!(checkout.data_uri("artifact://b.md").await.is_err());
+        assert!(checkout.contains("artifact://a.md").await);
+        assert!(!checkout.contains("artifact://b.md").await);
     }
 
     #[tokio::test]
@@ -898,8 +888,8 @@ mod tests {
         std::fs::write(&required.path, "content").unwrap();
         let produced = commit_agent(&prepared, &mut checkout).await.unwrap();
         assert_eq!(produced, ["artifact://a.md"]);
-        assert!(checkout.data_uri("artifact://a.md").await.is_ok());
-        assert!(checkout.data_uri("artifact://b.md").await.is_err());
+        assert!(checkout.contains("artifact://a.md").await);
+        assert!(!checkout.contains("artifact://b.md").await);
     }
 
     #[tokio::test]

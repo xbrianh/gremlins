@@ -34,13 +34,11 @@ impl Gremlin {
         }
         let store = self.state.as_ref();
         crate::executor::gremlin::ArtifactReader::new(store)
-            .data_uri(&key)
+            .contains(&key)
             .await
-            .is_ok()
             || crate::executor::gremlin::ArtifactReader::new(store)
-                .data_uri(&format!("artifact://{key}"))
+                .contains(&format!("artifact://{key}"))
                 .await
-                .is_ok()
     }
 
     pub(in crate::executor) async fn run_applicable_bootstrap(

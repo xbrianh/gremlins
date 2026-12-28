@@ -51,9 +51,7 @@ pub(crate) async fn handle_artifact(request: &Value, registry: &Arc<RunRegistry>
             .and_then(|v| v.as_str())
             .unwrap_or("");
         return match registry.put_artifact(id, artifact, content).await {
-            Ok(path) => {
-                ok_response(serde_json::json!({ "id": id, "artifact": artifact, "path": path }))
-            }
+            Ok(()) => ok_response(serde_json::json!({ "id": id, "artifact": artifact })),
             Err(error) => error_response(&error),
         };
     }

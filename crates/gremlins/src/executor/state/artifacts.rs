@@ -1,344 +1,162 @@
-//! Artifact file probes and filesystem registry, localization, and fork seeding.
-use super::contracts::check_writer;
-use super::contracts::{BindingSelection, MissingArtifact, StateError};
-use super::durable::{durable_replace, read_optional_bytes};
+//! Key-addressed artifact payload storage.
+use super::contracts::{check_writer, ArtifactSource, MissingArtifact, StateError};
 use super::filesystem::FileSystemStateStore;
 use crate::artifacts::uri::Uri;
-use serde_json::{Map, Value};
-use std::collections::{HashMap, HashSet};
-use std::path::{Component, Path, PathBuf};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 
-/// Whether a binding names a local payload file this backend can copy.
-pub(super) fn is_file_artifact(binding: &str) -> bool {
-    binding.starts_with('/')
-}
-
-pub(super) fn read_base_registry(path: &Path) -> Result<HashMap<String, String>, StateError> {
-    decode_base_registry(read_optional_bytes(path)?.as_deref())
-}
-
-pub(super) fn decode_base_registry(
-    bytes: Option<&[u8]>,
-) -> Result<HashMap<String, String>, StateError> {
-    Ok(bytes
-        .map(serde_json::from_slice)
-        .transpose()?
-        .unwrap_or_default())
-}
-
-pub(super) async fn read_bound_path_bytes(
-    key: &str,
-    binding: &str,
-) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-    let path = PathBuf::from(binding);
-    if !path.exists() {
-        return Err(Box::new(MissingArtifact {
-            key: key.to_string(),
-        }));
+fn sync_payload(destination: &Path, attempt_root: &Path) -> std::io::Result<()> {
+    crate::core::durable::sync(&std::fs::File::open(destination)?)?;
+    for directory in destination
+        .ancestors()
+        .skip(1)
+        .take_while(|directory| directory.starts_with(attempt_root))
+    {
+        crate::core::durable::sync(&std::fs::File::open(directory)?)?;
     }
-    Ok(tokio::fs::read(&path).await?)
-}
-
-pub(super) fn regular_or_missing(result: std::io::Result<bool>) -> std::io::Result<bool> {
-    match result {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        result => result,
-    }
-}
-
-pub(super) async fn bound_regular_files(
-    keys: &[String],
-    registry: &HashMap<String, String>,
-) -> Result<HashSet<String>, Box<dyn std::error::Error>> {
-    let mut present = HashSet::new();
-    for key in keys {
-        let Some(path) = registry.get(key) else {
-            continue;
-        };
-        if regular_or_missing(tokio::fs::metadata(path).await.map(|meta| meta.is_file()))? {
-            present.insert(key.clone());
-        }
-    }
-    Ok(present)
-}
-
-struct ArtifactSource {
-    configured: PathBuf,
-    canonical: Option<PathBuf>,
-}
-
-impl ArtifactSource {
-    fn resolve(configured: PathBuf) -> std::io::Result<Self> {
-        let canonical = match std::fs::canonicalize(&configured) {
-            Ok(path) => Some(path),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                match std::fs::symlink_metadata(&configured) {
-                    Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => None,
-                    Err(other) => return Err(other),
-                    Ok(_) => return Err(error),
-                }
-            }
-            Err(error) => return Err(error),
-        };
-        Ok(Self {
-            configured,
-            canonical,
-        })
-    }
-
-    fn suffix(&self, binding: &str) -> std::io::Result<Option<PathBuf>> {
-        if !is_file_artifact(binding) {
-            return Ok(None);
-        }
-        let path = Path::new(binding);
-        let suffix = path.strip_prefix(&self.configured).ok().or_else(|| {
-            self.canonical
-                .as_ref()
-                .and_then(|base| path.strip_prefix(base).ok())
-        });
-        let Some(suffix) = suffix else {
-            return Ok(None);
-        };
-        let mut checked = PathBuf::new();
-        for part in suffix.components() {
-            match part {
-                Component::Normal(name) => checked.push(name),
-                Component::CurDir => (),
-                _ => {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        format!("path escapes artifact directory: {binding}"),
-                    ))
-                }
-            }
-        }
-        Ok(Some(checked))
-    }
+    Ok(())
 }
 
 impl FileSystemStateStore {
-    // --- registry helpers ---
-
-    /// The artifact storage directory, derived from `state_dir`.
     pub(super) fn artifact_dir(&self) -> PathBuf {
         self.root.path().join("artifacts")
     }
 
-    /// Read and parse `registry.json`, returning an empty map when the file is
-    /// absent or unparseable (logging the reason).
-    pub(super) async fn forgiving_base_registry(&self) -> HashMap<String, String> {
-        let rp = self.registry_path();
-        let contents = self.registry_text().await;
-        match contents {
-            Ok(content) => match serde_json::from_str::<HashMap<String, String>>(&content) {
-                Ok(data) => data,
-                Err(e) => {
-                    log::error!(
-                        "failed to parse registry.json at {}: {e} — starting with empty registry",
-                        rp.display(),
-                    );
-                    HashMap::new()
-                }
-            },
-            Err(e) => {
-                if e.kind() != std::io::ErrorKind::NotFound {
-                    log::error!(
-                        "failed to read registry.json at {}: {e} — starting with empty registry",
-                        rp.display(),
-                    );
-                }
-                HashMap::new()
-            }
+    fn artifact_path(&self, uri: &Uri) -> Result<PathBuf, StateError> {
+        if uri.scheme != "artifact" {
+            return Err(StateError::Other(format!("expected artifact URI: {uri}")));
         }
+        let name = &uri.path;
+        super::blob_names::validate_blob_name(name)?;
+        if name
+            .split('/')
+            .any(|segment| segment.is_empty() || segment == ".")
+        {
+            return Err(StateError::Other(format!(
+                "artifact URI has an empty or dot component: {uri}"
+            )));
+        }
+        Ok(self.artifact_dir().join(name))
     }
 
-    /// Placement registers with this backing's writers, so `drain_writers` waits for it.
-    async fn submit_artifact_write<R: Send + 'static>(
+    async fn submit_artifact_write(
         &self,
-        job: impl FnOnce() -> std::io::Result<R> + Send + 'static,
-    ) -> Result<R, StateError> {
+        job: impl FnOnce() -> std::io::Result<()> + Send + 'static,
+    ) -> Result<(), StateError> {
         let root = self.root.clone();
         self.writers
-            .run(move |_| {
+            .run(move |lease| {
                 let _root = root;
+                check_writer(lease)?;
                 Ok(job()?)
             })
             .await
     }
 
-    /// Compute the canonical filesystem path for `uri` without touching the registry.
-    async fn path_for_uri(&self, uri: &Uri) -> Result<String, Box<dyn std::error::Error>> {
-        if uri.scheme != "artifact" {
-            log::warn!(
-                "path_for_uri({:?}): unrecognized scheme {:?} — typo? (expected 'artifact')",
-                uri.to_string(),
-                uri.scheme,
-            );
-        }
-        let name = uri.path.trim_start_matches('/');
-        super::blob_names::validate_blob_name(name)?;
-        let ad = self.artifact_dir();
-        let path = ad.join(name);
-        let (Some(parent), Some(file_name)) = (path.parent(), path.file_name()) else {
-            return Err(Box::new(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("artifact URI names no file: {uri}"),
-            )));
-        };
-        let parent = parent.to_path_buf();
-        self.submit_artifact_write(move || std::fs::create_dir_all(parent))
-            .await?;
-        let base = tokio::fs::canonicalize(&ad).await?;
-        let resolved = tokio::fs::canonicalize(path.parent().expect("checked above"))
-            .await?
-            .join(file_name);
-        if !resolved.starts_with(&base) {
-            return Err(Box::new(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("path escapes artifact directory: {uri}"),
-            )));
-        }
-        Ok(resolved.to_string_lossy().to_string())
-    }
-
-    /// Place exact bytes at the canonical path without observing registry metadata.
-    pub(super) async fn place_bytes(
+    pub(super) async fn write_payload(
         &self,
         uri: &Uri,
-        bytes: &[u8],
-    ) -> Result<String, Box<dyn std::error::Error>> {
-        let path = self.path_for_uri(uri).await?;
-        let destination = path.clone();
-        let bytes = bytes.to_vec();
-        self.submit_artifact_write(move || std::fs::write(destination, bytes))
-            .await?;
-        Ok(path)
-    }
-
-    /// Copy directly to the canonical path, preserving source permissions.
-    pub(super) async fn place_file(
-        &self,
-        uri: &Uri,
-        source: &Path,
-    ) -> Result<String, Box<dyn std::error::Error>> {
-        let path = self.path_for_uri(uri).await?;
-        let source = source.to_path_buf();
-        let destination = path.clone();
+        source: ArtifactSource,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let destination = self.artifact_path(uri)?;
+        let artifact_dir = self.artifact_dir();
+        let attempt_root = self.root.path().to_owned();
+        let uri = uri.to_string();
         self.submit_artifact_write(move || {
-            #[cfg(test)]
-            let observation = super::parallel_fixture::pause_retained_copy(Path::new(&destination));
-            let copied = std::fs::copy(source, &destination)?;
-            #[cfg(test)]
-            if let Some(observation) = observation {
-                observation.completed(Path::new(&destination))?;
+            let parent = destination.parent().expect("artifact has a parent");
+            std::fs::create_dir_all(parent)?;
+            let base = std::fs::canonicalize(artifact_dir)?;
+            let parent = std::fs::canonicalize(parent)?;
+            if !parent.starts_with(base) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("path escapes artifact directory: {uri}"),
+                ));
             }
-            Ok(copied)
+            match source {
+                ArtifactSource::Bytes(bytes) => std::fs::write(&destination, bytes)?,
+                ArtifactSource::File(source) => {
+                    #[cfg(test)]
+                    let observation = super::parallel_fixture::pause_retained_copy(&destination);
+                    std::fs::copy(source, &destination)?;
+                    #[cfg(test)]
+                    if let Some(observation) = observation {
+                        observation.completed(&destination)?;
+                    }
+                }
+            }
+            sync_payload(&destination, &attempt_root)
         })
         .await?;
-        Ok(path)
-    }
-
-    pub(super) async fn read_binding_source(
-        &self,
-    ) -> Result<(HashMap<String, String>, Map<String, Value>), StateError> {
-        let base = self.read_base_registry_strict().await?;
-        let checkpoint = self
-            .optional_checkpoint()?
-            .map(|bytes| serde_json::from_slice(&bytes))
-            .transpose()?
-            .unwrap_or_default();
-        Ok((base, checkpoint))
-    }
-
-    pub(super) async fn read_base_registry_strict(
-        &self,
-    ) -> std::io::Result<HashMap<String, String>> {
-        Ok(self.optional_registry_by_path().await?.unwrap_or_default())
-    }
-
-    /// Relocate the checked source image without publishing destination metadata.
-    pub(super) fn seed_binding_registry(
-        &self,
-        child: &FileSystemStateStore,
-        parent_registry: HashMap<String, String>,
-    ) -> Result<HashMap<String, String>, Box<dyn std::error::Error>> {
-        let source = ArtifactSource::resolve(self.artifact_dir())?;
-        let child_ad = std::fs::canonicalize(child.artifact_dir())?;
-        let mut data = HashMap::new();
-        for (key, binding) in &parent_registry {
-            let relocated = match source.suffix(binding)? {
-                Some(suffix) if suffix.as_os_str().is_empty() => {
-                    child_ad.to_string_lossy().into_owned()
-                }
-                Some(suffix) => child_ad.join(suffix).to_string_lossy().to_string(),
-                None => binding.clone(),
-            };
-            data.insert(key.clone(), relocated);
-        }
-        Ok(data)
-    }
-
-    /// Resolve ordered physical selections and relocate local payloads into the
-    /// hidden child, with bindings pointing at its final artifact directory.
-    pub(super) async fn seed_fork_registry_selections(
-        &self,
-        child: &FileSystemStateStore,
-        final_ad: &Path,
-        selections: &[BindingSelection],
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let base = self.read_base_registry_strict().await?;
-        let source = ArtifactSource::resolve(self.artifact_dir())?;
-        let selected = selections
-            .iter()
-            .filter_map(|selection| selection.resolve(&base))
-            .map(|(key, binding)| {
-                source
-                    .suffix(binding)
-                    .map(|suffix| (key.to_owned(), binding.to_owned(), suffix))
-            })
-            .collect::<std::io::Result<Vec<_>>>()?;
-
-        let root = child.root.clone();
-        let child_ad = child.artifact_dir();
-        let final_ad = final_ad.to_path_buf();
-        let selected_registry = child
-            .writers
-            .run(move |lease| {
-                let _root = root;
-                check_writer(lease)?;
-                let mut selected_registry = HashMap::new();
-                let mut copied = HashSet::new();
-                for (key, binding, suffix) in selected {
-                    let relocated = if let Some(suffix) = suffix {
-                        match std::fs::metadata(&binding) {
-                            Ok(metadata) if metadata.is_file() => (),
-                            Ok(_) => continue,
-                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                            Err(error) => return Err(error.into()),
-                        }
-                        if !copied.contains(&suffix) {
-                            let destination = child_ad.join(&suffix);
-                            check_writer(lease)?;
-                            if let Some(parent) = destination.parent() {
-                                std::fs::create_dir_all(parent)?;
-                            }
-                            check_writer(lease)?;
-                            std::fs::copy(&binding, &destination)?;
-                            copied.insert(suffix.clone());
-                        }
-                        final_ad.join(suffix).to_string_lossy().to_string()
-                    } else {
-                        binding
-                    };
-                    selected_registry.insert(key, relocated);
-                }
-                Ok(selected_registry)
-            })
-            .await?;
-        durable_replace(
-            &child.registry_path(),
-            &super::encode_registry(selected_registry)?,
-        )?;
         Ok(())
+    }
+
+    pub(super) async fn copy_retained_payload(
+        &self,
+        child: &FileSystemStateStore,
+        key: &str,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let uri = Uri::parse(key)?;
+        let source = self.artifact_path(&uri)?;
+        match tokio::fs::metadata(&source).await {
+            Ok(_) => (),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(Box::new(MissingArtifact { key: key.into() }));
+            }
+            Err(error) => return Err(error.into()),
+        }
+        child
+            .write_payload(&uri, ArtifactSource::File(source))
+            .await
+    }
+
+    pub(super) async fn read_payload(
+        &self,
+        uri: &Uri,
+    ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        match tokio::fs::read(self.artifact_path(uri)?).await {
+            Ok(bytes) => Ok(bytes),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Err(Box::new(MissingArtifact {
+                    key: uri.to_string(),
+                }))
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    pub(super) async fn copy_payload_to(
+        &self,
+        uri: &Uri,
+        destination: &Path,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        match tokio::fs::copy(self.artifact_path(uri)?, destination).await {
+            Ok(_) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Err(Box::new(MissingArtifact {
+                    key: uri.to_string(),
+                }))
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    pub(super) async fn regular_payloads(
+        &self,
+        keys: &[String],
+    ) -> Result<HashSet<String>, Box<dyn std::error::Error>> {
+        let mut present = HashSet::new();
+        for key in keys {
+            let uri = Uri::parse(key)?;
+            match tokio::fs::metadata(self.artifact_path(&uri)?).await {
+                Ok(metadata) if metadata.is_file() => {
+                    present.insert(key.clone());
+                }
+                Ok(_) => (),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(present)
     }
 }

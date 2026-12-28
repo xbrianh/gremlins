@@ -9,7 +9,7 @@ use crate::config;
 use crate::definition::StaticDefinition;
 use crate::executor::checkout::Checkout;
 use crate::executor::state;
-use crate::executor::state::contracts::{ArtifactRead, BindingSelection, SuccessorWrite};
+use crate::executor::state::contracts::{ArtifactRead, SuccessorWrite};
 use crate::executor::RunError;
 use crate::stage_spec::node::StageSpec;
 
@@ -27,7 +27,7 @@ struct SeedPayload {
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RewindSource {
-    bindings: std::collections::BTreeMap<String, String>,
+    source: String,
     history: Value,
 }
 
@@ -49,10 +49,13 @@ impl RewindSeed {
             || seed.cursor.get("type").and_then(Value::as_str).is_none()
             || seed.cursor.get("done").and_then(Value::as_bool) != Some(false)
             || seed.source_snapshot.as_ref().is_some_and(|source| {
-                let selected: std::collections::BTreeSet<&String> = seed.keys.iter().collect();
                 !source.history.is_array()
-                    || selected.len() != seed.keys.len()
-                    || !selected.into_iter().eq(source.bindings.keys())
+                    || seed
+                        .keys
+                        .iter()
+                        .collect::<std::collections::BTreeSet<_>>()
+                        .len()
+                        != seed.keys.len()
             })
         {
             return Err(invalid());
@@ -61,12 +64,14 @@ impl RewindSeed {
     }
 }
 
-/// The rewind successor's checkpoint: the planned state without live invocations.
+/// The rewind successor's checkpoint: selected keys and no live invocations.
 pub(in crate::executor) fn prepare_rewind_destination(
     planned: &serde_json::Map<String, Value>,
+    keys: &[String],
 ) -> Result<Vec<u8>, String> {
     let mut destination = planned.clone();
     destination.remove(super::ACTIVE_INVOCATIONS);
+    super::artifact_reads::set_listed_keys(&mut destination, keys.iter().cloned().collect());
     serde_json::to_vec(&destination).map_err(|error| error.to_string())
 }
 
@@ -89,27 +94,8 @@ pub(in crate::executor) async fn publish_rewind(
     if &observed != expected {
         return Err(RESUME_CONFLICT.into());
     }
-    let outputs = observed
-        .get(super::artifact_reads::OUTPUTS)
-        .and_then(Value::as_object);
-    let selections: Vec<_> = keys
-        .iter()
-        .filter_map(|key| match outputs.and_then(|outputs| outputs.get(key)) {
-            Some(Value::String(binding)) => Some(BindingSelection::Supplied {
-                key: key.clone(),
-                binding: binding.clone(),
-            }),
-            Some(Value::Null) => None,
-            _ => Some(BindingSelection::Base { key: key.clone() }),
-        })
-        .collect();
     match source
-        .publish_successor(
-            snapshot.version(),
-            &selections,
-            checkpoint,
-            &SUCCESSOR_COPIES,
-        )
+        .publish_successor(snapshot.version(), keys, checkpoint, &SUCCESSOR_COPIES)
         .await?
     {
         SuccessorWrite::Published(successor) => Ok(successor),
@@ -155,11 +141,11 @@ impl Gremlin {
         let source = super::discovery::required(id.as_str()).map_err(|e| e.to_string())?;
         let backing = source.as_ref();
         let snapshot = history::read_planning_state(backing).map_err(|e| e.to_string())?;
-        let bindings = crate::executor::gremlin::ArtifactReader::new(backing)
-            .read_bindings()
+        let keys = crate::executor::gremlin::ArtifactReader::new(backing)
+            .read_keys()
             .await
             .map_err(|e| e.to_string())?;
-        crate::executor::rewind::recorded_child_seed(snapshot, bindings, path).await
+        crate::executor::rewind::recorded_child_seed(id.as_str(), snapshot, keys, path).await
     }
 
     /// Consume an unstarted predecessor only after atomic publication selects
@@ -179,7 +165,7 @@ impl Gremlin {
             self.accounting.get().is_none(),
             "rewind after accounting initialization"
         );
-        let destination = match prepare_rewind_destination(planned) {
+        let destination = match prepare_rewind_destination(planned, keys) {
             Ok(destination) => destination,
             Err(error) => return Err((Box::new(self), error)),
         };
@@ -286,7 +272,6 @@ impl Gremlin {
         let mut fields = expected.clone();
         fields.insert("cursor".into(), seed.cursor);
         fields.remove("parallel_attempts");
-        fields.remove("published_outputs");
         fields.insert(
             "progress_history".into(),
             seed.source_snapshot
@@ -310,10 +295,17 @@ impl Gremlin {
                 .await?;
             }
             if let Some(source) = seed.source_snapshot {
-                for (key, binding) in source.bindings {
+                let store = super::discovery::required(&source.source)
+                    .map_err(|error| RunError::Message(error.to_string()))?;
+                let reader = super::ArtifactReader::new(store.as_ref());
+                for key in seed.keys {
+                    let bytes = reader
+                        .read_bound_bytes(&key)
+                        .await
+                        .map_err(|error| RunError::Message(error.to_string()))?;
                     let uri = crate::artifacts::uri::Uri::parse(&key)
                         .map_err(|error| RunError::Message(error.to_string()))?;
-                    super::publish_captured_binding(successor.state.as_ref(), &uri, &binding)
+                    super::publish_bytes(successor.state.as_ref(), &uri, &bytes)
                         .await
                         .map_err(|error| RunError::Message(error.to_string()))?;
                 }
@@ -333,19 +325,10 @@ impl Gremlin {
                 .localized_file(&key)
                 .await
                 .map_err(|error| RunError::Message(error.to_string()))?;
-            if let Ok(existing) = ArtifactRead::data_uri(
-                &crate::executor::gremlin::ArtifactReader::new(self.state.as_ref()),
-                &key,
-            )
-            .await
+            if ArtifactRead::contains(&super::ArtifactReader::new(self.state.as_ref()), &key).await
             {
                 return Err(RunError::Message(
-                    state::contracts::DuplicateArtifact {
-                        key,
-                        existing,
-                        incoming: file.display().to_string(),
-                    }
-                    .to_string(),
+                    state::contracts::DuplicateArtifact { key }.to_string(),
                 ));
             }
             let uri = crate::artifacts::uri::Uri::parse(&key)
@@ -435,9 +418,6 @@ impl Gremlin {
             rewind_state.remove("parallel_attempts");
             rewind_state.insert("cursor".into(), plan.cursor);
             rewind_state.insert("progress_history".into(), plan.history);
-            // Old-timeline publications are no longer reachable. Historical
-            // positions and provenance remain available for subsequent rewinds.
-            rewind_state.remove("published_outputs");
             gremlin = gremlin
                 .rewind(&expected_state, &rewind_state, &keys)
                 .await
@@ -596,7 +576,7 @@ mod snapshot_tests {
             .unwrap()
             .clone();
         assert!(publish_resume(store.as_ref(), &expected, &fields).is_err());
-        let destination = prepare_rewind_destination(&expected).unwrap();
+        let destination = prepare_rewind_destination(&expected, &[]).unwrap();
         let error = publish_rewind(store.as_ref(), &expected, &[], &destination)
             .await
             .unwrap_err();

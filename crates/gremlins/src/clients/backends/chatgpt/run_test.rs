@@ -492,9 +492,7 @@ async fn nested_native_done_check_retries_same_conversation_through_public_run()
     for ctx in &contexts {
         assert_eq!(ctx.cwd, expected_cwd);
         for output in &ctx.outputs {
-            result
-                .assert_checkout_differs(&output.uri, &output.path)
-                .await;
+            result.assert_committed_file(&output.uri).await;
             assert!(output
                 .path
                 .ends_with(output.uri.trim_start_matches("artifact://")));

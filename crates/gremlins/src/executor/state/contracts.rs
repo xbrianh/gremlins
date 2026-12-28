@@ -7,10 +7,10 @@ pub(in crate::executor::ownership::state) use writers::live_test_lease;
 pub(in crate::executor) use writers::storage_work_scope;
 pub use writers::{BlockingWriters, WriterLease};
 
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::fmt::Debug;
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde_json::{Map, Value};
@@ -78,11 +78,8 @@ impl MarkerSlot {
         self,
         store: &dyn StateStore,
         name: &str,
-        bindings: HashMap<String, String>,
     ) -> Result<Box<dyn StateStore>, Box<dyn std::error::Error>> {
-        store
-            .stage_binding_namespace(name, self.blob_name(), bindings)
-            .await
+        store.stage_binding_namespace(name, self.blob_name()).await
     }
 }
 
@@ -109,11 +106,9 @@ pub struct MissingArtifact {
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("duplicate artifact: {key:?} already bound to {existing:?}, cannot rebind to {incoming:?}")]
+#[error("duplicate artifact: {key:?}")]
 pub struct DuplicateArtifact {
     pub key: String,
-    pub existing: String,
-    pub incoming: String,
 }
 
 /// An immutable read of the exact checkpoint bytes, without history replay.
@@ -396,27 +391,6 @@ pub enum SuccessorWrite {
     Conflict,
 }
 
-/// One ordered physical binding instruction for successor publication.
-#[derive(Debug, Clone)]
-pub enum BindingSelection {
-    Base { key: String },
-    Supplied { key: String, binding: String },
-}
-
-impl BindingSelection {
-    pub(super) fn resolve<'a>(
-        &'a self,
-        base: &'a HashMap<String, String>,
-    ) -> Option<(&'a str, &'a str)> {
-        match self {
-            Self::Base { key } => base
-                .get(key)
-                .map(|binding| (key.as_str(), binding.as_str())),
-            Self::Supplied { key, binding } => Some((key, binding)),
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Stream readers and writers
 // ---------------------------------------------------------------------------
@@ -510,78 +484,20 @@ pub(in crate::executor::ownership::state) const TOKEN_USAGE_JSONL: &str = "token
 // Artifact reads
 // ---------------------------------------------------------------------------
 
-/// Owned physical base bindings followed by the unprojected checkpoint object.
-pub type BindingInputs = (HashMap<String, String>, Map<String, Value>);
-
-/// Physical payload access, usable only through its paired observation.
-#[async_trait::async_trait]
-pub(in crate::executor) trait PayloadAccess: Send + Sync {
-    async fn read_payload(
-        &self,
-        key: &str,
-        binding: &str,
-    ) -> Result<Vec<u8>, Box<dyn std::error::Error>>;
-    async fn copy_payload(
-        &self,
-        binding: &str,
-        destination: &Path,
-    ) -> Result<(), Box<dyn std::error::Error>>;
-}
-
-/// Physical file metadata access, separate from payload access.
-#[async_trait::async_trait]
-pub(in crate::executor) trait FileMetadataAccess: Send + Sync {
-    async fn regular_files(
-        &self,
-        keys: &[String],
-        selected: &HashMap<String, String>,
-    ) -> Result<std::collections::HashSet<String>, Box<dyn std::error::Error>>;
-}
-
-/// Physical inputs and the exact backing that observed them, without write authority.
-pub struct PayloadObservation<'a> {
-    inputs: BindingInputs,
-    access: &'a dyn PayloadAccess,
-}
-
-impl<'a> PayloadObservation<'a> {
-    pub(in crate::executor::ownership::state) fn new(
-        inputs: BindingInputs,
-        access: &'a dyn PayloadAccess,
-    ) -> Self {
-        Self { inputs, access }
-    }
-
-    pub(in crate::executor) fn into_parts(self) -> (BindingInputs, &'a dyn PayloadAccess) {
-        (self.inputs, self.access)
-    }
-}
-
-/// Metadata inputs and their exact backing, without payload or write authority.
-pub struct MetadataObservation<'a> {
-    inputs: BindingInputs,
-    access: &'a dyn FileMetadataAccess,
-}
-
-impl<'a> MetadataObservation<'a> {
-    pub(in crate::executor::ownership::state) fn new(
-        inputs: BindingInputs,
-        access: &'a dyn FileMetadataAccess,
-    ) -> Self {
-        Self { inputs, access }
-    }
-
-    pub(in crate::executor) fn into_parts(self) -> (BindingInputs, &'a dyn FileMetadataAccess) {
-        (self.inputs, self.access)
-    }
+/// Payload supplied for a key-addressed write.
+#[derive(Debug, Clone)]
+pub enum ArtifactSource {
+    File(PathBuf),
+    Bytes(Vec<u8>),
 }
 
 /// Read-only artifact access for interpolation and other lookup consumers.
 #[async_trait::async_trait]
 pub trait ArtifactRead: Send + Sync {
-    /// Resolve the effective binding for `key`, regardless of its string value
-    /// or the availability of any referenced file.
-    async fn data_uri(&self, key: &str) -> Result<String, MissingArtifact>;
+    /// Whether the key is published, independently of payload availability.
+    /// A checkpoint lookup failure conservatively treats the key as occupied
+    /// for duplicate guards. This boolean probe must never authorize payload reads.
+    async fn contains(&self, key: &str) -> bool;
     async fn content(
         &self,
         uri: &str,
@@ -631,11 +547,11 @@ pub trait DeletionCandidate: Send {
 }
 
 /// Physical operations on a selected backing: a versioned object checkpoint,
-/// a reserved stream, blobs and base artifact bindings. Reads stay on that exact
+/// a reserved stream, blobs and key-addressed artifact payloads. Reads stay on that exact
 /// backing without reselection, journal replay or checkpoint field interpretation.
 ///
 /// Generic mutations (`publish_blob_if_absent`, `delete_blob`, `append_stream`)
-/// reject the base registry, the reserved stream, the checkpoint and its companions
+/// reject the reserved stream, the checkpoint and its companions
 /// before any side effects, even when absent. Generic reads and the dedicated
 /// operations for those entries remain available.
 ///
@@ -770,97 +686,55 @@ pub trait StateStore: Send + Sync + Debug {
         replacements: Vec<CheckpointReplacement>,
     ) -> Result<CheckpointWrite, StateError>;
 
-    // --- artifact registry ---
+    // --- artifact payloads ---
 
-    /// Replace the base registry if it still decodes to `expected`, where absence
-    /// is empty; `Conflict` otherwise. The registry and checkpoint are separate
-    /// objects: callers that change both write the registry first.
-    async fn replace_registry(
-        &self,
-        expected: &HashMap<String, String>,
-        registry: &HashMap<String, String>,
-    ) -> Result<CheckpointWrite, StateError>;
-
-    /// Durably copy each file source into fresh payload storage on this backing and
-    /// return its binding; other sources pass through. One result per source, in
-    /// order. A failed call leaves no copies; copies nothing binds are harmless.
-    async fn stage_payloads(&self, sources: &[String]) -> Result<Vec<String>, StateError>;
-
-    /// Observe physical base bindings followed by the raw checkpoint on this exact
-    /// backing, without reselection, journal replay, recovery, field interpretation
-    /// or payload probes. Read/decode failures independently contribute empty inputs.
-    async fn lookup_inputs(&self) -> BindingInputs;
-
-    /// Observe strict physical base bindings before the optional raw checkpoint on
-    /// this exact backing. Genuine absence contributes empty inputs; malformed or
-    /// inaccessible present inputs remain errors on every backing. No reselection,
-    /// journal replay, recovery, field interpretation or payload probes.
-    async fn checked_binding_inputs(&self) -> Result<BindingInputs, StateError>;
-
-    /// Observe payload inputs paired with this same physical backing.
-    /// Inputs are forgiving. Retain no locks while the owner
-    /// selects bindings or accesses payloads.
-    async fn observe_payload(&self) -> Result<PayloadObservation<'_>, StateError>;
-
-    /// Observe strict-base metadata inputs paired with this same physical backing,
-    /// even for an empty later request. Checkpoint failures are ignored; raw base
-    /// I/O errors are preserved.
-    async fn observe_file_metadata(
-        &self,
-    ) -> Result<MetadataObservation<'_>, Box<dyn std::error::Error>>;
-
-    /// Place exact bytes under `uri`, returning the exact opaque binding without
-    /// reading or editing the registry. Text callers own UTF-8 encoding. Placement
-    /// precedes the registry edit; a later edit failure never undoes placement.
-    async fn place_bytes(
+    /// Write a payload at the key's location, without publishing the key or reading
+    /// the checkpoint. Both byte and file sources are fully durable before success,
+    /// including the key's containing namespace, so callers may then commit a
+    /// checkpoint publishing the key. Open or durability failures are errors.
+    /// Success returns no payload reference.
+    async fn write_artifact(
         &self,
         uri: &Uri,
-        bytes: &[u8],
-    ) -> Result<String, Box<dyn std::error::Error>>;
+        source: ArtifactSource,
+    ) -> Result<(), Box<dyn std::error::Error>>;
 
-    /// Place the bytes of a local file under `uri`, without registry access.
-    /// The default reads the file, then delegates to `place_bytes`.
-    async fn place_file(
+    /// Parse the full URI key and read its payload without interpreting publication state.
+    /// A missing payload is a `MissingArtifact`.
+    async fn read_artifact(&self, key: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>>;
+
+    /// Parse the full URI key and copy its payload into a caller-owned local workspace.
+    /// Publication state is not interpreted; a missing payload is a `MissingArtifact`.
+    async fn copy_artifact_to(
         &self,
-        uri: &Uri,
-        source: &Path,
-    ) -> Result<String, Box<dyn std::error::Error>> {
-        let bytes = tokio::fs::read(source).await?;
-        self.place_bytes(uri, &bytes).await
-    }
+        key: &str,
+        destination: &Path,
+    ) -> Result<(), Box<dyn std::error::Error>>;
 
-    /// Place the payload of a binding captured from a backing of this store's kind
-    /// under `uri`, without registry access or following its contents. The caller
-    /// owns the single subsequent registration of the returned opaque binding.
-    async fn place_captured_binding(
+    /// Return supplied keys whose payloads are regular files, without reading
+    /// the checkpoint or making any publication decision.
+    async fn regular_artifacts(
         &self,
-        uri: &Uri,
-        binding: &str,
-    ) -> Result<String, Box<dyn std::error::Error>>;
+        keys: &[String],
+    ) -> Result<HashSet<String>, Box<dyn std::error::Error>>;
 
-    /// Create a child namespace whose registry holds `bindings`, with payloads
-    /// stored on this backing copied into the child. Validate destination `name`
-    /// as a literal physical key, then `remove_blob` as a writable blob name,
-    /// before effects. Keys are nonempty ASCII alphanumerics, `_`, `-` and `.`,
-    /// with no leading dot; adjacent and trailing dots are allowed, without
-    /// hierarchy interpretation. The child has no checkpoint.
+    /// Copy this backing's artifact payloads to an independent child namespace.
+    /// Validate the literal physical destination key and removable blob name before
+    /// effects. The child has no checkpoint; callers own inherited publication keys.
     async fn stage_binding_namespace(
         &self,
         name: &str,
         remove_blob: &str,
-        bindings: HashMap<String, String>,
     ) -> Result<Box<dyn StateStore>, Box<dyn std::error::Error>>;
 
-    /// Publish the complete, independent successor attempt of this backing.
-    /// Returns `Conflict` without effect if this backing's checkpoint no longer
-    /// matches `expected` when the successor is ready. Read the base registry once:
-    /// absence is empty; malformed data and read failures are errors. Process
-    /// selections in order; Base skips missing keys, Supplied uses only its
-    /// opaque string. Each of `copies` is carried unchanged if present.
+    /// Publish an independent successor, copying exactly the requested keys.
+    /// A missing payload is an error. Each copy slot is carried unchanged if present.
+    /// Return Conflict without publication if the source checkpoint no longer
+    /// matches `expected` when the successor is ready. Checkpoint fields are opaque.
     async fn publish_successor(
         &self,
         expected: &CheckpointVersion,
-        selections: &[BindingSelection],
+        keys: &[String],
         checkpoint: &[u8],
         copies: &[NamespaceCopySlot],
     ) -> Result<SuccessorWrite, Box<dyn std::error::Error>>;

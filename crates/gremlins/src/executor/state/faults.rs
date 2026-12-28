@@ -13,7 +13,6 @@ pub(in crate::executor) enum StoredObject {
     UsageRows,
     Log,
     CommandLogs,
-    Registry,
 }
 
 /// Fails every read and write of the object until dropped, then restores it
@@ -99,7 +98,6 @@ fn name(object: StoredObject) -> Result<String, StateError> {
         }
         StoredObject::Log => RUN_LOG_BLOB,
         StoredObject::CommandLogs => "command_logs",
-        StoredObject::Registry => super::blob_names::REGISTRY,
     }
     .into())
 }

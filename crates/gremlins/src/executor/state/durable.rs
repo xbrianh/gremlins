@@ -342,22 +342,6 @@ pub(in crate::executor) fn seed_listing_extra_attempt(raw: &Map<String, Value>) 
     write_state(&path, raw).unwrap();
 }
 
-/// Read a direct child of a prepared destination while its writer lock is held.
-/// A failed read is absence only when the entry itself is confirmed missing.
-pub(super) fn read_optional_bytes(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
-    match std::fs::read(path) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            match std::fs::symlink_metadata(path) {
-                Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                Err(error) => Err(error),
-                Ok(_) => Err(error),
-            }
-        }
-        Err(error) => Err(error),
-    }
-}
-
 pub(super) fn read_state_json(path: &Path) -> Map<String, Value> {
     std::fs::read_to_string(path)
         .ok()

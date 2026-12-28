@@ -35,7 +35,7 @@ async fn initialize_readable_history(store: &dyn StateStore) -> Map<String, Valu
     let suppressed = materialize_history(store);
     assert!(!suppressed.contains_key("progress_history"));
     let planning_error = read_planning_state(store).unwrap_err();
-    let destination = prepare_rewind_destination(&suppressed).unwrap();
+    let destination = prepare_rewind_destination(&suppressed, &[]).unwrap();
     let error = publish_rewind(store, &suppressed, &[], &destination)
         .await
         .unwrap_err();
@@ -83,7 +83,7 @@ impl CommittedHistory {
         let expected = read_planning_state(store).unwrap();
         assert_eq!(expected["progress_history"], json!([entry]));
         assert!(!expected.contains_key("progress_history_bytes"));
-        let destination = prepare_rewind_destination(&expected).unwrap();
+        let destination = prepare_rewind_destination(&expected, &[]).unwrap();
         let mut padded = b" \n\t".to_vec();
         padded.extend_from_slice(&destination);
         padded.extend_from_slice(b"\n \t");

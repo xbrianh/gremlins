@@ -1,73 +1,8 @@
-use super::{prepare_rewind_destination, publish_rewind, read_planning_state, ArtifactReader};
-use crate::executor::state::{
-    self,
-    contracts::{CheckpointWrite, StateStore},
-};
-
-#[test]
-fn rewind_selects_bindings_from_protected_source_outputs() {
-    crate::test_support::with_sandbox(None, |_| {
-        tokio::runtime::Runtime::new().unwrap().block_on(async {
-            {
-                let id = "rewind-bindings";
-                let initial = serde_json::json!({
-                    "id": id, "progress_history_complete": true, "progress_history": []
-                });
-                let disk = state::create(id, initial.as_object().unwrap(), false).unwrap();
-                let store: &dyn StateStore = disk.as_ref();
-                for (key, binding) in [
-                    ("override", "opaque:base-override"),
-                    ("removed", "opaque:base-removed"),
-                    ("ignored", "opaque:base-ignored"),
-                    ("plain", "opaque:base-plain"),
-                ] {
-                    super::bind(store, key, binding).await.unwrap();
-                }
-                let before = store.read_checkpoint().unwrap();
-                let mut source = initial.as_object().unwrap().clone();
-                source.insert(
-                    "published_outputs".into(),
-                    serde_json::json!({
-                        "override": "opaque:supplied", "empty": "", "removed": null,
-                        "ignored": {"not": "a binding"}, "unrequested": "opaque:unrequested"
-                    }),
-                );
-                assert_eq!(
-                    store
-                        .replace_checkpoint(before.version(), &serde_json::to_vec(&source).unwrap())
-                        .unwrap(),
-                    CheckpointWrite::Applied
-                );
-                let expected = read_planning_state(store).unwrap();
-                let mut planned = expected.clone();
-                planned.remove("published_outputs");
-                let checkpoint = prepare_rewind_destination(&planned).unwrap();
-                let keys = [
-                    "override", "empty", "removed", "ignored", "plain", "plain", "missing",
-                ]
-                .map(String::from);
-                let successor = publish_rewind(store, &expected, &keys, &checkpoint)
-                    .await
-                    .unwrap();
-                assert_eq!(
-                    ArtifactReader::new(successor.as_ref())
-                        .read_bindings()
-                        .await
-                        .unwrap(),
-                    std::collections::HashMap::from([
-                        ("override".into(), "opaque:supplied".into()),
-                        ("empty".into(), "".into()),
-                        ("ignored".into(), "opaque:base-ignored".into()),
-                        ("plain".into(), "opaque:base-plain".into()),
-                    ]),
-                );
-            }
-        });
-    });
-}
+use super::ArtifactReader;
+use crate::executor::state;
 
 #[tokio::test]
-async fn recorded_rewind_retains_registered_child_binding() {
+async fn recorded_rewind_retains_published_child_artifact() {
     use crate::artifacts::uri::Uri;
     use crate::builders::composite::{ParallelBuilder, SequenceBuilder};
     use crate::executor::rewind::plan;
@@ -80,7 +15,7 @@ async fn recorded_rewind_retains_registered_child_binding() {
     );
     let (child, _registration) = state::registered_temporary_store(&id);
     let keep = "artifact://retained.bin";
-    let binding = super::publish_bytes(
+    super::publish_bytes(
         child.as_ref(),
         &Uri::parse(keep).unwrap(),
         b"\0\xff\x80saved",
@@ -91,9 +26,9 @@ async fn recorded_rewind_retains_registered_child_binding() {
     let prefix = json!({"name":"branch", "type":"sequence", "done":false,
         "iteration":1, "child_index":0,
         "child":{"name":"prefix", "type":"exec", "done":true}});
-    let history = json!([{"cursor":prefix, "outputs":{keep:binding}}]);
+    let history = json!([{"cursor":prefix, "outputs":{keep:null}}]);
     let snapshot = json!({
-        "id":id,
+        "id":id, "artifacts":[keep],
         "cursor":{"name":"branch", "type":"sequence", "done":true,
             "iteration":1, "child_index":1},
         "progress_history_complete":true, "progress_history":history
@@ -138,7 +73,7 @@ async fn recorded_rewind_retains_registered_child_binding() {
     assert_eq!(
         seed["source_snapshot"],
         json!({
-            "bindings":{keep:binding}, "history":history
+            "source":id, "history":history
         })
     );
 }

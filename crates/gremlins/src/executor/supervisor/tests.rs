@@ -642,7 +642,7 @@ async fn handle_artifact_returns_unknown_gremlin_for_missing_state() {
 }
 
 #[tokio::test]
-async fn handle_artifact_put_waits_for_id_lock_and_round_trips_persisted_binding() {
+async fn handle_artifact_put_waits_for_id_lock_and_round_trips_content() {
     let _sandbox = Sandbox::new();
     let (actor_tx, _shutdown) = spawn_test_actor().await;
     let mut initial = serde_json::Map::new();
@@ -662,9 +662,6 @@ async fn handle_artifact_put_waits_for_id_lock_and_round_trips_persisted_binding
     assert_eq!(response["type"], "ok");
     assert_eq!(response["id"], "gr-1");
     assert_eq!(response["artifact"], "artifact://out");
-    let path = std::path::Path::new(response["path"].as_str().expect("put returns a path"));
-    assert!(path.is_absolute());
-    assert_eq!(path.file_name().and_then(|name| name.to_str()), Some("out"));
 
     let list_resp = handle_artifact(
         &serde_json::json!({"op": "artifact", "id": "gr-1", "list": true}),
@@ -844,7 +841,7 @@ async fn handle_artifact_reads_live_run_map_store() {
 }
 
 #[tokio::test]
-async fn handle_artifact_returns_error_for_unbound_artifact() {
+async fn handle_artifact_returns_error_for_unpublished_artifact() {
     let _sandbox = Sandbox::new();
     let (actor_tx, _shutdown) = spawn_test_actor().await;
     let mut initial = serde_json::Map::new();

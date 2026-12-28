@@ -2,13 +2,10 @@
 use super::blob_names::{replacement_blob_name, validate_blob_name, validate_blob_write_name};
 use super::contracts::DeletionCandidate;
 use super::contracts::{
-    check_writer, BindingInputs, BlockingWriters, FileMetadataAccess, MetadataObservation,
-    PayloadAccess, PayloadObservation, WriterLease,
-};
-use super::contracts::{
-    validate_replacements, BindingSelection, CheckpointAppend, CheckpointReplacement,
-    CheckpointSnapshot, CheckpointVersion, CheckpointWrite, NamespaceCopySlot, StateError,
-    StateStore, StreamChunk, StreamWriter, SuccessorWrite,
+    check_writer, validate_replacements, ArtifactSource, BlockingWriters, CheckpointAppend,
+    CheckpointReplacement, CheckpointSnapshot, CheckpointVersion, CheckpointWrite,
+    NamespaceCopySlot, StateError, StateStore, StreamChunk, StreamWriter, SuccessorWrite,
+    WriterLease,
 };
 use super::durable::sync_blob_directory;
 use super::durable::{
@@ -18,7 +15,7 @@ use super::durable::{
 use super::history;
 use crate::artifacts::uri::Uri;
 use serde_json::{Map, Value};
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -125,38 +122,6 @@ pub(crate) struct FileSystemStateStore {
 }
 
 impl FileSystemStateStore {
-    pub(super) async fn registry_text(&self) -> std::io::Result<String> {
-        tokio::fs::read_to_string(self.registry_path()).await
-    }
-
-    pub(super) async fn optional_registry_by_path(
-        &self,
-    ) -> std::io::Result<Option<std::collections::HashMap<String, String>>> {
-        match tokio::fs::read_to_string(self.registry_path()).await {
-            Ok(content) => serde_json::from_str(&content).map(Some).map_err(|_| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "artifact registry is corrupt",
-                )
-            }),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                match tokio::fs::symlink_metadata(self.registry_path()).await {
-                    Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => {
-                        tokio::fs::metadata(self.root_dir()).await?;
-                        Ok(None)
-                    }
-                    Err(other) => Err(other),
-                    Ok(_) => Err(error),
-                }
-            }
-            Err(error) => Err(error),
-        }
-    }
-
-    pub(super) fn optional_checkpoint(&self) -> std::io::Result<Option<Vec<u8>>> {
-        super::durable::read_optional_bytes(&self.state_file())
-    }
-
     pub(super) fn state_file(&self) -> PathBuf {
         self.root.path().join("state.json")
     }
@@ -168,10 +133,6 @@ impl FileSystemStateStore {
     ) -> Result<(), StateError> {
         let name = history::journal_name(append.stream())?;
         super::durable::durable_append(&self.state_file().with_file_name(name), append)
-    }
-
-    pub(super) fn registry_path(&self) -> PathBuf {
-        self.root.path().join(super::blob_names::REGISTRY)
     }
 
     /// Provision storage and durably write exactly the supplied checkpoint,
@@ -234,10 +195,7 @@ impl FileSystemStateStore {
         })
     }
 
-    /// The store's root (state) directory.
-    ///
-    /// Original physical root spelling for storage operations and internal evidence.
-    /// Display paths are supplied through the backend-neutral storage contract.
+    #[cfg(test)]
     pub(super) fn root_dir(&self) -> &Path {
         self.root.path()
     }
@@ -436,70 +394,39 @@ impl StateStore for FileSystemStateStore {
 
     // --- artifact methods ---
 
-    async fn lookup_inputs(&self) -> BindingInputs {
-        let base = self.forgiving_base_registry().await;
-        let checkpoint = self
-            .read_checkpoint()
-            .and_then(|snapshot| snapshot.decode_object())
-            .unwrap_or_default();
-        (base, checkpoint)
-    }
-
-    async fn checked_binding_inputs(&self) -> Result<BindingInputs, StateError> {
-        self.read_binding_source().await
-    }
-
-    async fn observe_payload(&self) -> Result<PayloadObservation<'_>, StateError> {
-        Ok(PayloadObservation::new(self.lookup_inputs().await, self))
-    }
-
-    async fn observe_file_metadata(
-        &self,
-    ) -> Result<MetadataObservation<'_>, Box<dyn std::error::Error>> {
-        let base = self.read_base_registry_strict().await?;
-        let checkpoint = self
-            .read_checkpoint()
-            .and_then(|snapshot| snapshot.decode_object())
-            .unwrap_or_default();
-        Ok(MetadataObservation::new((base, checkpoint), self))
-    }
-
-    async fn place_bytes(
+    async fn write_artifact(
         &self,
         uri: &Uri,
-        bytes: &[u8],
-    ) -> Result<String, Box<dyn std::error::Error>> {
-        self.place_bytes(uri, bytes).await
+        source: ArtifactSource,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        self.write_payload(uri, source).await
     }
 
-    async fn place_file(
-        &self,
-        uri: &Uri,
-        source: &Path,
-    ) -> Result<String, Box<dyn std::error::Error>> {
-        self.place_file(uri, source).await
+    async fn read_artifact(&self, key: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        let uri = Uri::parse(key)?;
+        self.read_payload(&uri).await
     }
 
-    async fn place_captured_binding(
+    async fn copy_artifact_to(
         &self,
-        uri: &Uri,
-        binding: &str,
-    ) -> Result<String, Box<dyn std::error::Error>> {
-        if !super::artifacts::is_file_artifact(binding) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "unsupported captured artifact binding",
-            )
-            .into());
-        }
-        self.place_file(uri, Path::new(binding)).await
+        key: &str,
+        destination: &Path,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let uri = Uri::parse(key)?;
+        self.copy_payload_to(&uri, destination).await
+    }
+
+    async fn regular_artifacts(
+        &self,
+        keys: &[String],
+    ) -> Result<HashSet<String>, Box<dyn std::error::Error>> {
+        self.regular_payloads(keys).await
     }
 
     async fn stage_binding_namespace(
         &self,
         name: &str,
         remove_blob: &str,
-        bindings: HashMap<String, String>,
     ) -> Result<Box<dyn StateStore>, Box<dyn std::error::Error>> {
         super::validate_namespace_key(name)?;
         validate_blob_write_name(remove_blob)?;
@@ -511,7 +438,7 @@ impl StateStore for FileSystemStateStore {
         let name = name.to_owned();
         let remove_blob = remove_blob.to_owned();
         let writers = source.writers.clone();
-        let (source, mut child) = writers
+        let mut child = writers
             .run(move |lease| {
                 let root = if source.root.is_temp() {
                     StateRoot::Temp(Arc::new(tempfile::TempDir::new()?))
@@ -540,46 +467,17 @@ impl StateStore for FileSystemStateStore {
                 if let Some(observation) = copy_observation {
                     observation.staged(&child_ad)?;
                 }
-                Ok((source, child))
+                Ok(child)
             })
             .await?;
-        let bindings = source.seed_binding_registry(&child, bindings)?;
-        durable_replace(&child.registry_path(), &super::encode_registry(bindings)?)?;
         child.writers = Default::default();
         Ok(Box::new(child))
-    }
-
-    async fn replace_registry(
-        &self,
-        expected: &HashMap<String, String>,
-        registry: &HashMap<String, String>,
-    ) -> Result<CheckpointWrite, StateError> {
-        let path = self.registry_path();
-        let expected = expected.clone();
-        let bytes = super::encode_registry(registry.clone())?;
-        let root = self.root.clone();
-        self.writers
-            .run(move |lease| {
-                let _root = root;
-                let _lock = acquire_lock(&path)?;
-                if super::artifacts::read_base_registry(&path)? != expected {
-                    return Ok(CheckpointWrite::Conflict);
-                }
-                check_writer(lease)?;
-                durable_replace(&path, &bytes)?;
-                Ok(CheckpointWrite::Applied)
-            })
-            .await
-    }
-
-    async fn stage_payloads(&self, sources: &[String]) -> Result<Vec<String>, StateError> {
-        self.copy_payloads(sources).await
     }
 
     async fn publish_successor(
         &self,
         expected: &CheckpointVersion,
-        selections: &[BindingSelection],
+        keys: &[String],
         checkpoint: &[u8],
         copies: &[NamespaceCopySlot],
     ) -> Result<SuccessorWrite, Box<dyn std::error::Error>> {
@@ -588,7 +486,7 @@ impl StateStore for FileSystemStateStore {
         // Hidden staging cleans up on error or cancellation, and stays on the
         // same filesystem so promotion is one atomic rename.
         let child = self.hidden_fork(&child_dir)?;
-        self.stage_successor(&child, &child_dir, selections, checkpoint, copies)
+        self.stage_successor(&child, keys, checkpoint, copies)
             .await?;
         if !self.read_checkpoint()?.version().eq(expected) {
             return Ok(SuccessorWrite::Conflict);
@@ -655,13 +553,11 @@ impl FileSystemStateStore {
         Ok((gremlin_id, child_dir))
     }
 
-    /// Durably write the successor's artifacts, registry, saved scripts, copy
-    /// slots and checkpoint into hidden `child`, bound for `child_dir`.
+    /// Prepare the successor's selected payloads, saved scripts, copy slots and checkpoint.
     async fn stage_successor(
         &self,
         child: &FileSystemStateStore,
-        child_dir: &Path,
-        selections: &[BindingSelection],
+        keys: &[String],
         checkpoint: &[u8],
         copies: &[NamespaceCopySlot],
     ) -> Result<(), Box<dyn std::error::Error>> {
@@ -675,14 +571,9 @@ impl FileSystemStateStore {
                 Ok(())
             })
             .await?;
-        // Bindings name the final location; the visible directory doesn't exist yet.
-        let parent = child_dir.parent().expect("attempt has a parent");
-        let final_artifacts = tokio::fs::canonicalize(parent)
-            .await?
-            .join(child_dir.file_name().expect("attempt has a file name"))
-            .join("artifacts");
-        self.seed_fork_registry_selections(child, &final_artifacts, selections)
-            .await?;
+        for key in keys {
+            self.copy_retained_payload(child, key).await?;
+        }
         for name in self.list_blobs(super::command_storage::SAVED_PREFIX)? {
             child.publish_blob_if_absent(&name, &self.read_blob(&name)?)?;
         }
@@ -760,41 +651,6 @@ fn collect_blob_names(
         }
     }
     Ok(())
-}
-
-#[async_trait::async_trait]
-impl PayloadAccess for FileSystemStateStore {
-    async fn read_payload(
-        &self,
-        key: &str,
-        binding: &str,
-    ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-        super::artifacts::read_bound_path_bytes(key, binding).await
-    }
-
-    async fn copy_payload(
-        &self,
-        binding: &str,
-        destination: &Path,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        tokio::fs::copy(binding, destination).await?;
-        Ok(())
-    }
-}
-
-#[async_trait::async_trait]
-impl FileMetadataAccess for FileSystemStateStore {
-    async fn regular_files(
-        &self,
-        keys: &[String],
-        registry: &HashMap<String, String>,
-    ) -> Result<std::collections::HashSet<String>, Box<dyn std::error::Error>> {
-        let bound = keys
-            .iter()
-            .filter_map(|key| Some((key.clone(), registry.get(key)?.clone())))
-            .collect();
-        Ok(super::artifacts::bound_regular_files(keys, &bound).await?)
-    }
 }
 
 #[cfg(test)]
@@ -1212,82 +1068,6 @@ mod namespace_deletion_tests {
                 .map(|(_, _, location)| location.into_path())
                 .collect();
             assert_eq!(observed, [store.root_dir().to_owned()]);
-        });
-    }
-
-    #[test]
-    fn successor_copies_local_aliases_but_keeps_external_bindings() {
-        use super::super::artifacts::read_base_registry;
-        use super::super::contracts::BindingSelection;
-        crate::test_support::with_sandbox(None, |_| {
-            tokio::runtime::Runtime::new().unwrap().block_on(async {
-                let store = FileSystemStateStore::create("gr-fork", &Map::new(), false).unwrap();
-                let root = std::fs::canonicalize(store.root_dir()).unwrap();
-                let payload = root.join("artifacts/nested/payload.bin");
-                std::fs::create_dir_all(payload.parent().unwrap()).unwrap();
-                std::fs::write(&payload, b"inherited").unwrap();
-                let external = root.join("artifacts-sibling/external.bin");
-                std::fs::create_dir_all(external.parent().unwrap()).unwrap();
-                std::fs::write(&external, b"external").unwrap();
-                let alias = format!("{}/./artifacts/nested/payload.bin", root.display());
-                let external = external.to_string_lossy().into_owned();
-                let registry = serde_json::json!({
-                    "payload": payload.to_string_lossy(), "alias": alias, "external": external,
-                });
-                std::fs::write(store.registry_path(), registry.to_string()).unwrap();
-                let selections = ["payload", "alias", "external"]
-                    .map(|key| BindingSelection::Base { key: key.into() });
-                let expected = store.read_checkpoint().unwrap();
-                store
-                    .publish_successor(expected.version(), &selections, b"{}", &[])
-                    .await
-                    .unwrap();
-                std::fs::write(&payload, b"changed").unwrap();
-                let child = read_base_registry(
-                    &attempt_dir_path("gr-fork", 2).join(super::super::blob_names::REGISTRY),
-                )
-                .unwrap();
-                assert_eq!(child["alias"], child["payload"]);
-                assert_eq!(std::fs::read(&child["payload"]).unwrap(), b"inherited");
-                assert_eq!(child["external"], external);
-            });
-        });
-    }
-
-    #[test]
-    fn staged_namespace_copies_payloads_reached_through_a_root_alias() {
-        crate::test_support::with_sandbox(None, |sandbox| {
-            tokio::runtime::Runtime::new().unwrap().block_on(async {
-                let created =
-                    FileSystemStateStore::create("gr-aliased-parent", &Map::new(), false).unwrap();
-                let alias = sandbox.path().join("parent-alias");
-                std::os::unix::fs::symlink(created.root_dir(), &alias).unwrap();
-                let parent = FileSystemStateStore::from_path(alias.clone());
-                let payload = alias.join("artifacts/nested/payload.bin");
-                std::fs::create_dir_all(payload.parent().unwrap()).unwrap();
-                std::fs::write(&payload, b"inherited").unwrap();
-                let external = alias.join("artifacts-sibling/external.bin");
-                std::fs::create_dir_all(external.parent().unwrap()).unwrap();
-                std::fs::write(&external, b"external").unwrap();
-                let binding = |path: &Path| path.to_string_lossy().into_owned();
-                let bindings = HashMap::from([
-                    ("payload".to_owned(), binding(&payload)),
-                    (
-                        "alias".to_owned(),
-                        binding(&alias.join("artifacts/nested/.//payload.bin")),
-                    ),
-                    ("external".to_owned(), binding(&external)),
-                ]);
-                let staged = parent
-                    .stage_binding_namespace("gr-aliased-child", "finished", bindings)
-                    .await
-                    .unwrap();
-                std::fs::write(&payload, b"changed").unwrap();
-                let relocated = staged.checked_binding_inputs().await.unwrap().0;
-                assert_eq!(relocated["alias"], relocated["payload"]);
-                assert_eq!(std::fs::read(&relocated["payload"]).unwrap(), b"inherited");
-                assert_eq!(relocated["external"], binding(&external));
-            });
         });
     }
 
