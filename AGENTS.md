@@ -6,27 +6,47 @@ Gremlins is an **unopinionated agentic workflow language**: the Markdown pipelin
 
 Model-specific guidance belongs in the harness system prompt. Keep everything else there (such as the `<important>` delegation block) to the pragmatic minimum.
 
-This file is the entry-point orientation for an agent working on this codebase. The user-facing project doc is `README.md`. Design notes live in `DESIGN.md` and `plans/`.
+This file is the entry-point orientation for an agent working on this codebase. The user-facing project doc is `README.md`. The system design lives in `DESIGN.md`.
 
 ## Repository layout
 
 ```
 Cargo.toml                   Rust workspace root
 crates/
-  gremlins/                  The main crate — executor, stages, clients, artifacts, CLI
+  gremlins/                 Runtime library
     src/
-      lib.rs              Crate root
-      config.rs              Configuration loading (owns `settings.yaml`; `clients/config.rs` owns `providers.yaml`)
-      clients/              Client backends + agent loop — see src/clients/
-      stages/                Stage types: agent, exec, loop, composite, parallel, sequence
+      lib.rs                Crate root
       artifacts/            Artifact registry + URI model
-      core/                 Core utilities: git, proc, discovery, yaml_io, env_file
-      schemas/              Pipeline schema types
+      builders/             Rust API for constructing definitions and stages
+      clients/              Client backends + agent loop (agent/agent_loop.rs)
+      config.rs             Settings loading (`settings.yaml`; clients/config.rs owns `providers.yaml`)
+      conversation/         Conversation state and compaction
+      core/                 Utilities: clock, discovery, durable writes, entropy, env_file, hook_process, paths, proc, text
+      definition/           Definition interface + static and chat definitions
+      events/               Event payloads, accounting stats and bus helpers
+      executor/             Run lifecycle, stage execution, storage and supervisor
+      interpolation.rs      Placeholder parsing and resolution
+      log_record.rs         Structured run log records (helpers in log_record/)
+      model_uri.rs          Model identifiers
+      prelude.rs            Shared API re-exports
+      run_identity.rs       Run identity relationships
+      schemas/              Bootstrap schema and schema errors
+      skills/               Operator-defined chat skills
+      stage_spec/           Agent, exec, sequence and parallel stage specifications
+      task_kind.rs          Task kinds
+      tool_catalog.rs       Tool names and descriptions
+      usage.rs              Shared run usage snapshots
+      usage_record.rs       Usage accounting records
+      test_support.rs       Internal test helpers (with test_support/)
+      store_test_support.rs Feature-gated storage test helpers
+  gremlins-cli/             `gremlins` CLI + TUI
+  gremlins-magic-bus/        Correlated event bus
+  gremlins-landscape/        Heuristic file-structure discovery
+  drag/                     `gremlins-drag` source-module scoring CLI
 .gremlins/                   Project-overlay Markdown pipeline definitions (`*.gremlin.md`, project-scoped)
   bin/                      Shell scripts used by pipelines
   prompts/                  Bundled prompt templates
   stages/                   Reusable Markdown recipes (`*.gremlin.md`)
-plans/                       Design notes, in-flights plan documents, per-feature sketches
 DESIGN.md                    System design
 README.md                   Dev install + CLI usage
 ```
@@ -34,11 +54,12 @@ README.md                   Dev install + CLI usage
 ## Dev workflow
 
 ```sh
-cargo build              # debug build
-cargo test -p gremlins   # run Rust tests
+make build              # debug build
 make check              # fmt-check + clippy + cargo check
-make test               # cargo test -q -p gremlins --lib
+make test               # full workspace nextest (--all-features) + bats overlay tests
 ```
+
+`make test` requires `cargo-nextest` and `bats` on PATH.
 
 The `Makefile` sets `MAKEFLAGS += -j$(shell sysctl -n hw.ncpu 2>/dev/null || nproc)` automatically.
 
@@ -68,7 +89,6 @@ These values are persisted to `state.json` and read by other writers (the fleet 
 | Add a new stage | `crates/gremlins/src/stage_spec/AGENTS.md`, `crates/gremlins/src/builders/`, and `crates/gremlins/src/executor/` |
 | Add a new client provider | `crates/gremlins/src/clients/` |
 | Add a new pipeline | Markdown `.gremlin.md` definitions in `.gremlins/` |
-| Find the design backlog | `plans/` (rough notes, not authoritative) |
 | Find open work | GitHub issues, `gh issue list --repo xbrianh/gremlins` |
 
 ## Recipe composition
@@ -79,7 +99,7 @@ inserts their stages in place. Recipe headers declare typed options. See
 
 ## State and bail bookkeeping
 
-Stage info in `state.json` is projected from the execution cursor rather than written through a separate stage setter.
+Stage info in `state.json` is projected from the execution cursor.
 Gremlin owns stage-error record policy in private `gremlin/stage_errors.rs`; state supplies physical storage operations only. Records keep the `bail_{attempt}.json` convention and first-writer-wins publication of `class`, `detail` and `ts`. The returned error controls dispatch; recording does not halt execution.
 Current-attempt selection checks `state.json` presence, then reads a fresh checkpoint: a literal nonempty string or any JSON number (including `0`) is a suffix; other values select nothing. Stage-error recording and status display reads are best-effort and must not crash a running gremlin. Run decisions propagate checkpoint read and decode errors. Resume uses strict reads with the explicit suffix from its planning snapshot: absence is allowed, but storage and decode errors propagate.
 Only a confirmed reused-attempt transition authorizes clearing that exact bail; state does not select attempts or own bail policy.

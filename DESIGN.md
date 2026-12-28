@@ -58,25 +58,25 @@ Read the task and relevant code, then outline the implementation.
 Implement the change and run the relevant checks.
 ```
 
-Each stage is one of two kinds:
+`StageSpec` defines four stage kinds: `Agent`, `Exec`, `Sequence` and
+`Parallel`.
 
-- **Deterministic stages** are Rust code in the `stages/` module. They run shell
-  commands, talk to `gh`, manage worktrees, parse JSON, wait on CI. They do not
-  invoke a model. Examples: `exec`, `loop`, `parallel`, `sequence`.
-- **Agentic stages** invoke the agent loop in `clients/agent_loop.rs` through a
-  backend provider (`openai`, `chatgpt`, `xai`, `openrouter`, `anthropic`,
-  `foundry`, `copilot`). They receive a prompt
-  assembled from definition-declared prompt files, run to completion, and produce
-  an artifact on disk (a markdown file, a commit, a PR comment). Examples:
-  `plan`, `implement`, `judge`, `review-one`, `address-plan`,
-  `github-reply-to-reviews`. Most
-  agentic stages invoke the model exactly once; the two self-healing stages
-  described in §2.2 are the exception.
+- **Exec stages** run definition-declared shell commands without invoking a
+  model. Helpers in `.gremlins/bin/` perform deterministic work such as GitHub
+  operations and CI polling.
+- **Agent stages** invoke the agent loop in `clients/agent/agent_loop.rs`
+  through a backend provider. They receive definition-declared prompts and
+  artifacts and use tools to perform their task. One stage can make multiple
+  model calls as its tool loop progresses.
+- **Sequence and parallel stages** compose child stages, controlling repetition
+  and concurrency without choosing the content of an agent's work.
 
-The executor (the run loop in the `gremlins` crate) is responsible for
-sequencing, `--resume-from <stage>` semantics, and SIGINT/SIGTERM reaping of
-live agent subprocesses. It is *not* responsible for any decision the model
-could plausibly make better.
+The executor in the `gremlins` crate sequences stages and manages their
+lifecycles. `gremlins resume <id>` continues from the saved execution position;
+`gremlins resume <id> --stage S` forks from a top-level stage and reruns onward,
+preserving the parent attempt. Both use the run's saved definition snapshot.
+The fork retains the logical run ID and seeds the successor with the selected
+stage's retained inputs rather than mutating the parent attempt.
 
 ## 2. Determinism and agency
 
@@ -88,24 +88,25 @@ allow agency and where we refuse to.
 **Use deterministic code for:**
 
 - The sequence itself. The Markdown definition is the contract; stages do not get
-  to decide what runs next. This is what makes resumption,
-  rescue-after-bail, and chained-boss workflows tractable — the operator
+  to decide what runs next. This makes resumption and recovery after a bail
+  tractable — the operator
   always knows what stage a gremlin is in, and what comes after, by reading
   one file.
 - Anything observed by another process. Stage names, bail classes, and the
-  marker-protocol bail reasons are byte-stable strings. They are written to
-  `state.json` and read by the launcher, the fleet manager, the rescue
-  protocol, and shell hooks. A model rewording any of these would silently
+  marker-protocol bail reasons are byte-stable strings. `gremlins ls` and
+  `gremlins info` report stage progress from persisted run state.
+  A model rewording any of these would silently
   break cross-process consumers, so they live in byte-stable convention
   strings and structured definition configuration rather than in prompts.
-- Filesystem and git mechanics. Worktree creation, branch handling, commit
-  authorship, PR opening — these are deterministic helpers. The model writes
-  *content* (a commit message, a plan, a code change) but does not run `git`
-  itself.
+- Definition-owned filesystem and Git mechanics. Exec commands and helpers
+  handle workspace setup and PR operations. Agents use their declared tools
+  within the workspace; the definition owns the surrounding orchestration.
 - Bookkeeping. Stage info is projected from the execution cursor. Gremlin owns
   stage-error record policy in private `gremlin/stage_errors.rs`; state supplies
   physical storage operations only. Best-effort stage/bail bookkeeping must not
-  crash a running gremlin; persisted records remain interpretable by rescue.
+  crash a running gremlin. Status displays read bail records on a best-effort
+  basis. Resume checks the attempt selected by its planning snapshot and
+  propagates read or decode errors.
 
 **Delegate to a model for:**
 
@@ -116,9 +117,6 @@ allow agency and where we refuse to.
   accordingly.
 - Writing a commit message, a PR description, or a reply to a reviewer
   comment.
-- Chain-step decisions: the handoff agent (invoked via the `handoff` recipe)
-  decides whether a boss chain is done, and if not, what the next child
-  should plan.
 
 The dividing line is consistent: **the model produces content; deterministic
 code moves it around.** A stage that needed a model to decide *whether to run*
@@ -130,54 +128,40 @@ We could build this as a single long-lived agent that reads tools, makes
 decisions, and produces a PR — and we considered it. We don't, for three
 reasons:
 
-1. **Resumability.** A definition with named stages and a `state.json` cursor
-   can be resumed from any stage by an operator or a rescue script. A
-   single agent loop has no equivalent — its "stage" is whatever its context
-   says it is.
-2. **Observability.** Stage transitions are logged events that downstream
-   tools (`gremlins` status, `fleet/`, the session-summary hook) consume.
-   An agent loop's progress is opaque without parsing its transcript.
-3. **Cost predictability.** Each stage has a bounded prompt and a bounded
-   workspace; per-stage cost is roughly stable for the one-shot stages
-   (and bounded by `--test-max-attempts` for the self-healing two). An
-   agent loop's cost is a function of how long it stays interested,
-   which is not a property we want to discover in production.
+1. **Resumability.** Named stages and a persisted cursor let an operator
+   continue a run or fork from a selected top-level stage while preserving the
+   parent. Recovery does not depend on reconstructing a model's idea of progress.
+2. **Observability.** `gremlins ls`, `gremlins info` and the TUI watch expose
+   persisted progress and live stage transitions without parsing an agent's prose.
+3. **Cost predictability.** Scoped prompts and explicit stage composition make
+   the work visible. Repeating sequences declare their iteration limits in the
+   definition; model usage still depends on the work within each agent stage.
 
 The definition is the deterministic skeleton; agency is intentionally confined
 to one stage at a time.
 
-### 2.2 Self-healing stages
+### 2.2 Repetition through sequence recipes
 
-Two stages — `verify` and `wait-ci` — embed an agent retry loop inside the
-stage body. They run a deterministic check (a test command, a CI status
-poll), and on failure invoke a fixer agent against the failure output, then
-re-run the check. Up to `--test-max-attempts` iterations per stage call.
+The `verify` and `github-wait-ci` recipes in `.gremlins/stages/` express
+check-and-fix cycles as `@sequence` stages. `max-iterations` bounds the number
+of passes. `skip-if-exists` checks for an artifact before admitting a new pass
+and stops the sequence if present. Resuming an already admitted pass skips
+that admission check. With `max-iterations: 1`, successful children complete
+the sequence even without the artifact. Only repeating sequences
+(`max-iterations > 1`) with a guard check again after each successful pass,
+stopping when the artifact exists and bailing if the guard is still unmet at
+the limit. Unguarded sequences complete after their configured passes.
+Child-stage errors propagate rather than automatically starting another pass.
 
-This is a deliberate exception to the "one agent invocation per stage"
-shape implied above. The justification is that the artifact these stages
-produce is *the green check itself*: the loop's exit condition is a
-deterministic re-run, the number of fix attempts isn't known up front, and
-from the outside the stage still either produces its artifact or bails.
-Splitting the loop across definition stages would require either loop
-semantics in the Markdown definition or unrolled stages
-that decide whether to skip — which §2 explicitly forbids.
+`verify` runs an exec check that records output and exit status and publishes
+a done artifact on success. Its fixer agent reads the failure output and skips
+when done exists. `github-wait-ci` similarly composes CI polling, failure-log
+collection, an agent fix and a push. These are definition-owned workflows,
+not special Rust stage kinds.
 
-The cost of this exception:
-
-- §6's "per-stage cost is roughly stable" does not hold for these two.
-  Cost scales with the number of fix attempts and the size of the
-  accumulated check output. Per-attempt agent output is in the run log,
-  with check output in the session directory (`verify-attempt-N.log`)
-  so post-hoc cost analysis can resolve a loopy stage from a one-shot
-  one; the per-stage token totals cannot.
-- A self-healing stage is the one place where an agent invocation sees
-  content the *same stage* produced earlier — the failing check output
-  following its own fix. The isolation rules in §3 still hold across
-  stages; they bend within these two.
-
-We accept the exception because the alternatives are worse and the set
-is closed: exactly two stages, both deterministic-check-plus-fixer, and
-we don't expect a third.
+Each agent stage starts a fresh loop. Check output crosses stages as declared
+artifacts, preserving §3's isolation rule. Repetition increases cost with the
+number of passes, which is visible in the expanded stage tree and run log.
 
 ### 2.3 Bail as a control-flow channel
 
@@ -194,12 +178,11 @@ Detection and persistence serve different jobs:
   propagates the error up to halt the definition.
 - **Gremlin's record policy** records a *structured*, *persistent* halt reason
   in `bail_{attempt}.json`. Both `class` and `detail` (a one-line human note)
-  live in that file after the process exits. Exec stages can also trigger
-  bail by writing to `artifact://bail`.
+  live in that file after the process exits. An exec command halts execution
+  by exiting non-zero; writing an artifact alone does not halt the run.
 
-The persistence is the point. `bail_class` is read by the rescue
-protocol (§5.3), the fleet manager, the boss recovery table, and shell
-hooks — exactly the cross-process consumers §2 says we serve with
+The persistence is the point. Structured bail records support status reads
+and resume decisions — the cross-process bookkeeping §2 says must use
 byte-stable strings rather than prose. A returned error tells a human; a
 persisted structured record also tells a *script*. Recording does not itself
 halt execution; the error does. The record outlives the error.
@@ -255,10 +238,9 @@ This is a deliberate constraint, not an oversight:
 - It forces communication between stages to go through **artifacts** —
   files that are also useful to the operator: `plan.md`,
   `review-code-*.md`, the commit itself, the PR description.
-- It makes `--resume-from <stage>` semantically clean. Resuming from
-  `address-code` means re-running `address-code` with whatever artifacts
-  exist on disk; there is no "but the previous run's reviewer was thinking
-  about X" hidden state to recover.
+- It makes `gremlins resume <id> --stage S` semantically clean. The successor
+  starts at the selected top-level stage with retained inputs, preserving the
+  parent attempt. No reviewer's hidden in-memory state needs to be recovered.
 
 ### 3.2 Prompts are composed, not inherited
 
@@ -282,99 +264,75 @@ ideal is zero harness opinion, but pragmatic model steering is needed today.
 Over time model-specific guidance will stay in the system prompt while
 definition-appropriate norms move back into definition files.
 
-### 3.3 The worktree is the workspace
+### 3.3 The workspace
 
-Every gremlin runs in its own git worktree. The agent inside a stage uses
-its own tools (Read, Edit, Bash) to navigate that worktree; the orchestrator
+Every gremlin has a workspace. Definitions can create a detached Git worktree
+there through bootstrap or fork commands. The agent inside a stage uses
+its own tools (Read, Edit, Bash) to navigate that workspace; the orchestrator
 does not pre-load files into the prompt. This keeps the prompt small even
 for large codebases — the agent only loads what it actually needs — and it
 means the same prompt scales from a 100-file repo to a 10,000-file repo
 without modification.
 
 The cost of this is a bit of redundant exploration: `implement` re-reads
-files that `plan` already read. We accept that cost (see §6) because the
+files that `plan` already read. We accept that cost (see §5) because the
 alternative — pre-loading the union of files plan touched — would couple
 the stages together, defeat resumption, and bloat the prompt.
 
 ### 3.4 Across-gremlin context isolation
 
-Different gremlins share nothing. Different `gremlin_id`s have different
-worktrees, different `state.json` files, different log directories. A boss
-chain coordinates child gremlins by reading their `state.json` files, not
-by sharing context with them. This is what lets a boss recover from a child
-bail without inheriting any of the child's confusion.
+Different gremlins have separate workspaces, checkpoints and logs. Parallel
+children receive declared inputs and publish outputs through the parent-child
+artifact boundary, not through shared model context.
 
 ### 3.5 Parallel stages
 
-An `# @parallel` heading in a Markdown definition runs N children concurrently.
-At runtime the block materialises as **three stages**, keeping §2's
-deterministic-vs-agentic line intact:
+A `# @parallel` heading is one executor stage with child gremlins. The
+executor in `executor/parallel.rs` prepares each child under the run registry's
+run-ID exclusion, registers it with the supervisor, and collects
+`LaunchResult::wait` futures through `FuturesUnordered`. Each child has its own
+checkpoint, workspace, log and model context. Successful child outputs are
+published into the parent through the artifact registry.
 
-- **`<group>-fanout`** (deterministic). Creates per-child artifact
-  subdirs and per-child git worktrees, each a detached checkout of the
-  current branch tip. Runs `git worktree prune` first to clear leftovers
-  from any previous interrupted run.
-- **`<group>`** (agentic, N concurrent). Runs N agent invocations
-  concurrently via the async runtime, each in its own forked gremlin with
-  its own `state.json` and worktree. Children cannot see each other's
-  state; each child's outcome (success or error) is collected by fan-in.
-- **`<group>-fanin`** (deterministic). Collects child outcomes from the
-  `JoinSet`, applies the block's `error_policy`, returns a bail error if
-  warranted, merges artifacts from successful children, and tears down all
-  per-child worktrees (best-effort). Cleanup runs after all children are
-  collected; early-exit paths (cancellation, fork failure) may leave
-  worktrees behind.
+The optional `fork` fence controls workspace preparation. Without it, the
+parent's workspace contents are copied into the child's workspace; an empty
+fence leaves that workspace empty. Supplied commands populate it explicitly.
+Git worktree creation belongs to those commands: for example,
+`.gremlins/stages/implement-and-qa.gremlin.md` uses
+`git worktree add --detach "$GREMLIN_FORK_WORKDIR" HEAD`.
 
-Each child runs in its own forked gremlin with its own `state.json`, so
-bail state is naturally isolated per child. The parent collects outcomes
-via the `JoinSet` and applies the error policy in memory — there is no
-shared `parallel_bails` slot and no cross-child bail contamination.
+The optional `join` fence runs commands for collected child results. The
+harness publishes successful artifacts, not arbitrary workspace mutations;
+any integration of child commits belongs to the definition's join commands.
+After a successful group, the executor finalizes its cursor and cleans the
+children. A failed group retains child state for recovery.
 
-State patching holds an exclusive file lock on a per-`state.json` lock
-file for the duration of each read-modify-write. This prevents concurrent
-state writes from racing within a single child's state file.
+The parallel heading's `config` fence controls scheduling and failure handling:
 
-**Per-block knobs** (declared in the parallel heading's `config` fence):
+- `max-concurrent` limits simultaneously running children; without a positive
+  limit, all pending children can launch.
+- `cancel-on-error: false` is the default: children run to completion despite a
+  sibling's failure. When true, the first failure stops further launches and
+  stops and reaps active siblings; that first error fails the group.
+- `error-policy: any` is the default: any failed child fails the group.
+  `error-policy: all` fails only when no child succeeds and at least one fails,
+  unless cancellation has already selected a first error. A child bail counts
+  as a child failure for this policy.
 
-- `cancel-on-error: false` (default). All children run to completion even if
-  one bails. Right for review lenses where each lens is independent.
-  Set to `true` for parallel implementers where a structural bail by one
-  child makes the others irrelevant — on first bail a cancel flag is set
-  and children that have not yet started are skipped.
-- `error-policy: any` (default). Any bailing child causes the group to bail
-  after fan-in. Set to `all` to require every child to bail before the
-  group bails.
+Checkpoint changes use `StateStore` conditional replacement under run-ID
+exclusion. Storage locking and filesystem layout remain behind that seam.
 
-**Worktrees are always-on.** Every parallel child gets its own worktree,
-regardless of whether it mutates. The cost — one full working-tree checkout
-per child, with object storage shared via `.git/worktrees/` — is small
-relative to gremlin runtime. Unconditional worktrees remove a flag and a
-code path: read-only and mutating parallel are architecturally identical;
-the only difference is what the children write and what fan-in does with it.
-
-**The merge problem is unsolved.** Fan-in merges only registered artifacts
-from children; worktree mutations outside bound artifacts are discarded.
-Deciding what to do when N agents each produced a different diff — pick the
-best, merge all, cherry-pick — requires a concrete use case before the
-right shape is clear.
-The current parallel use (review lenses) is read-only; it does not hit this
-path.
-
-**Resumability.** The three-stage decomposition makes resume targets
-explicit:
-
-- `--resume-from <group>-fanout`: re-create slots and run end-to-end.
-- `--resume-from <group>`: rerun all children from cold worktrees (fan-out
-  must have already run). Do not try to skip "already-completed" children —
-  partial state from a prior run is the in-memory-context-leak §3 forbids.
-- `--resume-from <group>-fanin`: re-aggregate whatever shards exist without
-  rerunning workers. The clean win when workers finished but fan-in crashed.
+`gremlins resume <id>` uses the saved cursor and recorded child progress for
+recovery. `gremlins resume <id> --stage S` instead forks from the selected
+top-level stage, preserving the parent attempt. For a top-level parallel stage,
+that target is the parallel stage itself.
 
 ## 4. The artifact registry
 
 Artifacts are the only communication channel between stages (§3.1). Every
-artifact lives in an **artifact registry** — a key-value store that maps
-artifact URIs (`artifact://plan.md`) to filesystem paths or inline content.
+artifact has a key in an **artifact registry**, addressed by a URI such as
+`artifact://plan.md`. Published keys and their payloads are read through the
+run's artifact reader; stage-local paths belong to checkouts.
 
 ### 4.1 Storage and artifact readers
 
@@ -524,235 +482,48 @@ resume seeding likewise keeps checkout ownership through the last copy into
 the successor store; a localized path alone carries no workspace ownership.
 Dropping the owner removes the transient files.
 
-## 5. Boss gremlins and chained workflows
-
-A single gremlin produces one PR from one plan. Many real tasks don't fit
-that shape — they are sequences of related changes that have to land in
-order, where each step's plan depends on what the previous step actually
-did. The **boss gremlin** is the pattern for those.
-
-A boss is itself a long-running process, but it is not a stage definition
-in the §1 sense. It runs a loop:
-
-    1. Decide what the next child should do (handoff agent).
-    2. Launch a child gremlin with that plan.
-    3. Wait for the child to finish.
-    4. Land the child's PR (or recognize an externally-landed one).
-    5. Goto 1, until the handoff agent says the chain is done.
-
-The boss's own state lives in `boss_state.json`, separate from any child's
-`state.json`. Children are ordinary `local` or `gh` gremlins — the boss
-doesn't run them in-process; it spawns them through the same launcher an
-operator would, with their own worktrees, their own logs, their own
-lifecycles. From a child's perspective there is no boss; it just has a
-plan and runs the definition.
-
-Boss resumption is keyed off `boss_state.json`, not the definition stage
-vocabulary. The shared launcher resume path still tracks `state.json.stage`
-for fleet status, but it does not pass `--resume-from` when re-spawning a
-boss. If a caller does provide `--resume-from`, the boss executor logs that
-the flag is being ignored and resumes from the chain cursor in
-`boss_state.json`.
-
-### 5.1 Where the agency lives
-
-The boss reuses the §2 dividing line, applied at a different scale:
-
-- **Deterministic:** spawning children, polling for completion, landing
-  PRs, writing `boss_state.json`, parsing children's `state.json`,
-  deciding when the chain has structurally stalled.
-- **Agentic, exactly once per step:** the **handoff agent** (invoked via
-  the `handoff` recipe). It reads
-  the rolling plan, the chain spec, and the diff accumulated on the branch,
-  and produces one of three decisions: `next-plan` (here is the plan for
-  child N+1), `chain-done` (we are finished), or `bail` (something is
-  structurally wrong, stop and ask the operator).
-
-Everything else in the boss loop is deterministic Rust code. Notably, the
-boss does *not* use a model to decide whether a child succeeded — it reads
-the child's `state.json`. This is the same byte-stable-strings discipline
-from §2 applied across the parent/child boundary.
-
-### 5.2 Context isolation across the chain
-
-Children inherit nothing from each other in-memory. The chain accumulates
-context the same way stages within a single gremlin do (§3): through
-**artifacts** — landed commits on the shared branch, an updated rolling
-plan file, the chain spec. The handoff agent reads those artifacts to
-decide step N+1; child N+1 then runs cold against the post-step-N
-worktree.
-
-This is what makes the chain resumable. A boss can be killed and rescued
-mid-chain. The operator can stop a child, edit its PR by hand, and tell
-the boss to continue. None of that requires reconstructing in-memory
-context, because there isn't any — every decision is a function of files
-on disk and `state.json` cursors.
-
-### 5.3 The child-bail recovery protocol
-
-When a child bails, the boss halts and the operator decides what
-happened. There are three operator commands, each writing one
-unambiguous fact to the child's `state.json`:
-
-- `gremlins resume <child-id>` — re-spawn the bailed child at its bail
-  point. The child's work is still in flight; the operator pushed a fix
-  or edited the worktree.
-- `gremlins ack <child-id>` — assert the child's work is already in
-  main. Writes `external_outcome=landed`. Used after a manual merge.
-- `gremlins skip <child-id>` — give up on the child's plan. Writes
-  `external_outcome=abandoned`. The handoff agent will plan something
-  different.
-
-The boss's rescue logic is then a deterministic table lookup on the
-child's recorded state. If the operator hasn't recorded a decision, the
-boss prints the three options and exits non-zero — it never silently
-re-handoffs and spawns a near-duplicate child. This is a deliberate
-design choice: ambiguity at the chain level is surfaced to the operator
-rather than papered over by another model call.
-
-### 5.4 Why a boss isn't just a longer definition
-
-We could express boss workflows as a single longer Markdown definition with
-many `plan → implement → review-code → ...` repetitions. We don't,
-because:
-
-- The number of steps isn't known up front. A real chain ends when the
-  feature is done, not at a step count we picked yesterday.
-- Each step's plan is a function of the previous step's diff. That's an
-  agentic decision (the handoff agent), and putting it inside a stage
-  definition would mean a stage that decides whether the next stage runs
-  — which §2 forbids.
-- Children need to be independently rescuable, landable, and abandonable
-  by an operator. That works because each child is a separately
-  launched gremlin with its own state file. A flattened definition would
-  collapse them into one process and lose the granularity.
-
-The boss is the right abstraction precisely because it stays out of the
-child's definition and confines its own agency to one decision per step.
-
-### 5.5 PR stacking in looped definitions
-
-When a definition contains a `loop` stage and that loop body includes a
-`github-open-pull-request` stage, every PR after the first is automatically
-based on the previous PR's branch. No per-definition configuration is
-required.
-
-**The mechanism.** The `handoff` recipe reads the previous PR's branch from
-`artifact://pr-branch.txt` and checks out that branch before running the
-next iteration's work. The definition's `base_ref` sets the initial base.
-Because all loop iterations share one `gremlin_id` and one artifact
-registry, every iteration after the first finds the previous iteration's
-PR branch recorded in the registry.
-
-**The invariant.** The PR-opening stage returns an error if the implementation
-branch is empty before appending a PR artifact, so every PR artifact in the
-registry has a non-empty `branch` field.
-
-**What this means in practice.** A boss definition (or any looped gh definition)
-produces a stack of PRs by default. PR #1 targets `main` (or the
-definition's `base_ref`). PR #2 targets PR #1's branch. PR #3 targets
-PR #2's branch, and so on. The artifact registry is the authoritative record.
-
-**The escape hatch.** Stacking is a consequence of loop iterations sharing
-one `gremlin_id`. To produce side-by-side PRs based on a fixed ref, launch each
-iteration as an independent gremlin rather than as loop iterations in a
-single run — each gets its own `gremlin_id` and an empty artifact registry,
-so the PR targets `main` (or whatever `base_ref` is in that gremlin's
-definition).
-
-Within a looped definition you can also set `base_ref` under the
-`github-open-pull-request` stage's `options:` to control the first-iteration base and
-the fallback when the artifact registry is empty, but this does not suppress
-stacking once prior PR artifacts exist.
-
-## 6. Cost model
+## 5. Cost model
 
 Per-gremlin cost is dominated by two things:
 
 - **Token volume per stage.** Driven by prompt size + how much the agent
   reads from the worktree. Bounded by §3 — small prompts, scoped agents.
-- **Number of stages × per-stage volume.** Bounded by the Markdown definition.
+- **Stage executions × per-stage volume.** The Markdown definition declares
+  the stage tree and sequence iteration limits.
 
 Token usage accumulated in `state.json` is the unit we optimize against.
 
 The cost knobs we *do* use:
 
-- **Model selection per stage.** The definition's `clients` block lets a
-  stage pick a smaller model. We default everything to Sonnet and would
-  drop individual stages to Haiku only with a measured reason.
+- **Model selection per stage.** An agent's `model:` takes precedence over
+  an enclosing sequence or parallel stage's model, then settings'
+  `default-model-by-stage` rules, then the resolved definition default.
+  Definition defaults, a CLI `--model` override and settings' `default-model`
+  supply that default. Resolved choices are saved in the launch snapshot;
+  there is no hardcoded provider-model default.
 - **Prompt size discipline.** Prompt files are reviewed for length the same
   way code is. A bloated lens file is a regression.
 - **Definition length.** Adding a stage is adding a fixed cost to every
   gremlin forever. We resist it.
 
-The cost knobs we have *considered and are not using today*:
+### 5.1 Stage boundaries and provider sessions
 
-### 6.1 Why stages don't resume each other's sessions
+Pipeline agent stages start fresh model contexts rather than continuing a
+previous stage's provider session. Explicit artifacts make prompts bounded,
+keep stages independently understandable, and let
+`gremlins resume <id> --stage S` fork without reconstructing hidden history.
+Parallel children likewise start independent contexts. Chat explicitly passes
+conversation snapshots between turns (§9.3); pipeline stages receive only
+the inputs their definition declares.
 
-Stages don't carry a provider session across a stage boundary. Resuming the
-previous stage's session could make the second stage cheaper through the
-provider's prompt cache, but it doesn't pay off in this design:
+### 5.2 Cost discipline
 
-1. **Few stage edges benefit.** The strongest candidate edge was
-   `review-code → address-code`, where address could plausibly reuse
-   review's reads and findings. Most other edges either do not run
-   back-to-back (`verify`, `github-wait-copilot`, `github-wait-ci`, CI gates) or do
-   not preserve enough useful context to matter (`implement → review-code`
-   rereads a tree that implement just changed).
+Cost work follows measurement: inspect per-stage usage, reduce unnecessary
+prompt content, and select smaller models for appropriately scoped tasks.
+Iteration limits make repeated work explicit, but they do not bound how many
+model calls an individual agent stage needs.
 
-2. **The best-looking edge in theory is weak in practice.** The
-   `plan → implement` handoff often happens minutes or hours later, with
-   the plan authored interactively and then handed to the gremlin via
-   `--plan` or an issue. That is usually outside the cache window, so the
-   main tempting edge often does not cash out.
-
-3. **The plumbing cost is permanent.** Continuation means carrying session
-   IDs through the backend trait, stage context and resume semantics while
-   still keeping the cold-start path, in infrastructure we want to stay
-   boring.
-
-4. **It weakens the stage boundary in exactly the way §3 tries to
-   avoid.** A resumed session imports the prior stage's full message
-   history. That is in-memory context sharing through a side door.
-   Once a stage depends on inherited history, `--resume-from <stage>`
-   becomes less clean, prompts stop being as bounded, and individual
-   stages are less independently testable.
-
-5. **It doesn't compose with the whole definition.** Sessions are linear.
-   Some of our definitions are not. Parallel `review-code` stages and any
-   future fan-out stages still need a cold-start path, because one
-   session cannot be resumed into multiple concurrent children.
-
-This is a "not now" decision, not a permanent taboo. Reopening it needs:
-
-1. Measured evidence that a specific stage edge is a real cost hot spot.
-2. A continuation model that preserves the clean cold-start and
-   `--resume-from` paths.
-3. A clear answer for which edges may share history and which must stay
-   isolated.
-4. A story for parallel stages, or an explicit decision that the feature
-   only applies to a narrow sequential subset.
-
-Until then, the simpler rule wins: stages communicate through explicit
-artifacts, not inherited session history.
-
-### 6.2 What we'd do instead, if cost became a problem
-
-Before reaching for session caching we would:
-
-1. Profile per-stage cost on real gremlins and find the actual hot stage.
-   It is almost always `implement`, occasionally `review-code` on large
-   diffs.
-2. Trim that stage's prompt or split it. Prompt size is the cheapest
-   variable to move.
-3. Drop non-critical stages to a smaller model. `github-reply-to-reviews` and the
-   chain-step `handoff` agent are good candidates; they're constrained
-   tasks that don't need Sonnet's headroom.
-4. Only then consider structural changes to context flow.
-
-The discipline is: cost work follows measurement, not intuition.
-
-## 7. What this design is not good at
+## 6. What this design is not good at
 
 Worth stating, so future contributors don't try to bend the system into
 shapes it resists:
@@ -762,15 +533,15 @@ shapes it resists:
   the plan better, not to wire a back-channel.
 - **Cross-gremlin learning.** Each gremlin is independent. If two
   gremlins are duplicating work, the fix is at the planning layer (one
-  bigger plan, or a boss chain), not at the runtime layer.
-- **Streaming partial output to operators.** Stages run to completion and
-  produce artifacts. The log is tail-able, but no stage commits to
-  emitting structured progress mid-flight.
+  coordinated plan), not at the runtime layer.
+- **Inferring workflow decisions from partial output.** Live model output,
+  tool results and exec output are observable, but stage completion and
+  published artifacts determine persisted workflow progress.
 
 These are non-goals on purpose. The system is designed to be boring,
 resumable, and cheap to reason about, in roughly that order.
 
-## 8. TUI
+## 7. TUI
 
 The TUI is a single fullscreen viewport (main screen, no alternate screen)
 composed from **nested widgets**. Each widget owns its render state, reports
@@ -778,7 +549,7 @@ min/desired/max heights, and paints itself into the region assigned by a
 shared recursive layout engine. `LiveArea` owns a typed `Scene` and a
 diff-driven double-buffer engine and never reifies concrete widget types.
 
-### 8.1 The widget trait
+### 7.1 The widget trait
 
 Every region is a widget behind [`LiveAreaWidget`]. Width travels down as
 arguments, height travels up:
@@ -798,7 +569,7 @@ gremlin count, project name, followed log id, active-run table, completion
 preview). `RenderContext` is width-free; parents pass their already-reduced
 inner width to children in every width-taking method.
 
-### 8.2 The widget scene
+### 7.2 The widget scene
 
 `LiveArea` owns a concrete `Scene` with typed fields:
 
@@ -849,7 +620,7 @@ Its labels show `clanking` while running and `clawnked` on completion; `↻N`
 counts model turns in this prompt. The shared tool stream has no reasoning
 lifecycle policy. Neither stream is the per-frame queued-submission widget.
 
-### 8.3 Layout and rendering model
+### 7.3 Layout and rendering model
 
 Each frame runs the same recursive engine over an ordered slice of `&mut dyn
 LiveAreaWidget`:
@@ -868,7 +639,7 @@ width. Only the transcript FIFO may overflow to terminal scrollback;
 `StreamingWidget` returns no overflow and self-trims. Full-screen views never
 commit scrollback.
 
-### 8.4 Visual states
+### 7.4 Visual states
 
 Each diagram shows the terminal's main screen — the `╔═══╗` box is the
 **viewport** (what's visible on screen). Content above the `─── viewport top ───`
@@ -878,7 +649,7 @@ embedded live tool stream. Queued submissions are per-frame rows, not either
 stream: they sit below the active band and above the composer. Queued rows,
 input and info are pinned outside scrolling at the viewport bottom.
 
-#### 8.4.1 Idle — several finished turns
+#### 7.4.1 Idle — several finished turns
 
 ```
                         ~~~ terminal scrollback ~~~
@@ -918,7 +689,7 @@ blocks use one blank boundary row, while adjacent completed title-only tools
 remain compact; Markdown thematic breaks are unchanged. Older turns scroll off
 the top into terminal scrollback. The input bar waits for the next message.
 
-#### 8.4.2 Active turn — streaming
+#### 7.4.2 Active turn — streaming
 
 ```
                         ~~~ terminal scrollback ~~~
@@ -953,7 +724,7 @@ band never does. Each dim queued row shows only the first line of a pending
 submission for this conversation until consumed, below the reasoning band and
 above input and info.
 
-#### 8.4.3 Finished turn — retained live completion
+#### 7.4.3 Finished turn — retained live completion
 
 ```
                         ~~~ terminal scrollback ~~~
@@ -989,7 +760,7 @@ scrollback. Reset or a new turn clears the retained band; retirement, clear,
 and new-chat paths discard it without committing it. Pending submissions remain
 pinned until consumed, not appended to the completed turn.
 
-#### 8.4.4 Gremlins watch (Runs screen)
+#### 7.4.4 Gremlins watch (Runs screen)
 
 `/watch` switches to the full-screen **Runs** view, replacing the chat scene
 entirely — the transcript, reasoning band, queued rows and input bar are
@@ -1047,7 +818,7 @@ returns to chat. `Ctrl+W` also enters Runs from chat and exits back to chat when
 there is no selection left to follow. Highlighting a row, previewing logs and
 moving the tree cursor do not change the selected conversation; `Enter` does.
 
-#### 8.4.5 Selected conversation
+#### 7.4.5 Selected conversation
 
 Watch `Enter` is the only conversation-selection path. A run row opens its
 aggregate output; an invocation row selects that concrete invocation in the
@@ -1070,7 +841,7 @@ execution. Session chat continues streaming in the background while another
 conversation is selected. The inline watch pane remains on `Ctrl+W`, with
 `Ctrl+O` as an alias.
 
-### 8.5 Widget lifecycle
+### 7.5 Widget lifecycle
 
 ```
                   user submits message
@@ -1126,7 +897,7 @@ conversation is selected. The inline watch pane remains on `Ctrl+W`, with
   `Esc`.
 ```
 
-### 8.6 Input routing
+### 7.6 Input routing
 
 The input bar belongs to the chat screen. Full-screen views replace it with
 their own controls (or none). Key routing rules:
@@ -1150,7 +921,7 @@ Explicit session chat turn interruption uses `Ctrl+C`: soft interruption first, 
 cancellation on a repeated press within one second. Outside an active request,
 repeated `Ctrl+C` within one second exits the TUI.
 
-### 8.7 Summary
+### 7.7 Summary
 
 The TUI has two layout modes: the selected chat scene, and the full-screen
 watch view (`Runs`) that wholly replaces it while active. Within chat, the
@@ -1165,7 +936,7 @@ tmux and terminal features handle that. Widgets describe their own content and
 lifecycle; `LiveArea` lays them out, commits transcript overflow to scrollback,
 and diffs the result to the terminal.
 
-## 9. Magic bus — runtime event routing
+## 8. Magic bus — runtime event routing
 
 `gremlins-magic-bus` supplies a slim, domain-agnostic `Bus<P>` for live fan-out,
 correlation matching, and per-subscriber delivery policies. It owns neither a
@@ -1173,7 +944,7 @@ global singleton nor domain payloads. `gremlins::events` owns `EventKind`, usage
 stats, and the process-wide `Bus<EventKind>` wiring that carries streaming data
 from the agent loop to consumers.
 
-### 9.1 Design principles
+### 8.1 Design principles
 
 These are the architectural rules that govern every bus interaction:
 
@@ -1187,18 +958,7 @@ These are the architectural rules that govern every bus interaction:
    produces an observable event emits it directly. No aggregation on the
    sender side — no closures, no re-emit, no message-handling logic. The
    only infrastructure a sender needs is a `CorrId` prefix to tag events
-   with their run identity:
-
-   ```rust
-   // agent_loop.rs — tool result just arrived
-   state.route.emit_async(EventKind::ToolResult { … }).await;
-
-   // stream_consume.rs — text delta from the model
-   state.route.emit_async(EventKind::StreamChunk { … }).await;
-
-   // turn_flow.rs — turn completed
-   state.route.emit_async(EventKind::TurnComplete { … }).await;
-   ```
+   with their run identity.
 
    Each emit is a single fire-and-forget (or fire-and-await) operation at
    the exact point where the event naturally occurs. The sender never
@@ -1223,24 +983,22 @@ These are the architectural rules that govern every bus interaction:
    output is allowed during bootstrap; records are buffered until the daemon
    root is known and can be flushed there.
 
-### 9.2 What it carries
+### 8.2 What it carries
 
-The bus carries `EventKind` variants that fall into three categories:
+`EventKind` carries live model text and reasoning, tool results and output,
+turn completion, exec output, operator messages, warnings and errors. Consumers
+use these display events to render work in progress.
 
-- **Stream events** — `StreamChunk`, `ReasoningChunk`, `ToolResult`,
-  `ToolOutputChunk`, `TurnComplete`, `Done`, `Ended`, `StreamReset`,
-  `TaskProgress`. These are the live, real-time events that the chat
-  supervisor and TUI consume to render streaming turns.
+Lifecycle records describe run starts and terminal outcomes, stage transitions
+and boundaries, task completion, and background-command starts and exits.
+The pair `(run_id, stage_run_id)` identifies a stage invocation. `stage_type`
+describes the stage kind and does not authorize input.
 
-- **Lifecycle events** — stage boundaries/transitions and run start/terminal
-  events identify execution lifetimes for observers. Display and lifecycle
-  frames can carry descriptive `stage_type`, never a writable capability.
+Usage events distinguish observed model-call usage from committed accounting
+projections. Log-line events carry operational diagnostics. Turn completion can
+include per-turn statistics as a payload, rather than a separate event kind.
 
-- **Telemetry events** — `LogLine`, `TokenUsage`, `PromptRequest`,
-  `TurnStats`. These are fire-and-forget records consumed by the log
-  subsystem and the run auditor.
-
-### 9.3 Delivery policies
+### 8.3 Delivery policies
 
 Subscribers declare their tolerance for lag at subscription time:
 
@@ -1256,7 +1014,7 @@ viewer watches use lag-tolerant delivery. A stalled viewer lags and receives
 explicit `lagged` records; it does not backpressure the producer. There is
 no lossless front-end delivery guarantee.
 
-### 9.4 Correlation ids
+### 8.4 Correlation ids
 
 A `CorrId` has one of two mutually exclusive roots:
 
@@ -1333,18 +1091,19 @@ for the same record. Existing run log emitters use `info`, except run errors,
 which use `error`.
 
 The run owns a cloneable `RunLog` (`executor/run_log.rs`). Its worker lazily
-opens and solely owns the `RUN_LOG_BLOB` append stream when a nonempty batch
-arrives. It batches queued durable appends and nonusage bus display events as
-stamped, newline-terminated records. Display-only batches flush for live readers;
-batches containing durable appends sync once, then acknowledge all their callers
-with the batch result. Usage bus events are skipped: accounting supplies accepted
-records through `durable_append`, avoiding duplicate persistence.
+opens and solely owns the `RUN_LOG_BLOB` append stream. It writes stamped,
+newline-terminated records, flushing display batches for live readers and
+syncing durable appends before acknowledging their callers. Usage bus events
+are skipped: accounting supplies accepted records through `durable_append`,
+avoiding duplicate persistence.
 
-Batch errors are nonsticky: the worker drops the writer and retries opening on
-the next nonempty batch, without replaying the failed batch. It warns once per
-failure streak, resetting warning suppression after a successful nonempty batch.
-A failed batch's durable callers receive that error; close reports final stream
-close failure, not earlier batch errors.
+Failed display batches, including partially written batches, are retained and
+retried on a 100 ms timer. While one is retained, later display events remain
+in the lossless subscription. Retry resumes after any already-published prefix.
+Durable appends are separate: their callers receive the write result and the
+worker does not replay those bytes. On failure the worker drops its writer and
+reopens it when writing again. Warning suppression resets after recovery;
+close reports final stream-close failure, not earlier batch errors.
 
 `AccountingCollector` (`executor/accounting.rs`) owns the lazily loaded
 `NativeJournal`, separate from the log worker. It validates and prepares usage
@@ -1364,8 +1123,7 @@ On open, an existing unterminated tail is preserved, not truncated. Before
 new records, the worker writes `!\n` to invalidate that tail for recovery.
 The seal shares the batch's flush or sync; it is not synced separately.
 A bare newline could incorrectly commit valid but unterminated JSON usage.
-`LogRelay` still adds child prefixes, and the debug subscriber remains an
-independent consumer. The store has no log-specific API.
+The store has no log-specific API.
 
 Clients construct one `GremlinView::from(id)` per follow and use its typed
 `open_log()`, `is_finished()` and `exit_code()` accessors; they never obtain a
@@ -1385,7 +1143,7 @@ Following stays on the opened attempt; opening another follow selects the
 latest attempt. The daemon has no log op. Explicit watch attachments are a
 separate display path and are unchanged here.
 
-### 9.5 How it is wired
+### 8.5 How it is wired
 
 Global wiring lives in `gremlins::events`
 (`crates/gremlins/src/events/concrete.rs`), bridging the generic `Bus<P>` and
@@ -1403,7 +1161,7 @@ Global wiring lives in `gremlins::events`
 - Daemon startup installs the bus logger and wires lossless daemon-root file
   subscribers when the root is available. Those subscribers write daemon files
   such as `executor.log`; per-run `RunLog` workers remain separate.
-  Bootstrap buffering and CLI/TUI logging follow the exceptions in §9.1.
+  Bootstrap buffering and CLI/TUI logging follow the exceptions in §8.1.
 - `subscribe_run_backpressured(id, bound)` — a bounded per-run subscription
   for internal consumers, not the viewer-watch forwarding contract.
 - `subscribe_all()` — lag-tolerant subscription matching both run and daemon
@@ -1416,7 +1174,7 @@ Socket connection helpers (`SharedWriter`, `ConnectionGuard`) live in
 daemon-lock helpers live in `crates/gremlins/src/executor/socket.rs`, not the
 bus crate.
 
-### 9.6 Live-only passive watch and separate execution input
+### 8.6 Live-only passive watch and separate execution input
 
 Watch uses `op: "watch"` on a dedicated connection and receives `watched`.
 The optional `stage` and `stage_run_id` selectors filter native display and
@@ -1431,8 +1189,9 @@ Display publishes no writable flag or nonce. Descriptive `stage_type` and
 invocation identity do not authorize input.
 
 `executor/stage_boundary.rs` produces stage lifecycle records. The CLI
-`follow_run` opens a live-only watch, validates `watched`, and displays subsequent
-native events. Watch does not load prior output or fall back to persisted tails.
+`watch::run` (`crates/gremlins-cli/src/watch.rs`) opens a live-only watch,
+validates `watched`, and displays subsequent native events. Watch does not load
+prior output or fall back to persisted tails.
 On reconnect, clients show `reconnecting` / `reconnected` and re-read persisted
 active invocations rather than reconstructing lifecycle state from bus history.
 History comes only from the run's StateStore blobs.
@@ -1455,17 +1214,15 @@ session, never a request-supplied ownership assertion. Untargeted `chat` is only
 an idle new-turn prompt and is rejected while a turn is active or preparing.
 
 
-### 9.7 Relationship to the chat backend
+### 8.7 Relationship to the chat backend
 
-The bus is the transport layer that makes the chat backend (§10) thin. The
-agent loop emits stream events at their origin; the chat supervisor
-subscribes independently and forwards them to the front-end. The agent
-loop has no knowledge that a chat subscriber exists — it emits events
-whether or not anyone is listening. This is the same principle that lets
-logs, telemetry, and the interactive debug session all consume the same
-events through their own subscriptions.
+The agent loop emits events at their origin without knowing which consumers
+are listening. Run-log persistence and live watches subscribe independently.
+Session chat (§9) displays persisted log records through its HOME reader;
+passive watches use live subscriptions. Each consumer owns its delivery policy
+without adding front-end-specific behavior to the agent loop.
 
-## 10. Chat backend
+## 9. Chat backend
 
 A chat is a gremlin — a persistent one with an unbounded chain of Agent stages.
 Each user message appends a new stage to the chain; each stage runs a fresh
@@ -1473,7 +1230,7 @@ agent loop (§3.1) to completion. The daemon owns all context management.
 Front-ends are thin clients that send text into a gremlin and stream events
 back out.
 
-### 10.1 A chat is a gremlin owned by a session
+### 9.1 A chat is a gremlin owned by a session
 
 A chat gremlin lives in the run map alongside pipeline gremlins, appears in
 `gremlins ls`, and supports inspection and lifecycle operations such as `stop`,
@@ -1487,7 +1244,7 @@ grows with every user message — each turn appends a new Agent stage to the
 chain. The definition is never written to `.gremlins/`; it lives in the
 ephemeral gremlin's state directory as an internal execution snapshot.
 
-### 10.2 Daemon owns context; front-ends are thin
+### 9.2 Daemon owns context; front-ends are thin
 
 The TUI (or any front-end) first creates a session:
 
@@ -1509,11 +1266,10 @@ exact invocation identity to submit active corrections through separate input.
 Untargeted prompts are not a correction path or a queue for a busy turn. When a
 session dies, its chat gremlin dies with it.
 
-This makes the chat backend front-end-agnostic: the TUI, a CLI one-shot
-(`gremlins chat <id> "message"`), a web dashboard, or an API all speak the
-same protocol: create a session, then address it by session id.
+The TUI uses this session protocol as a thin front-end. Conversation context
+and chat-gremlin lifecycle remain daemon-owned.
 
-### 10.3 Per-turn Agent stages with full context
+### 9.3 Per-turn Agent stages with full context
 
 Each turn is a complete Agent stage — a fresh agent loop with a fresh model
 context, per §3.1. Context flows from one stage to the next through the
@@ -1522,9 +1278,10 @@ stage.
 
 After stage N completes:
 
-1. The daemon serializes the agent loop's accumulated message array — system
-   prompt, user messages, assistant responses, tool calls, and tool results —
-   as a structured artifact (`artifact://conversation.json`).
+1. The daemon serializes the accumulated messages — system prompt, user
+   messages, assistant responses, tool calls and tool results — together with
+   credential-free request context and retained content, as a per-turn snapshot
+   (`artifact://conversation/{turn:04}.json`).
 2. Stage N+1 prepares its agent loop with this message array pre-populated.
    The new user prompt is appended as the next user message, and the loop
    proceeds from there.
@@ -1553,7 +1310,7 @@ from stage N are replayed as prefix messages in stage N+1's ChatCompletion
 request. Every provider supports it, and prompt caching benefits naturally
 from the stable prefix (system prompt + history).
 
-### 10.4 Pause between stages
+### 9.4 Pause between stages
 
 The chat task waits after each Agent stage completes for the next idle prompt.
 When a new untargeted message arrives, the daemon appends a stage to the
@@ -1561,24 +1318,19 @@ definition and runs it. This prompt queue is distinct from an active execution's
 input inbox; it is not an attachment or debugger pause mechanism.
 
 From the gremlin's perspective it is one continuous run — one `state.json`,
-one stage cursor, one artifact registry, one worktree. It simply has an
+one stage cursor, one artifact registry, one workspace. It simply has an
 unbounded definition that grows as the conversation progresses.
 
-### 10.5 History rollback
+### 9.5 Chat replacement
 
-Because each turn is a discrete stage, rolling back is truncating the stage
-chain at any point. The daemon drops stages after the truncation point,
-rewinds the artifact registry to the snapshot at that point, and sets the
-stage cursor. The next user message resumes from there. No message editing,
-no partial rewrites — the boundary is the stage boundary.
+`/clear` and `/new` send `{"op":"replace_chat"}` on the existing session
+socket. The daemon cancels, waits for, stops and reaps the current chat gremlin,
+then reserves a new chat run ID. The session, sockets and listener stay open;
+the TUI resets its chat display to the replacement run.
 
-`/clear` (or `/new`) closes the session and opens a fresh one. The old
-session's chat gremlin is torn down immediately — cancelled, reaped, and
-removed from the run map — rather than remaining inspectable.
+### 9.6 Relationship to the TUI
 
-### 10.6 Relationship to the TUI
-
-The TUI (§8) is one front-end for the chat backend. It creates a session,
+The TUI (§7) is one front-end for the chat backend. It creates a session,
 sends `{"op": "chat", "session_id": "sess-…", "text": "..."}` on that
 session socket when idle. HOME, whether selected or parked, shows eligible
 records from its own run's log in order from the start of the run: reasoning
@@ -1591,14 +1343,14 @@ stop delivery promptly. Active corrections lazily bind exact input instead of
 sending another untargeted prompt. The daemon remains the authority for
 conversation context; the TUI retains display state, not model history.
 
-### 10.7 Stream delivery contract
+### 9.7 Stream delivery contract
 
 HOME delivery is log-backed and lossless under display backpressure. The run's
-sole log writer receives lossless bus events and retains failed display batches
-for retry, including partially written batches. The daemon client's HOME reader
-reads complete records in bounded batches on blocking threads and awaits room
-on the one session event channel before reading more. A stalled display does
-not slow the agent or drop transcript records. Identical consecutive records
+sole log writer receives lossless bus events and uses the display-batch retry
+contract in §8's store-backed operational logs section. The daemon client's
+HOME reader reads complete records in bounded batches on blocking threads and
+awaits room on the one session event channel before reading more. A stalled
+display does not slow the agent or drop transcript records. Identical consecutive records
 remain distinct; child-run records are excluded. Incomplete lines wait for more
 bytes; undecodable lines are logged and skipped without transcript notices.
 The reader polls every 50 ms, both during turns and while idle, retrying missing
