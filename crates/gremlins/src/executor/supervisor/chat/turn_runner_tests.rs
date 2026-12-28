@@ -763,7 +763,7 @@ async fn chat_reloads_tool_output_limit_on_next_turn_without_recreating_gremlin(
     let large = request_tool_results(&requests[3])
         .pop()
         .expect("second turn must receive the Read result");
-    assert!(small.contains("and 256 bytes"), "{small}");
+    assert!(small.contains("Read limit of 256 bytes"), "{small}");
     assert!(small.contains("Nothing was read."), "{small}");
     assert!(!small.contains("cap-probe-"), "{small}");
     assert_eq!(large, format!("1|{payload}"));

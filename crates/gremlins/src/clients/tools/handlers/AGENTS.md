@@ -1,39 +1,36 @@
 # clients/tools/handlers/ — concrete tool implementations
 
-Each tool is a struct that implements the `ToolHandler` trait (defined in
-`clients/tools/registry.rs`). The runtime layer in `clients/tools/` owns
-gate/validate/audit/dispatch; these handlers own only the tool's actual
-behavior. Every handler is a zero-sized struct (no state), registered in
-`default_registry()`.
+Each tool is a stateless unit struct implementing `ToolHandler` from
+`clients/tools/registry.rs`. The surrounding tools framework owns admission,
+validation, hooks, and dispatch; handlers own tool behavior and per-tool policy.
 
-When adding a tool: create the handler file, implement `ToolHandler`
-(at minimum `invoke`), register it in `mod.rs::default_registry`, and add
-its `ToolSpec` to `tool_specs.rs::TOOL_SPECS`. The schema, validation, and
-model-facing definition are all derived from the `ToolSpec` table — the
-handler itself only needs to implement the trait methods that differ from
-the defaults.
+To add a tool, create a handler implementing at least `invoke`, register it in
+`mod.rs::default_registry`, and add its `ToolSpec` to
+`crate::tool_catalog::TOOL_SPECS` (`crates/gremlins/src/tool_catalog.rs`). That
+catalog owns `ToolSpec`, `FieldSpec`, and the shared field tables. Override only
+trait methods that differ from their defaults.
 
 ## File map
 
 | File | Tool | Notes |
 |---|---|---|
-| `mod.rs` | — | Module declarations and `default_registry()` — the single place all 12 handlers are wired into a `ToolRegistry`. |
-| `bash.rs` | Bash | Shell command execution. Owns process groups and timeout enforcement, stdout/stderr live streaming with `LineScanner`, and environment injection via `apply_env_to_command`. Persists command output through the runtime's command-stream handle and returns capped previews with `bash://<id>` references; keeps dispatch capping disabled and returns structured `Succeeded`, `Failed`, `TimedOut`, or `Running` status independently of the preview text. |
-| `done.rs` | Done | Completion signal. Returns its `summary` argument as prose. The only handler with `completion() == true` — the loop consults this to detect turn-end. |
-| `edit.rs` | Edit | Batched file editing. `parse_edits` normalizes input formats, `apply_edits` applies chained search-and-replace with scope disambiguation, `render_success` produces context windows around changes, `edit_not_found_diagnostic` generates divergence reports for failed matches. The only handler with `repair_args()`. |
-| `glob.rs` | Glob | File globbing. Wraps the `glob` crate with sandbox-aware path resolution. |
-| `grep.rs` | Grep | Regex search over files or `bash://<id>` command output. Walks directories, skips binaries, collects matches with configurable context lines, merges overlapping blocks, and separates non-contiguous results. Command results retain the literal URI path. |
-| `landscape.rs` | Landscape | File/directory structural outline. Delegates to `gremlins-landscape` for the tree-formatted output. |
-| `mischief.rs` | Mischief | Gremlin Markdown definition reference. Session-only (catalog policy). Returns the full DSL reference document. |
-| `read.rs` | Read | File or `bash://<id>` command-output reading with 1-based line number prefixes. Supports offset/limit pagination and continuation hints for both sources. Has a larger `display_truncation` (500) because its body is a focal artifact. |
-| `skills.rs` | LoadSkill | Chat-only skill loading. Returns the shared rendered body, directory, and bundled files with a keyed retained-content item; the agent loop records retention in request order for the next request and across compaction. Duplicate loads acknowledge briefly and re-retain the full item. Explicit `recall: true` returns the conversation-owned original rendering without catalog lookup, execution, re-retention, or recency changes. |
-| `task.rs` | Task | Fan-out worker delegation. Dispatches `Fork`/`Scout`/`Implement` tasks via the `task_fn` callback, which spawns nested agent loops. Implements `max_per_message()` to return `TASK_MAX_PER_TURN` (8). |
-| `websearch.rs` | WebSearch | Web page fetching via curl. Chat-only. Formats truncated page text. |
-| `write.rs` | Write | File writing. Creates or overwrites files, creating parent directories as needed. Sandbox-checked via `sandbox_check()`. |
+| `mod.rs` | — | Module declarations and `default_registry`: wires all 12 handlers into `ToolRegistry`. |
+| `bash.rs` | Bash | Parses command, timeout, and background arguments, supplies a live-output target, and calls `clients/tools/shell_command.rs::run_shell_command`. Returns structured process status independently of capped preview text; disables dispatch capping. |
+| `bash_running_tests.rs` | — | Bash lifecycle, background ownership, streaming, and preview-budget tests, included by `bash.rs`. |
+| `done.rs` | Done | Returns its summary; the only handler with `completion() == true`. |
+| `edit.rs` | Edit | Batched replacements, scope disambiguation, chained edits, divergence diagnostics, and success context windows. |
+| `edit/repair.rs` | — | Edit argument repair, including quoted JSON and malformed-JSON diagnostics. |
+| `glob.rs` | Glob | File globbing with containment-aware resolution. |
+| `grep.rs` | Grep | Regex search over files, directory walks, or command snapshots. Skips binary files, handles match limits and context windows, and merges touching blocks. Glob filters apply only to files. |
+| `landscape.rs` | Landscape | File/directory structural outlines through `gremlins-landscape`. Dispatch can serve a pre-resolved path-context outline before invoking this handler. |
+| `mischief.rs` | Mischief | Session-only Markdown DSL reference. |
+| `read.rs` | Read | File or command-snapshot reading, true 1-based line numbers, offset/limit paging, lossy decoding, range budgets, and continuation hints. |
+| `skills.rs` | LoadSkill | Session-only skill loading through shared rendering. Returns optional retained content; recall reads the conversation-owned rendering without executing commands again. |
+| `task.rs` | Task | Seeds Fork from the parent conversation or Scout/Implement from a fresh child, then invokes the runtime's `task_fn` callback. Adds a heading while preserving child status. |
+| `websearch.rs` | WebSearch | Session-only curl fetching and response formatting. |
+| `write.rs` | Write | Creates or overwrites files and creates missing parent directories. |
 
 ## Trait method defaults vs per-tool overrides
-
-Most trait methods keep their defaults. Here's what each handler overrides:
 
 | Handler | Overrides |
 |---|---|
@@ -41,71 +38,74 @@ Most trait methods keep their defaults. Here's what each handler overrides:
 | `DoneTool` | `completion`, `title_detail`, `invoke` |
 | `EditTool` | `title_detail`, `sandbox_check`, `repair_args`, `invoke` |
 | `GlobTool` | `title_detail`, `secondary_args`, `sandbox_check`, `output_cap`, `output_marker`, `invoke` |
-| `GrepTool` | `title_detail`, `secondary_args`, `sandbox_check`, `output_cap`, `output_marker`, `invoke` |
+| `GrepTool` | `evidence_target`, `title_detail`, `secondary_args`, `sandbox_check`, `output_cap`, `output_marker`, `invoke` |
 | `LandscapeTool` | `title_detail`, `sandbox_check`, `output_cap`, `invoke` |
 | `MischiefTool` | `invoke` |
-| `ReadTool` | `title_detail`, `secondary_args`, `display_truncation`, `sandbox_check`, `output_cap`, `invoke` |
+| `ReadTool` | `evidence_target`, `title_detail`, `secondary_args`, `display_truncation`, `sandbox_check`, `output_cap`, `invoke` |
 | `LoadSkillTool` | `invoke` |
 | `TaskTool` | `title_detail`, `max_per_message`, `invoke` |
 | `WebSearchTool` | `title_detail`, `secondary_args`, `output_cap`, `invoke` |
 | `WriteTool` | `title_detail`, `sandbox_check`, `invoke` |
 
-## Presentation
+`title_detail` and `secondary_args` supply the shared call string used by titles,
+logs, and tool-event matching. String values are fully debug quoted without
+per-string secondary clipping. `str_detail`, `push_str_arg`, and `push_u64_arg`
+in `clients/tools/registry.rs` provide shared formatting. Done clips its primary
+summary to 200 characters; Read uses a 500-character display preview.
 
-`title_detail` supplies the primary `key=value` detail. `secondary_args`
-supplies full, ordered secondary args. Together they form the shared call
-string used by titles, logs, and tool-event matching. String values are always
-fully debug quoted; handlers do not apply per-string secondary truncation. `str_detail`, `push_str_arg`, and
-`push_u64_arg` in `registry.rs` provide the shared formatting helpers.
-Done's primary summary detail is truncated to 200 characters.
+## Boundaries and invariants
 
-## Key invariants
-
-- **Handlers are stateless.** Every handler struct is a unit struct. All
-  context (cwd, env, sandbox roots, telemetry channels) comes from
-  `AgentLoopRuntime`, passed in at invoke time.
-- **Handlers don't audit.** Audit logging happens in `dispatch.rs` after
-  invoke returns. Handlers just return a `ToolOutcome` with exactly `text` and
-  `status`. Fallible text helpers return `Result<String, String>` and convert
-  through `ToolOutcome::from`; never classify failures by inspecting prose.
-- **Sandbox policy lives in the handler.** Each handler's `sandbox_check()`
-  receives the runtime context and parsed args, and returns `None` (allowed)
-  or `Some(error)` (denied). The sandbox module (`sandbox.rs`) provides the
-  building blocks (`bash_check`, `within_worktree`, etc.) but the per-tool
-  policy of which args to check stays with the handler.
-- **Command references are not paths.** Read and Grep accept `bash://<id>` before sandbox/path resolution and use `AgentLoopRuntime.command_context.command_streams` for synchronous full-range reads on the blocking pool. Invalid or unknown IDs cannot fall back to filesystem access; errors name the ID. Ordinary filesystem containment is unchanged.
-- **Bash owns its pump.** Stdout and stderr share one pipe; `LineScanner`
-  emits live lines while bytes go to a run-store stream opened before spawn.
-  Timeouts kill the process group, reap the shell, and drain queued bytes without
-  waiting for EOF in runtimes without background ownership. `RunningCommand`
-  owns a persistent pump: foreground cancellation drops the writer and kills the
-  process group; it does not reap or drain the command. Session chat's optional
-  `BackgroundCommands` table takes ownership at the foreground timeout,
-  preserving the same pump and stream
-  across turns. Background output is persisted without live tool-line emission.
-  `run_in_background` is an optional boolean advertised only with a table;
-  nested Task runtimes clear the table but keep command-output reads. Results
-  read stream ranges for capped head/tail previews; storage failures are reported
-  as incomplete output while the pipe continues draining. Session discard/stop
-  signals every command before joining pumps and draining store writers.
-- **Edit is the second most complex.** Batched edits with scope
-  disambiguation, chained application, divergence diagnostics, diff
-  rendering, and argument repair (a JSON-string `edits` or a single edit object). It's also the only handler with
-  `repair_args()`.
-- **Task delegates to the agent loop.** The handler itself only validates
-  args and calls `task_fn`; the actual nested loop logic lives in
-  `clients/agent/agent_loop.rs`. Adding the Task result header preserves the
-  child runner's status unchanged.
+- **Handlers are stateless.** Cwd, environment, limits, policy, hooks, task
+  callback, event attribution, and path context come from `AgentLoopRuntime`.
+- **Outcomes are structured.** `ToolOutcome` contains text, `ToolStatus`, and
+  optional retained content. Fallible text helpers convert through
+  `ToolOutcome::from`; do not classify failures by reading prose. The framework
+  runs pre/post-tool hooks; handlers do not duplicate that boundary.
+- **Containment policy belongs to handlers.** `sandbox_check` receives parsed
+  arguments and returns an optional denial. File I/O also uses
+  `core::paths::io_enforce`. `SandboxMode::AllowAll` supplies no roots; empty
+  Roots deny access. Bash calls `clients/tools/sandbox.rs::bash_check` for
+  static shell-path checks, not OS-enforced subprocess containment.
+- **Command references are not paths.** Read and Grep recognize `bash://<id>`
+  before filesystem resolution and use `command_context.command_streams`.
+  Invalid or unavailable IDs cannot fall back to filesystem access.
+  `clients/tools/command_streams.rs::CommandSnapshot` exposes only the length
+  visible at open, refilling in bounded 64 KiB chunks without following appends.
+- **Handlers own decoding and paging.** Buffered files and command snapshots
+  feed the same per-handler lossy decoding path on the blocking pool, not a
+  whole-source UTF-8 conversion. Grep decodes each line and preserves the
+  literal URI path in command results. Read decodes incrementally, skips offsets
+  without retaining skipped lines, and counts its continuation hint inside the
+  byte cap. Oversized ranges are refused rather than partially returned.
+- **Shell machinery lives outside Bash.** `bash.rs` parses arguments and adapts
+  outcomes. `clients/tools/shell_command.rs` owns waiting, timeout stopping,
+  and background handoff. `clients/tools/running_command.rs` owns
+  `ProcessGroupGuard`, `RunningCommand`, the persistent pump, shared pipe,
+  environment injection, and `LineScanner`. `clients/tools/command_output.rs`
+  owns stored head/tail previews and metadata capping.
+- **Background ownership preserves the pump.** Stdout and stderr share one pipe
+  and are written to the run store. Foreground cancellation kills the group;
+  timeout without a background table stops it and drains queued output. With a
+  table, explicit launch or foreground timeout hands the same command to
+  `clients/tools/background_commands.rs::BackgroundCommands`. Background output
+  is persisted without live tool-line emission. Nested tasks have no background
+  table but retain command-output read access. Storage failures are reported as
+  incomplete output while the pipe keeps draining.
+- **Task delegates through its callback.** The handler owns argument validation
+  and conversation seeding, not nested-loop execution. `TASK_MAX_PER_TURN` in
+  `clients/tools/tool_specs.rs` supplies its per-message cap. The Task heading
+  does not replace the child runner's status.
 
 ## Where to look for…
 
 | You want to … | Look at |
 |---|---|
-| Add a new tool handler | Any simple handler as a template (e.g. `done.rs` or `glob.rs`), then register in `mod.rs::default_registry` |
-| Change Bash sandbox policy | `bash.rs::sandbox_check` and `sandbox.rs::bash_check` |
-| Change how Edit matches/disambiguates | `edit.rs` — `find_all_matches`, `apply_edits`, `edit_not_found_diagnostic` |
-| Understand live Bash output streaming | `bash.rs` — `LineScanner`, `output_pipe`, `run_bash`, `emit_live_lines` |
-| Change Bash output storage or previews | `bash.rs` and `clients/tools/command_streams.rs` |
-| Change how ProcessGroupGuard works | `bash.rs` — `ProcessGroupGuard`, `Drop` impl |
-| Change Grep context behavior | `grep.rs` — `GrepCollector::append_file_matches`, `scan_file` |
-| Understand Task fan-out | `task.rs::invoke` and `clients/agent/agent_loop.rs` |
+| Add a handler | `done.rs` or `glob.rs`, then `mod.rs::default_registry` and `crate::tool_catalog::TOOL_SPECS` |
+| Change Bash sandbox policy | `bash.rs`'s `sandbox_check` and `clients/tools/sandbox.rs::bash_check` |
+| Change Edit matching | `edit.rs`: `find_all_matches`, `apply_edits`, `edit_not_found_diagnostic` |
+| Change Edit argument repair | `edit/repair.rs::repair_args` |
+| Understand live Bash streaming or process cleanup | `clients/tools/running_command.rs`: `LineScanner`, `output_pipe`, `ProcessGroupGuard`, `Pump` |
+| Change Bash lifecycle or previews | `clients/tools/shell_command.rs`, `clients/tools/command_output.rs` |
+| Change command-output reads | `clients/tools/command_streams.rs`, `read.rs`, `grep.rs` |
+| Change Grep context behavior | `grep.rs`: `append_file_matches`, `GrepCollector`, `scan_file` |
+| Understand Task fan-out | `task.rs` and the runtime's `TaskFn` contract in `clients/tools/runtime.rs` |

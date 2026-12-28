@@ -46,7 +46,7 @@ pub(crate) fn truncate_with_marker(text: &str, cap: usize, marker: &str) -> Stri
 /// Return a prefix of `s` that fits within `max_bytes`, at a valid UTF-8
 /// character boundary.
 pub(crate) fn truncate_to_bytes(s: &str, max_bytes: usize) -> String {
-    let mut out = String::with_capacity(max_bytes);
+    let mut out = String::with_capacity(max_bytes.min(s.len()));
     let mut used = 0usize;
     for c in s.chars() {
         let cl = c.len_utf8();

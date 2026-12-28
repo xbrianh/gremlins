@@ -21,7 +21,8 @@ pub(crate) mod util;
 pub(crate) use background_commands::BackgroundCommands;
 pub(crate) use command_context::CommandContext;
 pub(crate) use defaults::{
-    display_truncation, is_completion, max_per_message, secondary_args, title_detail,
+    display_truncation, evidence_target, is_completion, max_per_message, secondary_args,
+    title_detail,
 };
 #[cfg(test)]
 pub(crate) use definitions::definitions_for_policy as tool_definitions;
@@ -33,12 +34,6 @@ pub(crate) use tool_specs::MAX_CONCURRENT_TOOLS;
 pub(crate) use util::preview_str;
 
 #[cfg(test)]
+mod file_tool_tests;
+#[cfg(test)]
 mod tests;
-
-/// Ask the handler what this call observed without coupling the loop to tools.
-pub(crate) fn evidence_target(name: &str, args_json: &str) -> Option<String> {
-    defaults::global_registry()
-        .handlers
-        .get(name)?
-        .evidence_target(args_json)
-}

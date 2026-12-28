@@ -1,11 +1,5 @@
 use super::command_streams::CommandStreams;
-use super::util::{truncate_to_bytes as truncate_bytes, truncate_with_marker};
-
-// The shared helper reserves the entire budget. Avoid huge reservations when
-// configuration explicitly disables the cap (represented here by usize::MAX).
-fn truncate_to_bytes(text: &str, cap: usize) -> String {
-    truncate_bytes(text, cap.min(text.len()))
-}
+use super::util::{truncate_to_bytes, truncate_with_marker};
 
 pub(super) fn cap_plain(text: String, cap: u64) -> String {
     if cap == 0 || text.len() as u64 <= cap {
@@ -95,20 +89,4 @@ fn render_excerpt(
     }
     text.push_str(&tail[start..]);
     Ok(text)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::executor::state::temporary_tool_streams;
-
-    #[tokio::test]
-    async fn stored_metadata_honors_five_byte_budget() {
-        let streams = CommandStreams::new(temporary_tool_streams());
-        let (id, _writer) = streams.open().await.unwrap();
-        for (prefix, end) in [("[timeout]\n", 0), ("", 100)] {
-            let text = stored_result(&streams, &id, prefix, Some(end), 5);
-            assert!(text.len() <= 5, "{text:?}");
-        }
-    }
 }

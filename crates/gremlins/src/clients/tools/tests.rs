@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::clients::tools::command_streams::CommandStreams;
-use crate::clients::tools::definitions::definitions_for_policy as tool_definitions;
+use crate::clients::tools::definitions::definitions_for_policy;
 use crate::clients::tools::dispatch::invoke;
 use crate::clients::tools::handlers::{
     bash::bash_invoke,
@@ -1089,7 +1089,7 @@ async fn websearch_oversized_response_kept_within_cap() {
 
 #[test]
 fn tool_definitions_filter() {
-    let all = tool_definitions(
+    let all = definitions_for_policy(
         &crate::clients::tools::runtime::ToolPolicy {
             session: Default::default(),
             mode: ToolMode::Full,
@@ -1102,7 +1102,7 @@ fn tool_definitions_filter() {
     assert_eq!(all.len(), 9);
     let all_names: Vec<_> = all.iter().map(|t| t.name.as_str()).collect();
     assert!(all_names.contains(&"Landscape"), "got: {all_names:?}");
-    let filtered = tool_definitions(
+    let filtered = definitions_for_policy(
         &crate::clients::tools::runtime::ToolPolicy {
             session: Default::default(),
             mode: ToolMode::Full,
@@ -1120,7 +1120,7 @@ fn tool_definitions_filter() {
 
 #[test]
 fn task_and_done_always_available() {
-    let filtered = tool_definitions(
+    let filtered = definitions_for_policy(
         &crate::clients::tools::runtime::ToolPolicy {
             session: Default::default(),
             mode: ToolMode::Full,
@@ -1139,7 +1139,7 @@ fn task_and_done_always_available() {
 fn mischief_passes_filter_in_chat() {
     // Mischief and WebSearch are always available in chat
     // even when the default native_block filter does not list them.
-    let filtered = tool_definitions(
+    let filtered = definitions_for_policy(
         &crate::clients::tools::runtime::ToolPolicy {
             session: crate::clients::tools::runtime::SessionAccess::Session(Default::default()),
             mode: ToolMode::Full,
@@ -1245,7 +1245,7 @@ async fn mischief_invoke_allowed_in_chat() {
 #[test]
 fn load_skill_in_tool_definitions_in_chat() {
     // In chat, LoadSkill must be emitted in the definitions.
-    let defs = tool_definitions(
+    let defs = definitions_for_policy(
         &crate::clients::tools::runtime::ToolPolicy {
             session: crate::clients::tools::runtime::SessionAccess::Session(Default::default()),
             mode: ToolMode::Full,
@@ -1261,7 +1261,7 @@ fn load_skill_in_tool_definitions_in_chat() {
 #[test]
 fn load_skill_not_in_tool_definitions_outside_chat() {
     // Outside chat, LoadSkill must be omitted entirely.
-    let defs = tool_definitions(
+    let defs = definitions_for_policy(
         &crate::clients::tools::runtime::ToolPolicy {
             session: Default::default(),
             mode: ToolMode::Full,
@@ -1277,7 +1277,7 @@ fn load_skill_not_in_tool_definitions_outside_chat() {
 fn load_skill_passes_filter_in_chat() {
     // restrictive filter is active — the default native_block filter
     // does not include LoadSkill, and chat turns must always expose it.
-    let filtered = tool_definitions(
+    let filtered = definitions_for_policy(
         &crate::clients::tools::runtime::ToolPolicy {
             session: crate::clients::tools::runtime::SessionAccess::Session(Default::default()),
             mode: ToolMode::Full,

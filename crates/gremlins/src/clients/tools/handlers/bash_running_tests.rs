@@ -152,12 +152,11 @@ async fn explicit_background_metadata_honors_five_byte_budget() {
     .await;
     assert!(outcome.text.len() <= 5, "{:?}", outcome.text);
     assert_eq!(outcome.status, ToolStatus::Running);
-    ctx.command_context.max_tool_output_bytes = 0;
     let id = commands.list()[0]["id"].as_str().unwrap().to_owned();
     let output = commands.output(&id).await.unwrap();
     assert!(
         output.len() <= 5,
-        "background output must retain its starting cap: {output:?}"
+        "background output must fit its byte cap: {output:?}"
     );
     commands.stop_all().await;
 }

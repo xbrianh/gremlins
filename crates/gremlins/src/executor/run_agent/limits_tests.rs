@@ -119,7 +119,10 @@ async fn concurrent_gremlins_keep_snapshotted_tool_output_caps_after_config_relo
     };
     let small_result = result(&small_script);
     let large_result = result(&large_script);
-    assert!(small_result.contains("and 256 bytes"), "{small_result}");
+    assert!(
+        small_result.contains("Read limit of 256 bytes"),
+        "{small_result}"
+    );
     assert!(small_result.contains("Nothing was read."), "{small_result}");
     assert!(!small_result.contains("cap-probe-"), "{small_result}");
     assert_eq!(large_result, format!("1|{payload}"));
