@@ -3,7 +3,7 @@
 //! The socket lives at `$state_root/executor.sock`.
 //! All I/O is async via tokio.
 
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::Path;
 
 use serde_json::Value;
@@ -18,15 +18,6 @@ pub fn socket_path(state_root: &Path) -> std::path::PathBuf {
 /// Path to a session socket.
 pub fn session_socket_path(state_root: &Path, session_id: &str) -> std::path::PathBuf {
     state_root.join(format!("{session_id}.sock"))
-}
-
-/// Path to the executor lock file.
-///
-/// Prefer [`GremlinsDaemonLock::lock_path`] for new code; this free
-/// function remains for callers that only need the path.
-#[doc(hidden)]
-pub fn lock_path(state_root: &Path) -> std::path::PathBuf {
-    GremlinsDaemonLock::lock_path(state_root)
 }
 
 /// Owns the executor's exclusive advisory flock on `executor.lock`.
@@ -109,9 +100,14 @@ impl GremlinsDaemonLock {
         let lock_path_c = std::ffi::CString::new(lock_path.as_os_str().as_encoded_bytes())
             .map_err(|_| "lock path contains nul byte".to_string())?;
         let mut path_stat: libc::stat = unsafe { std::mem::zeroed() };
-        if unsafe { libc::stat(lock_path_c.as_ptr(), &mut path_stat) } == 0
-            && (fd_stat.st_ino != path_stat.st_ino || fd_stat.st_dev != path_stat.st_dev)
-        {
+        if unsafe { libc::stat(lock_path_c.as_ptr(), &mut path_stat) } < 0 {
+            return Err(format!(
+                "stat on executor lock {} failed: {}",
+                lock_path.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+        if fd_stat.st_ino != path_stat.st_ino || fd_stat.st_dev != path_stat.st_dev {
             return Err("lock fd does not refer to the executor lock file".to_string());
         }
 
@@ -154,9 +150,9 @@ impl GremlinsDaemonLock {
     /// Dup the lock fd to a safe range (≥ 3) and clear `FD_CLOEXEC` so
     /// it can be passed to a child process via fork+exec.
     ///
-    /// Returns the dup'd fd number. The caller must close the returned
-    /// fd after the child has been spawned.
-    fn handoff_fd(&self) -> Result<i32, String> {
+    /// Returns the owned dup'd fd. The caller must keep it alive until
+    /// the child has been spawned.
+    fn handoff_fd(&self) -> Result<OwnedFd, String> {
         let raw = self.file.as_raw_fd();
 
         // Dup above the standard descriptor range so that the child's
@@ -170,16 +166,29 @@ impl GremlinsDaemonLock {
             ));
         }
 
+        // Safety: F_DUPFD_CLOEXEC returned a new, valid descriptor.
+        let safe_fd = unsafe { OwnedFd::from_raw_fd(safe_fd) };
+
         // Clear FD_CLOEXEC so the daemon inherits this fd across exec.
-        let flags = unsafe { libc::fcntl(safe_fd, libc::F_GETFD) };
+        let flags = unsafe { libc::fcntl(safe_fd.as_raw_fd(), libc::F_GETFD) };
         if flags < 0 {
             return Err(format!(
                 "fcntl F_GETFD failed: {}",
                 std::io::Error::last_os_error()
             ));
         }
-        unsafe {
-            libc::fcntl(safe_fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC);
+        if unsafe {
+            libc::fcntl(
+                safe_fd.as_raw_fd(),
+                libc::F_SETFD,
+                flags & !libc::FD_CLOEXEC,
+            )
+        } < 0
+        {
+            return Err(format!(
+                "fcntl F_SETFD failed: {}",
+                std::io::Error::last_os_error()
+            ));
         }
 
         Ok(safe_fd)
@@ -203,7 +212,7 @@ impl GremlinsDaemonLock {
             std::env::current_exe().map_err(|e| format!("cannot find own binary: {e}"))?;
 
         let mut cmd = std::process::Command::new(current_exe);
-        cmd.arg("serve").arg(safe_fd.to_string());
+        cmd.arg("serve").arg(safe_fd.as_raw_fd().to_string());
         cmd.stdin(std::process::Stdio::null());
         cmd.stdout(std::process::Stdio::piped());
         cmd.stderr(std::process::Stdio::piped());
@@ -224,7 +233,7 @@ impl GremlinsDaemonLock {
         // Closing drops the parent's reference to the open file
         // description; the child still holds its own, so the flock
         // is never released.
-        drop(unsafe { std::fs::File::from_raw_fd(safe_fd) });
+        drop(safe_fd);
 
         Ok(child)
     }
@@ -255,7 +264,7 @@ pub async fn connect_socket(state_root: &Path) -> Result<UnixStream, String> {
         .map_err(|e| format!("failed to connect to executor at {}: {e}", path.display()))
 }
 
-/// Bind a session socket (`sess-<id>.sock`). Any stale socket file is
+/// Bind a session socket (`<id>.sock`). Any stale socket file is
 /// unlinked before binding; session ids are unforgeable so there is no
 /// live-executor safety issue.
 pub fn bind_session_socket(state_root: &Path, session_id: &str) -> Result<UnixListener, String> {

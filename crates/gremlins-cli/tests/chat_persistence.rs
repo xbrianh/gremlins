@@ -56,7 +56,7 @@ async fn session_chat_persists_stopped_state_and_run_logs_after_close() {
         .truncate(false)
         .read(true)
         .write(true)
-        .open(socket::lock_path(&state_root))
+        .open(socket::GremlinsDaemonLock::lock_path(&state_root))
         .unwrap();
     let fd = inherited.as_raw_fd();
     // Match the launcher's lock handoff to the real CLI daemon.
