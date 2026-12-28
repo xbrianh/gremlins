@@ -90,7 +90,7 @@ impl RejectionFixture<'_> {
 }
 
 fn project(attempt: &Attempt) -> Map<String, Value> {
-    super::history::materialize(attempt.store.as_ref())
+    super::history::materialize(attempt.store.as_ref()).unwrap()
 }
 
 impl Attempt {

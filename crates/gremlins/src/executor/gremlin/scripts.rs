@@ -67,14 +67,14 @@ pub(super) fn materialize_scripts(
     state: &dyn StateStore,
 ) -> Result<Arc<tempfile::TempDir>, RunError> {
     let mut ancestor = None;
-    let mut parent = super::recorded_parent_id(state);
+    let mut parent = super::recorded_parent_id(state)?;
     let mut seen = std::collections::HashSet::new();
     while !parent.is_empty() {
         if !seen.insert(parent.clone()) {
             return Err(RunError::Message("cyclic script ancestry".into()));
         }
         let state = super::discovery::required(&parent)?;
-        parent = super::recorded_parent_id(state.as_ref());
+        parent = super::recorded_parent_id(state.as_ref())?;
         ancestor = Some(state);
     }
     let store = ancestor.as_ref().map_or(state, |store| store.as_ref());

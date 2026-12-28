@@ -488,7 +488,7 @@ async fn chat_model_prefers_seeded_parked_model_then_live_fallback() {
     let (shutdown, _) = watch::channel(false);
     let registry = Arc::new(RunRegistry::new(shutdown));
     let mut state = SessionState::new("sess-model-owner".into());
-    assert_eq!(state.session_chat_model(&registry).await, None);
+    assert_eq!(state.session_chat_model(&registry).await.unwrap(), None);
     let id = registry.reserve_chat_id().await.unwrap();
     let live = crate::executor::gremlin::Gremlin::init_chat(
         &id,
@@ -516,12 +516,20 @@ async fn chat_model_prefers_seeded_parked_model_then_live_fallback() {
     parked.save_model_label("openai/parked".into());
     state.chat_gremlins.insert(id.clone(), parked);
     assert_eq!(
-        state.session_chat_model(&registry).await.as_deref(),
+        state
+            .session_chat_model(&registry)
+            .await
+            .unwrap()
+            .as_deref(),
         Some("openai/parked")
     );
     state.chat_gremlins[&id].save_model_label(String::new());
     assert_eq!(
-        state.session_chat_model(&registry).await.as_deref(),
+        state
+            .session_chat_model(&registry)
+            .await
+            .unwrap()
+            .as_deref(),
         Some("openai/live")
     );
     state.chat_gremlins.clear();
@@ -534,13 +542,17 @@ async fn chat_model_prefers_seeded_parked_model_then_live_fallback() {
         hard: Arc::new(AtomicBool::new(false)),
     });
     assert_eq!(
-        state.session_chat_model(&registry).await.as_deref(),
+        state
+            .session_chat_model(&registry)
+            .await
+            .unwrap()
+            .as_deref(),
         Some("openai/live")
     );
     live.save_model_label(String::new());
-    assert_eq!(state.session_chat_model(&registry).await, None);
+    assert_eq!(state.session_chat_model(&registry).await.unwrap(), None);
     registry.stop_run(&id).await;
-    assert_eq!(state.session_chat_model(&registry).await, None);
+    assert_eq!(state.session_chat_model(&registry).await.unwrap(), None);
 }
 
 #[tokio::test]

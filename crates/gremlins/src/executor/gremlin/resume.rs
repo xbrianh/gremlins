@@ -349,7 +349,10 @@ impl Gremlin {
     ) -> Result<(Gremlin, String, String), String> {
         config::init_global().map_err(|error| format!("failed to load config: {error}"))?;
         let mut gremlin = Self::open(id).map_err(|e| format!("gremlin {id}: {e}"))?;
-        if gremlin.is_chat_for_resume() {
+        if gremlin
+            .is_chat_for_resume()
+            .map_err(|error| error.to_string())?
+        {
             return Err(format!(
                 "gremlin {id} is a chat gremlin and cannot be resumed"
             ));
@@ -496,7 +499,7 @@ mod snapshot_tests {
         store
             .replace_checkpoint(empty.version(), &serde_json::to_vec(&original).unwrap())
             .unwrap();
-        let expected = history::materialize(store.as_ref());
+        let expected = history::materialize(store.as_ref()).unwrap();
         assert_eq!(expected["status"], "stopped");
         assert_eq!(expected["stage"], "review");
 
@@ -534,6 +537,6 @@ mod snapshot_tests {
             .await
             .unwrap_err();
         assert_eq!(error.to_string(), RESUME_CONFLICT);
-        assert_eq!(history::materialize(store.as_ref()), changed);
+        assert_eq!(history::materialize(store.as_ref()).unwrap(), changed);
     }
 }

@@ -92,6 +92,7 @@ pub(crate) struct RunState {
 pub(crate) enum StoppedRun {
     Published { model: String },
     PublicationFailed { model: String, message: String },
+    ModelReadFailed { message: String },
 }
 
 pub(super) enum ControlStop {
@@ -198,6 +199,7 @@ impl StopEffects {
     fn complete(self, id: &str, stopped: &StoppedRun) {
         let model = match stopped {
             StoppedRun::Published { model } | StoppedRun::PublicationFailed { model, .. } => model,
+            StoppedRun::ModelReadFailed { .. } => return,
         };
         if !matches!(self, Self::Plain) {
             reap_client_for(id, model);
@@ -689,14 +691,23 @@ impl RunRegistry {
             });
         }
 
-        match publication {
-            Ok(()) => StoppedRun::Published { model },
-            Err(error) => {
-                let diagnostic = terminal_publication_failure(id, &error);
-                StoppedRun::PublicationFailed {
-                    model,
-                    message: diagnostic,
+        let publication = publication.map_err(|error| terminal_publication_failure(id, &error));
+        match model {
+            Ok(model) => {
+                let model = model.unwrap_or_default();
+                match publication {
+                    Ok(()) => StoppedRun::Published { model },
+                    Err(message) => StoppedRun::PublicationFailed { model, message },
                 }
+            }
+            Err(error) => {
+                let diagnostic = format!("failed to read model for stopped gremlin {id}: {error}");
+                log::error!("{diagnostic}");
+                let message = match publication {
+                    Ok(()) => diagnostic,
+                    Err(publication) => format!("{publication}; {diagnostic}"),
+                };
+                StoppedRun::ModelReadFailed { message }
             }
         }
     }
@@ -1535,6 +1546,90 @@ mod accounting_barrier_tests {
             .handle_run_finished(id.clone(), RunCompletion::Exit(0), false)
             .await;
         drop(worker_b);
+    }
+
+    #[tokio::test]
+    async fn stop_publication_failure_preserves_model_read_errors_and_resolves_observers() {
+        use crate::executor::gremlin::{block_checkpoint_writes, obstruct};
+        use crate::executor::state::StoredObject;
+
+        let _sandbox = crate::test_support::Sandbox::new();
+        for unreadable in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let model = crate::model_uri::ModelURI::parse("openai/echo").unwrap();
+            let (shutdown, _) = watch::channel(false);
+            let registry = Arc::new(RunRegistry::new(shutdown));
+            let id = registry.reserve_chat_id().await.unwrap();
+            let worker = Gremlin::init_chat(
+                &id,
+                &model,
+                "helpful",
+                root.path(),
+                &HashMap::new(),
+                Arc::new(crate::config::Config::default()),
+            )
+            .unwrap();
+            worker.save_model_label("openai/known-stop-model".into());
+            let _worker = registry
+                .register_chat_for_test(worker, CancelToken::new())
+                .await;
+            let (receipt_tx, receipt_rx) = oneshot::channel();
+            let mut state = {
+                let mut runs = registry.runs.write().await;
+                let handle = runs.get_mut(&id).unwrap();
+                handle.launch_outcome = Some(receipt_tx);
+                handle.state_tx.subscribe()
+            };
+            let (subscription, mut events) = crate::events::subscribe_run(&id);
+            let _read_block = unreadable.then(|| obstruct(&id, StoredObject::Checkpoint));
+            let _write_block = (!unreadable).then(|| block_checkpoint_writes(&id));
+            let stopped = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                registry.stop_for_control(&id),
+            )
+            .await
+            .unwrap();
+            let message = match stopped {
+                ControlStop::Live(StoppedRun::ModelReadFailed { message }) if unreadable => message,
+                ControlStop::Live(StoppedRun::PublicationFailed { model, message })
+                    if !unreadable =>
+                {
+                    assert_eq!(model, "openai/known-stop-model");
+                    message
+                }
+                ControlStop::Live(other) => panic!("unexpected stop: {other:?}"),
+                ControlStop::Persisted(_) => panic!("live stop selected persisted state"),
+            };
+            assert!(
+                message.starts_with("failed to publish terminal state"),
+                "{message}"
+            );
+            assert_eq!(message.contains("; failed to read model"), unreadable);
+            assert!(matches!(receipt_rx.await.unwrap(), LaunchOutcome::Failure));
+            state.changed().await.unwrap();
+            assert_eq!(state.borrow().status, "stopped");
+            assert!(!registry.contains_run(&id).await);
+            assert!(registry.lock_inactive(&id).await.is_some());
+            drop(subscription);
+            let mut failures = 0;
+            while let crate::events::Recv::Event(event) =
+                tokio::time::timeout(std::time::Duration::from_secs(5), events.recv())
+                    .await
+                    .unwrap()
+            {
+                match event.kind() {
+                    EventKind::RunFailed {
+                        error: Some(error), ..
+                    } => {
+                        assert!(message.starts_with(error));
+                        failures += 1;
+                    }
+                    EventKind::RunStopped {} => panic!("failed stop emitted success"),
+                    _ => {}
+                }
+            }
+            assert_eq!(failures, 1);
+        }
     }
 
     #[tokio::test]

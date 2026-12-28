@@ -1,6 +1,6 @@
 //! Focused arrangements for dispatch, scratchpad and invocation scenarios.
 
-use super::super::{projection, raw_checkpoint, Gremlin};
+use super::super::{projection, status_checkpoint, Gremlin};
 use crate::artifacts::uri::Uri;
 use crate::definition::StageSpec;
 use serde_json::json;
@@ -28,7 +28,7 @@ impl Gremlin {
 
     pub(in crate::executor) fn assert_guard_pipeline_stage(&self) {
         assert_eq!(
-            projection::root_stage(&raw_checkpoint(self.state.as_ref())),
+            projection::root_stage(&status_checkpoint(self.state.as_ref())),
             Some("pipeline"),
         );
     }

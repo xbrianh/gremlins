@@ -266,9 +266,9 @@ pub(crate) async fn handle_stop(request: &Value, registry: &Arc<RunRegistry>) ->
         ControlStop::Live(StoppedRun::Published { .. }) => {
             ok_response(serde_json::json!({"id": id, "status": "stopping"}))
         }
-        ControlStop::Live(StoppedRun::PublicationFailed { message, .. }) => {
-            error_response(&message)
-        }
+        ControlStop::Live(
+            StoppedRun::PublicationFailed { message, .. } | StoppedRun::ModelReadFailed { message },
+        ) => error_response(&message),
         ControlStop::Persisted(PersistedStop::AlreadyDone) => ok_response(serde_json::json!({
             "id": id,
             "status": "done",

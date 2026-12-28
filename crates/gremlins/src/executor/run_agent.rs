@@ -90,7 +90,7 @@ pub(crate) async fn run_agent_with_client(
         gremlin.cancel_token.as_deref(),
     );
     let corr_id = invocation.corr_id();
-    let framework_subs = gremlin.framework_subs(&agent.name);
+    let framework_subs = gremlin.framework_subs(&agent.name)?;
     let loop_iter = gremlin.loop_iter.clone();
     let (mut prepared, mut checkout) = match preparation {
         Some(preparation) => preparation,

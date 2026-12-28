@@ -31,7 +31,7 @@ fn full_trees_suppress_failed_replay_without_changing_checkpoints() {
             );
             let before = store.read_checkpoint().unwrap();
             assert!(read_planning_state(store).is_err());
-            let tree = materialize_history(store);
+            let tree = materialize_history(store).unwrap();
             assert!(!tree.contains_key("progress_history_bytes"));
             assert!(!tree.contains_key("progress_history"));
             assert!(!tree.contains_key("progress_history_complete"));
@@ -69,7 +69,7 @@ fn zero_history_boundary_preserves_inline_history_and_conditional_publication() 
             );
             let before = store.read_checkpoint().unwrap();
             let expected = read_planning_state(store).unwrap();
-            assert_eq!(materialize_history(store), expected);
+            assert_eq!(materialize_history(store).unwrap(), expected);
             assert!(!expected.contains_key("progress_history_bytes"));
             assert_eq!(expected["progress_history"], inline);
             assert_eq!(expected["progress_history_complete"], complete);
@@ -86,7 +86,7 @@ fn zero_history_boundary_preserves_inline_history_and_conditional_publication() 
             assert_eq!(raw["progress_history"], inline);
             assert_eq!(raw["progress_history_complete"], complete);
             assert_eq!(raw["edited"], true);
-            let tree = materialize_history(store);
+            let tree = materialize_history(store).unwrap();
             assert!(!tree.contains_key("progress_history_bytes"));
             assert_eq!(tree["progress_history"], inline);
             assert_eq!(tree["progress_history_complete"], complete);
@@ -123,7 +123,7 @@ fn appended_history_replays_and_survives_resume() {
     assert!(!raw.contains_key("progress_history"));
     assert_eq!(raw["progress_history_bytes"], committed);
     let expected = read_planning_state(&store).unwrap();
-    assert_eq!(materialize_history(&store), expected);
+    assert_eq!(materialize_history(&store).unwrap(), expected);
     assert_eq!(expected["progress_history"], json!([winner, next]));
     publish_resume(
         &store,
@@ -135,7 +135,7 @@ fn appended_history_replays_and_survives_resume() {
     assert_eq!(raw["edited"], true);
     assert_eq!(raw["progress_history_bytes"], committed);
     assert!(!raw.contains_key("progress_history"));
-    let tree = materialize_history(&store);
+    let tree = materialize_history(&store).unwrap();
     assert_eq!(tree["edited"], true);
     assert!(!tree.contains_key("progress_history_bytes"));
     assert_eq!(tree["progress_history"], expected["progress_history"]);

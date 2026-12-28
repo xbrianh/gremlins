@@ -1,8 +1,8 @@
 //! Read-only access to a selected run backing, without an executor runtime.
 
 use super::{
-    history, validate_gremlin_id, ActiveInvocation, DefinitionSnapshotError, GremlinId,
-    GremlinStatus, UsageLedger,
+    validate_gremlin_id, ActiveInvocation, DefinitionSnapshotError, GremlinId, GremlinStatus,
+    UsageLedger,
 };
 use crate::config;
 use crate::definition::StaticDefinition;
@@ -53,19 +53,21 @@ impl RegisteredObservation {
     /// Project only after releasing the registry membership guard.
     pub(in crate::executor) fn project(self) -> GremlinView<Result<GremlinStatus, RunError>> {
         let Self { id, store } = self;
-        let tree = super::raw_checkpoint(store.as_ref());
-        let status = if tree.is_empty() {
-            Err(RunError::Message("state is empty".into()))
-        } else {
-            Ok(GremlinStatus::live(
-                id.as_str(),
-                &tree,
-                store.state_uri_display().into(),
-                store.artifact_uri_display().into(),
-                AppendSlot::RUN_LOG.display(store.as_ref()).into(),
-                super::stage_errors::current(store.as_ref()),
-            ))
-        };
+        let status = super::strict_checkpoint(store.as_ref())
+            .map_err(RunError::from)
+            .and_then(|tree| {
+                if tree.is_empty() {
+                    return Err(RunError::Message("state is empty".into()));
+                }
+                Ok(GremlinStatus::live(
+                    id.as_str(),
+                    &tree,
+                    store.state_uri_display().into(),
+                    store.artifact_uri_display().into(),
+                    AppendSlot::RUN_LOG.display(store.as_ref()).into(),
+                    super::stage_errors::current(store.as_ref()),
+                ))
+            });
         GremlinView { id, store, status }
     }
 }
@@ -77,9 +79,12 @@ impl GremlinView<Result<GremlinStatus, RunError>> {
         let Some(store) = super::discovery::optional(id.as_str())? else {
             return Ok(None);
         };
-        let tree = super::raw_checkpoint(store.as_ref());
-        let status = validate_state_tree(id.as_str(), store.as_ref(), &tree)
-            .map(|()| persisted_status(id.as_str(), store.as_ref(), &tree));
+        let status = super::strict_checkpoint(store.as_ref())
+            .map_err(RunError::from)
+            .and_then(|tree| {
+                validate_state_tree(id.as_str(), &tree)?;
+                Ok(persisted_status(id.as_str(), store.as_ref(), &tree))
+            });
         Ok(Some(Self {
             id,
             store: Arc::from(store),
@@ -193,7 +198,7 @@ impl<S> GremlinView<S> {
     /// Only confirmed absence permits orphan classification; probe errors retain running.
     pub fn active_invocations(&self) -> Vec<ActiveInvocation> {
         super::status::active_invocations(
-            &super::raw_checkpoint(self.store.as_ref()),
+            &super::status_checkpoint(self.store.as_ref()),
             self.store.as_ref(),
         )
     }
@@ -240,29 +245,16 @@ type OpenedRunState = (
 pub(super) fn open_run_state(id: &str) -> Result<OpenedRunState, RunError> {
     let gremlin_id = validate_gremlin_id(id).map_err(RunError::Message)?;
     let store = super::discovery::required(gremlin_id.as_str())?;
-    let tree = history::materialize(store.as_ref());
-    validate_state_tree(gremlin_id.as_str(), store.as_ref(), &tree)?;
+    let tree = super::history::materialize(store.as_ref())?;
+    validate_state_tree(gremlin_id.as_str(), &tree)?;
     Ok((gremlin_id, store, tree))
 }
 
-fn validate_state_tree(
-    id: &str,
-    store: &dyn StateStore,
-    tree: &Map<String, Value>,
-) -> Result<(), RunError> {
+fn validate_state_tree(id: &str, tree: &Map<String, Value>) -> Result<(), RunError> {
     if tree.is_empty() {
-        let checkpoint = store.read_checkpoint().map_err(|error| {
-            RunError::Message(format!("failed to read run state for {id:?}: {error}"))
-        })?;
-        let value: Value = serde_json::from_slice(checkpoint.bytes()).map_err(|error| {
-            RunError::Message(format!("invalid run state JSON for {id:?}: {error}"))
-        })?;
-        let detail = if value.is_object() {
-            "run state must be a non-empty JSON object"
-        } else {
-            "run state must be a JSON object"
-        };
-        return Err(RunError::Message(format!("{detail} for {id:?}")));
+        return Err(RunError::Message(format!(
+            "run state must be a non-empty JSON object for {id:?}"
+        )));
     }
     Ok(())
 }

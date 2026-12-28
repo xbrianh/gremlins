@@ -83,7 +83,7 @@ impl ChildResult {
             Ok(())
         } else {
             Err(child_failure_reason(
-                &super::raw_checkpoint(self.teardown.store.as_ref()),
+                &super::status_checkpoint(self.teardown.store.as_ref()),
                 super::stage_errors::current(self.teardown.store.as_ref()).as_ref(),
                 code,
             ))
@@ -239,7 +239,10 @@ impl Gremlin {
         name: &str,
     ) -> Result<(), RunError> {
         self.flush_accounting().await?;
-        if super::progress::cursor_done(&super::raw_checkpoint(self.state.as_ref()), branch_path) {
+        if super::progress::cursor_done(
+            &super::strict_checkpoint(self.state.as_ref())?,
+            branch_path,
+        ) {
             return Ok(());
         }
         let source = crate::executor::gremlin::ArtifactReader::new(child.teardown.store.as_ref());

@@ -181,11 +181,13 @@ use crate::executor::RunError;
 use crate::model_uri::ModelURI;
 use crate::schemas::bootstrap::Bootstrap;
 
-fn raw_checkpoint(store: &dyn StateStore) -> Map<String, Value> {
-    store
-        .read_checkpoint()
-        .and_then(|snapshot| snapshot.decode_object())
-        .unwrap_or_default()
+fn strict_checkpoint(store: &dyn StateStore) -> Result<Map<String, Value>, StateError> {
+    store.read_checkpoint()?.decode_object()
+}
+
+/// Read for status display, returning an empty map when the checkpoint can't be read.
+fn status_checkpoint(store: &dyn StateStore) -> Map<String, Value> {
+    strict_checkpoint(store).unwrap_or_default()
 }
 
 fn confirmed_checkpoint(
@@ -259,8 +261,8 @@ fn scalar_string(value: Option<&Value>) -> String {
     }
 }
 
-fn recorded_parent_id(store: &dyn StateStore) -> String {
-    scalar_string(raw_checkpoint(store).get("parent_id"))
+fn recorded_parent_id(store: &dyn StateStore) -> Result<String, StateError> {
+    Ok(scalar_string(strict_checkpoint(store)?.get("parent_id")))
 }
 
 /// Configuration knobs for [`Gremlin::init`].
@@ -524,7 +526,12 @@ mod result_assertions {
 
 #[cfg(test)]
 fn materialized_equality(baseline: Map<String, Value>) -> impl Fn(&Gremlin) + 'static {
-    move |worker| assert_eq!(history::materialize(worker.state.as_ref()), baseline)
+    move |worker| {
+        assert_eq!(
+            history::materialize(worker.state.as_ref()).unwrap(),
+            baseline
+        )
+    }
 }
 
 #[cfg(test)]
@@ -583,16 +590,16 @@ impl Gremlin {
     }
 
     pub(in crate::executor) fn assert_materialized_unchanged(&self) -> impl Fn(&Self) + 'static {
-        materialized_equality(history::materialize(self.state.as_ref()))
+        materialized_equality(history::materialize(self.state.as_ref()).unwrap())
     }
 
     pub(in crate::executor) fn assert_materialized_recovery_unchanged(
         &self,
     ) -> impl Fn(&Self) + 'static {
-        let mut baseline = history::materialize(self.state.as_ref());
+        let mut baseline = history::materialize(self.state.as_ref()).unwrap();
         baseline.remove("progress_history");
         move |worker| {
-            let mut recovered = history::materialize(worker.state.as_ref());
+            let mut recovered = history::materialize(worker.state.as_ref()).unwrap();
             recovered.remove("progress_history");
             assert_eq!(recovered, baseline);
         }
@@ -728,9 +735,9 @@ pub(in crate::executor) struct TerminalOwner {
     mode: TerminalMode,
 }
 
-fn recorded_model_label(store: &dyn StateStore) -> Option<String> {
-    let model = scalar_string(raw_checkpoint(store).get("model"));
-    (!model.is_empty()).then_some(model)
+fn recorded_model_label(store: &dyn StateStore) -> Result<Option<String>, StateError> {
+    let model = scalar_string(strict_checkpoint(store)?.get("model"));
+    Ok((!model.is_empty()).then_some(model))
 }
 
 impl Gremlin {
@@ -743,17 +750,17 @@ impl Gremlin {
         session_key: &str,
         parked: Option<&Self>,
         registry: &crate::executor::supervisor::run_registry::RunRegistry,
-    ) -> Option<String> {
-        if let Some(model) = parked.and_then(|worker| recorded_model_label(worker.state.as_ref())) {
-            return Some(model);
+    ) -> Result<Option<String>, RunError> {
+        if let Some(worker) = parked {
+            if let Some(model) = recorded_model_label(worker.state.as_ref())? {
+                return Ok(Some(model));
+            }
         }
-        let model = registry
-            .get_run_view(session_key)
-            .await?
-            .status_view()
-            .ok()?
-            .model;
-        (!model.is_empty()).then_some(model)
+        let Some(view) = registry.get_run_view(session_key).await else {
+            return Ok(None);
+        };
+        let model = view.status_view()?.model;
+        Ok((!model.is_empty()).then_some(model))
     }
 }
 
@@ -769,13 +776,7 @@ impl TerminalOwner {
 
     /// Read the recorded definition label without status projection or history replay.
     pub(in crate::executor) fn definition_name(&self) -> String {
-        status::definition_name(
-            &self
-                .store
-                .read_checkpoint()
-                .and_then(|snapshot| snapshot.decode_object())
-                .unwrap_or_default(),
-        )
+        status::definition_name(&status_checkpoint(self.store.as_ref()))
     }
 
     pub(in crate::executor) fn persist_log_level(
@@ -789,8 +790,8 @@ impl TerminalOwner {
     }
 
     /// Capture the recorded model after stop's producer and accounting barriers.
-    pub(in crate::executor) fn recorded_model(&self) -> String {
-        recorded_model_label(self.store.as_ref()).unwrap_or_default()
+    pub(in crate::executor) fn recorded_model(&self) -> Result<Option<String>, StateError> {
+        recorded_model_label(self.store.as_ref())
     }
 
     pub(in crate::executor) fn record_error(&self, detail: &str) {
@@ -1081,7 +1082,8 @@ impl Gremlin {
         content: &str,
     ) -> Result<(), String> {
         let state = discovery::required(id).map_err(|e| format!("gremlin {id}: {e}"))?;
-        let status = scalar_string(raw_checkpoint(state.as_ref()).get("status"));
+        let checkpoint = strict_checkpoint(state.as_ref()).map_err(|e| e.to_string())?;
+        let status = scalar_string(checkpoint.get("status"));
         if status != "done" && status != "stopped" {
             return Err(format!(
                 "gremlin {id}: status is {status:?} — artifact writes require done or stopped"
@@ -1150,21 +1152,16 @@ impl Gremlin {
         checkpoint.get("kind").and_then(Value::as_str) == Some("chat")
     }
 
-    fn is_chat_for_resume(&self) -> bool {
-        let checkpoint = self
-            .state
-            .as_ref()
-            .read_checkpoint()
-            .and_then(|snapshot| snapshot.decode_object())
-            .unwrap_or_default();
-        Self::checkpoint_is_chat(&checkpoint)
+    fn is_chat_for_resume(&self) -> Result<bool, StateError> {
+        let checkpoint = strict_checkpoint(self.state.as_ref())?;
+        Ok(Self::checkpoint_is_chat(&checkpoint))
     }
 
     /// Read metadata without loading the definition or initializing the runtime.
     pub fn status_view(&self) -> GremlinStatus {
         let mut view = GremlinStatus::persisted(
             self.id.as_str(),
-            &raw_checkpoint(self.state.as_ref()),
+            &status_checkpoint(self.state.as_ref()),
             self.state.as_ref(),
         );
         view.project_root = self.project_root.clone();
@@ -1178,7 +1175,7 @@ impl Gremlin {
     }
 
     pub(in crate::executor) fn observed_usage(&self) -> RunUsage {
-        RunUsage::from_tree(&raw_checkpoint(self.state.as_ref()))
+        RunUsage::from_tree(&status_checkpoint(self.state.as_ref()))
     }
 
     /// Read native accounting without recovery, projection writes, or runtime initialization.
@@ -1295,7 +1292,7 @@ impl Gremlin {
     /// a hard error.
     pub(in crate::executor) fn open(id: &str) -> Result<Gremlin, RunError> {
         let (_, store, raw) = view::open_run_state(id)?;
-        let stage_inputs = raw_checkpoint(store.as_ref()).remove("stage_inputs");
+        let stage_inputs = raw.get("stage_inputs").cloned();
         Self::assemble_reopened(id, store, raw, stage_inputs)
     }
 
@@ -1462,7 +1459,7 @@ impl Gremlin {
     }
 
     /// The framework substitution variables for a stage.
-    pub fn framework_subs(&self, stage_name: &str) -> HashMap<String, String> {
+    pub fn framework_subs(&self, stage_name: &str) -> Result<HashMap<String, String>, StateError> {
         let mut subs = framework_subs(
             stage_name,
             &self.cwd().to_string_lossy(),
@@ -1473,9 +1470,9 @@ impl Gremlin {
         );
         subs.insert(
             "kind".to_string(),
-            scalar_string(raw_checkpoint(self.state.as_ref()).get("kind")),
+            scalar_string(strict_checkpoint(self.state.as_ref())?.get("kind")),
         );
-        subs
+        Ok(subs)
     }
 }
 
@@ -1740,7 +1737,7 @@ mod tests {
                         .unwrap(),
                     CheckpointWrite::Applied,
                 );
-                assert_eq!(recorded_model_label(store).as_deref(), expected);
+                assert_eq!(recorded_model_label(store).unwrap().as_deref(), expected);
             }
         }
 
@@ -1749,23 +1746,85 @@ mod tests {
         scenario(filesystem.as_ref());
     }
 
+    #[tokio::test]
+    async fn run_decisions_fail_on_an_unreadable_checkpoint() {
+        for operation in ["artifact", "conversation", "runtime", "stop"] {
+            let _sandbox = Sandbox::new();
+            let id = "gr-invalid-state";
+            let _fixture = state::invalid_state_fixture(state::InvalidStateCase::EmptyObject);
+            let store = discovery::required(id).unwrap();
+            let snapshot = store.read_checkpoint().unwrap();
+            let mut checkpoint = serde_json::json!({"id": id, "status": "done"});
+            if operation == "conversation" {
+                checkpoint["kind"] = serde_json::json!("chat");
+            }
+            assert_eq!(
+                store
+                    .replace_checkpoint(
+                        snapshot.version(),
+                        &serde_json::to_vec(&checkpoint).unwrap()
+                    )
+                    .unwrap(),
+                CheckpointWrite::Applied,
+            );
+            if operation == "runtime" {
+                snapshot::save(store.as_ref(), HERMETIC_DEFINITION.as_bytes()).unwrap();
+            }
+            let mut reopened = Gremlin::open(id).unwrap();
+            if operation == "runtime" {
+                reopened.init_runtime(None).await.unwrap();
+            }
+            let _obstruction = obstruct(id, state::StoredObject::Checkpoint);
+            let underlying = store
+                .read_checkpoint()
+                .expect_err("checkpoint must be obstructed")
+                .to_string();
+            match operation {
+                "artifact" => assert_eq!(
+                    Gremlin::put_finished_artifact(id, "artifact://result", "output")
+                        .await
+                        .unwrap_err()
+                        .to_string(),
+                    underlying,
+                ),
+                "conversation" => assert!(matches!(
+                    reopened.begin_agent_conversation("chat-turn-1").await,
+                    Err(RunError::State(StateError::Io(_)))
+                )),
+                "runtime" => assert!(matches!(
+                    reopened.init_runtime(None).await,
+                    Err(RunError::State(StateError::Io(_)))
+                )),
+                "stop" => match Gremlin::stop_orphan(id) {
+                    PersistedStop::UpdateFailed(message) => assert_eq!(message, underlying),
+                    _ => panic!("stop accepted an unreadable checkpoint"),
+                },
+                _ => unreachable!(),
+            }
+        }
+    }
+
     #[test]
     fn view_from_reports_invalid_state_details() {
         let _sandbox = Sandbox::new();
         use state::InvalidStateCase::{Array, BrokenJson, EmptyObject};
-        for (case, expected) in [
-            (BrokenJson, "invalid run state JSON"),
-            (Array, "run state must be a JSON object"),
-            (EmptyObject, "run state must be a non-empty JSON object"),
-        ] {
+        for case in [BrokenJson, Array] {
             let _fixture = state::invalid_state_fixture(case);
-            let error = match GremlinView::from("gr-invalid-state") {
-                Ok(_) => panic!("invalid state was accepted"),
-                Err(error) => error.to_string(),
-            };
-            assert!(error.contains(expected), "{error}");
-            assert!(error.contains("gr-invalid-state"), "{error}");
+            assert!(matches!(
+                GremlinView::from("gr-invalid-state"),
+                Err(RunError::State(StateError::Json(_)))
+            ));
         }
+        let _fixture = state::invalid_state_fixture(EmptyObject);
+        let error = match GremlinView::from("gr-invalid-state") {
+            Ok(_) => panic!("empty state was accepted"),
+            Err(error) => error.to_string(),
+        };
+        assert!(
+            error.contains("run state must be a non-empty JSON object"),
+            "{error}"
+        );
+        assert!(error.contains("gr-invalid-state"), "{error}");
     }
 
     // --- id validation ---
@@ -2359,7 +2418,7 @@ mod tests {
             .assert_artifact_text("artifact://note.txt", "hello")
             .await;
 
-        let raw = history::materialize(child.state.as_ref());
+        let raw = history::materialize(child.state.as_ref()).unwrap();
         assert_eq!(raw.get("definition_args"), Some(&serde_json::json!([])));
         assert_eq!(raw.get("metadata"), Some(&Value::Null));
         assert_eq!(raw["id"], "gr-child");

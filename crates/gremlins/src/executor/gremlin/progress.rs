@@ -154,8 +154,8 @@ impl Gremlin {
         }
 
         let store = self.state.as_ref();
-        let path = Self::primitive_output_path(store);
         async {
+            let path = Self::primitive_output_path(store)?;
             let outputs = Self::resolve_publication_sources(&checkout, produced_keys).await?;
             publish_outputs(
                 store,
@@ -172,13 +172,8 @@ impl Gremlin {
         .map_err(publication_error)
     }
 
-    fn primitive_output_path(store: &dyn StateStore) -> Vec<String> {
-        let Ok(state) = store
-            .read_checkpoint()
-            .and_then(|snapshot| snapshot.decode_object())
-        else {
-            return Vec::new();
-        };
+    fn primitive_output_path(store: &dyn StateStore) -> Result<Vec<String>, StateError> {
+        let state = super::strict_checkpoint(store)?;
         let mut frame = state.get("cursor");
         let mut path = Vec::new();
         while let Some(sequence) =
@@ -190,7 +185,7 @@ impl Gremlin {
             path.push("child".into());
             frame = Some(child);
         }
-        path
+        Ok(path)
     }
 
     pub(super) async fn resolve_publication_sources(
@@ -415,30 +410,24 @@ impl Gremlin {
         Ok(Some((done.len(), pending)))
     }
 
-    pub(in crate::executor) fn can_resume_parallel_child(&self) -> bool {
-        if self
-            .state
-            .as_ref()
-            .read_checkpoint()
-            .and_then(|snapshot| snapshot.decode_object())
-            .ok()
-            .and_then(|state| state.get("cursor").map(|cursor| !cursor.is_null()))
-            == Some(true)
-        {
-            return true;
+    pub(in crate::executor) fn can_resume_parallel_child(&self) -> Result<bool, StateError> {
+        let state = history::materialize(self.state.as_ref())?;
+        if state.get("cursor").is_some_and(|cursor| !cursor.is_null()) {
+            return Ok(true);
         }
         // Before the first stage, bootstrap is still pending. Synthesizing a
         // stage cursor would incorrectly skip bootstrap on launch and recovery.
-        let state = history::materialize(self.state.as_ref());
-        state.get("parallel_admitted").and_then(Value::as_bool) == Some(true)
-            && state
-                .get("progress_history_complete")
-                .and_then(Value::as_bool)
-                == Some(true)
-            && state
-                .get("progress_history")
-                .and_then(Value::as_array)
-                .is_some_and(Vec::is_empty)
+        Ok(
+            state.get("parallel_admitted").and_then(Value::as_bool) == Some(true)
+                && state
+                    .get("progress_history_complete")
+                    .and_then(Value::as_bool)
+                    == Some(true)
+                && state
+                    .get("progress_history")
+                    .and_then(Value::as_array)
+                    .is_some_and(Vec::is_empty),
+        )
     }
 
     fn initialize_parallel_branch(&self, path: &[String], frame: Value) -> Result<(), StateError> {
@@ -810,14 +799,20 @@ mod tests {
                     "branches": {"child": recorded}}}),
             );
             let before = store.read_checkpoint().unwrap();
-            let history = history::materialize(store).get("progress_history").cloned();
+            let history = history::materialize(store)
+                .unwrap()
+                .get("progress_history")
+                .cloned();
             assert!(matches!(
                 gremlin.initialize_parallel_branch(&path, frame.clone()),
                 Err(StateError::Other(message)) if message == "cursor entry occurrence changed"
             ));
             assert_eq!(store.read_checkpoint().unwrap().bytes(), before.bytes());
             assert_eq!(
-                history::materialize(store).get("progress_history").cloned(),
+                history::materialize(store)
+                    .unwrap()
+                    .get("progress_history")
+                    .cloned(),
                 history
             );
         }

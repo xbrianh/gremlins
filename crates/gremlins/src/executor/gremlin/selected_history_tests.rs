@@ -32,7 +32,7 @@ async fn initialize_readable_history(store: &dyn StateStore) -> Map<String, Valu
         CheckpointWrite::Applied
     );
     let before = store.read_checkpoint().unwrap();
-    let suppressed = materialize_history(store);
+    let suppressed = materialize_history(store).unwrap();
     assert!(!suppressed.contains_key("progress_history"));
     let planning_error = read_planning_state(store).unwrap_err();
     let destination = prepare_rewind_destination(&suppressed, &[]).unwrap();

@@ -31,7 +31,7 @@ pub(crate) async fn run_exec(
         unreachable!("run_exec is only called for exec stages")
     };
 
-    let framework_subs = gremlin.framework_subs(&exec.name);
+    let framework_subs = gremlin.framework_subs(&exec.name)?;
     let loop_iter = gremlin.loop_iter.clone();
 
     let msg = "exec: preparing".to_string();

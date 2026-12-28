@@ -55,14 +55,14 @@ pub(in crate::executor) fn read_planning_state(
     read_planning_pair(store).map(|(_, state)| state)
 }
 
-/// Observe the same backing without allowing failed provenance to escape.
-pub(in crate::executor) fn materialize(store: &dyn StateStore) -> Map<String, Value> {
-    let Ok(mut state) = store
-        .read_checkpoint()
-        .and_then(|snapshot| snapshot.decode_object())
-    else {
-        return Map::new();
-    };
+/// Propagate checkpoint failures while suppressing failed replay provenance.
+pub(in crate::executor) fn materialize(
+    store: &dyn StateStore,
+) -> Result<Map<String, Value>, StateError> {
+    let mut state = super::strict_checkpoint(store)?;
+    if state.is_empty() {
+        return Ok(state);
+    }
     let bytes = replay_boundary(&state).and_then(|boundary| match boundary {
         Some(end) => ReservedStream::JOURNAL.read_prefix(store, end),
         None => Ok(Vec::new()),
@@ -73,7 +73,7 @@ pub(in crate::executor) fn materialize(store: &dyn StateStore) -> Map<String, Va
     {
         suppress_failed_replay(&mut state);
     }
-    state
+    Ok(state)
 }
 
 fn replay_boundary(state: &Map<String, Value>) -> Result<Option<u64>, StateError> {

@@ -1049,7 +1049,7 @@ async fn chat_turn_uses_request_projects_tui_model() {
     .expect("project chat turn did not finish");
     assert_eq!(script.requests().len(), 1);
     assert_eq!(
-        session.get_chat_model().await.as_deref(),
+        session.get_chat_model().await.unwrap().as_deref(),
         Some(
             crate::model_uri::ModelURI::parse(&spec)
                 .unwrap()

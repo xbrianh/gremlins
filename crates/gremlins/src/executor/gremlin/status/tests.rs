@@ -31,7 +31,7 @@ fn active_invocations_skip_malformed_entries_and_sort_read_only_after_reopening(
             }
         }),
     );
-    let before = history::materialize(store.as_ref());
+    let before = history::materialize(store.as_ref()).unwrap();
     let expected = [
         ("a", "zebra", "exec"),
         ("b", "middle", "exec"),
@@ -49,7 +49,7 @@ fn active_invocations_skip_malformed_entries_and_sort_read_only_after_reopening(
     for _ in 0..2 {
         let gremlin = GremlinView::from("gr-active-sort").unwrap();
         assert_eq!(gremlin.active_invocations(), expected);
-        assert_eq!(history::materialize(store.as_ref()), before);
+        assert_eq!(history::materialize(store.as_ref()).unwrap(), before);
     }
     let gremlin = GremlinView::from("gr-active-sort").unwrap();
     assert_eq!(gremlin.active_invocations(), expected);
@@ -98,14 +98,14 @@ fn active_invocations_filter_terminal_and_orphan_status() {
         if finished {
             evidence.write_finished();
         }
-        let before = history::materialize(store.as_ref());
+        let before = history::materialize(store.as_ref()).unwrap();
         let gremlin = GremlinView::from(&id).unwrap();
         assert_eq!(
             gremlin.active_invocations().len(),
             usize::from(visible),
             "{id}"
         );
-        assert_eq!(history::materialize(store.as_ref()), before);
+        assert_eq!(history::materialize(store.as_ref()).unwrap(), before);
     }
 
     const ID: &str = "gr-active-registered";
@@ -235,7 +235,7 @@ fn persisted_status_reports_only_unfinished_abandoned_processes_as_orphan() {
         if finished {
             evidence.write_finished();
         }
-        let before = history::materialize(store.as_ref());
+        let before = history::materialize(store.as_ref()).unwrap();
         assert_eq!(
             GremlinView::from(&id).unwrap().status_view().status,
             expected,
@@ -246,7 +246,7 @@ fn persisted_status_reports_only_unfinished_abandoned_processes_as_orphan() {
             .find(|run| run.view.id == id)
             .unwrap();
         assert_eq!(listing.view.status, expected, "{id}");
-        assert_eq!(history::materialize(store.as_ref()), before);
+        assert_eq!(history::materialize(store.as_ref()).unwrap(), before);
     }
 }
 
@@ -291,7 +291,7 @@ async fn definition_snapshot_reads_saved_sequence_without_loading_runtime() {
     crate::executor::gremlin::snapshot::save(store.as_ref(), &serde_json::to_vec(&saved).unwrap())
         .unwrap();
     let gremlin = GremlinView::from("gr-snapshot").unwrap();
-    let before = history::materialize(store.as_ref());
+    let before = history::materialize(store.as_ref()).unwrap();
     let mut definition = gremlin.definition_snapshot().unwrap();
     assert_eq!(definition.name(), "saved");
     let inspect = definition.next_stage().await.unwrap();
@@ -315,7 +315,7 @@ async fn definition_snapshot_reads_saved_sequence_without_loading_runtime() {
             .name(),
         "inspect"
     );
-    assert_eq!(history::materialize(store.as_ref()), before);
+    assert_eq!(history::materialize(store.as_ref()).unwrap(), before);
 }
 
 #[test]

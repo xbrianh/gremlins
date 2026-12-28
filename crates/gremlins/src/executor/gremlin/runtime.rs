@@ -54,7 +54,7 @@ impl Gremlin {
         if self.workdir.is_none() || resume_from.is_some() || self.resume_cursor.is_some() {
             return Ok(());
         }
-        let is_fork = !super::recorded_parent_id(self.state.as_ref()).is_empty();
+        let is_fork = !super::recorded_parent_id(self.state.as_ref())?.is_empty();
         let bootstrap = self.definition.bootstrap();
         let has_bootstrap = !bootstrap.cmds.is_empty()
             || (!is_fork
@@ -122,14 +122,7 @@ impl Gremlin {
         &self,
         resume_from: Option<&str>,
     ) -> Result<(String, Option<Value>), RunError> {
-        let Ok(state) = self
-            .state
-            .as_ref()
-            .read_checkpoint()
-            .and_then(|snapshot| snapshot.decode_object())
-        else {
-            return Ok((self.loop_iter.clone(), None));
-        };
+        let state = super::strict_checkpoint(self.state.as_ref())?;
         let loop_iter = match state.get("parallel_loop_iter") {
             Some(Value::String(scope)) if !scope.is_empty() => scope.clone(),
             None | Some(Value::Null)

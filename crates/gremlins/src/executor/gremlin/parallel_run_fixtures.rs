@@ -167,7 +167,7 @@ impl Gremlin {
     ) -> impl FnOnce() + Send + 'static {
         let store = self.state.clone();
         move || {
-            let cursor = &super::history::materialize(store.as_ref())["cursor"];
+            let cursor = &super::history::materialize(store.as_ref()).unwrap()["cursor"];
             let branches = &cursor["branches"];
             assert_eq!(branches["fast"]["done"], true);
             let branch = &branches["slow"];

@@ -75,8 +75,9 @@ pub(crate) async fn handle_model(request: &Value) -> Value {
 /// Read the session chat's effective model label.
 pub(crate) async fn handle_chat_model(_request: &Value, session_task: &SessionTaskHandle) -> Value {
     match session_task.get_chat_model().await {
-        Some(model) => ok_response(serde_json::json!({ "model": model })),
-        None => ok_response(serde_json::json!({ "model": Value::Null })),
+        Ok(Some(model)) => ok_response(serde_json::json!({ "model": model })),
+        Ok(None) => ok_response(serde_json::json!({ "model": Value::Null })),
+        Err(error) => error_response(&error),
     }
 }
 

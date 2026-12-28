@@ -20,15 +20,17 @@ fn cursor_stage_changes_persist_timestamps() {
         json!({"name":"pipeline","type":"sequence","done":false}),
     )
     .unwrap();
-    assert!(!materialize_history(main.as_ref())["stage_updated_at"]
-        .as_str()
-        .unwrap()
-        .is_empty());
+    assert!(
+        !materialize_history(main.as_ref()).unwrap()["stage_updated_at"]
+            .as_str()
+            .unwrap()
+            .is_empty()
+    );
 
     let child_path = ["child".into()];
     let child = json!({"name":"work","type":"exec","done":false});
     let predecessor = main.read_checkpoint().unwrap();
-    let mut snapshot = materialize_history(main.as_ref());
+    let mut snapshot = materialize_history(main.as_ref()).unwrap();
     snapshot.insert("stage_updated_at".into(), json!("previous"));
     assert_eq!(
         main.replace_checkpoint(
@@ -39,12 +41,12 @@ fn cursor_stage_changes_persist_timestamps() {
         crate::executor::state::contracts::CheckpointWrite::Applied
     );
     commit_entry(main.as_ref(), &child_path, child.clone()).unwrap();
-    let timestamp = materialize_history(main.as_ref())["stage_updated_at"].clone();
+    let timestamp = materialize_history(main.as_ref()).unwrap()["stage_updated_at"].clone();
     assert_ne!(timestamp, "previous");
     assert!(!timestamp.as_str().unwrap().is_empty());
 
     let predecessor = main.read_checkpoint().unwrap();
-    let mut snapshot = materialize_history(main.as_ref());
+    let mut snapshot = materialize_history(main.as_ref()).unwrap();
     snapshot.insert("stage_updated_at".into(), json!("unchanged"));
     assert_eq!(
         main.replace_checkpoint(
@@ -56,17 +58,17 @@ fn cursor_stage_changes_persist_timestamps() {
     );
     commit_entry(main.as_ref(), &child_path, child).unwrap();
     assert_eq!(
-        materialize_history(main.as_ref())["stage_updated_at"],
+        materialize_history(main.as_ref()).unwrap()["stage_updated_at"],
         "unchanged"
     );
     commit_completion(main.as_ref(), &child_path).unwrap();
     assert_ne!(
-        materialize_history(main.as_ref())["stage_updated_at"],
+        materialize_history(main.as_ref()).unwrap()["stage_updated_at"],
         "unchanged"
     );
 
     let predecessor = main.read_checkpoint().unwrap();
-    let mut snapshot = materialize_history(main.as_ref());
+    let mut snapshot = materialize_history(main.as_ref()).unwrap();
     snapshot.insert("stage_updated_at".into(), json!("completed"));
     assert_eq!(
         main.replace_checkpoint(
@@ -78,7 +80,7 @@ fn cursor_stage_changes_persist_timestamps() {
     );
     commit_completion(main.as_ref(), &[]).unwrap();
     assert_eq!(
-        materialize_history(main.as_ref())["stage_updated_at"],
+        materialize_history(main.as_ref()).unwrap()["stage_updated_at"],
         "completed"
     );
 }
@@ -108,7 +110,7 @@ fn history_retains_completed_nested_iteration_and_repeat_enters() {
     commit_completion(main.as_ref(), &["child".into()]).unwrap();
     commit_completion(main.as_ref(), &[]).unwrap();
 
-    let snapshot = materialize_history(main.as_ref());
+    let snapshot = materialize_history(main.as_ref()).unwrap();
     let history = snapshot["progress_history"].as_array().unwrap();
     assert_eq!(history.len(), 3);
     assert_eq!(history[0], prior);
@@ -185,7 +187,7 @@ async fn branch_publication_handles_primary_and_alias_collisions_and_is_idempote
     )
     .await
     .unwrap();
-    let snapshot = materialize_history(main.as_ref());
+    let snapshot = materialize_history(main.as_ref()).unwrap();
     assert_eq!(snapshot["cursor"]["branches"]["child"]["done"], true);
     assert_eq!(snapshot[ARTIFACTS].as_array().unwrap().len(), 5);
     let history = snapshot["progress_history"].as_array().unwrap();
@@ -252,7 +254,7 @@ async fn branch_publication_handles_primary_and_alias_collisions_and_is_idempote
     publish_outputs(main.as_ref(), PublicationBatch::Branch(vec![]), &path, None)
         .await
         .unwrap();
-    assert_eq!(materialize_history(main.as_ref()), snapshot);
+    assert_eq!(materialize_history(main.as_ref()).unwrap(), snapshot);
     assert_eq!(
         ArtifactRead::content(
             &ArtifactReader::new(main.as_ref()),
@@ -282,7 +284,7 @@ async fn duplicate_rejects_entire_publication_and_preserves_cursor() {
         )
         .await
         .unwrap();
-        let before = materialize_history(main.as_ref());
+        let before = materialize_history(main.as_ref()).unwrap();
         assert!(publish_outputs(
             main.as_ref(),
             PublicationBatch::ResolvedPrimitive(vec![
@@ -298,7 +300,7 @@ async fn duplicate_rejects_entire_publication_and_preserves_cursor() {
             .contains("artifact://fresh")
             .await
             .unwrap());
-        assert_eq!(materialize_history(main.as_ref()), before);
+        assert_eq!(materialize_history(main.as_ref()).unwrap(), before);
     }
 }
 
@@ -348,7 +350,10 @@ async fn publication_ignores_permitted_but_unproduced_checkout_keys() {
         .contains(&keys[1])
         .await
         .unwrap());
-    assert_eq!(materialize_history(main.as_ref())["cursor"]["done"], true);
+    assert_eq!(
+        materialize_history(main.as_ref()).unwrap()["cursor"]["done"],
+        true
+    );
 }
 
 #[tokio::test]
@@ -369,7 +374,7 @@ async fn all_outputs_and_sequence_advance_share_a_snapshot() {
         outputs.push((key.into(), path));
     }
 
-    let publishing_cursor = materialize_history(main.as_ref())["cursor"].clone();
+    let publishing_cursor = materialize_history(main.as_ref()).unwrap()["cursor"].clone();
     publish_outputs(
         main.as_ref(),
         PublicationBatch::ResolvedPrimitive(outputs),
@@ -378,7 +383,7 @@ async fn all_outputs_and_sequence_advance_share_a_snapshot() {
     )
     .await
     .unwrap();
-    let snapshot = materialize_history(main.as_ref());
+    let snapshot = materialize_history(main.as_ref()).unwrap();
     assert_eq!(snapshot["cursor"]["child_index"], 2);
     assert_eq!(snapshot["cursor"]["iteration"], 2);
     assert!(snapshot["cursor"].get("child").is_none());
@@ -403,7 +408,7 @@ async fn all_outputs_and_sequence_advance_share_a_snapshot() {
     )
     .await
     .unwrap();
-    let completed = materialize_history(main.as_ref());
+    let completed = materialize_history(main.as_ref()).unwrap();
     assert_eq!(completed["cursor"]["done"], true);
     assert_eq!(
         completed["progress_history"][2]["cursor"],
@@ -446,7 +451,7 @@ async fn independent_branches_complete_without_lost_updates() {
         for task in tasks {
             task.await.unwrap();
         }
-        let snapshot = materialize_history(main.as_ref());
+        let snapshot = materialize_history(main.as_ref()).unwrap();
         assert_eq!(snapshot["cursor"]["branches"]["left"]["done"], true);
         assert_eq!(snapshot["cursor"]["branches"]["right"]["done"], true);
         assert_eq!(
@@ -460,10 +465,12 @@ async fn independent_branches_complete_without_lost_updates() {
 
         let history = snapshot["progress_history"].as_array().unwrap();
         for name in ["left", "right"] {
-            assert!(history.iter().any(|entry| entry["outputs"]
-                .as_array()
-                .unwrap()
-                .contains(&json!(format!("artifact://{name}")))));
+            assert!(history.iter().any(|entry| {
+                entry["outputs"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!(format!("artifact://{name}")))
+            }));
         }
     }
 }

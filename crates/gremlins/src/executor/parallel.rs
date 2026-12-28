@@ -333,7 +333,7 @@ impl<'a> ParallelGroup<'a> {
         if child.terminal_cursor_done() {
             return Ok(PreparedChild::Terminal(child.into_child_result()));
         }
-        if !child.can_resume_parallel_child() {
+        if !child.can_resume_parallel_child()? {
             return Err(RunError::Message(format!(
                 "child {child_id} has no resume cursor"
             )));
@@ -357,6 +357,7 @@ impl<'a> ParallelGroup<'a> {
         let usage_scope = self.usage_scope;
         let fork = self.fork;
         let branch_path = branch_cursor_path(self.cursor_path, child_name);
+        let prefix = gremlin.parallel_child_scope(usage_scope)?;
         let mut child = gremlin
             .fork_with_context(
                 child_id,
@@ -367,7 +368,6 @@ impl<'a> ParallelGroup<'a> {
                 definition.clone_box(),
             )
             .await?;
-        let prefix = gremlin.parallel_child_scope(usage_scope);
         if let Err(error) = gremlin
             .run_fork_cmds(
                 child_id,
@@ -463,7 +463,10 @@ fn apply_error_policy(
     log::debug!(
         "parallel group {group_name}: applying error_policy={error_policy:?} (success_count={success_count}, failed_count={}, errors={:?})",
         real_errors.len(),
-        real_errors.iter().map(|e| e.to_string()).collect::<Vec<_>>()
+        real_errors
+            .iter()
+            .map(|e| e.to_string())
+            .collect::<Vec<_>>()
     );
 
     let group_error = match error_policy {

@@ -552,7 +552,11 @@ pub(crate) async fn handle_cancel_chat(
             }
             handle.cancel.cancel();
             let stopped = registry.stop_run(&handle.id).await;
-            if let Some(StoppedRun::PublicationFailed { message, .. }) = stopped {
+            if let Some(
+                StoppedRun::PublicationFailed { message, .. }
+                | StoppedRun::ModelReadFailed { message },
+            ) = stopped
+            {
                 response = error_response(&message);
             }
         }

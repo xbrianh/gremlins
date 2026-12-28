@@ -331,13 +331,19 @@ impl SessionState {
     /// Resolve the model in use by a session's chat gremlin — parked first,
     /// then live in the run map (an in-flight turn parks its gremlin outside
     /// the session).
-    async fn session_chat_model(&self, registry: &Arc<RunRegistry>) -> Option<String> {
-        let id = self
+    async fn session_chat_model(
+        &self,
+        registry: &Arc<RunRegistry>,
+    ) -> Result<Option<String>, crate::executor::RunError> {
+        let Some(id) = self
             .chat_gremlins
             .keys()
             .next()
             .cloned()
-            .or_else(|| self.current_turn.as_ref().map(|turn| turn.id.clone()))?;
+            .or_else(|| self.current_turn.as_ref().map(|turn| turn.id.clone()))
+        else {
+            return Ok(None);
+        };
         Gremlin::effective_chat_model(&id, self.chat_gremlins.get(&id), registry).await
     }
 }
@@ -535,7 +541,7 @@ pub(super) enum SessionTaskMsg {
     },
     /// The model of the session's chat gremlin, live or parked.
     GetChatModel {
-        respond: oneshot::Sender<Option<String>>,
+        respond: oneshot::Sender<Result<Option<String>, String>>,
     },
 }
 
@@ -918,16 +924,16 @@ impl SessionTaskHandle {
         let _ = rx.await;
     }
 
-    pub(crate) async fn get_chat_model(&self) -> Option<String> {
+    pub(crate) async fn get_chat_model(&self) -> Result<Option<String>, String> {
         let (respond, rx) = oneshot::channel();
         if self
             .tx
             .send(SessionTaskMsg::GetChatModel { respond })
             .is_err()
         {
-            return None;
+            return Ok(None);
         }
-        rx.await.unwrap_or(None)
+        rx.await.unwrap_or(Ok(None))
     }
 
     /// `true` when the session is idle (chat gremlin parked, no turn
@@ -1235,7 +1241,10 @@ async fn run_session_task(
             }
 
             SessionTaskMsg::GetChatModel { respond } => {
-                let model = state.session_chat_model(&registry).await;
+                let model = state
+                    .session_chat_model(&registry)
+                    .await
+                    .map_err(|error| error.to_string());
                 let _ = respond.send(model);
             }
         }

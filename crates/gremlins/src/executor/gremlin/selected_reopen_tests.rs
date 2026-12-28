@@ -53,13 +53,13 @@ fn failed_self_copy_preserves_source_through_state_store() {
             assert!(MarkerSlot::FINISHED
                 .publish_if_absent(store.as_ref(), b"")
                 .unwrap());
-            let before = materialize_history(store.as_ref());
+            let before = materialize_history(store.as_ref()).unwrap();
             let blobs = blob_image(store.as_ref());
 
             super::prepare_binding_namespace(store.as_ref(), id)
                 .await
                 .unwrap_err();
-            assert_eq!(materialize_history(store.as_ref()), before);
+            assert_eq!(materialize_history(store.as_ref()).unwrap(), before);
             assert_eq!(blob_image(store.as_ref()), blobs);
             assert_eq!(
                 contracts::ArtifactRead::content(
@@ -72,7 +72,7 @@ fn failed_self_copy_preserves_source_through_state_store() {
                 "preserved"
             );
             let reopened = selected_attempt(id);
-            assert_eq!(materialize_history(reopened.as_ref()), before);
+            assert_eq!(materialize_history(reopened.as_ref()).unwrap(), before);
             assert_eq!(
                 contracts::ArtifactRead::content(
                     &ArtifactReader::new(reopened.as_ref()),
@@ -128,7 +128,7 @@ fn successor_success_cases() {
                 .await
                 .unwrap();
 
-            let source = materialize_history(store.as_ref());
+            let source = materialize_history(store.as_ref()).unwrap();
             let mut rewind = Map::new();
             rewind.insert("id".into(), Value::String(id.into()));
             rewind.insert(

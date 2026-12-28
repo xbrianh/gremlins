@@ -18,7 +18,8 @@ impl Gremlin {
     pub(in crate::executor) fn stop_orphan(id: &str) -> PersistedStop {
         let store = match super::discovery::optional(id) {
             Ok(Some(store)) => store,
-            Ok(None) | Err(_) => return PersistedStop::Unknown,
+            Ok(None) => return PersistedStop::Unknown,
+            Err(error) => return PersistedStop::UpdateFailed(error.to_string()),
         };
         edit_checkpoint(store.as_ref(), |checkpoint| {
             if checkpoint.get("id").and_then(Value::as_str) != Some(id) {
