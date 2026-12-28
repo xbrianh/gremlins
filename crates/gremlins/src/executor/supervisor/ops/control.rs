@@ -1,17 +1,13 @@
 //! Lifecycle-mutating op handlers: launch, stop, resume, rm.
-//! Also session-scoped stop helpers and runtime artifact key helpers.
+//! Also session-scoped stop helpers.
 
 use std::collections::HashMap;
-#[cfg(test)]
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde_json::Value;
 
 use crate::config;
-#[cfg(test)]
-use crate::definition::StageSpec;
 use crate::definition::StaticDefinition;
 use crate::events::RunLogLevel;
 use crate::executor::gremlin::{Gremlin, GremlinConfig, PersistedStop, PreparedPipeline};
@@ -297,79 +293,6 @@ pub(crate) async fn handle_stop(request: &Value, registry: &Arc<RunRegistry>) ->
 // resume
 // ---------------------------------------------------------------------------
 
-#[cfg(test)]
-#[derive(Debug, Default)]
-pub(crate) struct ParallelRuntimeKeys {
-    rerun_groups: HashSet<String>,
-    rerun_children: HashSet<String>,
-    kept_groups: HashSet<String>,
-    kept_children: HashSet<String>,
-}
-
-#[cfg(test)]
-impl ParallelRuntimeKeys {
-    pub(crate) fn is_rerun(&self, key: &str) -> bool {
-        let Some(rest) = key.strip_prefix("artifact://") else {
-            return false;
-        };
-        if let Some((scope, _child)) = rest.split_once("/done/") {
-            let group = scope.rsplit('/').next().unwrap_or(scope);
-            if self.rerun_groups.contains(group) && !self.kept_groups.contains(group) {
-                return true;
-            }
-        }
-        if let Some((child, original)) = rest.split_once('/') {
-            if !original.is_empty()
-                && self.rerun_children.contains(child)
-                && !self.kept_children.contains(child)
-            {
-                return true;
-            }
-        }
-        false
-    }
-}
-
-#[cfg(test)]
-pub(crate) fn parallel_runtime_keys(stages: &[StageSpec], target: &str) -> ParallelRuntimeKeys {
-    let mut keys = ParallelRuntimeKeys::default();
-    let mut found_target = false;
-    for stage in stages {
-        if stage.name() == target {
-            found_target = true;
-        }
-        collect_parallel_runtime_keys(stage, found_target, &mut keys);
-    }
-    keys
-}
-
-#[cfg(test)]
-fn collect_parallel_runtime_keys(stage: &StageSpec, rerun: bool, keys: &mut ParallelRuntimeKeys) {
-    match stage {
-        StageSpec::Parallel { attrs, body, .. } => {
-            for child in body {
-                let child_name = child.name().to_string();
-                if rerun {
-                    keys.rerun_groups.insert(attrs.name.clone());
-                    keys.rerun_children.insert(child_name);
-                } else {
-                    keys.kept_groups.insert(attrs.name.clone());
-                    keys.kept_children.insert(child_name);
-                }
-            }
-            for child in body {
-                collect_parallel_runtime_keys(child, rerun, keys);
-            }
-        }
-        StageSpec::Sequence { body, .. } => {
-            for child in body {
-                collect_parallel_runtime_keys(child, rerun, keys);
-            }
-        }
-        StageSpec::Agent { .. } | StageSpec::Exec { .. } => {}
-    }
-}
-
 pub(crate) async fn handle_resume(request: &Value, registry: &Arc<RunRegistry>) -> Value {
     let id = match valid_id(request) {
         Ok(id) => id,
@@ -413,29 +336,14 @@ pub(crate) async fn handle_rm(request: &Value, registry: &Arc<RunRegistry>) -> V
 }
 
 pub(crate) fn shell_escape(arg: &str) -> String {
-    let needs_quoting = arg.is_empty()
-        || arg
+    if !arg.is_empty()
+        && arg
             .chars()
-            .any(|c| c.is_whitespace() || matches!(c, '"' | '\\' | '$' | '`' | '\''));
-    if !needs_quoting {
+            .all(|c| c.is_ascii_alphanumeric() || "_-./:=,@%+".contains(c))
+    {
         return arg.to_string();
     }
-    let mut out = String::with_capacity(arg.len() + 2);
-    out.push('"');
-    for c in arg.chars() {
-        match c {
-            '"' | '\\' => {
-                out.push('\\');
-                out.push(c);
-            }
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
+    format!("'{}'", arg.replace('\'', "'\\''"))
 }
 
 pub(crate) fn parse_stage_inputs(raw: &[String]) -> Result<HashMap<String, String>, String> {
@@ -521,4 +429,27 @@ pub(crate) fn validate_launch_inputs(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn shell_escape_round_trips_arguments() {
+        for arg in [
+            "$HOME",
+            "`printf expanded`",
+            "first\nsecond",
+            "it's quoted",
+            "",
+            "a;b",
+        ] {
+            let escaped = super::shell_escape(arg);
+            let output = std::process::Command::new("sh")
+                .args(["-c", &format!("printf %s {escaped}")])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "shell failed for {arg:?}");
+            assert_eq!(output.stdout, arg.as_bytes(), "argument {arg:?}");
+        }
+    }
 }

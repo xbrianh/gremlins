@@ -243,7 +243,7 @@ type OpenedRunState = (
 pub(super) fn open_run_state(id: &str) -> Result<OpenedRunState, RunError> {
     let gremlin_id = validate_gremlin_id(id).map_err(RunError::Message)?;
     let store = super::discovery::required(gremlin_id.as_str())?;
-    let tree = super::history::materialize(store.as_ref())?;
+    let tree = super::strict_checkpoint(store.as_ref())?;
     validate_state_tree(gremlin_id.as_str(), &tree)?;
     Ok((gremlin_id, store, tree))
 }

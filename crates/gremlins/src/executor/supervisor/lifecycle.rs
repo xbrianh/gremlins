@@ -25,28 +25,27 @@ pub(crate) async fn run_gremlin_task(
     // Catch unwinds while retaining the gremlin and its accounting collector.
     let result = std::panic::AssertUnwindSafe(gremlin.drive_registered(resume_from))
         .catch_unwind()
-        .await;
+        .await
+        .unwrap_or_else(|_| {
+            Err(crate::executor::RunError::Message(
+                "run task panicked".into(),
+            ))
+        });
     let result = match result {
-        Ok(Ok((Ok(RunCompletion::Bail), Err(error)))) => {
+        Ok((Ok(RunCompletion::Bail), Err(error))) => {
             gremlin.report_run_error(&error.to_string());
             Ok(RunCompletion::Bail)
         }
-        Ok(Ok((outcome, finish_result))) => Gremlin::complete_run(outcome, finish_result),
-        Ok(Err(error)) => Err(error),
-        Err(_) => Err(crate::executor::RunError::Message(
-            "run task panicked".into(),
-        )),
+        Ok((outcome, finish_result)) => Gremlin::complete_run(outcome, finish_result),
+        Err(primary) => match gremlin.flush_accounting().await {
+            Ok(()) => Err(primary),
+            Err(secondary) => Err(primary.with_finalization(secondary.into())),
+        },
     };
-    let mut completion = result.unwrap_or_else(|error| {
+    let completion = result.unwrap_or_else(|error| {
         gremlin.report_run_error(&error.to_string());
         RunCompletion::Exit(1)
     });
-    if let Err(error) = gremlin.flush_accounting().await {
-        gremlin.report_run_error(&format!("accounting flush failed: {error}"));
-        if completion != RunCompletion::Bail {
-            completion = RunCompletion::Exit(1);
-        }
-    }
     (completion, gremlin)
 }
 

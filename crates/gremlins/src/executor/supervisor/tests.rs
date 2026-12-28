@@ -10,7 +10,7 @@ mod run_log_level;
 
 use super::{
     handle_artifact, handle_chat_model, handle_compact, handle_launch, handle_model, handle_status,
-    parallel_runtime_keys, resolve_chat_env, resolve_filepath_source_values,
+    resolve_chat_env, resolve_filepath_source_values,
 };
 use crate::clients::client::Client;
 use crate::model_uri::ModelURI;
@@ -104,49 +104,6 @@ async fn reusable_chat_gremlin_id_returns_none_when_done_turn_has_no_gremlin() {
             "reusable_chat_gremlin_id hung waiting on a completed turn with no parked gremlin"
         ),
     }
-}
-
-#[test]
-fn parallel_runtime_keys_classifies_markers_relative_to_target() {
-    let stages = vec![
-        crate::builders::exec::ExecBuilder::new("first")
-            .cmds(vec!["true".to_string()])
-            .build()
-            .unwrap(),
-        crate::builders::composite::ParallelBuilder::new("group")
-            .stage(
-                crate::builders::exec::ExecBuilder::new("child-a")
-                    .cmds(vec!["true".to_string()])
-                    .build()
-                    .unwrap(),
-            )
-            .stage(
-                crate::builders::exec::ExecBuilder::new("child-b")
-                    .cmds(vec!["true".to_string()])
-                    .build()
-                    .unwrap(),
-            )
-            .build()
-            .unwrap(),
-        crate::builders::exec::ExecBuilder::new("last")
-            .cmds(vec!["true".to_string()])
-            .build()
-            .unwrap(),
-    ];
-
-    // Resuming at the group re-runs it: its completion markers (with the
-    // loop-iteration scope prefix) and child-prefixed bindings are dropped.
-    let at_group = parallel_runtime_keys(&stages, "group");
-    assert!(at_group.is_rerun("artifact://1/group/done/child-a"));
-    assert!(at_group.is_rerun("artifact://1/group/done/child-b"));
-    assert!(at_group.is_rerun("artifact://child-a/report.md"));
-    assert!(!at_group.is_rerun("artifact://project/README.md"));
-
-    // Resuming at a later stage keeps the already-complete group's keys.
-    let at_last = parallel_runtime_keys(&stages, "last");
-    assert!(!at_last.is_rerun("artifact://1/group/done/child-a"));
-    assert!(!at_last.is_rerun("artifact://child-a/report.md"));
-    assert!(!at_last.is_rerun("artifact://project/README.md"));
 }
 
 #[test]

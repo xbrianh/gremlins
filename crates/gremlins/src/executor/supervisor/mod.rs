@@ -67,8 +67,6 @@ pub(crate) use self::session::handle_session_main;
 // Items needed by tests (referenced as `super::TypeName` in tests.rs).
 #[allow(unused_imports)]
 pub(crate) use self::chat::{handle_chat, resolve_chat_env, reusable_chat_gremlin_id};
-#[cfg(test)]
-pub(crate) use self::ops::parallel_runtime_keys;
 #[allow(unused_imports)]
 pub(crate) use self::ops::resolve_filepath_source_values;
 #[allow(unused_imports)]
@@ -199,7 +197,14 @@ fn drain_backlog(
                 waiting.push(tokio::net::UnixStream::from_std(stream)?);
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::Interrupted | std::io::ErrorKind::ConnectionAborted
+                ) =>
+            {
+                continue;
+            }
             Err(error) => return Err(error),
         }
     }
@@ -323,7 +328,6 @@ async fn handle_connection(
             // attachment protocol.  Unsubscribe, drop the gate,
             // and await the forwarder's completion.
             drop(events_enabled_tx);
-            event_handle.abort();
             drop(event_sub);
             let _ = event_handle.await;
             if launch_wait {

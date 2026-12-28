@@ -322,6 +322,8 @@ async fn failed_enqueue_releases_without_queued() {
 
 #[tokio::test]
 async fn detach_releases_controller_before_original_receipt_settles() {
+    use tokio::io::AsyncWriteExt;
+
     let fixture = Fixture::new().await;
     let (mut inbox, _revoker) = fixture.inbox();
     let request = fixture.request();
@@ -347,6 +349,7 @@ async fn detach_releases_controller_before_original_receipt_settles() {
             .await
             .unwrap();
     }
+    peer.shutdown().await.unwrap();
     assert_eq!(frames.recv().await.unwrap()["type"], "queued");
     assert_eq!(frames.recv().await.unwrap()["type"], "detached");
     let _claim = fixture.claim();

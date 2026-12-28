@@ -1,8 +1,8 @@
 # ops/ — socket op handlers
 
-The ops sub-module contains handlers for every opcode that can arrive on
-the daemon's Unix socket. Handlers are grouped by category: lifecycle
-mutations, queries, and model configuration.
+The ops sub-module contains control and session socket handlers grouped by
+category: lifecycle mutations, queries, and configuration. Connection handoffs
+and session routing live in the parent supervisor modules.
 
 `mod.rs` re-exports all handlers and also contains `handle_create_session`,
 the coordinating factory that creates a new TUI session.
@@ -15,16 +15,20 @@ the coordinating factory that creates a new TUI session.
 | `control.rs` | Lifecycle-mutating ops: `handle_launch`, `handle_stop`, `handle_resume`, `handle_rm`, `handle_session_stop`, `stop_session_chat_gremlin`. Also launch helpers: `parse_stage_inputs`, `resolve_filepath_source_values`, and `validate_launch_inputs`. |
 | `query.rs` | State inspection ops: `handle_status`, `handle_artifact` (read + write path), `handle_snapshot`. Shared live-first read-only view resolution lives in `supervisor/store.rs`. |
 | `model.rs` | TUI model configuration ops: `handle_model` (show/set/clear the TUI chat model override), `handle_chat_model` (read the effective chat model for a session), `handle_compact` (compact conversation history). |
+| `settings.rs` | `handle_config`: inspect effective project settings. |
+| `log_level.rs` | `handle_log_level`: change a registered run's log level. |
 
 
 ## Architecture
 
 ### Handlers are wire adapters
 
-`supervisor/mod.rs::dispatch_op` routes by the JSON `"op"` field. Each handler
-receives the request JSON, the state root path, and optionally a socket
-reader/writer for streaming ops (`log`, `watch`, `input`). Handlers return a JSON
-response value; streaming handlers write directly to the shared writer.
+`supervisor/mod.rs::dispatch_op` routes global requests by the JSON `"op"`
+field; `session.rs::handle_session_op` routes session-main requests. The exact
+route tables, including connection handoffs, are in `supervisor/AGENTS.md`.
+Handlers receive request JSON and the registry or session handle they need,
+and return JSON response values. Streaming attachment handlers live outside
+`ops/` and write directly to the shared writer.
 
 A handler validates and decodes wire fields, calls one `RunRegistry` operation,
 and formats the result. It never opens writable storage, takes an ID lock,
@@ -78,9 +82,10 @@ belong to `chat/` and `session_task`.
   A missing run is `unknown gremlin {id:?}`; other errors are
   `gremlin {id}: {e}`. Callers propagate these responses unwrapped.
 - Listings consume Gremlin's catalogue and never open a run by ID.
-- `handle_snapshot` and artifact put are mutations: they go through
-  `RunRegistry::snapshot_run` and `put_artifact`, which reject live runs, and
-  Gremlin requires persisted `done` or `stopped`.
+- `handle_snapshot` is a read-only definition query through `resolve_view_for_id`
+  and `GremlinView::definition_bytes`; it also works on live runs.
+- Artifact put is the mutating exception: it uses `RunRegistry::put_artifact`,
+  rejects live runs, and requires persisted `done` or `stopped`.
 
 ## Manual compaction
 
@@ -108,10 +113,8 @@ local-fallback explanation.
 ## Key invariants
 
 - **Controls mutate; queries inspect.** Control ops change `RunRegistry` and
-  gremlin state. Query ops are read-only, except artifact put and snapshot,
-  which require a finished, non-live run.
-- **Resume planning belongs to Gremlin.** Production resume uses cursor/history
-  rewind planning, not the test-only `parallel_runtime_keys` helper.
+  gremlin state. Query ops are read-only, except artifact put, which requires
+  a finished, non-live run.
 - **Model ops are session-scoped.** `handle_model` sets a global TUI config
   override; `handle_chat_model` reads the effective model for a specific
   session: a nonempty recorded label on the parked worker, else the registry's

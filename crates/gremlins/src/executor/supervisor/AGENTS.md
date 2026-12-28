@@ -31,7 +31,7 @@ daemon.
 | `store.rs` | Live-first `resolve_view_for_id` returns a fallible-status `GremlinView` or a wire error, preferring registered backing over persisted backing; `read_definition` reads committed definition bytes through that view in a blocking task. |
 | `chat/` | TUI chat turn lifecycle. See `chat/AGENTS.md`. |
 | `ops/` | Socket op handlers. See `ops/AGENTS.md`. |
-| `tests.rs` | Integration tests for supervisor internals: channel losslessness, chat gremlin reuse, model resolution, artifact reads, env fallback, compaction, etc. |
+| `tests.rs` | Integration tests for supervisor internals: chat gremlin reuse, model resolution, artifact reads, env fallback, compaction, etc. |
 
 
 ## Architecture
@@ -127,27 +127,41 @@ listener. It replies `{ "type": "ok", "chat_run_id": "chat-…" }`.
 
 ### Op dispatch
 
-`dispatch_op` routes by the JSON `"op"` field:
+The global socket routes by the JSON `"op"` field through `dispatch_op`,
+except the dedicated connection handoffs in `handle_connection`:
 
 | Op | Handler | Module |
 |---|---|---|
-| `launch` | `handle_launch` | `ops/control.rs` |
-| `stop` | `handle_stop` | `ops/control.rs` |
+| `version` | Inline version response | `mod.rs` |
+| `launch` | `handle_launch`; with `wait: true`, handoff to `serve_launch_wait` / `handle_launch_wait` | `mod.rs`, `ops/control.rs` |
+| `create_session` | `handle_create_session` | `ops/mod.rs` |
+| `stop` | `stop_session_chat_gremlin`, then `handle_stop` | `ops/control.rs` |
 | `resume` | `handle_resume` | `ops/control.rs` |
 | `rm` | `handle_rm` | `ops/control.rs` |
 | `status` | `handle_status` | `ops/query.rs` |
 | `artifact` | `handle_artifact` | `ops/query.rs` |
-| `snapshot` | `handle_snapshot` | `ops/query.rs` |
+| `snapshot` | `handle_snapshot` (read-only definition query, including live runs) | `ops/query.rs` |
 | `model` | `handle_model` | `ops/model.rs` |
-| `chat_model` | `handle_chat_model` | `ops/model.rs` |
-| `compact` | `handle_compact` | `ops/model.rs` |
-| `watch` | `handle_watch` | `attachment.rs` (connection handoff) |
-| `input` | `handle_input` | `input.rs` (connection handoff) |
+| `config` | `handle_config` | `ops/settings.rs` |
+| `log_level` | With `id`, `handle_log_level`; otherwise daemon `apply` | `ops/log_level.rs`, `executor/daemon_log_level.rs` |
+| `watch` | Handoff to `handle_watch` | `attachment.rs` |
+| `input` | Handoff to `handle_input` | `input.rs` |
+
+The session main socket routes through `session.rs::handle_session_op`:
+
+| Op | Handler | Module |
+|---|---|---|
 | `chat` | `handle_chat` | `chat/mod.rs` |
-| `create_session` | `handle_create_session` | `ops/mod.rs` |
-| `session_stop` | `handle_session_stop` | `ops/control.rs` |
-| `replace_chat` | `SessionTaskHandle::replace_chat` (session main socket only) | `session.rs`, `session_task.rs` |
-| `background` | `handle_session_background` (session main socket only) | `session.rs` |
+| `chat_model` | `handle_chat_model` | `ops/model.rs` |
+| `cancel_chat` | `handle_cancel_chat` | `chat/mod.rs` |
+| `compact` | `handle_compact` | `ops/model.rs` |
+| `background` | `handle_session_background` | `session.rs` |
+| `stop` | `handle_session_stop` | `ops/control.rs` |
+| `read_definition` | `handle_read_definition` | `session.rs` |
+| `replace_chat` | `SessionTaskHandle::replace_chat` | `session_task.rs` |
+
+Other session-main ops return an unknown-session-op error. Session auxiliary
+connections accept only `watch` and `input`, using the same attachment handlers.
 
 ### Session background control
 

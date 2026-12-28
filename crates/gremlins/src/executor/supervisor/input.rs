@@ -257,8 +257,8 @@ async fn serve_pending_io<R, W, F>(
                 break;
             }
             _ = output.closed() => break,
-            result = async { crate::executor::socket::read_json_line(reader.as_mut().unwrap()).await }, if reader.is_some() => {
-                let request = match result { Ok(Some(request)) if !drain_output => request, _ => break };
+            result = async { crate::executor::socket::read_json_line(reader.as_mut().unwrap()).await }, if !drain_output && reader.is_some() => {
+                let request = match result { Ok(Some(request)) => request, _ => break };
                 let decoded = match input_rules::command_action(&request, &receipts, output.capacity()) {
                     CommandAction::Detach => {
                         bound.unwrap().release_claim();

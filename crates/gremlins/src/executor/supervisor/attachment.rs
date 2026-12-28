@@ -18,7 +18,6 @@ use tokio::net::unix::OwnedReadHalf;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WatchEffect {
     None,
-    RunStarted,
     RunEnded,
     InvocationClosed,
 }
@@ -27,7 +26,6 @@ enum WatchEffect {
 fn watch_parent_effect(dispatch: &DispatchEvent<EventKind>, filter: &CorrId) -> WatchEffect {
     let corr = dispatch.corr_id();
     match dispatch.kind() {
-        EventKind::RunStarted { .. } if corr.run() == filter.run() => WatchEffect::RunStarted,
         EventKind::RunCompleted { .. } | EventKind::RunFailed { .. } | EventKind::RunStopped {}
             if corr.run() == filter.run() =>
         {
@@ -133,10 +131,7 @@ fn watch_selector_matches(dispatch: &DispatchEvent<EventKind>, filter: &CorrId) 
 
 fn watch_accepts(dispatch: &DispatchEvent<EventKind>, filter: &CorrId) -> bool {
     watch_selector_matches(dispatch, filter)
-        || matches!(
-            watch_parent_effect(dispatch, filter),
-            WatchEffect::RunStarted | WatchEffect::RunEnded
-        )
+        || matches!(watch_parent_effect(dispatch, filter), WatchEffect::RunEnded)
 }
 
 /// Observe live events without acquiring an input lease.
@@ -155,12 +150,6 @@ pub(crate) async fn handle_watch(
         }
     };
     let id = filter.run().expect("validated watch id");
-    if !registry.contains_run(id).await {
-        let mut response = error_response(&format!("gremlin {id} is not running"));
-        response["reason"] = serde_json::json!("not_running");
-        let _ = writer.write_json_line(&response).await;
-        return;
-    }
     let bus = crate::events::init_bus();
     let registration = SubscriberRegistration::lag_tolerant(CorrId::new().with_run(id), 256);
     // Keep selector events and parent lifecycle in one ordered mailbox: the
@@ -171,6 +160,12 @@ pub(crate) async fn handle_watch(
     let (_sub, rx) = bus
         .subscribe_filtered(registration, accepts)
         .expect("valid watch subscription");
+    if !registry.contains_run(id).await {
+        let mut response = error_response(&format!("gremlin {id} is not running"));
+        response["reason"] = serde_json::json!("not_running");
+        let _ = writer.write_json_line(&response).await;
+        return;
+    }
     stream_watch(reader, writer, &filter, rx).await;
 }
 

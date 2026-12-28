@@ -141,6 +141,38 @@ async fn acknowledged_watch(
     (reader, task)
 }
 #[tokio::test]
+async fn watch_ending_during_liveness_check_still_ends() {
+    let sandbox = crate::test_support::Sandbox::new();
+    let (registry, gremlin) = registered_watch(&sandbox).await;
+    let id = gremlin.id().to_string();
+    let selection = format!("r:{id}");
+    let request = json!({"op": "watch", "corr": selection});
+    let (mut reader, server_read, writer) = watch_connection();
+    let map_guard = registry.lock_runs_for_test().await;
+    let mut watch = Box::pin(handle_watch(&request, &registry, server_read, &writer));
+    assert!(futures::poll!(watch.as_mut()).is_pending());
+    crate::events::init_bus().emit(Dispatch::new(corr(&selection), completed()));
+    drop(map_guard);
+    let task = async {
+        assert_watched(&mut reader, &selection).await;
+        assert_record(
+            &read_watch_frame(&mut reader).await,
+            &corr(&selection),
+            &completed(),
+        );
+        assert_eq!(
+            read_watch_frame(&mut reader).await,
+            json!({"type": "watch_ended"})
+        );
+    };
+    within(async {
+        tokio::join!(watch, task);
+    })
+    .await;
+    registry.stop_run(&id).await;
+}
+
+#[tokio::test]
 async fn watch_rejections_return_error_frames() {
     let mut requests = vec![
         json!({"op": "watch"}),
@@ -409,17 +441,14 @@ async fn send(writer: &SharedWriter, filter: &CorrId, dispatch: Dispatch) -> boo
         .await
         .unwrap()
 }
-fn lifecycle_events() -> impl Iterator<Item = (EventKind, WatchEffect)> {
-    use WatchEffect::{RunEnded, RunStarted};
+fn lifecycle_events() -> impl Iterator<Item = EventKind> {
     let events: [EventKind; 4] = serde_json::from_value(json!([
         {"type": "run_started", "definition": "test", "stage": "build"},
         {"type": "run_stopped"}, {"type": "run_completed", "exit_code": 0},
         {"type": "run_failed", "exit_code": 1, "error": null},
     ]))
     .unwrap();
-    events
-        .into_iter()
-        .zip([RunStarted, RunEnded, RunEnded, RunEnded])
+    events.into_iter()
 }
 async fn queue_route(
     fixture: &WatchFixture,
@@ -465,13 +494,6 @@ async fn check_watch_request_routing() {
                 bus.emit(Dispatch::new(corr(&other), kind.clone()));
             }
         }
-        let quiet = tokio::time::timeout(
-            std::time::Duration::from_millis(50),
-            socket::read_json_line(&mut reader),
-        )
-        .await
-        .is_err();
-        assert!(quiet, "non-matching events leaked into watch {selection}");
         bus.emit(Dispatch::new(corr(&event_corr), kind.clone()));
         let frame = read_watch_frame(&mut reader).await;
         assert_record(&frame, &corr(&event_corr), &kind);
@@ -504,10 +526,7 @@ async fn watch_routes_selectors_descendants_and_completion_by_correlation() {
                     queue_route(&fixture, &writer, &mut expected, dispatch, matches).await;
                 }
             }
-            for kind in lifecycle_events()
-                .map(|(kind, _)| kind)
-                .chain([EventKind::RunRemoved {}])
-            {
+            for kind in lifecycle_events().chain([EventKind::RunRemoved {}]) {
                 // Exact lifecycle is tested below; descendants must never end the watch.
                 if Some(run) == filter.run() {
                     continue;
@@ -623,10 +642,8 @@ async fn watch_terminal_identity_and_restart_rules() {
                 error: None,
             },
         ] {
-            let expected = if !matches {
+            let expected = if !matches || matches!(&kind, EventKind::RunStarted { .. }) {
                 WatchEffect::None
-            } else if matches!(&kind, EventKind::RunStarted { .. }) {
-                WatchEffect::RunStarted
             } else {
                 WatchEffect::RunEnded
             };

@@ -7,9 +7,6 @@ pub(crate) mod model;
 pub(crate) mod query;
 mod settings;
 
-#[cfg(test)]
-pub(crate) use control::parallel_runtime_keys;
-
 // Control ops
 pub(crate) use control::{
     handle_launch, handle_resume, handle_rm, handle_session_stop, handle_stop,
