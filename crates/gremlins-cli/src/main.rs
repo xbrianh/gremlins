@@ -4,7 +4,7 @@ use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 use gremlins::config;
 // The crate-level `gremlins::config` module already binds the name `config`,
 // so import the provider-credential helpers from `clients::config` under an
@@ -529,14 +529,7 @@ async fn version_cmd() -> Result<(), String> {
                 Ok(resp) => {
                     if resp.get("type").and_then(|v| v.as_str()) == Some("error") {
                         let msg = resp.get("message").and_then(|v| v.as_str()).unwrap_or("");
-                        if msg.contains("unknown op") {
-                            println!(
-                                "gremlins daemon too old to report its version (CLI is {})",
-                                gremlins::VERSION,
-                            );
-                        } else {
-                            println!("gremlins daemon error: {msg}");
-                        }
+                        println!("gremlins daemon error: {msg}");
                     } else {
                         let daemon_version = resp
                             .get("version")
@@ -549,7 +542,7 @@ async fn version_cmd() -> Result<(), String> {
                         }
                     }
                 }
-                Err(_) => println!("no daemon running"),
+                Err(error) => println!("gremlins daemon error: {error}"),
             }
         }
         Err(_) => println!("no daemon running"),
@@ -677,23 +670,6 @@ async fn status_external(args: &[OsString]) -> Result<(), String> {
     status(&id).await
 }
 
-/// Known subcommand names (including hidden `serve`).
-const KNOWN_SUBCOMMANDS: &[&str] = &[
-    "launch",
-    "ls",
-    "info",
-    "stop",
-    "resume",
-    "log",
-    "debug",
-    "clean",
-    "rm",
-    "land",
-    "auth",
-    "serve",
-    "log-level",
-];
-
 /// If `arg` looks like a mistyped subcommand, return the closest match by
 /// Levenshtein distance (threshold ≤ 3). Returns `None` when the arg contains
 /// a `/` (looks like a path), is longer than 16 chars, matches a known
@@ -705,12 +681,13 @@ fn closest_subcommand(arg: &str) -> Option<String> {
     if arg.len() > 16 {
         return None;
     }
-    if KNOWN_SUBCOMMANDS.contains(&arg) {
+    let command = Cli::command();
+    if command.get_subcommands().any(|cmd| cmd.get_name() == arg) {
         return None;
     }
-    let (closest, dist) = KNOWN_SUBCOMMANDS
-        .iter()
-        .map(|&cmd| (cmd, levenshtein(arg, cmd)))
+    let (closest, dist) = command
+        .get_subcommands()
+        .map(|cmd| (cmd.get_name(), levenshtein(arg, cmd.get_name())))
         .min_by_key(|&(_, d)| d)
         .unwrap();
     if dist <= 3 {
@@ -746,13 +723,15 @@ fn levenshtein(a: &str, b: &str) -> usize {
     prev[m]
 }
 
+fn check_gremlin_id(id: &str) -> Result<(), String> {
+    validate_gremlin_id(id).map(|_| ())
+}
+
 /// Print the detailed status block for one gremlin.
 async fn status(id: &str) -> Result<(), String> {
     config::init_global().map_err(|e| e.to_string())?;
 
-    validate_gremlin_id(id).map_err(|_| {
-        format!("invalid gremlin id {id:?} — ids may contain only letters, numbers, '-', and '_'")
-    })?;
+    check_gremlin_id(id)?;
 
     let gremlin = GremlinView::from(id)
         .map_err(|_| format!("unknown gremlin {id:?} — use `gremlins ls` to list gremlins"))?;
@@ -783,12 +762,10 @@ async fn status(id: &str) -> Result<(), String> {
 async fn info(id: &str) -> Result<(), String> {
     config::init_global().map_err(|e| e.to_string())?;
 
-    validate_gremlin_id(id).map_err(|_| {
-        format!("invalid gremlin id {id:?} — ids may contain only letters, numbers, '-', and '_'")
-    })?;
+    check_gremlin_id(id)?;
 
     let gremlin = GremlinView::from(id)
-        .map_err(|_| format!("unknown gremlin {id:?} — use `gremlins show` to list gremlins"))?;
+        .map_err(|_| format!("unknown gremlin {id:?} — use `gremlins ls` to list gremlins"))?;
     let response = info_response(gremlin);
 
     println!(
@@ -826,9 +803,7 @@ fn info_response(view: GremlinView) -> serde_json::Map<String, Value> {
 async fn stop(id: &str) -> Result<(), String> {
     config::init_global().map_err(|e| e.to_string())?;
 
-    validate_gremlin_id(id).map_err(|_| {
-        format!("invalid gremlin id {id:?} — ids may contain only letters, numbers, '-', and '_'")
-    })?;
+    check_gremlin_id(id)?;
 
     let response = executor_request(SessionRequest::Stop { id: id.to_owned() }).await?;
     check_error(&response)?;
@@ -864,9 +839,7 @@ fn resume_request(id: &str, stage: Option<&str>) -> SessionRequest {
 async fn resume(id: &str, stage: Option<&str>) -> Result<(), String> {
     config::init_global().map_err(|e| e.to_string())?;
 
-    validate_gremlin_id(id).map_err(|_| {
-        format!("invalid gremlin id {id:?} — ids may contain only letters, numbers, '-', and '_'")
-    })?;
+    check_gremlin_id(id)?;
 
     let response = executor_request(resume_request(id, stage)).await?;
     check_error(&response)?;
@@ -883,9 +856,7 @@ async fn resume(id: &str, stage: Option<&str>) -> Result<(), String> {
 async fn snapshot(id: &str, path: &Path) -> Result<(), String> {
     config::init_global().map_err(|e| e.to_string())?;
 
-    validate_gremlin_id(id).map_err(|_| {
-        format!("invalid gremlin id {id:?} — ids may contain only letters, numbers, '-', and '_'")
-    })?;
+    check_gremlin_id(id)?;
 
     let response = executor_request(SessionRequest::Snapshot { id: id.to_owned() }).await?;
     check_error(&response)?;
@@ -942,9 +913,7 @@ async fn query_missing(
     scope: Option<std::ffi::OsString>,
 ) -> Result<Vec<String>, String> {
     config::init_global().map_err(|e| e.to_string())?;
-    validate_gremlin_id(id).map_err(|_| {
-        format!("invalid gremlin id {id:?} — ids may contain only letters, numbers, '-', and '_'")
-    })?;
+    check_gremlin_id(id)?;
     let scope = parse_artifact_check_scope(scope)?;
     let response = executor_request(SessionRequest::ArtifactExists {
         id: id.to_owned(),
@@ -1010,9 +979,7 @@ async fn artifact_cmd(
 ) -> Result<(), String> {
     config::init_global().map_err(|e| e.to_string())?;
 
-    validate_gremlin_id(id).map_err(|_| {
-        format!("invalid gremlin id {id:?} — ids may contain only letters, numbers, '-', and '_'")
-    })?;
+    check_gremlin_id(id)?;
 
     if list {
         // Reject conflicting flags early so user intent is not silently ignored.
@@ -1094,9 +1061,7 @@ async fn artifact_cmd(
 async fn log_gremlin(id: &str, json: bool, corr: Option<&str>) -> Result<(), String> {
     config::init_global().map_err(|e| e.to_string())?;
 
-    validate_gremlin_id(id).map_err(|_| {
-        format!("invalid gremlin id {id:?} — ids may contain only letters, numbers, '-', and '_'")
-    })?;
+    check_gremlin_id(id)?;
 
     let follow = std::io::stdout().is_terminal();
 
@@ -1129,9 +1094,7 @@ async fn log_gremlin(id: &str, json: bool, corr: Option<&str>) -> Result<(), Str
 /// Input-only session bound to one exact stage invocation.
 async fn debug_gremlin(id: &str, stage_run_id: &str) -> Result<(), String> {
     config::init_global().map_err(|e| e.to_string())?;
-    validate_gremlin_id(id).map_err(|_| {
-        format!("invalid gremlin id {id:?} — ids may contain only letters, numbers, '-', and '_'")
-    })?;
+    check_gremlin_id(id)?;
 
     let stream = spawn::connect().await?;
     let input = std::sync::Arc::new(stream);
@@ -1276,9 +1239,7 @@ async fn debug_gremlin(id: &str, stage_run_id: &str) -> Result<(), String> {
 /// Ask the daemon to serialize teardown against mutations for this run.
 async fn remove_request(id: &str, purge: bool) -> Result<(), String> {
     config::init_global().map_err(|e| e.to_string())?;
-    validate_gremlin_id(id).map_err(|_| {
-        format!("invalid gremlin id {id:?} — ids may contain only letters, numbers, '-', and '_'")
-    })?;
+    check_gremlin_id(id)?;
 
     let session = spawn::connect()
         .await
@@ -1363,7 +1324,7 @@ async fn rm_all_entry(
 ) -> (RmAllEntry, Option<bool>) {
     let id = view.id.as_str();
     match view.status.as_str() {
-        "done" | "stopped" => {
+        "done" | "stopped" | "orphan" => {
             // Terminal — safe to remove.
         }
         "running" => {
@@ -1424,6 +1385,7 @@ async fn is_live_in_executor(id: &str) -> Result<bool, String> {
     session.close().await;
     let response = response
         .map_err(|e| format!("executor request failed while checking gremlin {id}: {e}"))?;
+    check_error(&response)?;
     Ok(response.get("status").and_then(|v| v.as_str()) == Some("running"))
 }
 
@@ -1461,9 +1423,7 @@ fn read_land_definition_bytes(
 async fn land(id: &str) -> Result<(), String> {
     config::init_global().map_err(|e| e.to_string())?;
 
-    validate_gremlin_id(id).map_err(|_| {
-        format!("invalid gremlin id {id:?} — ids may contain only letters, numbers, '-', and '_'")
-    })?;
+    check_gremlin_id(id)?;
 
     let preparation = LandPreparation::open(id)
         .map_err(|_| format!("unknown gremlin {id:?} — use `gremlins ls` to list gremlins"))?;
@@ -1770,7 +1730,10 @@ async fn launch(
 
     check_error(&response)?;
 
-    let id = response.get("id").and_then(|v| v.as_str()).unwrap_or("");
+    let id = response
+        .get("id")
+        .and_then(|v| v.as_str())
+        .ok_or("daemon launch response missing string id")?;
     println!("{id}");
     Ok(())
 }
@@ -2458,6 +2421,46 @@ fn auth_copilot_logout() -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rm_all_removes_orphan_entry() {
+        let sandbox = LandSandbox::new();
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        gremlins::store_test_support::seed_cli_crashed(&sandbox.root, pid);
+        let view = list_runs()
+            .into_iter()
+            .find(|run| run.view.id == "gr-crashed-fixture")
+            .unwrap()
+            .view;
+        assert_eq!(view.status, "orphan");
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let state_root = config::state_root();
+            let listener = socket::bind_socket(&state_root).unwrap();
+            let daemon = tokio::spawn(supervisor::run_supervisor(listener, state_root));
+            let (outcome, _) = rm_all_entry(&view, None, true).await;
+            daemon.abort();
+            assert!(matches!(outcome, RmAllEntry::Removed));
+            assert!(GremlinView::from(&view.id).is_err());
+        });
+    }
+
+    #[test]
+    fn typo_suggestions_use_clap_subcommands() {
+        for (arg, expected) in [
+            ("wach", Some("watch")),
+            ("validte", Some("validate")),
+            ("watch", None),
+        ] {
+            assert_eq!(closest_subcommand(arg).as_deref(), expected, "{arg}");
+        }
+    }
+
     #[test]
     fn ls_shows_root_stage_with_compact_usage() {
         let _sandbox = LandSandbox::new();

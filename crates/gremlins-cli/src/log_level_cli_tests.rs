@@ -153,7 +153,7 @@ fn per_run_log_level_output_is_text_and_errors_are_not_printed_as_success() {
 
 #[test]
 fn log_level_is_known_and_suggested_for_typos() {
-    assert!(KNOWN_SUBCOMMANDS.contains(&"log-level"));
+    assert!(Cli::command().find_subcommand("log-level").is_some());
     assert_eq!(closest_subcommand("log-level"), None);
     assert_eq!(closest_subcommand("log-leve"), Some("log-level".into()));
 }
