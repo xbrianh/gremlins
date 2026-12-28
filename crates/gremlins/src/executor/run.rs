@@ -351,19 +351,93 @@ async fn run_sequence(
         return Ok(());
     }
 
-    // Repeating: iteration loop.
-    let saved_loop_iter = gremlin.loop_iter.clone();
-    let mut outcome: Result<(), RunError> = Ok(());
     let mut stopped = false;
-
     for iteration in start_iteration..=max_iterations {
-        gremlin.loop_iter = format!("{}~{}~{}", saved_loop_iter, seq.name, iteration);
-        let loop_iter = gremlin.loop_iter.clone();
+        if gremlin
+            .cancel_token
+            .as_ref()
+            .is_some_and(|token| token.is_cancelled())
+        {
+            return Err(RunError::Cancelled);
+        }
+        let first_child = if iteration == start_iteration {
+            start_child
+        } else {
+            0
+        };
+        stopped = run_sequence_iteration(
+            node,
+            gremlin,
+            invocation,
+            &child_sequences,
+            SequenceIteration {
+                number: iteration,
+                first_child,
+                admitted: admitted && iteration == start_iteration,
+            },
+        )
+        .await?;
+        if stopped {
+            break;
+        }
+        if let Some(seconds) = seq.interval {
+            if iteration < max_iterations {
+                let sleep =
+                    tokio::time::sleep(std::time::Duration::from_secs_f64(seconds.max(0.0)));
+                tokio::select! {
+                    biased;
+                    _ = async {
+                        match &gremlin.cancel_token {
+                            Some(token) => token.cancelled().await,
+                            None => std::future::pending().await,
+                        }
+                    } => return Err(RunError::Cancelled),
+                    _ = sleep => {},
+                }
+            }
+        }
+    }
+    if !stopped && !skip_guard.is_empty() {
+        return Err(RunError::Bail {
+            reason: format!(
+                "sequence '{}' exhausted {max_iterations} iterations",
+                seq.name
+            ),
+        });
+    }
+    Ok(())
+}
 
-        // Guard before body: skip/stops if artifact exists.
-        if !(admitted && iteration == start_iteration)
-            && !skip_guard.is_empty()
-            && gremlin.skip_guard_exists(skip_guard, &loop_iter).await?
+struct SequenceIteration {
+    number: u32,
+    first_child: usize,
+    admitted: bool,
+}
+
+async fn run_sequence_iteration(
+    node: &ExecutorStage,
+    gremlin: &mut Gremlin,
+    invocation: &StageInvocation,
+    child_sequences: &[&str],
+    position: SequenceIteration,
+) -> Result<bool, RunError> {
+    let SequenceIteration {
+        number: iteration,
+        first_child,
+        admitted,
+    } = position;
+    let ExecutorStage::Sequence(seq) = node else {
+        unreachable!("run_sequence_iteration is only called for sequence stages")
+    };
+    let saved_loop_iter = gremlin.loop_iter.clone();
+    gremlin.loop_iter = format!("{}~{}~{}", saved_loop_iter, seq.name, iteration);
+    let loop_iter = gremlin.loop_iter.clone();
+    let result = async {
+        if !admitted
+            && !seq.skip_if_exists.is_empty()
+            && gremlin
+                .skip_guard_exists(&seq.skip_if_exists, &loop_iter)
+                .await?
         {
             emit_corr_event(
                 &invocation.corr_id(),
@@ -373,34 +447,25 @@ async fn run_sequence(
                     "stopped (artifact exists)"
                 }),
             );
-            if iteration == 1 {
-                gremlin.loop_iter = saved_loop_iter;
-                return Ok(());
-            }
-            stopped = true;
-            break;
+            return Ok(true);
         }
-
-        if !(admitted && iteration == start_iteration) {
-            set_sequence_position(gremlin, node, sequences.len(), 0, iteration)?;
+        if !admitted {
+            set_sequence_position(gremlin, node, child_sequences.len() - 1, 0, iteration)?;
         }
         emit_corr_event(
             &invocation.corr_id(),
-            EventKind::info(format!("iteration {iteration}/{max_iterations} starting")),
+            EventKind::info(format!(
+                "iteration {iteration}/{} starting",
+                seq.max_iterations
+            )),
         );
-
-        let first_child = if iteration == start_iteration {
-            start_child
-        } else {
-            0
-        };
         for (index, child) in seq.stages.iter().enumerate().skip(first_child) {
-            prepare_child_cursor(gremlin, node, sequences.len(), index, iteration)?;
+            prepare_child_cursor(gremlin, node, child_sequences.len() - 1, index, iteration)?;
             if let Err(error) = Box::pin(run_stage_scoped(
                 child,
                 gremlin,
                 &loop_iter,
-                &child_sequences,
+                child_sequences,
                 None,
             ))
             .await
@@ -409,38 +474,25 @@ async fn run_sequence(
                     &invocation.corr_id(),
                     EventKind::info(format!("child stage failed: {error}")),
                 );
-                outcome = Err(error);
-                gremlin.loop_iter = saved_loop_iter;
-                return outcome;
+                return Err(error);
             }
         }
-
-        // Guard after body: produced artifact stops loop.
-        if !skip_guard.is_empty() && gremlin.skip_guard_exists(skip_guard, &loop_iter).await? {
-            let msg = "stopped (artifact produced)".to_string();
-            emit_corr_event(&invocation.corr_id(), EventKind::info(msg));
-            stopped = true;
-            break;
+        if !seq.skip_if_exists.is_empty()
+            && gremlin
+                .skip_guard_exists(&seq.skip_if_exists, &loop_iter)
+                .await?
+        {
+            emit_corr_event(
+                &invocation.corr_id(),
+                EventKind::info("stopped (artifact produced)"),
+            );
+            return Ok(true);
         }
-
-        if let Some(seconds) = seq.interval {
-            if iteration < max_iterations {
-                tokio::time::sleep(std::time::Duration::from_secs_f64(seconds.max(0.0))).await;
-            }
-        }
+        Ok(false)
     }
-
+    .await;
     gremlin.loop_iter = saved_loop_iter;
-
-    if outcome.is_ok() && !stopped && !skip_guard.is_empty() {
-        outcome = Err(RunError::Bail {
-            reason: format!(
-                "sequence '{}' exhausted {max_iterations} iterations",
-                seq.name
-            ),
-        });
-    }
-    outcome
+    result
 }
 
 // ---------------------------------------------------------------------------
@@ -559,7 +611,7 @@ impl Gremlin {
                 "other",
                 &truncate(&format!("bootstrap failed: {error}"), 200),
             );
-            return Ok(RunCompletion::Exit(1));
+            return Err(error);
         }
 
         loop {
@@ -608,7 +660,9 @@ impl Gremlin {
     ) -> Result<RunCompletion, RunError> {
         if matches!(
             &finish_result,
-            Err(RunError::Finalization { .. } | RunError::TerminalPublication(_))
+            Err(RunError::Finalization { .. }
+                | RunError::TerminalPublication(_)
+                | RunError::State(_))
         ) {
             return match (outcome, finish_result) {
                 (Err(primary), Err(secondary)) => Err(primary.with_finalization(secondary)),
@@ -2061,7 +2115,7 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
 
     // --- bootstrap integration ---
 
-    /// `run` runs the bootstrap before the stage walk; failure is a bail.
+    /// Bootstrap failures retain their cause and record a current-attempt error.
     #[tokio::test]
     async fn run_fails_the_bootstrap_and_records_a_bail() {
         let (sandbox, gremlin) = bootstrap_fixture(exec("never", "touch never.marker"), "exit 5");
@@ -2069,7 +2123,10 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
         let id = gremlin.id().clone();
         let pin = Attempt::select(id.as_str());
 
-        assert_eq!(gremlin.run(None).await.into_outcome().unwrap(), 1);
+        assert!(matches!(
+            gremlin.run(None).await.into_outcome(),
+            Err(RunError::BootstrapFailed { exit_code: 5, .. })
+        ));
         assert!(!worktree.join("never.marker").exists());
         let status = fresh_pinned_view(id.as_str(), &pin).status_view();
         assert_terminal(&status, "stopped", 1);

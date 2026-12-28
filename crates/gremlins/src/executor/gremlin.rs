@@ -654,7 +654,7 @@ impl DirectRunResult {
 }
 
 pub(in crate::executor) struct TerminalFinish {
-    pub(in crate::executor) publication: Result<(), StateError>,
+    pub(in crate::executor) publication: Result<i32, StateError>,
     direct: DirectFinish,
 }
 
@@ -676,7 +676,13 @@ impl TerminalFinish {
             }
             return Err(error);
         }
-        accounting.and(close.map_err(RunError::from))
+        match (accounting, close) {
+            (Err(accounting), Err(close)) => {
+                Err(accounting.with_finalization(RunError::from(close)))
+            }
+            (Err(error), Ok(())) => Err(error),
+            (Ok(()), close) => close.map_err(RunError::from),
+        }
     }
 }
 
@@ -804,11 +810,16 @@ impl TerminalOwner {
             Some(log) => log.close().await,
             None => Ok(()),
         };
+        if let Err(error) = &close_result {
+            stage_errors::record(
+                self.store.as_ref(),
+                "other",
+                &format!("run log close failed: {error}"),
+            );
+            exit_code = 1;
+        }
         let direct = match self.mode {
             TerminalMode::Registered(_) => {
-                if let Err(error) = close_result {
-                    log::error!("failed to close run log for {}: {error}", self.id);
-                }
                 crate::events::remove_run_log_level(self.id.as_str());
                 DirectFinish {
                     accounting: Ok(()),
@@ -817,29 +828,18 @@ impl TerminalOwner {
             }
             TerminalMode::Direct {
                 accounting_result, ..
-            } => {
-                if let Err(error) = &close_result {
-                    if accounting_result.is_ok() {
-                        stage_errors::record(
-                            self.store.as_ref(),
-                            "other",
-                            &format!("run log close failed: {error}"),
-                        );
-                    }
-                    exit_code = 1;
-                }
-                DirectFinish {
-                    accounting: accounting_result,
-                    close: close_result,
-                }
-            }
+            } => DirectFinish {
+                accounting: accounting_result,
+                close: close_result,
+            },
         };
         TerminalFinish {
             publication: Gremlin::publish_terminal_state(
                 self.id.as_str(),
                 self.store.as_ref(),
                 exit_code,
-            ),
+            )
+            .map(|()| exit_code),
             direct,
         }
     }
@@ -1665,6 +1665,82 @@ mod tests {
     use crate::test_support::{EnvGuard, GitSandbox, Sandbox};
 
     // Sandbox guards may span awaits: these tests use current-thread runtimes.
+
+    #[tokio::test]
+    async fn run_log_close_failure_publishes_failure_in_both_modes() {
+        use crate::events::{CorrId, EventKind};
+
+        for registered in [true, false] {
+            let (_sandbox, mut gremlin) = GremlinBuilder::new([]).random_id().build();
+            let id = gremlin.id().clone();
+            gremlin.install_registered_run_log();
+            let _fault = obstruct(id.as_str(), state::StoredObject::Log);
+            crate::events::emit_corr_event(
+                &CorrId::new().with_run(id.as_str()),
+                EventKind::info("pending display record"),
+            );
+            if registered {
+                let (sessions, _handle) = InteractiveSessionFactory::new();
+                gremlin.interactive_sessions = Some(sessions);
+                let finish = gremlin.transfer_registered_completion().finish(0).await;
+                assert_eq!(finish.publication.unwrap(), 1);
+            } else {
+                let result = gremlin.finish(Ok(RunCompletion::Exit(0)), 0, Ok(())).await;
+                assert!(result.into_outcome().is_err());
+            }
+            let status = GremlinView::from(id.as_str()).unwrap().status_view();
+            assert_eq!(status.status, "stopped", "registered={registered}");
+            assert_eq!(
+                status.common_json()["exit_code"],
+                1,
+                "registered={registered}"
+            );
+            let error = status.bail_info.unwrap();
+            assert!(
+                error["detail"]
+                    .as_str()
+                    .unwrap()
+                    .contains("run log close failed"),
+                "registered={registered}: {error:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn repeating_sequence_cancels_during_interval() {
+        use crate::builders::SequenceBuilder;
+        use crate::events::EventKind;
+        use crate::executor::test_harness::exec;
+        use crate::test_support::Subscription;
+
+        let stage = SequenceBuilder::new("poll")
+            .max_iterations(2)
+            .interval(60.0)
+            .stage(exec("tick", "true"))
+            .build()
+            .unwrap();
+        let (_sandbox, mut gremlin) = GremlinBuilder::new([stage]).land(None).random_id().build();
+        let cancel = CancelToken::new();
+        gremlin.cancel_token = Some(cancel.clone());
+        let mut events = Subscription::for_run(&gremlin);
+        let cancellation = async {
+            events
+                .until("first iteration finished", |kind| {
+                    matches!(kind, EventKind::StageBoundary { active: false, .. })
+                })
+                .await;
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            cancel.cancel();
+        };
+        let run = async {
+            tokio::time::timeout(std::time::Duration::from_secs(2), gremlin.run(None))
+                .await
+                .expect("cancellation must interrupt the 60-second interval")
+                .into_outcome()
+        };
+        let (outcome, ()) = tokio::join!(run, cancellation);
+        assert!(matches!(outcome, Err(RunError::Cancelled)));
+    }
 
     #[tokio::test]
     async fn open_log_and_finished_read_the_store() {

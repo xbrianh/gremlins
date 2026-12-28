@@ -508,9 +508,10 @@ and spawns `gremlins serve <fd>`; the child reconstructs the lock from the fd.
 - **Framework keys are runtime-injected.** `cwd` and `base_ref` (and other
   `FRAMEWORK_KEYS`) are stripped from user options before substitution.
   See `stage_spec/constants.rs`.
-- **Repeating sequences scope `loop_iter`.** `run_sequence` saves the incoming
-  `loop_iter` before the loop. Each pass sets `loop_iter` to that saved value
-  plus `~<sequence>~<iteration>`. Normal loop exit restores the saved value.
+- **Repeating sequences scope `loop_iter`.** Each iteration saves the incoming
+  `loop_iter` and appends `~<sequence>~<iteration>` for its body, restoring the
+  saved value on success or error. Cancellation is checked before each iteration
+  and interrupts interval sleeps.
 - **Environment rules.** `resolve_env` seeds the `GREMLIN*` system variables
   for the run ID, project root and workdir before sourcing `bootstrap.env`,
   then re-asserts them on top — bootstrap can shape the environment but cannot

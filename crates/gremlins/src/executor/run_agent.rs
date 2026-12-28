@@ -226,7 +226,7 @@ pub(crate) async fn run_agent_with_client(
     let usage_history = if is_chat {
         gremlin
             .usage_ledger()
-            .map_err(|error| RunError::Message(format!("session_chat usage journal: {error}")))?
+            .map_err(|error| RunError::accounting_failed(&agent.name, error))?
             .conversational_records(gremlin.id().as_str())
     } else {
         Vec::new()
@@ -1227,7 +1227,7 @@ mod tests {
         );
         accounting.corrupt_journal();
         let error = fixture.run(1).await.unwrap_err();
-        assert_contains(error, "session_chat usage journal");
+        assert!(matches!(error, RunError::StageFailed { stage, .. } if stage == "chat-0001"));
         assert!(backend.captured.lock().unwrap().is_none());
     }
 

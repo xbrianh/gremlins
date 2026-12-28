@@ -10,6 +10,10 @@ use crate::events::{EventKind, ReceiverHalf, Recv, Subscriber};
 type Outcome = Result<(), Arc<StateError>>;
 type Subscription = (Subscriber<EventKind>, ReceiverHalf<EventKind>);
 
+#[derive(Debug, thiserror::Error)]
+#[error("durable append not attempted because retained display batch failed: {0}")]
+struct DurableAppendNotAttempted(#[source] Arc<StateError>);
+
 enum Command {
     Append(Vec<u8>, oneshot::Sender<Outcome>),
     Close,
@@ -219,13 +223,20 @@ async fn serve(
                 replies.push(reply);
             }
         }
-        if result.is_ok() && !bytes.is_empty() {
-            result = write_durable(&store, &mut writer, &bytes)
-                .await
-                .map_err(Arc::new);
-        }
+        let append_result = if let Err(error) = &result {
+            Err(Arc::new(StateError::Io(std::io::Error::other(
+                DurableAppendNotAttempted(Arc::clone(error)),
+            ))))
+        } else {
+            if !bytes.is_empty() {
+                result = write_durable(&store, &mut writer, &bytes)
+                    .await
+                    .map_err(Arc::new);
+            }
+            result.clone()
+        };
         for reply in replies {
-            let _ = reply.send(result.clone());
+            let _ = reply.send(append_result.clone());
         }
         if let Err(error) = &result {
             drop(writer.take());
@@ -278,6 +289,7 @@ async fn serve(
                 if let Err(error) = final_result {
                     log::warn!("run log {run_id}: closing with unwritten display records: {error}");
                     drop(writer.take());
+                    return Err(error);
                 }
             }
             break;

@@ -681,7 +681,7 @@ impl RunRegistry {
         }
         handle.owner.flush_accounting().await;
         let model = handle.owner.recorded_model();
-        let publication = handle.owner.finish(1).await.publication;
+        let publication = handle.owner.finish(1).await.publication.map(|_| ());
         let _ = handle.state_tx.send(terminal_state(id, "stopped"));
         if let Some(tx) = handle.launch_outcome.take() {
             let _ = tx.send(if publication.is_ok() {
@@ -983,7 +983,6 @@ impl RunRegistry {
         completion: RunCompletion,
         notify_shutdown: bool,
     ) {
-        let result = completion.exit_code();
         let corr_id = CorrId::new().with_run(&id);
         let mut runs = self.runs.write().await;
         let Some(mut handle) = runs.remove(&id) else {
@@ -993,11 +992,14 @@ impl RunRegistry {
 
         // Keep liveness and terminal persistence behind the same map lock.
         // Observers must not resume a run while its completion writes are pending.
-        let publication = handle.owner.finish(result).await.publication;
-        let outcome = if publication.is_ok() {
-            LaunchOutcome::completed(completion)
-        } else {
-            LaunchOutcome::Failure
+        let publication = handle
+            .owner
+            .finish(completion.exit_code())
+            .await
+            .publication;
+        let outcome = match &publication {
+            Ok(code) if *code == completion.exit_code() => LaunchOutcome::completed(completion),
+            _ => LaunchOutcome::Failure,
         };
         if let Some(tx) = handle.launch_outcome.take() {
             let _ = tx.send(outcome);
@@ -1005,7 +1007,7 @@ impl RunRegistry {
         drop(runs);
         let _ = handle.state_tx.send(terminal_state(
             &id,
-            if publication.is_ok() && result == 0 {
+            if matches!(publication, Ok(0)) {
                 "done"
             } else {
                 "stopped"
@@ -1016,17 +1018,14 @@ impl RunRegistry {
             Err(error) => {
                 terminal_publication_failure(&id, &error);
             }
-            Ok(()) => {
-                let event = if result == 0 {
-                    EventKind::RunCompleted { exit_code: 0 }
-                } else {
-                    EventKind::RunFailed {
-                        exit_code: result,
-                        error: None,
-                    }
-                };
-                emit_corr_event(&corr_id, event);
-            }
+            Ok(0) => emit_corr_event(&corr_id, EventKind::RunCompleted { exit_code: 0 }),
+            Ok(code) => emit_corr_event(
+                &corr_id,
+                EventKind::RunFailed {
+                    exit_code: code,
+                    error: None,
+                },
+            ),
         }
 
         if notify_shutdown {
@@ -1283,7 +1282,7 @@ mod lifecycle_event_tests {
     #[tokio::test]
     async fn chat_launch_and_finish_preserve_run_identity_and_terminal_payload() {
         let _sandbox = crate::test_support::Sandbox::new();
-        for result in [0, 7, -1] {
+        for (result, close_fails) in [(0, false), (7, false), (-1, false), (0, true)] {
             let root = tempfile::tempdir().unwrap();
             let model = crate::model_uri::ModelURI::parse("openai/echo").unwrap();
             let (shutdown, _) = watch::channel(false);
@@ -1304,9 +1303,45 @@ mod lifecycle_event_tests {
             let _gremlin = registry
                 .register_chat_for_test(gremlin, CancelToken::new())
                 .await;
+            let (receipt_tx, receipt_rx) = oneshot::channel();
+            let state = {
+                let mut runs = registry.runs.write().await;
+                let handle = runs.get_mut(&id).unwrap();
+                handle.launch_outcome = Some(receipt_tx);
+                handle.state_tx.subscribe()
+            };
+            let _fault = close_fails.then(|| {
+                crate::executor::gremlin::obstruct(&id, crate::executor::state::StoredObject::Log)
+            });
+            if close_fails {
+                emit_corr_event(&corr_id, EventKind::info("pending display record"));
+            }
             registry
                 .handle_run_finished(id.clone(), RunCompletion::Exit(result), false)
                 .await;
+
+            let published_code = if close_fails { 1 } else { result };
+            let outcome = receipt_rx.await.unwrap();
+            assert_eq!(
+                outcome,
+                if published_code == 0 {
+                    LaunchOutcome::Success
+                } else {
+                    LaunchOutcome::Failure
+                }
+            );
+            assert_eq!(
+                state.borrow().status,
+                if published_code == 0 {
+                    "done"
+                } else {
+                    "stopped"
+                }
+            );
+            assert_eq!(
+                GremlinView::from(id.as_str()).unwrap().exit_code(),
+                Some(published_code)
+            );
 
             drop(subscription);
             let mut started = 0;
@@ -1327,14 +1362,14 @@ mod lifecycle_event_tests {
                     }
                     EventKind::RunCompleted { exit_code } => {
                         assert_eq!(event.corr_id(), &corr_id);
-                        assert_eq!(result, 0);
-                        assert_eq!(*exit_code, result);
+                        assert_eq!(published_code, 0);
+                        assert_eq!(*exit_code, published_code);
                         finished += 1;
                     }
                     EventKind::RunFailed { exit_code, error } => {
                         assert_eq!(event.corr_id(), &corr_id);
-                        assert_ne!(result, 0);
-                        assert_eq!(*exit_code, result);
+                        assert_ne!(published_code, 0);
+                        assert_eq!(*exit_code, published_code);
                         assert!(error.is_none());
                         finished += 1;
                     }
