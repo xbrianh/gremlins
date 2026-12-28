@@ -416,7 +416,7 @@ mod tests {
         assert_eq!(displays, expected);
         let journal = NativeJournal::load(store.clone()).await.unwrap();
         assert_eq!(journal.revision(), 16);
-        let ledger = crate::executor::accounting::UsageLedger::new(journal.into_records());
+        let ledger = journal.into_ledger();
         assert_eq!(
             ledger.totals(&[crate::events::CorrId::new()]).prompt_tokens,
             Some(112)
@@ -501,9 +501,11 @@ mod tests {
         assert_eq!(bytes, [tail, b"!\n".to_vec(), line].concat());
         let journal = NativeJournal::load(store).await.unwrap();
         assert_eq!(journal.revision(), 1);
-        let records = journal.into_records();
-        assert_eq!(records[0].usage.request_id, "request-1");
-        let ledger = crate::executor::accounting::UsageLedger::new(records);
+        let ledger = journal.into_ledger();
+        assert_eq!(
+            ledger.conversational_records("batch")[0].request_id,
+            "request-1"
+        );
         assert_eq!(
             ledger.totals(&[crate::events::CorrId::new()]).prompt_tokens,
             Some(7)

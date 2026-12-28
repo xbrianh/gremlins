@@ -795,7 +795,9 @@ impl TerminalOwner {
     /// Consume authority after all producers have stopped. Publication is the last write.
     pub(in crate::executor) async fn finish(self, mut exit_code: i32) -> TerminalFinish {
         self.store.drain_writers().await;
-        drop(self.accounting);
+        if let Some(collector) = self.accounting.get() {
+            collector.close().await;
+        }
         let run_log = match &self.mode {
             TerminalMode::Registered(log) => Some(log),
             TerminalMode::Direct { run_log, .. } => run_log.as_ref(),
@@ -957,7 +959,9 @@ impl Gremlin {
             "terminal authority already transferred"
         );
         self.state.as_ref().drain_writers().await;
-        drop(std::mem::take(&mut self.accounting));
+        if let Some(collector) = std::mem::take(&mut self.accounting).get() {
+            collector.close().await;
+        }
         let error = match self.run_log.take() {
             Some(log) => match log.close().await {
                 Ok(()) => error,
@@ -972,7 +976,9 @@ impl Gremlin {
     pub(in crate::executor) async fn retire_fixture(&mut self) {
         assert!(!self.is_daemon_run, "cannot retire a registered fixture");
         self.state.as_ref().drain_writers().await;
-        drop(std::mem::take(&mut self.accounting));
+        if let Some(collector) = std::mem::take(&mut self.accounting).get() {
+            collector.close().await;
+        }
         if let Some(log) = self.run_log.take() {
             log.close().await.expect("fixture log must close");
         }
@@ -1129,7 +1135,7 @@ fn exit_code(store: &dyn StateStore) -> Option<i32> {
 
 fn usage_ledger(store: &dyn StateStore) -> Result<UsageLedger, AccountingError> {
     crate::executor::accounting::journal::NativeJournal::snapshot(store)
-        .map(|journal| UsageLedger::new(journal.into_records()))
+        .map(|journal| journal.into_ledger())
 }
 
 impl Gremlin {
@@ -1228,7 +1234,7 @@ impl Gremlin {
             self.id.as_str(),
             self.state.clone(),
             log,
-        )?;
+        );
         let _ = self.accounting.set(collector.clone());
         Ok(collector)
     }

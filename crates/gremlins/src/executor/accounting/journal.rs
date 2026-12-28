@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
-use super::projection::{add, counters, projection_path};
-use super::AccountingError;
+use super::projection::{add, counters, validate_identity};
+use super::{AccountingError, AccountingEvent, UsageLedger};
 use crate::executor::state::contracts::{
     AppendSlot, CheckpointReplacement, CheckpointSnapshot, CheckpointWrite, ReservedBlob,
     StateError, StateStore,
@@ -45,23 +45,20 @@ struct PendingUpdate {
 }
 
 impl NativeJournal {
-    pub(crate) fn into_records(self) -> Vec<UsageRecord> {
-        self.records
+    pub(crate) fn into_ledger(self) -> UsageLedger {
+        UsageLedger::new(self.records)
     }
 
     fn validate_candidate(
         &self,
         record: &UsageRecord,
     ) -> Result<Option<PendingUpdate>, AccountingError> {
-        if record.usage.request_id.is_empty()
-            || record.corr_id.run().is_none()
-            || record.corr_id.stage_run_id().is_none()
-        {
+        let path = validate_identity(&record.corr_id)?;
+        if record.usage.request_id.is_empty() {
             return Err(AccountingError::Other(
-                "native usage requires run, stage_run_id and request_id".into(),
+                "native usage requires request_id".into(),
             ));
         }
-        let path = projection_path(&record.corr_id)?;
         if let Some(index) = self.index.get(&record.usage.request_id) {
             if serde_json::to_value(&self.records[*index])? != serde_json::to_value(record)? {
                 return Err(AccountingError::RequestConflict {
@@ -74,7 +71,7 @@ impl NativeJournal {
         let key = (
             record.corr_id.run().unwrap().into(),
             record.corr_id.stage_run_id().unwrap().into(),
-            path,
+            path.into(),
         );
         let mut stage = self.stages.get(&key).cloned().unwrap_or_default();
         let mut totals = self.totals.clone();
@@ -168,19 +165,27 @@ impl NativeJournal {
     pub(crate) async fn prepare(
         &mut self,
         store: Store,
-        record: &UsageRecord,
-        line: &[u8],
-    ) -> Result<bool, AccountingError> {
+        event: &AccountingEvent,
+    ) -> Result<(UsageRecord, Option<Vec<u8>>), AccountingError> {
+        let usage = event
+            .kind()
+            .model_call_usage()
+            .ok_or_else(|| AccountingError::Other("native usage event kind mismatch".into()))?;
+        let record = UsageRecord {
+            corr_id: event.corr_id().clone(),
+            usage: usage.clone(),
+        };
+        let event = event.clone();
         let mut journal = std::mem::take(self);
-        let record = record.clone();
-        let line = line.to_vec();
         let (journal, result) = tokio::task::spawn_blocking(move || {
             let result = (|| {
-                validate_usage_line(&record, &line)?;
                 journal.fold_log_sync(store.as_ref(), None)?;
-                journal
-                    .validate_candidate(&record)
-                    .map(|update| update.is_some())
+                let line = if journal.validate_candidate(&record)?.is_some() {
+                    Some(crate::log_record::encode_usage_line(&event)?.into_bytes())
+                } else {
+                    None
+                };
+                Ok((record, line))
             })();
             (journal, result)
         })
@@ -264,7 +269,7 @@ impl NativeJournal {
         let mut rows = Vec::new();
         for ((run, execution, path), usage) in &self.stages {
             let mut row = serde_json::to_value(usage)?.as_object().unwrap().clone();
-            row.insert("stage".into(), Value::String(path.replace('/', ".")));
+            row.insert("stage".into(), Value::String(path.clone()));
             row.insert("run_id".into(), Value::String(run.clone()));
             row.insert("stage_run_id".into(), Value::String(execution.clone()));
             serde_json::to_writer(&mut rows, &row)?;
@@ -286,24 +291,6 @@ impl NativeJournal {
 
 fn join_error(error: tokio::task::JoinError) -> AccountingError {
     AccountingError::Other(error.to_string())
-}
-
-fn validate_usage_line(record: &UsageRecord, line: &[u8]) -> Result<(), AccountingError> {
-    if !line.ends_with(b"\n") || line[..line.len() - 1].contains(&b'\n') {
-        return Err(AccountingError::Other(
-            "native usage requires one complete log line".into(),
-        ));
-    }
-    let parts = crate::log_record::decode_usage_line(line)?
-        .ok_or_else(|| AccountingError::Other("native usage event kind mismatch".into()))?;
-    if parts.corr_id != record.corr_id
-        || serde_json::to_value(&parts.usage)? != serde_json::to_value(&record.usage)?
-    {
-        return Err(AccountingError::Other(
-            "native usage event payload mismatch".into(),
-        ));
-    }
-    Ok(())
 }
 
 pub(crate) async fn recover(store: Store) -> Result<RunUsage, AccountingError> {

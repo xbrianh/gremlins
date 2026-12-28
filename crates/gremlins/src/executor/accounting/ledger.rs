@@ -13,7 +13,7 @@ pub struct UsageLedger {
 }
 
 impl UsageLedger {
-    pub(crate) fn new(records: Vec<UsageRecord>) -> Self {
+    pub(super) fn new(records: Vec<UsageRecord>) -> Self {
         Self { records }
     }
 

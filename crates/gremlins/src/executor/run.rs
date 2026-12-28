@@ -1874,7 +1874,7 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
 
     #[tokio::test]
     async fn run_exec_only_resume_reconciles_interrupted_native_accounting() {
-        let (sandbox, gremlin) = stage_fixture([exec("resume", "touch resumed.marker")]);
+        let (sandbox, mut gremlin) = stage_fixture([exec("resume", "touch resumed.marker")]);
         let accounting = PinnedAccounting::open(gremlin.id().as_str());
         let interrupt = accounting.arrange_projection_interruption();
         let record = crate::executor::accounting::UsageRecord {
@@ -1890,16 +1890,8 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
             }))
             .unwrap(),
         };
-        let dispatch = crate::events::DispatchEvent::new(
-            record.corr_id.clone(),
-            EventKind::ModelCallUsage {
-                usage: record.usage.clone(),
-            },
-        );
-        let line = crate::log_record::encode_usage_line(&dispatch).unwrap();
-        gremlin
-            .arrange_durable_accounting_projection(&record, line)
-            .await;
+        gremlin.arrange_durable_accounting_projection(&record).await;
+        gremlin.retire_fixture().await;
         interrupt();
 
         assert_eq!(gremlin.run(Some("resume")).await.into_outcome().unwrap(), 0);

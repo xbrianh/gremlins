@@ -133,10 +133,7 @@ fn assert_projection(accounting: &PinnedAccounting, tokens: u64, expected: &[(&s
         "one durable charge per child request"
     );
     assert_eq!(accounting.prompt_tokens(), tokens);
-    let mut actual: Vec<_> = journal
-        .iter()
-        .map(|r| crate::executor::accounting::projection::projection_path(&r.corr_id).unwrap())
-        .collect();
+    let mut actual: Vec<_> = journal.iter().map(|r| r.corr_id.stage().unwrap()).collect();
     actual.sort_unstable();
     let mut expected_paths = paths.to_vec();
     expected_paths.sort_unstable();
@@ -149,14 +146,9 @@ fn assert_projection(accounting: &PinnedAccounting, tokens: u64, expected: &[(&s
             .sum::<u64>(),
         tokens
     );
-    let mut row_paths: Vec<_> = rows
-        .iter()
-        .map(|r| r["stage"].as_str().unwrap().to_owned())
-        .collect();
-    row_paths.sort();
-    let mut dotted: Vec<_> = paths.iter().map(|p| p.replace('/', ".")).collect();
-    dotted.sort();
-    assert_eq!(row_paths, dotted);
+    let mut row_paths: Vec<_> = rows.iter().map(|r| r["stage"].as_str().unwrap()).collect();
+    row_paths.sort_unstable();
+    assert_eq!(row_paths, expected_paths);
     let mut actual: Vec<_> = rows
         .iter()
         .map(|row| {
@@ -172,7 +164,7 @@ fn assert_projection(accounting: &PinnedAccounting, tokens: u64, expected: &[(&s
     actual.sort();
     let mut expected: Vec<_> = expected
         .iter()
-        .map(|(path, run)| (path.replace('/', "."), run.clone()))
+        .map(|(path, run)| ((*path).to_owned(), run.clone()))
         .collect();
     expected.sort();
     assert_eq!(actual, expected);

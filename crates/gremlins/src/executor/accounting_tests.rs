@@ -2,7 +2,6 @@ use super::event_fixture::{fixture_block_on, log_line, AccountingEventFixture};
 use super::*;
 use crate::events::emit_corr_event;
 use crate::executor::accounting::journal::NativeJournal;
-use crate::executor::accounting::projection::projection_path;
 use crate::executor::accounting_test_support::{
     read_summary, seeded_ledger as seed, with_ledger_seed, SeededLedger,
 };
@@ -49,17 +48,19 @@ fn record(run: &str, execution: &str, request: &str, tokens: u64) -> UsageRecord
 #[test]
 fn usage_ledger_reads_checkpoint_and_log_tail_without_writes() {
     with_ledger_seed(json!({"token_usage":{"prompt_tokens":9999}}), |fixture| {
-        let first = record("run", "one", "first", 7);
+        let view = fixture.view();
+        let root = view.id().as_str();
+        let first = record(root, "one", "first", 7);
         fixture.account_event(&first);
         fixture.recover_usage();
-        let second = record("run", "two", "second", 11);
-        let skipped = record("run", "pre-offset", "not-in-checkpoint", 1000);
+        let second = record(root, "two", "second", 11);
+        let skipped = record(root, "pre-offset", "not-in-checkpoint", 1000);
         let mut bytes = log_line(&skipped);
         bytes.extend(log_line(&first));
         bytes.extend(log_line(&second));
         bytes.extend(log_line(&second));
         bytes.extend(b"not json\n{\"event\":{\"type\":\"unrelated\"}}\n");
-        let tail = record("run", "three", "tail", 100);
+        let tail = record(root, "three", "tail", 100);
         let tail_line = log_line(&tail);
         bytes.extend(&tail_line[..tail_line.len() - 1]);
         fixture.overwrite_log(&bytes);
@@ -73,10 +74,9 @@ fn usage_ledger_reads_checkpoint_and_log_tail_without_writes() {
         fixture.overwrite_rows(b"invalid projection");
         fixture.arrange_invalid_usage_summary();
         let before = fixture.tree_snapshot();
-        let view = fixture.view();
         let ledger = view.usage_ledger().unwrap();
         assert_eq!(ledger.revision(), 2);
-        let total = ledger.totals(&[CorrId::new().with_run("run")]);
+        let total = ledger.totals(&[CorrId::new().with_run(root)]);
         assert_eq!(total.prompt_tokens, Some(18));
         assert_eq!(total.turns, Some(2));
         assert_eq!(fixture.tree_snapshot(), before);
@@ -89,28 +89,33 @@ fn usage_ledger_reads_checkpoint_and_log_tail_without_writes() {
 #[test]
 fn usage_ledger_stage_totals_require_exact_run_or_attached_descendant() {
     with_ledger_seed(json!({"status":"running"}), |fixture| {
+        let view = fixture.view();
+        let root = view.id().as_str();
+        let sibling_run = format!("{root}.sibling");
+        let attached_run = format!("{root}.attached");
+        let nested_run = format!("{root}.attached.nested");
+        let attached_other_run = format!("{root}.attached-other");
         for (run, stage, tokens) in [
-            ("run", "inspect", 2),
-            ("run", "inspect.plan", 3),
-            ("run", "inspection", 100),
-            ("run.sibling", "inspect", 1000),
-            ("run.attached", "unrelated", 7),
-            ("run.attached.nested", "inspect", 11),
-            ("run.attached-other", "inspect", 10000),
+            (root, "inspect", 2),
+            (root, "inspect.plan", 3),
+            (root, "inspection", 100),
+            (sibling_run.as_str(), "inspect", 1000),
+            (attached_run.as_str(), "unrelated", 7),
+            (nested_run.as_str(), "inspect", 11),
+            (attached_other_run.as_str(), "inspect", 10000),
         ] {
             let mut entry = record(run, run, &format!("{run}:{stage}"), tokens);
             entry.corr_id = entry.corr_id.with_stage(stage);
             fixture.account_event(&entry);
         }
-        let ledger = fixture.view().usage_ledger().unwrap();
-        let direct = ledger.totals_for_stage("run", "inspect", &[]);
+        let ledger = view.usage_ledger().unwrap();
+        let direct = ledger.totals_for_stage(root, "inspect", &[]);
         assert_eq!(direct.revision, 7);
         assert_eq!(direct.prompt_tokens, Some(5));
         assert_eq!(direct.turns, Some(2));
-        let attached = CorrId::new().with_run("run.attached");
-        let nested = CorrId::new().with_run("run.attached.nested");
-        let total =
-            ledger.totals_for_stage("run", "inspect", &[attached.clone(), nested, attached]);
+        let attached = CorrId::new().with_run(&attached_run);
+        let nested = CorrId::new().with_run(&nested_run);
+        let total = ledger.totals_for_stage(root, "inspect", &[attached.clone(), nested, attached]);
         assert_eq!(total.revision, 7);
         assert_eq!(total.prompt_tokens, Some(23));
         assert_eq!(total.turns, Some(4));
@@ -118,7 +123,7 @@ fn usage_ledger_stage_totals_require_exact_run_or_attached_descendant() {
         // General prefix totals still include descendant runs with the same stage.
         assert_eq!(
             ledger
-                .totals(&[CorrId::new().with_run("run").with_stage("inspect")])
+                .totals(&[CorrId::new().with_run(root).with_stage("inspect")])
                 .prompt_tokens,
             Some(11016)
         );
@@ -128,29 +133,31 @@ fn usage_ledger_stage_totals_require_exact_run_or_attached_descendant() {
 #[test]
 fn usage_ledger_real_store_inspect_failures_child_and_torn_tail() {
     with_ledger_seed(json!({"status":"running"}), |fixture| {
-        let mut plan = record("run", "plan", "plan-request", 7);
+        let view = fixture.view();
+        let root = view.id().as_str();
+        let child_run = format!("{root}.verify.1.left");
+        let mut plan = record(root, "plan", "plan-request", 7);
         plan.corr_id = plan.corr_id.with_stage("inspect.plan");
         plan.usage.usage.completion_tokens = Some(0);
-        let mut reported = record("run", "investigate", "reported-failure", 11);
+        let mut reported = record(root, "investigate", "reported-failure", 11);
         reported.corr_id = reported.corr_id.with_stage("inspect.investigate");
         reported.usage.completed = false;
-        let mut unreported = record("run", "investigate", "unreported-failure", 999);
+        let mut unreported = record(root, "investigate", "unreported-failure", 999);
         unreported.corr_id = unreported.corr_id.with_stage("inspect.investigate");
         unreported.usage.reported = false;
         unreported.usage.completed = false;
-        let mut child = record("run.verify.1.left", "check", "child-request", 13);
+        let mut child = record(&child_run, "check", "child-request", 13);
         child.corr_id = child.corr_id.with_stage("check");
         for entry in [&plan, &reported, &unreported, &child] {
             fixture.account_event(entry);
         }
 
-        let view = fixture.view();
         let before = fixture.tree_snapshot();
         let ledger = view.usage_ledger().unwrap();
         let revision = fixture.usage_revision();
         assert_eq!(revision, 4);
         assert_eq!(ledger.revision(), revision);
-        let run = CorrId::new().with_run("run");
+        let run = CorrId::new().with_run(root);
         let inspect = run.clone().with_stage("inspect");
         let inspected = ledger.totals(std::slice::from_ref(&inspect));
         assert_eq!(inspected.prompt_tokens, Some(18));
@@ -194,7 +201,7 @@ fn usage_ledger_real_store_inspect_failures_child_and_torn_tail() {
         assert_eq!(duplicate.totals(std::slice::from_ref(&run)), total);
 
         let mut bytes = fixture.log_bytes();
-        let tail = log_line(&record("run", "tail", "torn-request", 100));
+        let tail = log_line(&record(root, "tail", "torn-request", 100));
         bytes.extend_from_slice(&tail[..tail.len() - 1]);
         fixture.overwrite_log(&bytes);
         let before_tail_read = fixture.tree_snapshot();
@@ -206,7 +213,7 @@ fn usage_ledger_real_store_inspect_failures_child_and_torn_tail() {
 
         // A separate writer commits after this view was opened. The same view must
         // read the new journal revision and totals, without mutating old snapshots.
-        let next = record("run", "next", "next-request", 17);
+        let next = record(root, "next", "next-request", 17);
         let committed = fixture.account_event(&next);
         let before_live_read = fixture.tree_snapshot();
         let live = view.usage_ledger().unwrap();
@@ -224,15 +231,18 @@ fn usage_ledger_real_store_inspect_failures_child_and_torn_tail() {
 #[test]
 fn usage_ledger_checkpoint_only_and_log_only_agree() {
     with_ledger_seed(json!({"status":"running"}), |fixture| {
-        let mut entry = record("run.child", "execution", "request", 3);
+        let view = fixture.view();
+        let root = view.id().as_str();
+        let child_run = format!("{root}.child");
+        let partial_root = &root[..root.len() - 1];
+        let mut entry = record(&child_run, "execution", "request", 3);
         entry.usage.usage.completion_tokens = Some(5);
         entry.usage.usage.reasoning_tokens = Some(2);
         entry.usage.usage.cached_input_tokens = Some(1);
         entry.usage.usage.cache_creation_input_tokens = Some(4);
         fixture.account_event(&entry);
         fixture.recover_usage();
-        let view = fixture.view();
-        let prefix = CorrId::new().with_run("run");
+        let prefix = CorrId::new().with_run(root);
         let expected = view
             .usage_ledger()
             .unwrap()
@@ -256,7 +266,7 @@ fn usage_ledger_checkpoint_only_and_log_only_agree() {
         assert_eq!(
             view.usage_ledger()
                 .unwrap()
-                .totals(&[CorrId::new().with_run("ru")])
+                .totals(&[CorrId::new().with_run(partial_root)])
                 .prompt_tokens,
             None
         );
@@ -274,7 +284,9 @@ fn usage_ledger_checkpoint_only_and_log_only_agree() {
 fn usage_ledger_rejects_conflicts_malformed_records_and_corrupt_checkpoint() {
     for case in ["conflict", "malformed", "checkpoint", "overflow"] {
         with_ledger_seed(json!({"status":"running"}), |fixture| {
-            let first = record("run", "one", "first", 7);
+            let view = fixture.view();
+            let root = view.id().as_str();
+            let first = record(root, "one", "first", 7);
             fixture.account_event(&first);
             fixture.recover_usage();
             let offset = fixture.journal_checkpoint()["log_offset"].as_u64().unwrap() as usize;
@@ -287,7 +299,7 @@ fn usage_ledger_rejects_conflicts_malformed_records_and_corrupt_checkpoint() {
                 }
                 _ => {
                     let second = record(
-                        "run",
+                        root,
                         "one",
                         if case == "conflict" {
                             "first"
@@ -301,7 +313,7 @@ fn usage_ledger_rejects_conflicts_malformed_records_and_corrupt_checkpoint() {
                 }
             }
             let before = fixture.tree_snapshot();
-            assert!(fixture.view().usage_ledger().is_err(), "{case}");
+            assert!(view.usage_ledger().is_err(), "{case}");
             assert_eq!(fixture.tree_snapshot(), before, "{case}");
         });
     }
@@ -318,14 +330,12 @@ async fn descendant_capture_is_live_isolated_and_resume_stable() {
         run,
         store.clone(),
         RunLog::start(store, run.to_string(), None),
-    )
-    .unwrap();
+    );
     let own = AccountingCollector::start(
         child,
         child_store.clone(),
         RunLog::start(child_store, child.to_string(), None),
-    )
-    .unwrap();
+    );
     let (_subscriber, mut receiver) = crate::events::subscribe_run(run);
     let request = record(child, "execution", "child-request", 10);
     emit_corr_event(
@@ -400,8 +410,7 @@ async fn descendant_capture_is_live_isolated_and_resume_stable() {
         run,
         dir.reopen().clone(),
         RunLog::start(dir.reopen(), run.to_string(), None),
-    )
-    .unwrap();
+    );
     emit_corr_event(
         &request.corr_id,
         EventKind::ModelCallUsage {
@@ -524,7 +533,6 @@ fn crash_window_recovery_preserves_log_bytes_and_descendant_corr_path() {
         assert_eq!(projected[0]["run_id"], "parent.group.1.child");
         assert_eq!(projected[0]["prompt_tokens"], 9);
         assert_eq!(checkpoint_records(&dir), 1);
-        assert_eq!(projection_path(&pending.corr_id).unwrap(), "inspect/plan");
         assert_eq!(dir.log().unwrap(), log);
         let before = dir.ledger();
         reopened.account_event(&pending).unwrap();
@@ -580,7 +588,8 @@ fn outer_usage_keeps_failed_attempts_and_excludes_tasks_and_other_runs() {
 #[test]
 fn request_id_conflicts_across_envelopes_without_charging_again() {
     let (dir, store) = seed(json!({}));
-    let first = record("run", "execution", "unique-request", 11);
+    let root = uuid::Uuid::new_v4().to_string();
+    let first = record(&root, "execution", "unique-request", 11);
     store.account_event(&first).unwrap();
     drop(store);
     let store = dir.reopen();
@@ -588,9 +597,9 @@ fn request_id_conflicts_across_envelopes_without_charging_again() {
     let mut changed_path = first.clone();
     changed_path.corr_id = changed_path.corr_id.with_stage("other.agent");
     for conflict in [
-        record("other-run", "execution", "unique-request", 11),
-        record("run", "other-execution", "unique-request", 11),
-        record("run", "execution", "unique-request", 12),
+        record(&format!("{root}-other"), "execution", "unique-request", 11),
+        record(&root, "other-execution", "unique-request", 11),
+        record(&root, "execution", "unique-request", 12),
         changed_path,
     ] {
         let error = store.account_event(&conflict).unwrap_err();
@@ -676,8 +685,7 @@ async fn missing_corr_segments_fail_stickily_without_committing() {
             &run,
             store.clone(),
             RunLog::start(store, run.to_string(), None),
-        )
-        .unwrap();
+        );
         let (_subscriber, mut receiver) = crate::events::subscribe_run(&run);
         let corr = format!("r:{run}:{suffix}").parse::<CorrId>().unwrap();
         emit_corr_event(
@@ -706,8 +714,7 @@ async fn committed_notification_follows_durable_projection_and_not_recovery() {
         run,
         store.clone(),
         RunLog::start(store, run.to_string(), None),
-    )
-    .unwrap();
+    );
 
     collector.flush().await.unwrap();
     assert!(receiver.try_recv().is_err());
@@ -754,8 +761,7 @@ async fn accounting_write_failure_is_visible_and_sticky_at_flush() {
         "accounting-write-failure",
         store.clone(),
         RunLog::start(store, "accounting-write-failure".to_string(), None),
-    )
-    .unwrap();
+    );
 
     collector.flush().await.unwrap();
     let (_subscriber, mut receiver) = crate::events::subscribe_run("accounting-write-failure");
@@ -786,8 +792,7 @@ async fn corrupt_journal_failure_is_visible_at_barrier() {
         "accounting-corrupt-start",
         store.clone(),
         RunLog::start(store, "accounting-corrupt-start".to_string(), None),
-    )
-    .unwrap();
+    );
     assert!(collector.flush().await.is_err());
     assert_eq!(read_summary(dir.store()), json!({"cmd": "unchanged"}));
 }
@@ -801,19 +806,19 @@ async fn interleaved_executions_keep_paths_and_preserve_cmd_state() {
         "accounting-interleaving",
         store.clone(),
         RunLog::start(store.clone(), "accounting-interleaving".to_string(), None),
-    )
-    .unwrap();
+    );
     for (execution, request, tokens) in [
         ("left", "left-request", 2),
         ("right", "right-request", 3),
         ("left", "next-request", 5),
         ("left-again", "repeated-path-request", 11),
+        ("slash", "slash-stage-request", 13),
     ] {
         let mut event = record("accounting-interleaving", execution, request, tokens);
-        event.corr_id = event.corr_id.with_stage(if execution == "right" {
-            "parallel.right.agent"
-        } else {
-            "parallel.left.agent"
+        event.corr_id = event.corr_id.with_stage(match execution {
+            "right" => "parallel.right.agent",
+            "slash" => "parallel/left/agent",
+            _ => "parallel.left.agent",
         });
         emit_corr_event(
             &event.corr_id,
@@ -838,17 +843,17 @@ async fn interleaved_executions_keep_paths_and_preserve_cmd_state() {
     let summary = store.read_checkpoint().unwrap().decode_object().unwrap();
     assert_eq!(
         summary["token_usage"],
-        json!({"prompt_tokens": 21, "turns": 4})
+        json!({"prompt_tokens": 34, "turns": 5})
     );
     for key in ["cmd", "stage", "attempt"] {
         assert_eq!(summary[key], initial[key]);
     }
-    assert_eq!(summary["usage_revision"], 4);
-    // Exactly four requests produce four notifications.
+    assert_eq!(summary["usage_revision"], 5);
+    // Each request produces one notification.
     let notifications = std::iter::from_fn(|| commits.try_recv().ok())
         .filter(|event| matches!(event.kind(), EventKind::UsageCommitted { .. }))
         .count();
-    assert_eq!(notifications, 4);
+    assert_eq!(notifications, 5);
     let log = String::from_utf8(
         AppendSlot::RUN_LOG
             .read(store.as_ref(), 0..u64::MAX)
@@ -856,38 +861,30 @@ async fn interleaved_executions_keep_paths_and_preserve_cmd_state() {
             .bytes,
     )
     .unwrap();
-    assert_eq!(log.lines().count(), 4);
+    assert_eq!(log.lines().count(), 5);
     let journal: Value =
         serde_json::from_slice(&ReservedBlob::USAGE_CHECKPOINT.read(store.as_ref()).unwrap())
             .unwrap();
     let records = journal["records"].as_array().unwrap();
-    assert_eq!(records.len(), 4);
-    for entry in records {
-        let entry: UsageRecord = serde_json::from_value(entry.clone()).unwrap();
-        let expected = if entry.corr_id.stage_run_id() != Some("right") {
-            "parallel/left/agent"
-        } else {
-            "parallel/right/agent"
-        };
-        assert_eq!(projection_path(&entry.corr_id).unwrap(), expected);
-    }
+    assert_eq!(records.len(), 5);
     let projected: Vec<Value> =
         String::from_utf8(ReservedBlob::USAGE_ROWS.read(store.as_ref()).unwrap())
             .unwrap()
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
-    assert_eq!(projected.len(), 3);
-    for (execution, path, tokens, turns) in [
-        ("left", "parallel/left/agent", 7, 2),
-        ("right", "parallel/right/agent", 3, 1),
-        ("left-again", "parallel/left/agent", 11, 1),
+    assert_eq!(projected.len(), 4);
+    for (execution, stage, tokens, turns) in [
+        ("left", "parallel.left.agent", 7, 2),
+        ("right", "parallel.right.agent", 3, 1),
+        ("left-again", "parallel.left.agent", 11, 1),
+        ("slash", "parallel/left/agent", 13, 1),
     ] {
         let row = projected
             .iter()
             .find(|row| row["stage_run_id"] == execution)
             .unwrap();
-        assert_eq!(row["stage"], path.replace('/', "."));
+        assert_eq!(row["stage"], stage);
         assert_eq!(row["prompt_tokens"], tokens);
         assert_eq!(row["turns"], turns);
     }
@@ -1032,8 +1029,7 @@ async fn committed_payload_tracks_each_projection_and_duplicate() {
         run,
         store.clone(),
         RunLog::start(store, run.to_string(), None),
-    )
-    .unwrap();
+    );
     let (_subscriber, mut receiver) = crate::events::subscribe_run(run);
     for (request, tokens, revision, total) in [
         ("first", 11, 1, 11),

@@ -49,8 +49,3 @@ pub(crate) fn validate_identity(corr: &CorrId) -> Result<&str, AccountingError> 
         .ok_or_else(|| AccountingError::Other("usage missing r: (run) segment".into()))?;
     Ok(stage)
 }
-
-/// Derive the accounting projection path from a validated invocation identity.
-pub(crate) fn projection_path(corr: &CorrId) -> Result<String, AccountingError> {
-    Ok(validate_identity(corr)?.replace(gremlins_magic_bus::HIERARCHY_SEPARATOR, "/"))
-}

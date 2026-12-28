@@ -53,8 +53,7 @@ pub(crate) fn accounting_run() -> (
         &run,
         store.clone(),
         RunLog::start(store.clone(), run.clone(), None),
-    )
-    .unwrap();
+    );
     (store, run, collector)
 }
 

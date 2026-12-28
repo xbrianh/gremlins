@@ -1,8 +1,7 @@
 //! Worker-bound accounting evidence and durable projection arrangements.
 
 use super::Gremlin;
-use crate::executor::accounting::{journal::NativeJournal, UsageRecord};
-use crate::executor::run_log::RunLog;
+use crate::executor::accounting::UsageRecord;
 use crate::executor::state::contracts::StateStore;
 use serde_json::Value;
 
@@ -55,23 +54,17 @@ impl Gremlin {
     }
 
     pub(in crate::executor) async fn arrange_durable_accounting_projection(
-        &self,
+        &mut self,
         record: &UsageRecord,
-        line: String,
     ) {
-        let store = self.state.clone();
-        let log = RunLog::start(store.clone(), self.id().to_string(), None);
-        let mut journal = NativeJournal::load(store.clone()).await.unwrap();
-        assert!(journal
-            .prepare(store.clone(), record, line.as_bytes())
-            .await
-            .unwrap());
-        log.durable_append(line.into_bytes()).await.unwrap();
-        journal
-            .project(store, false, Some(&record.usage.request_id))
-            .await
-            .unwrap();
-        log.close().await.unwrap();
+        self.ensure_accounting().unwrap();
+        crate::events::emit_corr_event(
+            &record.corr_id,
+            crate::events::EventKind::ModelCallUsage {
+                usage: record.usage.clone(),
+            },
+        );
+        self.flush_accounting().await.unwrap();
     }
 
     pub(in crate::executor) fn initialize_parallel_accounting_snapshot(&self, snapshot: &Value) {
