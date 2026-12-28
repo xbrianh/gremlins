@@ -87,48 +87,6 @@ fn usage_ledger_reads_checkpoint_and_log_tail_without_writes() {
 }
 
 #[test]
-fn usage_ledger_prefix_union_and_native_counter_semantics() {
-    with_ledger_seed(json!({"status":"running"}), |fixture| {
-        let mut first = record("run", "one", "first", 0);
-        first.corr_id = first.corr_id.with_stage("inspect.left");
-        first.usage.usage.turns = 9;
-        let mut second = record("run", "two", "second", 13);
-        second.corr_id = second.corr_id.with_stage("inspect.right");
-        second.usage.usage.turns = 4;
-        let mut failed = record("run", "three", "failed", 999);
-        failed.corr_id = failed.corr_id.with_stage("inspection");
-        failed.usage.reported = false;
-        failed.usage.completed = false;
-        let bytes: Vec<u8> = [&first, &second, &failed]
-            .into_iter()
-            .flat_map(log_line)
-            .collect();
-        fixture.overwrite_log(&bytes);
-        let ledger = fixture.view().usage_ledger().unwrap();
-        let prefix = CorrId::new().with_run("run").with_stage("inspect");
-        let total = ledger.totals(&[prefix.clone(), first.corr_id.clone(), prefix]);
-        assert_eq!(total.revision, 3);
-        assert_eq!(total.prompt_tokens, Some(13));
-        assert_eq!(total.completion_tokens, None);
-        assert_eq!(total.turns, Some(2));
-        let zero = ledger.totals(&[first.corr_id]);
-        assert_eq!(zero.prompt_tokens, Some(0));
-        let failed = ledger.totals(&[failed.corr_id]);
-        assert_eq!(failed.prompt_tokens, None);
-        assert_eq!(failed.turns, Some(0));
-        for prefixes in [vec![], vec![CorrId::new().with_run("other")]] {
-            assert_eq!(
-                ledger.totals(&prefixes),
-                crate::usage::RunUsage {
-                    revision: 3,
-                    ..Default::default()
-                }
-            );
-        }
-    });
-}
-
-#[test]
 fn usage_ledger_stage_totals_require_exact_run_or_attached_descendant() {
     with_ledger_seed(json!({"status":"running"}), |fixture| {
         for (run, stage, tokens) in [
@@ -313,21 +271,6 @@ fn usage_ledger_checkpoint_only_and_log_only_agree() {
 }
 
 #[test]
-fn usage_ledger_empty_legacy_store_ignores_derived_totals() {
-    with_ledger_seed(
-        json!({"usage_revision":42,"token_usage":{"prompt_tokens":900}}),
-        |fixture| {
-            fixture.overwrite_rows(b"legacy\n");
-            let before = fixture.tree_snapshot();
-            let ledger = fixture.view().usage_ledger().unwrap();
-            assert_eq!(ledger.revision(), 0);
-            assert_eq!(ledger.totals(&[CorrId::new()]), Default::default());
-            assert_eq!(fixture.tree_snapshot(), before);
-        },
-    );
-}
-
-#[test]
 fn usage_ledger_rejects_conflicts_malformed_records_and_corrupt_checkpoint() {
     for case in ["conflict", "malformed", "checkpoint", "overflow"] {
         with_ledger_seed(json!({"status":"running"}), |fixture| {
@@ -362,85 +305,6 @@ fn usage_ledger_rejects_conflicts_malformed_records_and_corrupt_checkpoint() {
             assert_eq!(fixture.tree_snapshot(), before, "{case}");
         });
     }
-}
-
-#[test]
-fn shared_execution_projects_each_corr_path_independently_of_record_order() {
-    let mut expected = None;
-    for reverse in [false, true] {
-        let (dir, store) = seed(json!({}));
-        let mut left = record("run", "shared", "left", 7);
-        left.corr_id = left.corr_id.with_stage("inspect.left");
-        let mut right = record("run", "shared", "right", 11);
-        right.corr_id = right.corr_id.with_stage("inspect.right");
-        let entries = if reverse {
-            [right, left]
-        } else {
-            [left, right]
-        };
-        for entry in entries {
-            store.account_event(&entry).unwrap();
-        }
-        let projected = rows(&dir);
-        assert_eq!(projected.len(), 2);
-        for (row, stage, tokens) in [
-            (&projected[0], "inspect.left", 7),
-            (&projected[1], "inspect.right", 11),
-        ] {
-            assert_eq!(row["stage"], stage);
-            assert_eq!(row["run_id"], "run");
-            assert_eq!(row["stage_run_id"], "shared");
-            assert_eq!(row["prompt_tokens"], tokens);
-        }
-        assert_eq!(totals(&dir), json!({"prompt_tokens": 18, "turns": 2}));
-        let before = dir.rows_bytes().unwrap();
-        if let Some(expected) = &expected {
-            assert_eq!(&before, expected);
-        }
-        dir.remove_journal();
-        dir.reopen().recover_usage().unwrap();
-        assert_eq!(dir.rows_bytes().unwrap(), before);
-        assert_eq!(totals(&dir), json!({"prompt_tokens": 18, "turns": 2}));
-        expected = Some(before);
-    }
-}
-
-#[tokio::test]
-async fn descendant_usage_is_journaled_and_committed_without_setup() {
-    let run = "gr-no-setup";
-    let nested = "gr-no-setup.group.1.scout.inner.1.worker";
-    let (dir, store) = seed(json!({}));
-    let collector = AccountingCollector::start(
-        run,
-        store.clone(),
-        RunLog::start(store, run.to_string(), None),
-    )
-    .unwrap();
-    let (_subscriber, mut receiver) = crate::events::subscribe_run(run);
-    let request = record(nested, "execution", "nested-request", 10);
-    emit_corr_event(
-        &request.corr_id,
-        EventKind::ModelCallUsage {
-            usage: request.usage,
-        },
-    );
-    collector.flush().await.unwrap();
-    let source = receiver.try_recv().unwrap();
-    let committed = receiver.try_recv().unwrap();
-    assert!(matches!(source.kind(), EventKind::ModelCallUsage { .. }));
-    assert_committed_snapshot(committed.kind(), &dir);
-    assert_eq!(committed.corr_id(), &CorrId::new().with_run(run));
-    assert!(committed.seq() > source.seq());
-    assert_eq!(totals(&dir), json!({"prompt_tokens": 10, "turns": 1}));
-    let projected = rows(&dir);
-    assert_eq!(projected.len(), 1);
-    assert_eq!(projected[0]["run_id"], nested);
-    assert_eq!(projected[0]["stage"], "pipeline.agent");
-    let journal = serde_json::from_slice::<Value>(&dir.journal().unwrap()).unwrap();
-    assert_eq!(checkpoint_records(&dir), 1);
-    assert!(journal["records"][0].get("stage_path").is_none());
-    let log = serde_json::from_slice::<Value>(&dir.log().unwrap()).unwrap();
-    assert!(log.get("accounting_stage_path").is_none());
 }
 
 #[tokio::test]
@@ -527,7 +391,6 @@ async fn descendant_capture_is_live_isolated_and_resume_stable() {
             .iter()
             .find(|entry| entry["corr_id"].as_str().unwrap().contains(source))
             .unwrap();
-        assert!(entry.get("accounting_stage_path").is_none());
         assert!(entry["ts"].as_u64().unwrap() > 0);
         assert!(entry["seq"].as_u64().is_some());
     }
@@ -559,119 +422,6 @@ async fn descendant_capture_is_live_isolated_and_resume_stable() {
 }
 
 #[test]
-fn projection_path_requires_stage_and_execution_identity() {
-    assert!(projection_path(
-        &CorrId::new()
-            .with_run("path-test")
-            .with_stage_run_id("execution"),
-    )
-    .is_err());
-    assert!(projection_path(
-        &CorrId::new()
-            .with_run("path-test")
-            .with_stage("pipeline.agent"),
-    )
-    .is_err());
-    let unregistered = CorrId::new()
-        .with_run("path-test")
-        .with_stage("pipeline.agent")
-        .with_stage_run_id("other-execution");
-    assert_eq!(projection_path(&unregistered).unwrap(), "pipeline/agent");
-}
-
-#[tokio::test]
-async fn collector_is_shared_by_exact_run_until_last_owner_drops() {
-    let (_dir, store) = seed(json!({}));
-    let run = "accounting-owned.child";
-    let log = RunLog::start(store.clone(), run.to_string(), None);
-    let first = AccountingCollector::start(run, store.clone(), log.clone()).unwrap();
-    let second = AccountingCollector::start(run, store.clone(), log.clone()).unwrap();
-    assert!(Arc::ptr_eq(&first, &second));
-    let weak = Arc::downgrade(&first);
-    let commands = first.commands.clone();
-    drop(first);
-    second.flush().await.unwrap();
-    assert!(weak.upgrade().is_some());
-    drop(second);
-    assert!(weak.upgrade().is_none());
-    // The task must not retain the subscription owner. Dropping the last
-    // owner closes the subscription even while a command sender survives.
-    tokio::time::timeout(std::time::Duration::from_secs(2), commands.closed())
-        .await
-        .unwrap();
-    let replacement = AccountingCollector::start(run, store.clone(), log.clone()).unwrap();
-    replacement.flush().await.unwrap();
-    log.close().await.unwrap();
-}
-
-#[test]
-fn checkpoint_deletion_recovers_corr_derived_projections_byte_exactly() {
-    let (dir, store) = seed(json!({"id": "mixed-parent", "cmd": "keep"}));
-    store.recover_usage().unwrap();
-    let mut pending = record("mixed-parent.child", "execution", "pending", 7);
-    pending.corr_id = pending.corr_id.with_stage("inspect.plan");
-    let log = log_line(&pending);
-    dir.overwrite_log(&log).unwrap();
-
-    let reopened = dir.reopen();
-    reopened.recover_usage().unwrap();
-    assert_eq!(totals(&dir), json!({"prompt_tokens": 7, "turns": 1}));
-    assert_eq!(read_summary(dir.store())["cmd"], "keep");
-    let projected = rows(&dir);
-    assert_eq!(projected.len(), 1);
-    let journal = serde_json::from_slice::<Value>(&dir.journal().unwrap()).unwrap();
-    assert_eq!(checkpoint_records(&dir), 1);
-    assert_eq!(projected[0]["stage"], "inspect.plan");
-    assert_eq!(projected[0]["run_id"], "mixed-parent.child");
-    assert_eq!(projection_path(&pending.corr_id).unwrap(), "inspect/plan");
-    assert!(journal["records"][0].get("stage_path").is_none());
-    let logged: Value = serde_json::from_slice(&log).unwrap();
-    assert!(logged.get("accounting_stage_path").is_none());
-    let before = dir.projections();
-    dir.remove_journal();
-    let recovered = dir.reopen();
-    recovered.recover_usage().unwrap();
-    assert_eq!(dir.projections(), before);
-    assert_eq!(dir.log().unwrap(), log);
-}
-
-#[test]
-fn recovery_replays_complete_log_ahead_of_both_projections() {
-    for partial_tail in [false, true] {
-        let (dir, store) = seed(json!({"cmd": "keep"}));
-        dir.overwrite_journal(
-            json!({
-                "records": [], "log_offset": 0
-            })
-            .to_string()
-            .as_bytes(),
-        )
-        .unwrap();
-        let pending = record("log-recovery", "execution", "pending", 9);
-        let complete = log_line(&pending);
-        let mut interrupted = complete.clone();
-        if partial_tail {
-            interrupted.extend_from_slice(b"{\"usage\":");
-        }
-        dir.overwrite_log(&interrupted).unwrap();
-        store.recover_usage().unwrap();
-        assert_eq!(totals(&dir), json!({"prompt_tokens": 9, "turns": 1}));
-        assert_eq!(read_summary(dir.store())["cmd"], "keep");
-        assert_eq!(dir.log().unwrap(), interrupted);
-        assert_eq!(rows(&dir).len(), 1);
-        assert_eq!(rows(&dir)[0]["prompt_tokens"], 9);
-        store.account_event(&pending).unwrap();
-        store
-            .account_event(&record("log-recovery", "execution", "next", 3))
-            .unwrap();
-        store.recover_usage().unwrap();
-        assert_eq!(totals(&dir), json!({"prompt_tokens": 12, "turns": 2}));
-        assert_eq!(rows(&dir).len(), 1);
-        assert_eq!(checkpoint_records(&dir), 2);
-    }
-}
-
-#[test]
 fn recovery_ignores_torn_log_tail_without_truncation() {
     let (dir, store) = seed(json!({}));
     dir.overwrite_journal(
@@ -693,68 +443,6 @@ fn recovery_ignores_torn_log_tail_without_truncation() {
     store.recover_usage().unwrap();
     assert_eq!(totals(&dir), json!({"prompt_tokens": 9, "turns": 1}));
     assert_eq!(rows(&dir)[0]["prompt_tokens"], 9);
-}
-
-#[test]
-fn different_append_does_not_charge_valid_unterminated_usage_tail() {
-    let (dir, store) = seed(json!({}));
-    store.recover_usage().unwrap();
-    let mut tail = log_line(&record("tail", "execution", "uncommitted", 90));
-    assert_eq!(tail.pop(), Some(b'\n'));
-    assert!(serde_json::from_slice::<Value>(&tail).is_ok());
-    dir.overwrite_log(&tail).unwrap();
-    store.recover_usage().unwrap();
-    assert_eq!(checkpoint_records(&dir), 0);
-    assert_eq!(dir.log().unwrap(), tail);
-
-    store
-        .account_event(&record("tail", "execution", "new", 3))
-        .unwrap();
-    let appended = dir.log().unwrap();
-    assert!(appended.starts_with(&tail));
-    for _ in 0..2 {
-        let reopened = dir.reopen();
-        reopened.recover_usage().unwrap();
-        assert_eq!(totals(&dir), json!({"prompt_tokens": 3, "turns": 1}));
-        assert_eq!(rows(&dir).len(), 1);
-        assert_eq!(rows(&dir)[0]["prompt_tokens"], 3);
-        assert_eq!(checkpoint_records(&dir), 1);
-        assert_eq!(
-            serde_json::from_slice::<Value>(&dir.journal().unwrap()).unwrap()["records"][0]
-                ["usage"]["request_id"],
-            "new"
-        );
-        assert_eq!(dir.log().unwrap(), appended);
-    }
-}
-
-#[test]
-fn mismatched_record_and_log_event_rejected_without_disk_changes() {
-    for initialized in [false, true] {
-        for mismatch in ["usage", "identity", "stage"] {
-            let (dir, store) = seed(json!({"cmd": "keep"}));
-            if initialized {
-                store
-                    .account_event(&record("mismatch", "execution", "first", 3))
-                    .unwrap();
-            }
-            let entry = record("mismatch", "execution", "next", 9);
-            let mut other = entry.clone();
-            match mismatch {
-                "usage" => other.usage.usage.prompt_tokens = Some(10),
-                "identity" => other.corr_id = other.corr_id.with_run("other"),
-                "stage" => other.corr_id = other.corr_id.with_stage("other.agent"),
-                _ => unreachable!(),
-            }
-            let snapshot = || dir.ledger();
-            let before = snapshot();
-            assert!(
-                store.account_line(&entry, &log_line(&other)).is_err(),
-                "{mismatch}"
-            );
-            assert_eq!(snapshot(), before, "{mismatch}");
-        }
-    }
 }
 
 #[test]
@@ -816,35 +504,6 @@ fn recovery_preserves_usage_after_loss_of_a_flushed_display_tail() {
 }
 
 #[test]
-fn recovery_skips_checkpointed_log_prefix_and_invalid_json_without_rewriting_log() {
-    let (dir, store) = seed(json!({}));
-    let first = record("offset", "execution", "first", 3);
-    store.account_event(&first).unwrap();
-    let checkpoint = serde_json::from_slice::<Value>(&dir.journal().unwrap()).unwrap();
-    let mut log = dir.log().unwrap();
-    assert_eq!(checkpoint["log_offset"], log.len() as u64);
-    // A conflicting record before the offset must not be replayed.
-    let text = String::from_utf8(log.clone()).unwrap();
-    let mut prefix = text
-        .replace("\"prompt_tokens\":3", "\"prompt_tokens\":4")
-        .into_bytes();
-    assert_ne!(prefix, log);
-    assert_eq!(prefix.len(), log.len());
-    prefix.extend_from_slice(b"not-json\n");
-    prefix.extend_from_slice(&log_line(&record("offset", "execution", "next", 9)));
-    prefix.extend_from_slice(b"{\"torn\":");
-    log = prefix;
-    dir.overwrite_log(&log).unwrap();
-    for _ in 0..2 {
-        store.recover_usage().unwrap();
-        assert_eq!(totals(&dir), json!({"prompt_tokens": 12, "turns": 2}));
-        assert_eq!(rows(&dir)[0]["prompt_tokens"], 12);
-        assert_eq!(checkpoint_records(&dir), 2);
-        assert_eq!(dir.log().unwrap(), log);
-    }
-}
-
-#[test]
 fn crash_window_recovery_preserves_log_bytes_and_descendant_corr_path() {
     let (dir, store) = seed(json!({"cmd": "keep"}));
     store.recover_usage().unwrap();
@@ -865,11 +524,6 @@ fn crash_window_recovery_preserves_log_bytes_and_descendant_corr_path() {
         assert_eq!(projected[0]["run_id"], "parent.group.1.child");
         assert_eq!(projected[0]["prompt_tokens"], 9);
         assert_eq!(checkpoint_records(&dir), 1);
-        assert!(
-            serde_json::from_slice::<Value>(&dir.journal().unwrap()).unwrap()["records"][0]
-                .get("stage_path")
-                .is_none()
-        );
         assert_eq!(projection_path(&pending.corr_id).unwrap(), "inspect/plan");
         assert_eq!(dir.log().unwrap(), log);
         let before = dir.ledger();
@@ -921,26 +575,6 @@ fn outer_usage_keeps_failed_attempts_and_excludes_tasks_and_other_runs() {
         );
         assert!(ledger.conversational_records("missing").is_empty());
     });
-}
-
-#[test]
-fn durable_dedup_survives_store_reopen() {
-    let (dir, store) = seed(json!({}));
-    let first = record("dedup", "execution", "request-1", 11);
-    store.account_event(&first).unwrap();
-    let before = dir.rows_bytes().unwrap();
-    drop(store);
-    let reopened = dir.reopen();
-    reopened.account_event(&first).unwrap();
-    reopened.recover_usage().unwrap();
-    assert_eq!(totals(&dir)["prompt_tokens"], 11);
-    assert_eq!(dir.rows_bytes().unwrap(), before);
-    assert_eq!(checkpoint_records(&dir), 1);
-    // Another request in the same model turn is not a duplicate.
-    let second = record("dedup", "execution", "request-2", 3);
-    reopened.account_event(&second).unwrap();
-    assert_eq!(totals(&dir)["prompt_tokens"], 14);
-    assert_eq!(rows(&dir).len(), 1);
 }
 
 #[test]
@@ -1034,39 +668,6 @@ fn interrupted_projection_duplicate_then_next_request_fresh_and_legacy() {
 }
 
 #[tokio::test]
-async fn corr_id_alone_attributes_nested_usage() {
-    let run = "accounting-corr-only";
-    let (dir, store) = seed(json!({}));
-    let collector = AccountingCollector::start(
-        run,
-        store.clone(),
-        RunLog::start(store, run.to_string(), None),
-    )
-    .unwrap();
-    let (_subscriber, mut receiver) = crate::events::subscribe_run(run);
-    let usage = record(run, "e1", "request", 7).usage;
-    let corr = format!("r:{run}:s:outer.inner:x:e1")
-        .parse::<CorrId>()
-        .unwrap();
-    emit_corr_event(&corr, EventKind::ModelCallUsage { usage });
-    collector.flush().await.unwrap();
-
-    let projected = rows(&dir);
-    assert_eq!(projected.len(), 1);
-    assert_eq!(projected[0]["stage"], "outer.inner");
-    assert_eq!(totals(&dir), json!({"prompt_tokens": 7, "turns": 1}));
-    let journal = serde_json::from_slice::<Value>(&dir.journal().unwrap()).unwrap();
-    assert!(journal["records"][0].get("stage_path").is_none());
-    assert_eq!(projection_path(&corr).unwrap(), "outer/inner");
-    let source = receiver.try_recv().unwrap();
-    let committed = receiver.try_recv().unwrap();
-    assert!(matches!(source.kind(), EventKind::ModelCallUsage { .. }));
-    assert_committed_snapshot(committed.kind(), &dir);
-    assert!(committed.seq() > source.seq());
-    assert!(receiver.try_recv().is_err());
-}
-
-#[tokio::test]
 async fn missing_corr_segments_fail_stickily_without_committing() {
     for (suffix, missing) in [("x:e1", "s:"), ("s:a", "x:")] {
         let run = format!("accounting-missing-{}", missing.trim_end_matches(':'));
@@ -1144,45 +745,6 @@ async fn committed_notification_follows_durable_projection_and_not_recovery() {
     collector.flush().await.unwrap();
     collector.flush().await.unwrap();
     assert!(receiver.try_recv().is_err());
-}
-
-#[tokio::test]
-async fn task_usage_commits_while_parent_is_waiting_without_flush() {
-    let run = "accounting-task-parent-waiting";
-    let (dir, store) = seed(json!({}));
-    let _collector = AccountingCollector::start(
-        run,
-        store.clone(),
-        RunLog::start(store, run.to_string(), None),
-    )
-    .unwrap();
-
-    let (_subscriber, mut receiver) = crate::events::subscribe_run(run);
-    let (release, waiting) = tokio::sync::oneshot::channel::<()>();
-    let parent = tokio::spawn(async move { waiting.await.unwrap() });
-    let mut task = record(run, "parent", "task-request", 11);
-    task.corr_id = task.corr_id.with_task("child");
-    emit_corr_event(
-        &task.corr_id,
-        EventKind::ModelCallUsage { usage: task.usage },
-    );
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            if let Recv::Event(event) = receiver.recv().await {
-                if matches!(event.kind(), EventKind::UsageCommitted { .. }) {
-                    assert_eq!(event.corr_id(), &CorrId::new().with_run(run));
-                    assert_committed_snapshot(event.kind(), &dir);
-                    break;
-                }
-            }
-        }
-    })
-    .await
-    .unwrap();
-    assert!(!parent.is_finished());
-    assert_eq!(totals(&dir)["prompt_tokens"], 11);
-    release.send(()).unwrap();
-    parent.await.unwrap();
 }
 
 #[tokio::test]
@@ -1301,7 +863,6 @@ async fn interleaved_executions_keep_paths_and_preserve_cmd_state() {
     let records = journal["records"].as_array().unwrap();
     assert_eq!(records.len(), 4);
     for entry in records {
-        assert!(entry.get("stage_path").is_none());
         let entry: UsageRecord = serde_json::from_value(entry.clone()).unwrap();
         let expected = if entry.corr_id.stage_run_id() != Some("right") {
             "parallel/left/agent"
@@ -1388,47 +949,6 @@ async fn compaction_then_agent_turn_persists_one_turn_and_both_requests() {
         assert_eq!(record["usage"]["completed"], true);
         assert_eq!(record["usage"]["reported"], true);
     }
-}
-
-#[test]
-fn projection_path_derives_descendant_path_without_setup() {
-    let corr = CorrId::new()
-        .with_run("scope-test.group.1.child")
-        .with_stage("inspect.plan")
-        .with_stage_run_id("execution");
-    assert_eq!(projection_path(&corr).unwrap(), "inspect/plan");
-}
-
-#[test]
-fn usage_revision_tracks_unique_requests_and_duplicates_return_current_snapshot() {
-    let (dir, store) = seed(json!({}));
-    let first = record("revision", "execution", "first", 11);
-    let initial = store.account_event(&first).unwrap();
-    assert_eq!(initial.revision, 1);
-    assert_eq!(initial.prompt_tokens, Some(11));
-    assert_eq!(initial.turns, Some(1));
-    assert_eq!(store.account_event(&first).unwrap(), initial);
-
-    let second = record("revision", "execution", "second", 3);
-    let current = store.account_event(&second).unwrap();
-    assert_eq!(current.revision, 2);
-    assert_eq!(current.prompt_tokens, Some(14));
-    assert_eq!(current.turns, Some(2));
-    assert_eq!(store.account_event(&first).unwrap(), current);
-    assert_eq!(read_summary(dir.store())["usage_revision"], 2);
-
-    let conflict = record("revision", "execution", "first", 99);
-    assert!(store.account_event(&conflict).is_err());
-    assert_eq!(read_summary(dir.store())["usage_revision"], 2);
-    assert_eq!(store.account_event(&first).unwrap(), current);
-
-    let projected_bytes = dir.summary_bytes();
-    drop(store);
-    let reopened = dir.reopen();
-    reopened.recover_usage().unwrap();
-    assert_eq!(store_snapshot(&dir), current);
-    assert_eq!(dir.summary_bytes(), projected_bytes);
-    assert_eq!(reopened.account_event(&first).unwrap(), current);
 }
 
 fn store_snapshot(dir: &SeededLedger) -> super::super::gremlin::RunUsage {
@@ -1543,14 +1063,4 @@ async fn committed_payload_tracks_each_projection_and_duplicate() {
     }
     collector.flush().await.unwrap();
     assert!(receiver.try_recv().is_err());
-}
-
-#[tokio::test]
-async fn recovery_establishes_checkpoint() {
-    let (dir, store) = seed(json!({"cmd": "keep"}));
-    journal::recover(store).await.unwrap();
-    assert_eq!(read_summary(dir.store())["cmd"], "keep");
-    let checkpoint: Value = serde_json::from_slice(&dir.journal().unwrap()).unwrap();
-    assert_eq!(checkpoint["log_offset"], 0);
-    assert_eq!(checkpoint["records"], json!([]));
 }

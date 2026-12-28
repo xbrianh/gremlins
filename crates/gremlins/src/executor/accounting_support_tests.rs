@@ -481,10 +481,6 @@ impl SeededLedger {
         ReservedBlob::USAGE_CHECKPOINT.overwrite(self.store(), bytes)
     }
 
-    pub(crate) fn remove_journal(&self) {
-        ReservedBlob::USAGE_CHECKPOINT.delete(self.store()).unwrap();
-    }
-
     pub(crate) fn remove_rows(&self) {
         ReservedBlob::USAGE_ROWS.delete(self.store()).unwrap();
     }

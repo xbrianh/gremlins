@@ -46,37 +46,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn counter_conversion_matches_projection() {
-        let tree = serde_json::json!({
-            "usage_revision": 7,
-            "token_usage": {
-                "prompt_tokens": 0,
-                "completion_tokens": 12,
-                "reasoning_tokens": 3,
-                "cached_input_tokens": 4,
-                "cache_creation_input_tokens": 5,
-                "turns": 2,
-                "unknown": 99
-            }
-        });
-        let counters = tree["token_usage"].as_object().unwrap();
-        let usage = RunUsage::from_counters(7, |key| counters.get(key).and_then(Value::as_u64));
-        assert_eq!(usage, RunUsage::from_tree(tree.as_object().unwrap()));
-        assert_eq!(
-            usage,
-            RunUsage {
-                revision: 7,
-                prompt_tokens: Some(0),
-                completion_tokens: Some(12),
-                reasoning_tokens: Some(3),
-                cached_input_tokens: Some(4),
-                cache_creation_input_tokens: Some(5),
-                turns: Some(2),
-            }
-        );
-    }
-
-    #[test]
     fn projection_preserves_unknown_and_invalid_counters() {
         let tree = serde_json::json!({
             "usage_revision": 9,

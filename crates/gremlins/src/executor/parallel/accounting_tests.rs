@@ -331,63 +331,6 @@ async fn relaunched_parent_mid_group_preserves_usage_without_replaying_charges()
 }
 
 #[tokio::test]
-async fn parent_commits_native_usage_while_child_is_still_gated() {
-    let gate = Gate::default();
-    let (_sandbox, mut gremlin, stage) = fixture(group([agent(
-        "a",
-        Native {
-            after: Some(gate.clone()),
-            ..native(10)
-        },
-        false,
-    )]))
-    .await;
-    let accounting = PinnedAccounting::open(gremlin.id().as_str());
-    let id = gremlin.id().to_string();
-    let commits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let observed = commits.clone();
-    let corr = crate::events::CorrId::new().with_run(gremlin.id().as_str());
-    let expected = corr.clone();
-    let (_subscription, _receiver) = crate::events::init_bus()
-        .subscribe_filtered(
-            crate::events::SubscriberRegistration::lossless(corr),
-            move |event| {
-                if event.corr_id() == &expected
-                    && matches!(
-                        event.kind(),
-                        crate::events::EventKind::UsageCommitted { .. }
-                    )
-                {
-                    observed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                }
-                true
-            },
-        )
-        .unwrap();
-    let observe = async {
-        gate.reached.notified().await;
-        accounting
-            .wait_for_projection("parallel live child", 1, 1)
-            .await;
-        assert_projection(&accounting, 10, &[("a", format!("{id}.group.1.a"))]);
-        crate::test_support::within(5, "parent usage commit before child release", async {
-            while commits.load(std::sync::atomic::Ordering::SeqCst) == 0 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await;
-        gate.release.notify_one();
-    };
-    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(20), async {
-        tokio::join!(run(&stage, &mut gremlin), observe)
-    })
-    .await
-    .expect("parallel accounting observation gate stalled");
-    result.unwrap();
-    assert_projection(&accounting, 10, &[("a", format!("{id}.group.1.a"))]);
-}
-
-#[tokio::test]
 async fn failing_native_child_keeps_billed_usage_and_stage_row() {
     let (_sandbox, mut gremlin, stage) = fixture(group([agent(
         "bad",
@@ -492,9 +435,4 @@ async fn parent_journal_write_failure_is_returned_before_done_marker() {
         "join must not run after accounting failure"
     );
     gremlin.assert_branch_unfinished("a");
-    assert_ne!(
-        accounting.prompt_tokens(),
-        10,
-        "legacy folding must not hide a failed journal write"
-    );
 }

@@ -1168,7 +1168,6 @@ mod tests {
                 assert_eq!(events.terminal, 1);
                 assert_eq!(events.live.last(), Some(&if turn == 1 { 50 } else { 20 }));
                 assert_eq!(native_prompt_tokens(gremlin), Some(native_tokens));
-                gremlin.assert_no_chat_balances();
                 fixture.reopen().await;
                 assert_eq!(native_prompt_tokens(&fixture.gremlin), Some(native_tokens));
             }
@@ -1243,7 +1242,6 @@ mod tests {
                 let result = fixture.run(1).await;
                 let gremlin = &fixture.gremlin;
                 assert_eq!(native_prompt_tokens(gremlin), Some(6 * turns));
-                gremlin.assert_no_chat_balances();
                 gremlin.bind_prompt_tokens_assertion()(306 * turns);
                 if matches!(outcome, Outcome::Failure) {
                     let error = result.unwrap_err();

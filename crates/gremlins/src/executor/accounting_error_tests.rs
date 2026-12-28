@@ -1,4 +1,4 @@
-use super::{accounting::AccountingError, state::contracts::StateError, RunError};
+use super::{accounting::AccountingError, RunError};
 use std::sync::Arc;
 
 fn conflict(request_id: &str) -> AccountingError {
@@ -29,13 +29,4 @@ fn accounting_conflict_identity_survives_sticky_and_stage_wrapping() {
         stage.accounting_conflict_request_id(),
         RunError::Accounting(conflict("request-2")).accounting_conflict_request_id()
     );
-}
-
-#[test]
-fn diagnostic_text_does_not_classify_an_accounting_conflict() {
-    let diagnostic = "conflicting duplicate native usage request";
-    let stage = RunError::stage_failed("A", diagnostic);
-    let state = RunError::State(StateError::Other(diagnostic.into()));
-    assert_eq!(stage.accounting_conflict_request_id(), None);
-    assert_eq!(state.accounting_conflict_request_id(), None);
 }

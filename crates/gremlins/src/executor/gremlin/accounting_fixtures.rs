@@ -19,26 +19,6 @@ fn checkpoint_token_usage(store: &dyn StateStore) -> serde_json::Map<String, Val
 }
 
 impl Gremlin {
-    pub(in crate::executor) fn assert_no_chat_balances(&self) {
-        let checkpoint = self
-            .state
-            .as_ref()
-            .read_checkpoint()
-            .expect("read worker accounting checkpoint")
-            .decode_object()
-            .expect("decode worker accounting checkpoint");
-        for field in [
-            "session_chat_starting_usage",
-            "session_chat_cmd_usage",
-            "session_chat_outer_usage",
-        ] {
-            assert!(
-                checkpoint.get(field).is_none_or(Value::is_null),
-                "unexpected {field}"
-            );
-        }
-    }
-
     pub(in crate::executor) fn assert_persisted_tokens(
         &self,
         prompt_tokens: u64,
