@@ -290,7 +290,6 @@ pub struct Config {
     path_overrides: PathOverrides,
     limits: RunLimits,
     chat_done_nudge: bool,
-    pipeline_compaction_setting: Option<NonZeroU64>,
     chat_compaction_threshold_tokens: Option<NonZeroU64>,
     scratchpad: ScratchpadConfig,
 }
@@ -650,7 +649,7 @@ impl Config {
     /// Returns `Config::default()` if the file doesn't exist.
     pub fn load() -> Result<Self, ConfigError> {
         let path = resolve_user_config_root(None).join("settings.yaml");
-        Self::from_file(Self::load_user_file(&path)?)
+        Self::from_file(Self::load_user_file(&path)?).map_err(|error| error.at_path(&path))
     }
 
     fn load_user_file(path: &Path) -> Result<ConfigFile, ConfigError> {
@@ -659,7 +658,7 @@ impl Config {
             Err(ConfigError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
                 Ok(ConfigFile::default())
             }
-            Err(error) => Err(error),
+            Err(error) => Err(error.at_path(path)),
         }
     }
 
@@ -668,7 +667,7 @@ impl Config {
     pub fn load_for_overlay(overlay: &Path) -> Result<Self, ConfigError> {
         let user_path = resolve_user_config_root(None).join("settings.yaml");
         let mut file = Self::load_user_file(&user_path)?;
-        let user = Self::from_file(file.clone())?;
+        let user = Self::from_file(file.clone()).map_err(|error| error.at_path(&user_path))?;
         let project_path = overlay.join("settings.yaml");
         let content = match std::fs::read_to_string(&project_path) {
             Ok(content) => content,
@@ -836,7 +835,7 @@ impl Config {
                 .unwrap_or(DEFAULT_COMPACTION_THRESHOLD_TOKENS),
         );
 
-        let pipeline_compaction_setting = NonZeroU64::new(
+        let configured_compaction_threshold = NonZeroU64::new(
             cfg_file
                 .compaction
                 .as_ref()
@@ -847,7 +846,7 @@ impl Config {
         let compaction_threshold_tokens = std::env::var("GREMLINS_COMPACTION_THRESHOLD_TOKENS")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
-            .map_or(pipeline_compaction_setting, NonZeroU64::new);
+            .map_or(configured_compaction_threshold, NonZeroU64::new);
 
         let max_prompt_bytes = cfg_file
             .max_prompt_bytes
@@ -882,7 +881,6 @@ impl Config {
 
         Ok(Config {
             scratchpad,
-            pipeline_compaction_setting,
             chat_compaction_threshold_tokens,
             chat_done_nudge,
             default_model,
@@ -1258,36 +1256,37 @@ pub(crate) fn load_tui_model_override(project_root: &Path) -> Result<Option<Stri
 }
 
 fn read_tui_model_overrides() -> Result<TuiModelOverrideFile, String> {
+    match read_tui_model_override_file() {
+        Ok(file) => Ok(file),
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+            log::warn!(
+                "ignoring unparsable tui model override at {}: {error}",
+                tui_model_override_path().display()
+            );
+            Ok(TuiModelOverrideFile::default())
+        }
+        Err(error) => Err(tui_model_read_error(error)),
+    }
+}
+
+fn tui_model_read_error(error: std::io::Error) -> String {
+    format!(
+        "failed to read tui model override {}: {error}",
+        tui_model_override_path().display()
+    )
+}
+
+fn read_tui_model_override_file() -> std::io::Result<TuiModelOverrideFile> {
     let path = tui_model_override_path();
     let content = match std::fs::read_to_string(&path) {
         Ok(content) => content,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Ok(TuiModelOverrideFile::default())
         }
-        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
-            log::warn!(
-                "ignoring non-UTF-8 tui model override at {}: {e}",
-                path.display()
-            );
-            return Ok(TuiModelOverrideFile::default());
-        }
-        Err(e) => {
-            return Err(format!(
-                "failed to read tui model override {}: {e}",
-                path.display()
-            ));
-        }
+        Err(e) => return Err(e),
     };
-    match serde_json::from_str::<TuiModelOverrideFile>(&content) {
-        Ok(file) => Ok(file),
-        Err(e) => {
-            log::warn!(
-                "ignoring unparsable tui model override at {}: {e}",
-                path.display()
-            );
-            Ok(TuiModelOverrideFile::default())
-        }
-    }
+    serde_json::from_str(&content)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
 }
 
 /// Atomically persist a model spec or profile reference to `tui.json`.
@@ -1298,7 +1297,7 @@ pub(crate) fn write_tui_model_override(project_root: &Path, spec: &str) -> Resul
     let _guard = TUI_MODEL_OVERRIDE_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let mut file = read_tui_model_overrides()?;
+    let mut file = read_tui_model_override_file().map_err(tui_model_read_error)?;
     file.projects
         .insert(tui_model_project_key(project_root), spec.to_string());
     install_tui_model_overrides(&file)
@@ -1337,7 +1336,7 @@ pub(crate) fn clear_tui_model_override(project_root: &Path) -> Result<(), String
     let _guard = TUI_MODEL_OVERRIDE_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let mut file = read_tui_model_overrides()?;
+    let mut file = read_tui_model_override_file().map_err(tui_model_read_error)?;
     if file
         .projects
         .remove(&tui_model_project_key(project_root))
@@ -1665,19 +1664,21 @@ pub fn resolve_state_root(overrides: Option<&PathOverrides>) -> PathBuf {
     p
 }
 
-pub fn resolve_work_root(overrides: Option<&PathOverrides>) -> PathBuf {
+/// Choose the work root without creating it.
+fn resolve_work_root_path(overrides: Option<&PathOverrides>) -> PathBuf {
     if let Some(sandbox) = sandbox_override("work") {
-        let p = sandbox;
-        std::fs::create_dir_all(&p).ok();
-        return p;
+        return sandbox;
     }
     if let Some(o) = overrides {
         if let Some(ref p) = o.work_root {
-            std::fs::create_dir_all(p).ok();
             return p.clone();
         }
     }
-    let p = std::env::temp_dir().join("gremlins");
+    std::env::temp_dir().join("gremlins")
+}
+
+pub fn resolve_work_root(overrides: Option<&PathOverrides>) -> PathBuf {
+    let p = resolve_work_root_path(overrides);
     std::fs::create_dir_all(&p).ok();
     p
 }
@@ -1981,6 +1982,41 @@ hooks:
     }
 
     #[test]
+    fn inspection_does_not_create_roots() {
+        let sandbox = Sandbox::new();
+        let state = sandbox.path().join("state");
+        let work = sandbox.path().join("work");
+        let overlay = sandbox.path().join("overlay");
+        assert!(!state.exists());
+        assert!(!work.exists());
+        Config::inspect_for_overlay(&overlay, sandbox.path()).unwrap();
+        assert!(!state.exists());
+        assert!(!work.exists());
+    }
+
+    #[test]
+    fn invalid_tui_model_override_is_not_overwritten() {
+        let sandbox = Sandbox::new();
+        let path = tui_model_override_path();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let content = b"{saved project choices, invalid json}";
+        fs::write(&path, content).unwrap();
+        let error = write_tui_model_override(sandbox.path(), "openai/model").unwrap_err();
+        assert!(error.contains(&path.display().to_string()), "{error}");
+        assert_eq!(fs::read(&path).unwrap(), content);
+    }
+
+    fn assert_user_settings_error(error: ConfigError) {
+        let path = resolve_user_config_root(None).join("settings.yaml");
+        assert!(
+            error
+                .to_string()
+                .starts_with(&format!("{}: ", path.display())),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn test_load_for_overlay_rejects_invalid_settings_with_path() {
         let _sandbox = Sandbox::with_config(Some("default-model: user:model"));
         let overlay = tempfile::tempdir().unwrap();
@@ -2021,7 +2057,7 @@ hooks:
             r#"default-model: "a:b"
 not-a-key: 1"#,
         ));
-        assert!(matches!(Config::load(), Err(ConfigError::Yaml(_))));
+        assert_user_settings_error(Config::load().unwrap_err());
     }
 
     #[test]
@@ -2032,7 +2068,7 @@ not-a-key: 1"#,
     model: "a:b"
     not-a-key: 1"#,
         ));
-        assert!(matches!(Config::load(), Err(ConfigError::Yaml(_))));
+        assert_user_settings_error(Config::load().unwrap_err());
     }
 
     #[test]
@@ -2077,7 +2113,7 @@ model-profiles:
   state-root: /tmp/gremlins-state
   not-a-key: 1"#,
         ));
-        assert!(matches!(Config::load(), Err(ConfigError::Yaml(_))));
+        assert_user_settings_error(Config::load().unwrap_err());
     }
 
     #[test]
@@ -2145,7 +2181,7 @@ model-profiles:
             r#"backoff:
   turn-retry: []"#,
         ));
-        assert!(matches!(Config::load(), Err(ConfigError::Backoff(_))));
+        assert_user_settings_error(Config::load().unwrap_err());
     }
 
     #[test]
@@ -2154,7 +2190,7 @@ model-profiles:
             r#"backoff:
   turn-retry: [1.0, nope]"#,
         ));
-        assert!(matches!(Config::load(), Err(ConfigError::Yaml(_))));
+        assert_user_settings_error(Config::load().unwrap_err());
     }
 
     #[test]
@@ -2163,11 +2199,7 @@ model-profiles:
             r#"backoff:
   turn-retry: [1.0e20]"#,
         ));
-        assert!(
-            matches!(Config::load(), Err(ConfigError::Backoff(_))),
-            "finite delays that exceed Duration's range must be rejected by validation: {:?}",
-            Config::load()
-        );
+        assert_user_settings_error(Config::load().unwrap_err());
     }
 
     #[test]
@@ -2176,10 +2208,7 @@ model-profiles:
             r#"backoff:
   turn-retry: [1.0, .nan]"#,
         ));
-        assert!(
-            matches!(Config::load(), Err(ConfigError::Backoff(_))),
-            "NaN backoff delays must be rejected by validation"
-        );
+        assert_user_settings_error(Config::load().unwrap_err());
     }
 
     #[test]
@@ -2188,7 +2217,7 @@ model-profiles:
             r#"backoff:
   timeout-retry: [5.0, 0.0]"#,
         ));
-        assert!(matches!(Config::load(), Err(ConfigError::Backoff(_))));
+        assert_user_settings_error(Config::load().unwrap_err());
     }
 
     #[test]
@@ -2653,8 +2682,8 @@ model-profiles:
 "#,
         ));
         let err = Config::load().unwrap_err();
-        assert!(matches!(err, ConfigError::Profile(_)), "got: {err:?}");
         assert!(err.to_string().contains("model-by-stage"), "got: {err}");
+        assert_user_settings_error(err);
     }
 
     #[test]
@@ -3031,12 +3060,11 @@ model-profiles:
         assert!(Config::default().limits().done_nudge);
         assert!(!Config::default().chat_done_nudge());
         let mut env = EnvGuard::lock();
-        for (settings, environment, pipeline, inspected_pipeline, chat) in [
-            (None, None, 150000, 150000, 150000),
+        for (settings, environment, pipeline, chat) in [
+            (None, None, 150000, 150000),
             (
                 Some("compaction: {threshold-tokens: 0, chat-threshold-tokens: 0}"),
                 None,
-                0,
                 0,
                 0,
             ),
@@ -3044,14 +3072,12 @@ model-profiles:
                 Some("compaction: {threshold-tokens: 77777}"),
                 Some("999"),
                 999,
-                77777,
                 150000,
             ),
             (
                 Some("compaction: {threshold-tokens: 77777}"),
                 Some("0"),
                 0,
-                77777,
                 150000,
             ),
         ] {
@@ -3078,7 +3104,7 @@ model-profiles:
                 NonZeroU64::new(chat),
             );
             let inspected = Config::inspect_for_overlay(overlay.path(), overlay.path()).unwrap();
-            assert!(inspected.contains(&format!("  threshold-tokens: {inspected_pipeline}\n")));
+            assert!(inspected.contains(&format!("  threshold-tokens: {pipeline}\n")));
             assert!(inspected.contains(&format!("  chat-threshold-tokens: {chat}\n")));
         }
     }

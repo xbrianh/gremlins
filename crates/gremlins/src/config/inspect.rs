@@ -91,8 +91,8 @@ impl Config {
         let config = Self::load_for_overlay(overlay)?;
         let overrides = Some(config.path_overrides());
         let paths = EffectivePaths {
-            state_root: super::resolve_state_root(overrides),
-            work_root: super::resolve_work_root(overrides),
+            state_root: super::resolve_state_root_path(overrides),
+            work_root: super::resolve_work_root_path(overrides),
             config_root: super::resolve_user_config_root(overrides),
             project_root: project_root.into(),
             overlay_dir: overlay.into(),
@@ -155,8 +155,8 @@ impl Config {
             max_tool_output_bytes: limits.max_tool_output_bytes,
             compaction: CompactionSection {
                 threshold_tokens: Some(
-                    config
-                        .pipeline_compaction_setting
+                    limits
+                        .compaction_threshold_tokens
                         .map_or(0, |value| value.get()),
                 ),
                 chat_threshold_tokens: Some(
