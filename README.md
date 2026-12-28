@@ -5,7 +5,7 @@ end-to-end. Given a goal or GitHub issue, a gremlin runs the full
 plan → implement → review-code → address-code cycle unattended, writing
 artifacts to the per-user state directory and optionally opening a pull
 request. A fleet manager tracks running, stalled, and finished gremlins and
-provides stop / land / close operations.
+provides stop / land / removal operations.
 
 **Status: brand-new and a bit janky.** This is a fresh project, actively
 shaped by daily use. Expect rough edges — stream timeouts, the occasional
@@ -16,28 +16,21 @@ final shape. Bug reports, ideas, and PRs are all welcome.
 
 ## Using gremlins across multiple repos
 
-When you run `gremlins launch`, the launcher captures the current working
-directory's repo root via `git rev-parse --show-toplevel` and stores it as
-`project_root` in the gremlin's `state.json`. That value pins the worktree
-base, child process cwd, and definition discovery for that gremlin's lifetime.
+When you run `gremlins launch`, the project root defaults to the launching
+current working directory, not the Git repository root. `GREMLINS_PROJECT_ROOT`
+overrides it, followed by `paths.project-root` in the user's
+`~/.config/gremlins/settings.yaml`. The resolved root is stored as
+`project_root` in the gremlin's `state.json`.
 
-**To work on a different repo: `cd` there, then `gremlins launch`.** There is
-no `--project-root` flag; the cwd at launch time is the contract.
+**To work on a different repo: `cd` to its root, then `gremlins launch`.**
+Alternatively, configure one of the project-root overrides above.
 
-**Fleet view** (`gremlins`) shows gremlins from all repos by default.
-Pass `--here` to filter to the current repo's `project_root`.
+**Fleet view** (`gremlins`) opens the TUI across repos. `gremlins ls --here`
+filters the plain run listing to runs whose `project_root` is the current directory.
 
-**Definition discovery** walks from the launching cwd, so `.gremlins/`
-overrides in each repo apply to gremlins launched from that repo.
-
-**Queue caveat**: there is one global queue and the runner's cwd is frozen at
-`gremlins queue run --detach` time. To queue work against a different repo,
-prefix the command with `cd`:
-
-```sh
-gremlins queue add "cd /path/to/other-repo && gremlins launch gh --plan '#42' --wait"
-gremlins queue add "cd /path/to/other-repo && gremlins land <id>"
-```
+**Definition discovery** checks only the selected overlay and
+`<project_root>/.gremlins/`. It does not walk parent directories. Launching from
+a subdirectory uses that subdirectory as the root unless overridden.
 
 **State isolation**: each gremlin's state lives under its own directory
 under the per-user state root, so two repos
@@ -265,45 +258,42 @@ aggregates.
 Use Bash to inspect a run and discover concrete invocation IDs:
 
 ```sh
-gremlins info RUN
-gremlins watch RUN --snapshot
+gremlins info SOURCE
 ```
 
-`watch` emits JSONL, not a TUI. It is live and read-only: it takes no input
-lease and accepts no input commands. `--stage PATH` filters by dot-separated
-stage path and its subtree: `inspect` includes `inspect.plan`, not `inspection`.
-`--stage-run-id ID` filters by exact invocation (the filters can be combined).
-Without `--snapshot`, watch follows live output. With `--snapshot`, it replays
-retained history and exits at `replay_checkpoint`, even while the run stays live.
+Inspect `active_invocations` for `stage_run_id`, `stage`, and `stage_type`.
+Info lists only the inspected run's own invocations, not child-run invocations.
+For input, choose an entry with `stage_type: "agent"`; exec invocations are
+read-only. Use the inspected run ID unchanged as `SOURCE` and the entry's exact
+`stage_run_id` as `INVOCATION`. Do not substitute a parent run, stage name,
+run prefix, or inferred current stage.
 
-The stream starts with `watched`. Retained event frames include `run_started`,
-`stage_boundary`, `stage_transition`, display/output events, and run lifecycle
-frames `run_completed`, `run_failed`, and `run_stopped`. Events carry `sequence`
-and `run_id`, plus `stage_run_id` and stage metadata when available. A
-`stage_boundary` carries `stage`, `stage_type`, and `active`.
-`history_gap` with reason `history_incomplete` and a checkpoint with
-`complete: false` mean replay is incomplete, **not that the run or stage is
-empty**. Check `through_sequence` and `evicted_through_sequence`; live lag is
-reported as `lagged` with `skipped`. Do not treat retained replay as a full transcript.
+Attach exact watch in a separate terminal before sending input:
 
-For input, choose a `stage_boundary` with `active: true` and
-`stage_type: "agent"`, whose invocation is not known to have ended (for example,
-a later boundary with `active: false`). Copy that frame's exact `run_id` as
-`SOURCE` and `stage_run_id` as `INVOCATION`; do not substitute the requested
-parent run, a stage name, a run prefix, or an inferred current stage.
-`stage_type` is descriptive metadata, not a writable capability, input
-authorization, or guarantee of backend support or continued liveness. There is no
-writable display flag: only an exact live input bind can establish input support.
+```sh
+gremlins watch SOURCE --stage-run-id INVOCATION
+```
+
+Wait for its `watched` acknowledgment, then send once:
 
 ```sh
 printf '%s\n' 'message' | gremlins debug SOURCE INVOCATION
-gremlins watch SOURCE --stage-run-id INVOCATION
-# Optional bounded read:
-gremlins watch SOURCE --stage-run-id INVOCATION --snapshot
 ```
 
+`watch` emits JSONL, not a TUI. It is live-only and read-only: it accepts no
+input commands and shows nothing from before attachment. Use
+`gremlins log SOURCE` for recorded history. `--stage PATH` filters by a
+dot-separated stage path and its subtree across invocations: `inspect` includes
+`inspect.plan`, not `inspection`. `--stage-run-id ID` filters by exact invocation;
+the filters can be combined. Watch follows until server EOF. Notices include
+`lagged`, `reconnecting`, and `reconnected`.
+
+`stage_type` is descriptive metadata, not input authorization or a guarantee of
+backend support or continued liveness. Only an exact live input bind establishes
+input support; even an apparently active agent can reject input.
+
 Debug is input-only: it does not stream agent output or create an output
-subscription. Read output separately with `watch` as above. If input is rejected
+subscription. Observe output through the watch attached above. If input is rejected
 because the backend is unsupported or the invocation has ended, report the exact
 rejection. Never retry against a replacement invocation or launch a replacement
 execution to deliver the message.
@@ -374,26 +364,25 @@ description lives in the CLI dispatch table.
 
 | Subcommand | Purpose |
 |---|---|
-| `launch <name>` | Launch a Markdown pipeline by definition name (`gremlins launch --list` to see available) |
-| `validate <name>` | Validate a definition and print its expanded stage tree |
+| `launch <name>` | Launch a pipeline by definition name or path |
+| `validate <name> [--key value …]` | Validate a definition with inputs following the name and print its expanded stage tree |
 | `bundle <name>` | Print the expanded definition as JSON |
 | `resume` | Re-spawn an existing gremlin from its recorded stage |
 | `snapshot <run> <path>` | Write the run's definition snapshot to a new file |
 | `stop` | Send SIGTERM to a running gremlin and wait for it to exit |
 | `land` | Execute a committed land block from the caller's directory |
 | `rm` | Ask the daemon to remove a gremlin's workspace and scratchpad; `--purge` also best-effort deletes confirmed state attempts |
-| `close` | Mark a gremlin as closed (hidden from default view) |
 | `log RUN [--corr PREFIX]` | Read recorded log history with optional correlation filtering; does not change capture verbosity |
 | `log-level [LEVEL]` | Query the daemon level, or set it to `off`, `error`, `warn`, `info`, `debug` without restarting |
 | `log-level --id RUN [LEVEL]` | Query a live run's effective level, or save and apply `off`, `error`, `warn`, `info`, `debug` for that gremlin ID |
 | `info <run>` | Show run details |
-| `watch <run> [--stage PATH] [--stage-run-id ID] [--snapshot]` | Read-only JSONL observation; stage filter includes the path's subtree; snapshot exits at replay checkpoint |
+| `watch <run> [--stage PATH] [--stage-run-id ID]` | Live-only, read-only JSONL observation; stage filter includes the path's subtree |
 | `debug <run-id> <stage-run-id>` | Send stdin input to an exact agent invocation |
-| `ack` | Acknowledge a gremlin waiting for human input |
-| `skip` | Skip a gremlin waiting for human input |
-| `queue` | Manage the gremlin launch queue |
-| `prompt-for-assistant` | Print the assistant setup prompt to stdout |
-| `artifacts` | Inspect artifact keys and bindings |
+| `ls [--here]` | List runs as a plain-column table; optionally filter by current directory |
+| `artifact <id>` | Read or write artifacts, list keys, or check existence |
+| `list-models <backend>` | Print model URIs offered by a backend |
+| `auth` | Manage provider authentication |
+| `version` | Print CLI and daemon build versions |
 | `clean` | Ask the daemon to remove a gremlin's filesystem assets; `--keep` preserves closed state |
 
 `rm` and `clean` require a running daemon and refuse registered runs; stop the
@@ -421,35 +410,18 @@ Other fields, including `x` (invocation), match exactly; omitted fields are
 wildcards. A run filter includes child runs. Correlation filtering is CLI-only;
 TUI `/log` remains unfiltered.
 
-### `queue` sub-subcommands
-
-| Sub-subcommand | Description |
-|---|---|
-| `add [--run] <command>` | Add a command to the queue; `--run` also starts the runner if idle |
-| `list [--watch] [--json]` | List queued items |
-| `run [--once] [--poll-interval SEC] [--detach]` | Start the queue runner |
-| `requeue [--done]` | Move failed (and optionally done) items back to pending |
-| `clear [--failed\|--done\|--pending\|--purge\|--item STEM]` | Remove items from the queue |
-| `set-state <state> --item STEM` | Manually transition a queue item to a different state |
-| `stop` | Stop the detached runner |
-
 ### Launch flags
 
-#### Universal flags
+#### Reserved launch options
 
-These flags are accepted by every gremlin definition:
+These options belong to the launcher, not to a definition's arguments. Place
+them before the definition name; `--wait` also works after definition arguments:
 
 | Flag | Description |
 |---|---|
-| `--description <text>` | Human-readable description stored in state |
-| `--gremlin-id <id>` | Use a specific gremlin id (must match `[A-Za-z0-9_-]+`) |
-| `--parent <id>` | Parent gremlin ID (used by boss to track child ownership) |
-| `--print-id` | Print the gremlin ID to stdout after launch |
-| `--print-id-only` | Print only the gremlin id on stdout; suppress the launch banner |
+| `--ephemeral` | Use temporary storage with no retained run state after completion |
 | `--wait` | Wait for this launched pipeline's first outcome; accepts placement before the definition or after definition arguments. Prints and flushes the run ID immediately, with no further stdout. |
-| `--base-ref <ref>` | Git ref to branch the worktree from; defaults to `"HEAD"` (current branch). When the definition declares an `arguments.base_ref` header setting, this flag overrides it. |
 | `--model <spec>` | `provider/model` string supplying the definition default only when the Markdown header has no `model` |
-| `--telemetry` / `-v` | Enable per-turn telemetry (TTFT, token counts, cache hit ratio) in the gremlin log |
 | `--log-level LEVEL` | Reserved launch option, not a pipeline argument: save the run threshold from launch (`off`, `error`, `warn`, `info`, `debug`, exact lowercase). Example: `gremlins launch --log-level debug DEFINITION`, where `DEFINITION` is a pipeline name. |
 
 With `--wait`, stdout contains only the immediately flushed run ID; diagnostics
@@ -471,11 +443,28 @@ same ID is immediately resumed. Without `--wait`, launches remain detached.
 
 #### Per-definition flags
 
-Additional flags are generated from the header's `arguments.<name>` settings.
-Each argument becomes a `--<name>` flag, with optionality and defaults declared
-in its type expression. For example, `gh` declares `plan` and `instructions`, so
-`gremlins launch gh --help` shows `--plan` and `--instructions`. Run
-`gremlins launch <name> --help` to see the full list for a given definition.
+Definition inputs are trailing `--key value` pairs declared by the header's
+`arguments.<name>` settings. Unknown inputs are rejected. Read the definition
+header for names, types, optionality, and defaults. To validate inputs and inspect
+the expanded stage tree, pass the definition's required `--key value` pairs after
+the name to `gremlins validate`, just as for launch. For example, `gh` declares
+`plan`, `instructions`, and `base_ref`, accepting `--plan`, `--instructions`, and
+`--base_ref`. Input keys match their declared names exactly. The `gh` definition
+requires at least one nonempty `--instructions` or `--plan` value:
+
+```sh
+gremlins validate gh --instructions 'Update the README'
+```
+
+Its bootstrap resolves an omitted `base_ref`
+from `origin/HEAD`, falling back to `main`; this is definition policy, not a
+universal launch option.
+
+Set `GREMLINS_TELEMETRY` to `1` or `true` in the executor daemon's environment
+before starting it to enable per-turn telemetry. Setting it only on
+`gremlins launch` does not affect an already-running daemon.
+The global `-v` verbosity counter enables CLI info logging once and debug logging
+twice; it does not enable telemetry.
 
 ## Definition configuration
 
@@ -490,7 +479,7 @@ using `CLAUDE.md` only when `AGENTS.md` is missing, empty, unreadable, or
 ineligible. Only regular files whose canonical paths stay within that root are
 eligible; parent and nested directories are not searched. Guidance is
 capped at `max_tool_output_bytes` (`max-tool-output-bytes` in settings, default
-64,000 bytes), with oversized content truncated. Pipeline agent stages load it
+300,000 bytes), with oversized content truncated. Pipeline agent stages load it
 for each stage; chat loads it only on the first turn.
 
 ### Write your first gremlin
@@ -1138,7 +1127,7 @@ Gremlins can fail or get stuck during execution. Understanding how to recover is
 
 ### Bail semantics
 
-When a stage detects an unrecoverable condition (e.g., a code review requests changes, secrets are detected, or a merge conflict blocks progress), it raises a `Bail` exception with a detail string.
+When a stage detects an unrecoverable condition (e.g., a code review requests changes, secrets are detected, or a merge conflict blocks progress), it returns `RunError::Bail` with a reason.
 
 By convention, agent-based stages emit a `BAIL: <class>: <detail>` marker at the end of their output. The `<class>` token is conventionally one of:
 - `reviewer_requested_changes` — code review found issues that must be addressed
@@ -1150,7 +1139,8 @@ The bail detail is written to a per-attempt `bail_<attempt>.json` file in the gr
 
 ### Recovering from gremlin failures
 
-When a gremlin bails and halts, you have four recovery options:
+Recover a halted run with `resume`, fork from a chosen stage with
+`resume --stage`, or export its definition with `snapshot`:
 
 **`gremlins resume <id>`** — Re-spawn the bailed gremlin from the stage where it
 bailed. Use this when the cause has been fixed externally (e.g., a code review
@@ -1161,8 +1151,10 @@ its file under `bin/` in the run's state directory, then resume; the project's
 scripts are unaffected.
 
 Completed history is immutable. Ordinary resume continues from its execution
-cursor and keeps existing artifacts. `--stage <path>` creates a new attempt and
-reruns from that stage onward without changing the source attempt or its children.
+cursor and keeps existing artifacts.
+
+**`gremlins resume <id> --stage <path>`** — Create a new attempt and rerun from
+that stage onward without changing the source attempt or its children.
 Paths are dot-separated and may cross sequences, repeats, and parallel branches:
 
 ```sh
@@ -1190,37 +1182,13 @@ JSON, to a new file at `<path>`. It never overwrites an existing file and never
 changes the run. Use this to rerun with changes the run cannot take, such as
 other models: edit the file and launch it as a new run.
 
-**`gremlins ack <id>`** — Acknowledge the gremlin without re-running. Use this
-when the bailed condition is acceptable (e.g., the review found minor style
-issues that don't block landing, or external work was already completed). The
-gremlin marks the bailed stage as complete and proceeds to subsequent stages.
-
-**`gremlins skip <id>`** — Create a new sibling attempt with the same parameters
-and a fresh ID, leaving the failed gremlin in place. Use this for transient
-failures (timeouts, CI hangs) that won't self-resolve. Both attempts are visible
-in the fleet; the new attempt begins from the start.
-
 ### Handling parallel group failures
 
 When a child in a parallel group bails:
 - The group halts after all currently-running children finish (not mid-run), unless `cancel-on-error: true`
 - The bail reason is attributed to the child stage name
-- `gremlins resume <parent-id>` re-spawns all children that haven't landed
-- `gremlins resume <parent-id>--<group-name>--<child-key>` resumes only that child (use the full child ID from fleet view)
-
-If the cause was a transient failure affecting multiple children, `skip` the entire
-group and re-launch the definition to restart all children.
-
-### Boss-chain recovery
-
-When a boss gremlin spawns child gremlins (`gremlins launch ... --parent <boss-id>`),
-the boss halts if a child bails. At this point:
-- The child's gremlin ID is visible in the fleet view as a child of the boss
-- Recover the child (`resume`, `ack`, or `skip`) independently
-- Once the child lands or is abandoned, resume the boss (`gremlins resume <boss-id>`)
-
-The boss resumes from its child-spawn stage and proceeds with the next iteration
-(re-planning, re-implementing, or wrapping up, depending on the definition).
+- `gremlins resume <parent-id>` continues unfinished branches and preserves completed children
+- `gremlins resume <child-id>` resumes only that child; copy its full ID from `gremlins ls` rather than constructing it
 
 ## Environment variables
 
@@ -1229,9 +1197,9 @@ The boss resumes from its child-spawn stage and proceeds with the next iteration
 | Variable | Default | Description |
 |---|---|---|
 | `GREMLINS_STREAM_IDLE_TIMEOUT` | `600` | Stream idle timeout in seconds for OpenAI-compatible backends. If the model produces no output for this duration the stream is cancelled and the call is retried. |
-| `GREMLINS_AGENT_MAX_TURNS` | `1000` | Maximum agent loop turns. Guards against runaway tool-call loops. Falls back to `GREMLINS_OPENAI_AGENTS_MAX_TURNS` for backward compatibility. |
+| `GREMLINS_AGENT_MAX_TURNS` | `1000` | Maximum agent loop turns. Guards against runaway tool-call loops. |
 | `GREMLINS_LOG_LEVEL` | `info` | Daemon startup threshold for daemon diagnostics (including `executor.log`); `RUST_LOG` does not take precedence. Does not initialize run levels. Use `gremlins log-level` for live daemon control or `gremlins log-level --id RUN` for live run control; see [log levels](#live-log-levels-and-launch-time-capture). |
-| `GREMLINS_TELEMETRY` | *(unset)* | Set to `1` or `true` to enable per-turn telemetry (TTFT, token counts, cache hit ratio) in the gremlin log. Equivalent to the `--telemetry` / `-v` CLI flag. |
+| `GREMLINS_TELEMETRY` | *(unset)* | Set to `1` or `true` in the executor daemon's environment before starting it to enable per-turn telemetry (TTFT, token counts, cache hit ratio) in the gremlin log. |
 | `GREMLINS_ARTIFACT_REMINDER_BUDGET` | `3` | How many times the agent loop will nudge the model when expected output artifacts have not been bound yet. |
 | `GREMLINS_COMPLETION_NUDGE_BUDGET` | `11` | How many empty-turn nudges to inject before giving up on a stuck agent loop. |
 
@@ -1493,7 +1461,8 @@ the harness must not add another channel between stages. Each project key indepe
 overrides the user value; an omitted key inherits it. Unknown keys are errors.
 There is no environment-variable override. Disabling cleanup does not
 make the scratchpad a supported handoff mechanism. `gremlins rm <id>` removes the
-run's scratchpad along with its state, regardless of these settings.
+run's scratchpad regardless of these settings; state is retained unless `--purge`
+is passed.
 
 ### Structural landscape and token budgets
 
@@ -1679,7 +1648,7 @@ These are set by the launcher or executor and should not be set manually:
 |---|---|---|
 | `GREMLINS_GREMLIN_ID` | Launcher | The current gremlin's unique ID. Stages and state bookkeeping no-op without it. |
 | `GREMLIN_WORKDIR` | Executor | The gremlin's workspace directory. Always created by the harness before any stage runs. Referenced in the agent stage's system prompt preamble. |
-| `GREMLINS_BOOTSTRAP_CWD` | Launcher | The original cwd captured at launch time. |
+| `GREMLINS_BOOTSTRAP_CWD` | Executor | The canonical directory bootstrap commands run in: the gremlin's working directory. |
 | `GREMLINS_SCRATCHPAD` | Agent runtime | Harness-managed directory outside the project for disposable files, available to agents, chat, Task workers, and their commands only. Cleared according to the `scratchpad` settings and deleted by `gremlins rm`. See [Scratchpad](#scratchpad). |
 | `GREMLINS_BIN` | Executor / land | Temporary directory containing the run's captured scripts. Available to bootstrap, stages, and land commands; do not persist this path. Use `export PATH="${GREMLINS_BIN}:${PATH}"` to invoke scripts by name. |
 
@@ -1711,29 +1680,26 @@ commits before merging.
 For all providers, gremlins owns the tool layer and enforces worktree/cwd
 containment directly.
 
-Gremlin worktrees live under a stable, gremlins-scoped prefix in the system
-temp directory. Discover it at runtime:
-
-```sh
-gremlins paths work-root
-```
-
-On Linux/macOS this is `/tmp/gremlins`; the OS reclaims orphaned worktrees
-on reboot.
+Gremlin worktrees live under `<system temp dir>/gremlins` by default. On macOS,
+the system temp directory typically comes from `$TMPDIR`, not `/tmp`.
+`paths.work-root` in the user's `~/.config/gremlins/settings.yaml` redirects this
+location; `GREMLINS_SANDBOX_ROOT` takes precedence and places worktrees under
+its `work/` directory.
 
 ### Local environment overrides
 
-If `.gremlins/env` exists in the project root, gremlins sources it through
-`bash` at startup and merges any new or changed variables into the process
-environment before any stage runs. All subprocesses (plan, implement, verify,
-review) inherit the result automatically.
+This repository's pipelines, including `gh`, source
+`$GREMLINS_PROJECT_ROOT/.gremlins/env` when present from their bootstrap `env`
+fence. The harness executes the definition's `env` fence and merges its exported
+variables into the run environment; it does not automatically load `.gremlins/env`.
+A definition without that sourcing command does not load the file.
 
-> **Security warning:** because `.gremlins/env` is executed as a bash script,
-> it can run arbitrary code. Do not run gremlins in a repository unless you
-> have reviewed the contents of `.gremlins/env` and trust them.
+> **Security warning:** a pipeline's bootstrap `env` fence executes Bash code.
+> When it sources `.gremlins/env`, that file can run arbitrary code too. Review
+> both the definition and any sourced files before running an unfamiliar pipeline.
 
-The file is sourced via `bash`, so it can use command substitution,
-conditionals, and anything bash supports:
+For pipelines that source it, the file can use command substitution,
+conditionals, and anything Bash supports:
 
 ```sh
 export RUST_BACKTRACE=1
@@ -1745,6 +1711,6 @@ Add `.gremlins/env` to your `~/.gitignore_global` or project `.gitignore`.
 
 ## Internals docs
 
-- [`crates/gremlins/`](crates/gremlins/) — main crate: executor, stages, clients, artifacts, CLI
+- [`crates/gremlins/`](crates/gremlins/) — main crate: executor, stages, clients, artifacts
+- [`crates/gremlins-cli/`](crates/gremlins-cli/) — CLI and TUI
 - [`DESIGN.md`](DESIGN.md) — system design
-- [`plans/`](plans/) — design notes and feature sketches
