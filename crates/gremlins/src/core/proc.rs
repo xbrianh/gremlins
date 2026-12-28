@@ -1,17 +1,11 @@
-// Process execution: synchronous and async runners, and the child-process
-// plumbing the parallel stage is built on.
-//
-// Nothing here decides *where* a child's relayed output goes. The pumps write
-// through `Sink`, and the caller supplies the sink — the extension binds it to
-// Python's `sys.stdout`, so redirection and capture still work.
+//! Process execution with captured output, asynchronous shell streaming, and
+//! instrumented command logs.
 
 use std::collections::HashMap;
 use std::io;
-use std::io::Read;
 use std::io::Write;
 use std::path::Path;
 use std::process::Command;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
@@ -23,7 +17,7 @@ use crate::executor::state::contracts::StreamWriter;
 #[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
 
-/// Return type for `run`.
+/// Captured output and exit status of a completed process.
 #[derive(Debug)]
 pub struct ProcResult {
     pub returncode: i32,
@@ -38,10 +32,9 @@ pub struct LineEvent {
     pub is_stderr: bool,
 }
 
-/// Error type for `run`.
+/// Process setup, execution, and timeout errors.
 #[derive(Debug)]
 pub enum ProcError {
-    CalledProcessError(i32, Vec<u8>, Vec<u8>),
     TimeoutExpired(f64, Vec<u8>, Vec<u8>),
     Io(io::Error),
     EmptyCommand,
@@ -51,9 +44,6 @@ pub enum ProcError {
 impl std::fmt::Display for ProcError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ProcError::CalledProcessError(rc, _, _) => {
-                write!(f, "Command returned non-zero exit status {rc}")
-            }
             ProcError::TimeoutExpired(timeout, _, _) => {
                 write!(f, "Command timed out after {timeout}s")
             }
@@ -68,10 +58,8 @@ impl std::fmt::Display for ProcError {
 
 impl std::error::Error for ProcError {}
 
-/// The Python-style returncode for a finished process: its exit code, or the
-/// negated signal number when a signal killed it. Mirrors
-/// `asyncio.subprocess.Process.returncode`, which the parallel supervisor
-/// relies on to name a signal-terminated child.
+/// Return a process's exit code, or the negated signal number on Unix when
+/// a signal terminated it.
 pub fn exit_code(status: &std::process::ExitStatus) -> i32 {
     #[cfg(unix)]
     {
@@ -85,52 +73,13 @@ pub fn exit_code(status: &std::process::ExitStatus) -> i32 {
     }
 }
 
-pub fn run(
-    cmd: &[String],
-    cwd: Option<&Path>,
-    check: bool,
-    timeout: Option<f64>,
-) -> Result<ProcResult, ProcError> {
-    if cmd.is_empty() {
-        return Err(ProcError::EmptyCommand);
-    }
-    if let Some(t) = timeout {
-        if !t.is_finite() || t < 0.0 {
-            return Err(ProcError::InvalidTimeout(t));
-        }
-    }
-    let mut child = command_for(cmd, cwd, None).spawn().map_err(ProcError::Io)?;
-
-    let output = match timeout {
-        Some(t) => run_with_timeout(&mut child, t)?,
-        None => {
-            let output = child.wait_with_output().map_err(ProcError::Io)?;
-            ProcResult {
-                returncode: exit_code(&output.status),
-                stdout: output.stdout,
-                stderr: output.stderr,
-            }
-        }
-    };
-
-    if check && output.returncode != 0 {
-        return Err(ProcError::CalledProcessError(
-            output.returncode,
-            output.stdout,
-            output.stderr,
-        ));
-    }
-    Ok(output)
-}
-
 /// Run `cmd` to completion with exactly the environment `env`, returning its
 /// output whether or not it succeeded.
 ///
-/// The environment is replaced wholesale rather than extended, mirroring
-/// Python's `subprocess.run(..., env=...)`: the child sees `env` and nothing
-/// else. `check` semantics do not apply here — the caller reads
-/// [`ProcResult::returncode`] itself, which is how the bootstrap-env loader
-/// distinguishes "bash is missing" from "the script failed".
+/// The environment is replaced wholesale rather than extended: the child sees
+/// `env` and nothing else. The caller reads [`ProcResult::returncode`] itself,
+/// so the bootstrap-env loader can distinguish a missing executable from a
+/// failed script.
 ///
 /// No timeout: a bootstrap script is trusted to finish, and its child is
 /// reaped by `wait_with_output`.
@@ -142,9 +91,7 @@ pub fn run_with_env(
     if cmd.is_empty() {
         return Err(ProcError::EmptyCommand);
     }
-    let child = command_for(cmd, cwd, Some(env))
-        .spawn()
-        .map_err(ProcError::Io)?;
+    let child = command_for(cmd, cwd, env).spawn().map_err(ProcError::Io)?;
     let output = child.wait_with_output().map_err(ProcError::Io)?;
     Ok(ProcResult {
         returncode: exit_code(&output.status),
@@ -153,16 +100,9 @@ pub fn run_with_env(
     })
 }
 
-/// Assemble the command the synchronous runners spawn: pipes captured, in its
-/// own process group, optionally with a replaced environment.
-///
-/// `env: None` inherits this process's environment — the behavior [`run`]
-/// relies on — while `env: Some(..)` gives the child that environment alone.
-fn command_for(
-    cmd: &[String],
-    cwd: Option<&Path>,
-    env: Option<&HashMap<String, String>>,
-) -> Command {
+/// Assemble a command with captured pipes, its own process group, and exactly
+/// the supplied environment.
+fn command_for(cmd: &[String], cwd: Option<&Path>, env: &HashMap<String, String>) -> Command {
     let mut c = Command::new(&cmd[0]);
     c.args(&cmd[1..]);
     c.stdout(std::process::Stdio::piped());
@@ -170,90 +110,14 @@ fn command_for(
     if let Some(dir) = cwd {
         c.current_dir(dir);
     }
-    if let Some(env) = env {
-        c.env_clear();
-        c.envs(env);
-    }
+    c.env_clear();
+    c.envs(env);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         c.process_group(0);
     }
     c
-}
-
-fn run_with_timeout(
-    child: &mut std::process::Child,
-    timeout_s: f64,
-) -> Result<ProcResult, ProcError> {
-    let deadline = Instant::now() + Duration::from_secs_f64(timeout_s);
-
-    // Take pipes and read them in concurrent threads so the child won't
-    // deadlock by filling the pipe buffer while we wait.
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-
-    let stdout_handle = stdout.map(|mut out| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = out.read_to_end(&mut buf);
-            buf
-        })
-    });
-
-    let stderr_handle = stderr.map(|mut err| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = err.read_to_end(&mut buf);
-            buf
-        })
-    });
-
-    let status = loop {
-        match child.try_wait().map_err(ProcError::Io)? {
-            Some(status) => break Some(status),
-            None => {
-                if Instant::now() >= deadline {
-                    break None;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-        }
-    };
-
-    match status {
-        Some(status) => {
-            // Child exited normally; collect buffered output.
-            let stdout_buf = stdout_handle
-                .map(|h| h.join().unwrap_or_default())
-                .unwrap_or_default();
-            let stderr_buf = stderr_handle
-                .map(|h| h.join().unwrap_or_default())
-                .unwrap_or_default();
-            Ok(ProcResult {
-                returncode: exit_code(&status),
-                stdout: stdout_buf,
-                stderr: stderr_buf,
-            })
-        }
-        None => {
-            // Kill the whole process group so descendants can't keep pipes open.
-            #[cfg(unix)]
-            unsafe {
-                libc::killpg(child.id() as i32, libc::SIGKILL);
-            }
-            let _ = child.kill();
-            let _ = child.wait();
-
-            let stdout_buf = stdout_handle
-                .map(|h| h.join().unwrap_or_default())
-                .unwrap_or_default();
-            let stderr_buf = stderr_handle
-                .map(|h| h.join().unwrap_or_default())
-                .unwrap_or_default();
-            Err(ProcError::TimeoutExpired(timeout_s, stdout_buf, stderr_buf))
-        }
-    }
 }
 
 struct CancelToken {
@@ -772,9 +636,8 @@ fn is_sensitive_env_key(key: &str) -> bool {
         || upper.contains("AUTH")
 }
 
-/// Resolve `${VAR}` references in `s` using the substitution env.
-/// `${GREMLINS_FOO}` → the value of `GREMLINS_FOO` in the env map;
-/// unknown variables are left as-is.
+/// Resolve `${VAR}` references for display, redacting sensitive env values.
+/// Non-sensitive values are shown verbatim; unknown variables are left as-is.
 fn resolve_cmd_for_log(s: &str, env: &HashMap<String, String>) -> String {
     let mut result = String::with_capacity(s.len());
     let mut rest = s;
@@ -786,7 +649,11 @@ fn resolve_cmd_for_log(s: &str, env: &HashMap<String, String>) -> String {
             Some(end) => {
                 let var = &rest[..end];
                 if let Some(val) = env.get(var) {
-                    result.push_str(val);
+                    result.push_str(if is_sensitive_env_key(var) {
+                        "[redacted]"
+                    } else {
+                        val
+                    });
                 } else {
                     result.push_str("${");
                     result.push_str(&rest[..end + 1]);
@@ -809,7 +676,7 @@ fn resolve_cmd_for_log(s: &str, env: &HashMap<String, String>) -> String {
 /// header/footer markers so the stream log shows which command produced which
 /// output and which command failed or timed out.
 ///
-/// Uses the resolved (substituted) form only in `printf` markers for logging;
+/// Uses the resolved, redacted form only in `printf` markers for logging;
 /// executes the original `cmd` so `${GREMLINS_*}` vars are expanded by Bash
 /// from the environment rather than interpolated inline.
 ///
@@ -883,663 +750,9 @@ fn capture_process_tree(pid: u32) -> String {
     }
 }
 
-/// How often the teardown helpers poll a process for its exit.
-#[cfg(unix)]
-const POLL_INTERVAL: Duration = Duration::from_millis(50);
-
-/// Poll whether a process with the given PID is still alive, without reaping it.
-/// Uses `kill(pid, 0)` which returns 0 if the process exists.
-/// Returns `true` if the process is still alive after `timeout`, `false` if it has exited.
-#[cfg(unix)]
-async fn poll_process_alive(pid: i32, timeout: Duration) -> bool {
-    let deadline = Instant::now() + timeout;
-    loop {
-        // SAFETY: kill(pid, 0) is safe; only checks existence, sends no signal.
-        let alive = unsafe { libc::kill(pid, 0) == 0 };
-        if !alive {
-            return false;
-        }
-        if Instant::now() >= deadline {
-            return true; // still alive after timeout
-        }
-        tokio::time::sleep(POLL_INTERVAL).await;
-    }
-}
-
-/// Grace a SIGKILLed child gets to be reaped before the caller gives up.
-pub const TERMINATE_KILL_GRACE: Duration = Duration::from_millis(500);
-
-/// Send SIGTERM → wait grace_s → SIGKILL. Cancellation-safe: the kill sequence
-/// runs in a detached tokio task so it completes even if the caller drops the future.
-#[cfg(unix)]
-pub async fn terminate_with_grace(pid: u32, grace_s: f64) {
-    if pid > i32::MAX as u32 || !grace_s.is_finite() || grace_s < 0.0 {
-        return;
-    }
-    let pid_i32 = pid as i32;
-    let grace = Duration::from_secs_f64(grace_s);
-
-    let handle = tokio::spawn(async move {
-        // Send SIGTERM to the specific PID only (not the process group).
-        let ret = unsafe { libc::kill(pid_i32, libc::SIGTERM) };
-        if ret != 0 {
-            // ESRCH (process already dead) or EPERM — nothing to do.
-            return;
-        }
-
-        // Wait for the grace period without reaping the child — the caller
-        // (e.g. a `Child` handle) will reap it via `waitpid`.
-        if poll_process_alive(pid_i32, grace).await {
-            // Grace period expired; escalate to SIGKILL.
-            unsafe {
-                libc::kill(pid_i32, libc::SIGKILL);
-            }
-            // Give the kernel a moment to deliver the signal (again, no reap).
-            let _ = poll_process_alive(pid_i32, Duration::from_millis(500)).await;
-        }
-    });
-
-    // Await the spawned task — if the caller is cancelled, the spawned task
-    // continues running independently.
-    let _ = handle.await;
-}
-
-/// No-op stub for non-Unix platforms.
-#[cfg(not(unix))]
-pub async fn terminate_with_grace(_pid: u32, _grace_s: f64) {}
-
-/// Blocking variant of [`terminate_with_grace`] for synchronous contexts (such
-/// as a `Drop` impl) where no async runtime is available.
-///
-/// It sends SIGTERM to the specific PID, waits `grace_s` for the process to
-/// exit, then escalates to SIGKILL. It never touches an event loop, so it is
-/// safe to call from a thread that does not own the process's asyncio loop.
-#[cfg(unix)]
-pub fn terminate_with_grace_blocking(pid: u32, grace_s: f64) {
-    if pid > i32::MAX as u32 || !grace_s.is_finite() || grace_s < 0.0 {
-        return;
-    }
-    let pid_i32 = pid as i32;
-    // SAFETY: kill(pid, SIGTERM) is safe; it targets a single PID.
-    if unsafe { libc::kill(pid_i32, libc::SIGTERM) } != 0 {
-        // ESRCH (already dead) or EPERM — nothing to do.
-        return;
-    }
-    let deadline = Instant::now() + Duration::from_secs_f64(grace_s);
-    loop {
-        // SAFETY: kill(pid, 0) only probes for existence.
-        if unsafe { libc::kill(pid_i32, 0) } != 0 {
-            return;
-        }
-        if Instant::now() >= deadline {
-            break;
-        }
-        std::thread::sleep(POLL_INTERVAL);
-    }
-    // Grace period expired; escalate to SIGKILL.
-    unsafe {
-        libc::kill(pid_i32, libc::SIGKILL);
-    }
-    // Give the kernel a moment to deliver the signal.
-    let deadline = Instant::now() + Duration::from_millis(500);
-    while Instant::now() < deadline {
-        if unsafe { libc::kill(pid_i32, 0) } != 0 {
-            break;
-        }
-        std::thread::sleep(POLL_INTERVAL);
-    }
-}
-
-/// No-op stub for non-Unix platforms.
-#[cfg(not(unix))]
-pub fn terminate_with_grace_blocking(_pid: u32, _grace_s: f64) {}
-
-/// Tear down a child whose handle can no longer be awaited, and reap it.
-///
-/// This is the escape hatch for a `Drop` impl on a runtime worker: it blocks
-/// while the child exits, so it must be called from a thread of its own. The
-/// handle is owned, so the final reap — not tokio's kill-on-drop — ends the
-/// child, and no stray SIGKILL preempts the SIGTERM grace period.
-#[cfg(unix)]
-pub fn terminate_child_blocking(mut child: tokio::process::Child, grace: Duration) {
-    if signal_child(&child, libc::SIGTERM).is_err() {
-        // ESRCH (already gone) or EPERM — collect what we can and stop.
-        let _ = child.try_wait();
-        return;
-    }
-    if !wait_until_exited(&mut child, grace) {
-        let _ = signal_child(&child, libc::SIGKILL);
-    }
-    wait_until_exited(&mut child, TERMINATE_KILL_GRACE);
-}
-
-/// No-op stub for non-Unix platforms.
-#[cfg(not(unix))]
-pub fn terminate_child_blocking(mut child: tokio::process::Child, _grace: Duration) {
-    let _ = child.start_kill();
-    let _ = child.try_wait();
-}
-
-/// Send `signal` to `child`, unless the handle has already collected it.
-///
-/// `Ok(())` covers a reaped child too: there is nothing left to signal, and
-/// that is not a failure. `Err` is the raw `kill(2)` error — `ESRCH` for a
-/// child that has vanished, `EPERM` for one this process may not signal.
-///
-/// Gating on [`tokio::process::Child::id`] is what makes signalling safe: Unix
-/// cannot recycle a pid until it has been reaped, so a child that still answers
-/// to `id` is still the child those signals reach.
-#[cfg(unix)]
-fn signal_child(child: &tokio::process::Child, signal: libc::c_int) -> io::Result<()> {
-    let Some(pid) = child.id().filter(|pid| *pid <= i32::MAX as u32) else {
-        return Ok(());
-    };
-    // SAFETY: `kill` sends a signal to a single pid and touches no memory.
-    if unsafe { libc::kill(pid as i32, signal) } == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
-}
-
-/// Poll `child` until it is reaped or `budget` runs out.
-///
-/// `true` means the child is gone — exited, or beyond reaping. A successful
-/// `try_wait` also reaps, leaving the handle safe to drop.
-#[cfg(unix)]
-fn wait_until_exited(child: &mut tokio::process::Child, budget: Duration) -> bool {
-    let deadline = Instant::now() + budget;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) | Err(_) => return true,
-            Ok(None) => {}
-        }
-        if Instant::now() >= deadline {
-            return false;
-        }
-        std::thread::sleep(POLL_INTERVAL);
-    }
-}
-
-/// Where a [`pump_prefixed`] sends each record it relays.
-///
-/// The stdout and stderr pumps share one sink and may write at any moment, so
-/// the seam here is a single `&self` call and exclusion is left to the
-/// implementor — the only party that knows what state it keeps.
-///
-/// This crate is pure Rust and has no Python to fall back on, so the sink is
-/// injected rather than chosen: the extension binds it to Python's `sys.stdout`,
-/// which keeps `contextlib.redirect_stdout` and test capture working exactly as
-/// they did when the Python `proc` module owned the pump.
-pub trait Sink: Send + Sync {
-    /// Write one whole record — `[prefix] ` and the child's line — and flush it,
-    /// so a reader sees each line as it arrives.
-    ///
-    /// A record is never split across calls, so an implementor needs no framing
-    /// logic of its own.
-    fn write(&self, record: &str) -> io::Result<()>;
-}
-
-/// The default [`Sink`]: this process's stdout.
-///
-/// The handle is taken fresh on every write, since [`io::Stdout`] is a handle to
-/// the process-wide buffer rather than a value worth holding.
-pub struct StdoutSink;
-
-impl Sink for StdoutSink {
-    fn write(&self, record: &str) -> io::Result<()> {
-        let mut stdout = io::stdout();
-        stdout.write_all(record.as_bytes())?;
-        stdout.flush()
-    }
-}
-
-/// Size of each pipe read in [`pump_prefixed`].
-const PUMP_CHUNK: usize = 4096;
-
-/// How much unterminated text [`pump_prefixed`] buffers before flushing it
-/// anyway, so a child that reports progress without newlines stays live rather
-/// than growing our buffer (and, at the extreme, stalling on a full pipe).
-pub const MAX_PENDING_BYTES: usize = 64 * 1024;
-
-/// Spawn `{python_exe} -m gremlins.spawn.child {spec_path}` and relay its output
-/// through two prefixing pump tasks.
-///
-/// A child is identified by the `attempt` label each relayed record carries, and
-/// the call chain is:
-///
-/// ```text
-/// Pumps::new(..).log(..).sink(..).spawn().await
-/// ```
-///
-/// — see [`Pumps`].
-pub struct Pumps<'a> {
-    python_exe: &'a str,
-    spec_path: &'a Path,
-    attempt: &'a str,
-    log_path: Option<&'a Path>,
-    sink: Option<Arc<dyn Sink>>,
-}
-
-impl<'a> Pumps<'a> {
-    /// Spawn `python_exe -m gremlins.spawn.child spec_path`, prefixing each
-    /// relayed record with `attempt`.
-    pub fn new(python_exe: &'a str, spec_path: &'a Path, attempt: &'a str) -> Self {
-        Pumps {
-            python_exe,
-            spec_path,
-            attempt,
-            log_path: None,
-            sink: None,
-        }
-    }
-
-    /// Also append the raw, unprefixed records to the log at `path`.
-    pub fn log(mut self, path: Option<&'a Path>) -> Self {
-        self.log_path = path;
-        self
-    }
-
-    /// Relay records through `sink` instead of straight to this process's
-    /// stdout.
-    pub fn sink(mut self, sink: Arc<dyn Sink>) -> Self {
-        self.sink = Some(sink);
-        self
-    }
-
-    /// Start the child and return it with its two pump handles.
-    ///
-    /// The child starts in its own process group so [`terminate_with_grace`] can
-    /// target it precisely, and with `kill_on_drop` so a dropped handle can
-    /// never leave it running. Each log is opened freshly per pump, so the two
-    /// streams never share a writer. The returned handles resolve once their
-    /// pipe reaches EOF; callers await the handles to finish relaying output.
-    pub async fn spawn(
-        self,
-    ) -> io::Result<(tokio::process::Child, Vec<tokio::task::JoinHandle<()>>)> {
-        let Pumps {
-            python_exe,
-            spec_path,
-            attempt,
-            log_path,
-            sink,
-        } = self;
-        let (child, stdout, stderr) = spawn_child_pipes(python_exe, spec_path)?;
-        let attempt = attempt.to_string();
-        let sink = sink.unwrap_or_else(|| Arc::new(StdoutSink));
-        let pumps = vec![
-            pump_pipe(stdout, attempt.clone(), sink.clone(), log_path),
-            pump_pipe(stderr, attempt, sink, log_path),
-        ];
-        Ok((child, pumps))
-    }
-}
-
-/// Relay one child pipe on a task of its own.
-fn pump_pipe(
-    stream: impl tokio::io::AsyncRead + Unpin + Send + 'static,
-    attempt: String,
-    sink: Arc<dyn Sink>,
-    log_path: Option<&Path>,
-) -> tokio::task::JoinHandle<()> {
-    let log = open_log(log_path);
-    tokio::spawn(async move {
-        let mut log = log;
-        pump_prefixed(stream, &attempt, sink.as_ref(), log.as_mut()).await;
-    })
-}
-
-/// Spawn the child and take its piped streams, without starting any pumps.
-///
-/// Split out from [`spawn_with_pumps`] so the pipes can be driven directly.
-fn spawn_child_pipes(
-    python_exe: &str,
-    spec_path: &Path,
-) -> io::Result<(
-    tokio::process::Child,
-    tokio::process::ChildStdout,
-    tokio::process::ChildStderr,
-)> {
-    let mut command = tokio::process::Command::new(python_exe);
-    command
-        .arg("-m")
-        .arg("gremlins.spawn.child")
-        .arg(spec_path)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.as_std_mut().process_group(0);
-    }
-
-    let mut child = command.spawn()?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| io::Error::other("child stdout was not piped"))?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| io::Error::other("child stderr was not piped"))?;
-    Ok((child, stdout, stderr))
-}
-
-/// Open an append-mode log sink, or `None` when there is no path or it cannot
-/// be opened: a missing log must never fail the child run.
-fn open_log(path: Option<&Path>) -> Option<std::fs::File> {
-    std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path?)
-        .ok()
-}
-
-/// Relay one child pipe to `stdout` and `log_file`, prefixing each record with
-/// `[prefix] `.
-///
-/// Reads in [`PUMP_CHUNK`] chunks and carries only the trailing partial record
-/// across reads, so the prefix is never inserted mid-line. The remainder is
-/// relayed at EOF, or once it outgrows [`MAX_PENDING_BYTES`]. A trailing bare
-/// `\r` is held back too: it may be the first half of a `\r\n` split across a
-/// read boundary.
-pub(crate) async fn pump_prefixed(
-    mut stream: impl tokio::io::AsyncRead + Unpin,
-    prefix: &str,
-    stdout: &dyn Sink,
-    mut log_file: Option<&mut std::fs::File>,
-) {
-    let mut decoder = Utf8Decoder::default();
-    let mut pending = String::new();
-    let mut buf = [0u8; PUMP_CHUNK];
-
-    loop {
-        let read = match stream.read(&mut buf).await {
-            Ok(0) => {
-                pending.push_str(&decoder.decode(&[], true));
-                emit_tail(prefix, pending, stdout, log_file.as_deref_mut());
-                return;
-            }
-            Ok(n) => n,
-            // A read error is terminal for this pipe; the child's exit status —
-            // not its log — decides the outcome.
-            Err(_) => return,
-        };
-        pending.push_str(&decoder.decode(&buf[..read], false));
-
-        for record in drain_records(&mut pending) {
-            emit_prefixed(prefix, &record, stdout, log_file.as_deref_mut());
-        }
-        if pending.len() > MAX_PENDING_BYTES {
-            let record = format!("{}\n", std::mem::take(&mut pending));
-            emit_prefixed(prefix, &record, stdout, log_file.as_deref_mut());
-        }
-    }
-}
-
-/// Emit the unterminated remainder: verbatim when it already ends in a carriage
-/// return, otherwise with a newline appended.
-fn emit_tail(
-    prefix: &str,
-    pending: String,
-    stdout: &dyn Sink,
-    log_file: Option<&mut std::fs::File>,
-) {
-    if pending.is_empty() {
-        return;
-    }
-    if pending.ends_with('\r') {
-        emit_prefixed(prefix, &pending, stdout, log_file);
-    } else {
-        emit_prefixed(prefix, &format!("{pending}\n"), stdout, log_file);
-    }
-}
-
-/// Re-emit one whole record: prefixed to the sink, raw to the log.
-///
-/// Failures on either receiver are swallowed: a broken pipe or log must not kill
-/// the pump and strand the child.
-///
-/// The record is handed over whole rather than assembled in place, in one call
-/// per receiver. [`Sink`] is the funnel for the prefixed copy — several pumps
-/// share one sink — and the log is one `write_all` so a record that straddles the
-/// `[prefix] ` label cannot be split by a short write, nor stranded if a later
-/// write fails.
-fn emit_prefixed(
-    prefix: &str,
-    record: &str,
-    stdout: &dyn Sink,
-    log_file: Option<&mut std::fs::File>,
-) {
-    let _ = stdout.write(&format!("[{prefix}] {record}"));
-    if let Some(file) = log_file {
-        let _ = append(file, record.as_bytes());
-    }
-}
-
-/// Append `bytes` to `file` and flush, so a reader tailing the log sees the
-/// record as soon as it is relayed.
-fn append(file: &mut std::fs::File, bytes: &[u8]) -> io::Result<()> {
-    file.write_all(bytes)?;
-    file.flush()
-}
-
-/// Move every complete record out of `pending`, leaving only the unterminated
-/// remainder. Each record includes its `\r\n`, `\r`, or `\n` terminator.
-fn drain_records(pending: &mut String) -> Vec<String> {
-    let mut records = Vec::new();
-    let mut start = 0;
-    while let Some(end) = next_terminated_record(&pending[start..]) {
-        records.push(pending[start..start + end].to_string());
-        start += end;
-    }
-    if start > 0 {
-        pending.drain(..start);
-    }
-    records
-}
-
-/// Length of the first terminated record in `s`, terminator included.
-///
-/// `None` means `s` holds only an unterminated remainder — or ends in a lone
-/// `\r`, which may yet prove to be the first half of a `\r\n` split across a
-/// read boundary, so it too must be held back.
-fn next_terminated_record(s: &str) -> Option<usize> {
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\n' => return Some(i + 1),
-            b'\r' if i + 1 < bytes.len() => {
-                return Some(if bytes[i + 1] == b'\n' { i + 2 } else { i + 1 });
-            }
-            b'\r' => return None,
-            _ => i += 1,
-        }
-    }
-    None
-}
-
-/// A minimal incremental UTF-8 decoder: multibyte sequences split across reads
-/// are carried forward, and malformed bytes become U+FFFD — matching Python's
-/// `codecs.getincrementaldecoder("utf-8")("replace")`.
-#[derive(Default)]
-struct Utf8Decoder {
-    /// Bytes seen but not yet decodable on their own.
-    carry: Vec<u8>,
-}
-
-impl Utf8Decoder {
-    /// Decode `chunk` on top of [`Self::carry`], replacing malformed bytes with
-    /// U+FFFD. Decoding continues past every malformed sequence in the buffer; a
-    /// truncated trailing sequence is held back for the next chunk — or, at
-    /// `eof`, replaced too.
-    fn decode(&mut self, chunk: &[u8], eof: bool) -> String {
-        self.carry.extend_from_slice(chunk);
-        let mut text = String::new();
-        loop {
-            match std::str::from_utf8(&self.carry) {
-                Ok(valid) => {
-                    text.push_str(valid);
-                    self.carry.clear();
-                    return text;
-                }
-                Err(err) => {
-                    let valid = err.valid_up_to();
-                    text.push_str(
-                        std::str::from_utf8(&self.carry[..valid])
-                            .expect("valid_up_to marks a valid UTF-8 prefix"),
-                    );
-                    match err.error_len() {
-                        // Malformed: replace it and keep decoding what follows.
-                        Some(len) => {
-                            text.push('\u{FFFD}');
-                            self.carry.drain(..valid + len);
-                        }
-                        // Truncated: the tail may be completed by the next chunk.
-                        None => {
-                            if eof {
-                                text.push('\u{FFFD}');
-                                self.carry.clear();
-                            } else {
-                                self.carry.drain(..valid);
-                            }
-                            return text;
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
-
-    #[test]
-    fn test_run_success() {
-        let r = run(&["true".to_string()], None, false, None).unwrap();
-        assert_eq!(r.returncode, 0);
-    }
-
-    #[test]
-    fn test_run_failure_no_check() {
-        let r = run(&["false".to_string()], None, false, None).unwrap();
-        assert_ne!(r.returncode, 0);
-    }
-
-    #[test]
-    fn test_run_check_raises() {
-        let err = run(&["false".to_string()], None, true, None).unwrap_err();
-        match err {
-            ProcError::CalledProcessError(..) => {}
-            _ => panic!("expected CalledProcessError, got {err}"),
-        }
-    }
-
-    #[test]
-    fn test_run_captures_stdout() {
-        let r = run(
-            &["echo".to_string(), "hello".to_string()],
-            None,
-            false,
-            None,
-        )
-        .unwrap();
-        assert_eq!(String::from_utf8_lossy(&r.stdout).trim(), "hello");
-    }
-
-    #[test]
-    fn test_run_captures_stderr() {
-        let r = run(
-            &[
-                "sh".to_string(),
-                "-c".to_string(),
-                "echo err >&2".to_string(),
-            ],
-            None,
-            false,
-            None,
-        )
-        .unwrap();
-        assert!(String::from_utf8_lossy(&r.stderr).contains("err"));
-    }
-
-    #[test]
-    fn test_run_timeout_accumulates_partial_output() {
-        let err = run(
-            &[
-                "sh".to_string(),
-                "-c".to_string(),
-                "echo start; sleep 10".to_string(),
-            ],
-            None,
-            false,
-            Some(0.1),
-        )
-        .unwrap_err();
-        match err {
-            ProcError::TimeoutExpired(_, stdout, _) => {
-                assert!(
-                    stdout.windows(5).any(|w| w == b"start"),
-                    "partial stdout should contain 'start', got: {:?}",
-                    String::from_utf8_lossy(&stdout)
-                );
-            }
-            _ => panic!("expected TimeoutExpired, got {err}"),
-        }
-    }
-
-    #[test]
-    fn test_run_timeout_large_output() {
-        // Generate output larger than the OS pipe buffer (~64KB) under a
-        // generous timeout to verify pipes are drained concurrently.
-        let err = run(
-            &[
-                "sh".to_string(),
-                "-c".to_string(),
-                "dd if=/dev/zero bs=131072 count=1 2>/dev/null; sleep 10".to_string(),
-            ],
-            None,
-            false,
-            Some(0.2),
-        )
-        .unwrap_err();
-        match err {
-            ProcError::TimeoutExpired(_, stdout, _) => {
-                assert!(!stdout.is_empty(), "large output should not block");
-            }
-            _ => panic!("expected TimeoutExpired, got {err}"),
-        }
-    }
-
-    #[test]
-    fn test_run_invalid_timeout_negative() {
-        let err = run(&["true".to_string()], None, false, Some(-1.0)).unwrap_err();
-        match err {
-            ProcError::InvalidTimeout(_) => {}
-            _ => panic!("expected InvalidTimeout, got {err}"),
-        }
-    }
-
-    #[test]
-    fn test_run_empty_cmd() {
-        let err = run(&[], None, false, None).unwrap_err();
-        match err {
-            ProcError::EmptyCommand => {}
-            _ => panic!("expected EmptyCommand, got {err}"),
-        }
-    }
-
-    #[test]
-    fn test_run_with_cwd() {
-        let r = run(&["pwd".to_string()], Some(Path::new("/")), false, None).unwrap();
-        assert_eq!(String::from_utf8_lossy(&r.stdout).trim(), "/");
-    }
 
     #[test]
     fn test_run_with_env_replaces_environment() {
@@ -1587,123 +800,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_run_missing_command() {
-        let err = run(
-            &["_nonexistent_command_xyzzy_".to_string()],
-            None,
-            false,
-            None,
-        )
-        .unwrap_err();
-        match err {
-            ProcError::Io(e) => {
-                #[cfg(unix)]
-                assert_eq!(e.kind(), io::ErrorKind::NotFound);
-            }
-            _ => panic!("expected Io error, got {err}"),
-        }
-    }
-
-    // -- terminate_with_grace tests --
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn test_terminate_with_grace_sigterm_kills() {
-        let mut child = tokio::process::Command::new("sh")
-            .arg("-c")
-            .arg("sleep 10")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
-        let pid = child.id().unwrap();
-        // The process should die from SIGTERM within the grace window.
-        terminate_with_grace(pid, 0.5).await;
-        let status = child.wait().await.unwrap();
-        assert!(!status.success());
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn test_terminate_with_grace_grace_expires_sigkill() {
-        let mut child = tokio::process::Command::new("sh")
-            .arg("-c")
-            .arg("trap '' TERM; sleep 10")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
-        let pid = child.id().unwrap();
-        // Very short grace forces SIGKILL path.
-        terminate_with_grace(pid, 0.05).await;
-        let status = child.wait().await.unwrap();
-        // SIGKILL produces a signal exit, not a normal exit.
-        assert!(!status.success());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn test_terminate_with_grace_blocking_sigterm_kills() {
-        // The blocking variant must work without any async runtime context.
-        let mut child = std::process::Command::new("sleep")
-            .arg("10")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
-        let pid = child.id();
-        terminate_with_grace_blocking(pid, 0.5);
-        let status = child.wait().unwrap();
-        assert!(!status.success());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn test_terminate_with_grace_blocking_escalates_to_sigkill() {
-        let mut child = std::process::Command::new("sh")
-            .arg("-c")
-            .arg("trap '' TERM; sleep 10")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
-        let pid = child.id();
-        terminate_with_grace_blocking(pid, 0.05);
-        let status = child.wait().unwrap();
-        assert!(!status.success());
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn test_terminate_with_grace_cancellation_safety() {
-        let mut child = tokio::process::Command::new("sh")
-            .arg("-c")
-            .arg("trap '' TERM; sleep 10")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
-        let pid = child.id().unwrap();
-        // Spawn terminate_with_grace and cancel the outer task.
-        let handle = tokio::spawn(async move {
-            terminate_with_grace(pid, 0.5).await;
-        });
-        // Wait long enough for the inner kill-task to start and send SIGTERM.
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        handle.abort();
-        let _ = handle.await;
-        // The child should still be killed even though we cancelled.
-        let status = tokio::time::timeout(Duration::from_secs(3), child.wait())
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(!status.success());
-    }
-
     // -- run_shell_async tests --
 
     #[tokio::test]
@@ -1722,34 +818,75 @@ mod tests {
         assert_eq!(String::from_utf8_lossy(&r.stdout).trim(), "hello");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn test_run_shell_async_timeout_kills_grandchildren() {
-        let err = run_shell_async("sleep 60 & sleep 60", None, None, Some(0.1), None, None)
-            .await
-            .unwrap_err();
-        match err {
-            ProcError::TimeoutExpired(..) => {}
-            _ => panic!("expected TimeoutExpired, got {err}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn test_run_shell_async_large_output() {
+        let dir = tempfile::tempdir().unwrap();
         let err = run_shell_async(
-            "dd if=/dev/zero bs=131072 count=1 2>/dev/null; sleep 10",
+            "bash -c 'echo $$ > grandchild.pid; exec sleep 60' & wait",
+            Some(dir.path()),
             None,
-            None,
-            Some(0.2),
+            Some(1.0),
             None,
             None,
         )
         .await
         .unwrap_err();
-        match err {
-            ProcError::TimeoutExpired(_, stdout, _) => {
-                assert!(!stdout.is_empty(), "large output should not block");
+        assert!(matches!(err, ProcError::TimeoutExpired(..)));
+        let pid: i32 = std::fs::read_to_string(dir.path().join("grandchild.pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if unsafe { libc::kill(pid, 0) } == -1 {
+                assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+                break;
             }
-            _ => panic!("expected TimeoutExpired, got {err}"),
+            if Instant::now() >= deadline {
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                }
+                panic!("grandchild {pid} survived the timeout");
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn test_logged_commands_redact_displayed_secrets() {
+        use crate::executor::state::ProcessStreamFixture;
+        let dir = tempfile::tempdir().unwrap();
+        let store = ProcessStreamFixture::new(&dir);
+        let env = HashMap::from([
+            ("GREMLINS_API_TOKEN".into(), "private-token-value".into()),
+            ("GREMLINS_NAME".into(), "visible-name".into()),
+        ]);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let result = run_logged_commands(
+            "redaction",
+            &["echo ${GREMLINS_API_TOKEN} ${GREMLINS_NAME}".into()],
+            dir.path(),
+            &env,
+            &env,
+            None,
+            Some(store.append().await.unwrap()),
+            Some(tx),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.rc, 0);
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            events.push(event.text);
+        }
+        let log = store.text();
+        assert!(log.contains("resolved: echo [redacted] visible-name"));
+        for text in [log, result.output, events.join("\n")] {
+            assert!(text.contains("--- cmd 1/1: echo [redacted] visible-name ---"));
+            assert!(text.contains("private-token-value visible-name\n"));
+            assert_eq!(text.matches("private-token-value").count(), 1);
         }
     }
 
@@ -2015,151 +1152,5 @@ mod tests {
             writer.batches,
             vec![b"first\n".to_vec(), b"second\n".to_vec()]
         );
-    }
-
-    // -- pump_prefixed tests --
-
-    /// Feed `chunks` through a duplex pipe, then run the pump and return the
-    /// prefixed records it produced and the raw records it wrote to its log.
-    async fn pump(chunks: &[&[u8]], prefix: &str) -> (Vec<String>, Vec<u8>) {
-        use std::io::{Seek, SeekFrom};
-        use tokio::io::AsyncWriteExt;
-        let (mut writer, reader) = tokio::io::duplex(MAX_PENDING_BYTES * 2);
-        for chunk in chunks {
-            writer.write_all(chunk).await.unwrap();
-        }
-        drop(writer);
-        let inner = RecordingSink::new();
-        let mut log = tempfile::tempfile().unwrap();
-        pump_prefixed(reader, prefix, inner.as_ref(), Some(&mut log)).await;
-        let mut raw = Vec::new();
-        log.seek(SeekFrom::Start(0)).unwrap();
-        log.read_to_end(&mut raw).unwrap();
-        (inner.writes(), raw)
-    }
-
-    #[tokio::test]
-    async fn test_pump_prefixed_basic() {
-        let (stdout, log) = pump(&[b"one\ntwo\n"], "p").await;
-        assert_eq!(stdout, ["[p] one\n", "[p] two\n"]);
-        assert_eq!(log, b"one\ntwo\n");
-    }
-
-    #[tokio::test]
-    async fn test_pump_prefixed_partial_line_flushed_at_eof() {
-        let (stdout, log) = pump(&[b"no newline"], "p").await;
-        assert_eq!(stdout, ["[p] no newline\n"]);
-        assert_eq!(log, b"no newline\n");
-    }
-
-    #[tokio::test]
-    async fn test_pump_prefixed_crlf_is_one_record() {
-        let (stdout, log) = pump(&[b"one\rtwo\r\n"], "p").await;
-        assert_eq!(stdout, ["[p] one\r", "[p] two\r\n"]);
-        assert_eq!(log, b"one\rtwo\r\n");
-    }
-
-    #[tokio::test]
-    async fn test_pump_prefixed_holds_terminal_cr_across_reads() {
-        // The `\r` must not be emitted on its own: it is the first half of a
-        // CRLF split across the read boundary.
-        let (stdout, log) = pump(&[b"one\r", b"\ntwo\n"], "p").await;
-        assert_eq!(stdout, ["[p] one\r\n", "[p] two\n"]);
-        assert_eq!(log, b"one\r\ntwo\n");
-    }
-
-    #[tokio::test]
-    async fn test_pump_prefixed_flushes_bare_cr_at_eof() {
-        let (stdout, log) = pump(&[b"one\r"], "p").await;
-        assert_eq!(stdout, ["[p] one\r"]);
-        assert_eq!(log, b"one\r");
-    }
-
-    #[tokio::test]
-    async fn test_pump_prefixed_joins_multibyte_across_reads() {
-        let (stdout, log) = pump(&[b"caf\xc3", b"\xa9\n"], "p").await;
-        assert_eq!(stdout, ["[p] caf\u{e9}\n"]);
-        assert_eq!(log, "caf\u{e9}\n".as_bytes());
-    }
-
-    #[tokio::test]
-    async fn test_pump_prefixed_flushes_oversized_pending() {
-        let blob = vec![b'x'; MAX_PENDING_BYTES + 10];
-        let (stdout, log) = pump(&[&blob], "p").await;
-        assert_eq!(log.len(), blob.len() + 1);
-        assert_eq!(&log[..blob.len()], blob.as_slice());
-        assert_eq!(log[blob.len()], b'\n');
-        assert_eq!(stdout, [format!("[p] {}\n", "x".repeat(blob.len()))]);
-    }
-
-    #[test]
-    fn test_next_terminated_record() {
-        assert_eq!(next_terminated_record("ab\ncd"), Some(3));
-        assert_eq!(next_terminated_record("ab\r\ncd"), Some(4));
-        assert_eq!(next_terminated_record("ab\rcd"), Some(3));
-        assert_eq!(next_terminated_record("ab\r"), None);
-        assert_eq!(next_terminated_record("abc"), None);
-    }
-
-    #[test]
-    fn test_drain_records_holds_partial() {
-        let mut pending = String::from("one\ntwo\r\nthree");
-        assert_eq!(drain_records(&mut pending), vec!["one\n", "two\r\n"]);
-        assert_eq!(pending, "three");
-    }
-
-    #[test]
-    fn test_utf8_decoder_replaces_every_invalid_byte() {
-        let mut decoder = Utf8Decoder::default();
-        assert_eq!(decoder.decode(b"\xff\xfe", false), "\u{FFFD}\u{FFFD}");
-        assert!(decoder.carry.is_empty());
-    }
-
-    #[test]
-    fn test_utf8_decoder_keeps_text_after_invalid_byte() {
-        let mut decoder = Utf8Decoder::default();
-        assert_eq!(decoder.decode(b"\xffok", false), "\u{FFFD}ok");
-    }
-
-    #[test]
-    fn test_utf8_decoder_carries_truncated_tail() {
-        let mut decoder = Utf8Decoder::default();
-        assert_eq!(decoder.decode(b"ok\xE2\x82", false), "ok");
-        assert_eq!(decoder.decode(b"\xAC", false), "\u{20AC}");
-    }
-
-    #[test]
-    fn test_utf8_decoder_replaces_unfinished_tail_at_eof() {
-        let mut decoder = Utf8Decoder::default();
-        assert_eq!(decoder.decode(b"ok\xE2", false), "ok");
-        assert_eq!(decoder.decode(&[], true), "\u{FFFD}");
-        assert!(decoder.carry.is_empty());
-    }
-
-    /// A [`Sink`] that keeps every record it is handed.
-    ///
-    /// The records stay separate, so a test can assert exactly how the pump
-    /// framed its output — and, together with the log, that the two receivers
-    /// saw the same records in the same order.
-    #[derive(Default)]
-    struct RecordingSink {
-        writes: Mutex<Vec<String>>,
-    }
-
-    impl RecordingSink {
-        fn new() -> Arc<Self> {
-            Arc::new(Self::default())
-        }
-
-        fn writes(&self) -> Vec<String> {
-            self.writes.lock().unwrap().clone()
-        }
-    }
-
-    impl Sink for RecordingSink {
-        fn write(&self, record: &str) -> io::Result<()> {
-            self.writes.lock().unwrap().push(record.to_string());
-            Ok(())
-        }
     }
 }
