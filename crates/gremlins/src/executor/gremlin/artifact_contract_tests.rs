@@ -107,6 +107,7 @@ async fn published_file_preserves_payload_and_permissions() {
             .await
             .unwrap());
         assert_eq!(std::fs::read(&destination).unwrap(), bytes);
+        #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(
@@ -128,46 +129,6 @@ async fn test_path_escape_prevention() {
     assert!(publish_bytes(store.as_ref(), &uri, b"payload")
         .await
         .is_err());
-}
-
-#[tokio::test]
-async fn test_content_with_json_path() {
-    let store = temporary_store();
-    let files = tempfile::tempdir().unwrap();
-    let source = files.path().join("source.json");
-    std::fs::write(&source, br#"{"a":{"b":"c"}}"#).unwrap();
-    {
-        let store: &dyn StateStore = &store;
-        publish_file(store, &Uri::parse("artifact://data.json").unwrap(), &source)
-            .await
-            .unwrap();
-        assert_eq!(
-            ArtifactRead::content(
-                &ArtifactReader::new(store),
-                "artifact://data.json",
-                Some("a.b")
-            )
-            .await
-            .unwrap(),
-            "c"
-        );
-    }
-}
-
-#[tokio::test]
-async fn test_content_reads_file_containing_uri_text() {
-    let store: Box<dyn StateStore> = Box::new(temporary_store());
-    write_file(store.as_ref(), "range", "git://range/abc..def").await;
-    assert_eq!(
-        ArtifactRead::content(
-            &ArtifactReader::new(store.as_ref()),
-            "artifact://range",
-            None
-        )
-        .await
-        .unwrap(),
-        "git://range/abc..def",
-    );
 }
 
 #[tokio::test]

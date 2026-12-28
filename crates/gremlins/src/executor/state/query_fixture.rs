@@ -46,10 +46,6 @@ impl QueryDiskEvidence {
         std::fs::read(self.directory.join("state.json")).unwrap()
     }
 
-    pub(in crate::executor) fn write_diagnostic(&self, suffix: &str, bytes: &[u8]) {
-        super::marker_fixture::write_diagnostic_bytes(&self.directory, suffix, bytes).unwrap();
-    }
-
     pub(in crate::executor) fn second_sibling(&self, checkpoint: &[u8]) -> Self {
         let directory = self.directory.with_file_name(&self.second_leaf);
         std::fs::create_dir_all(&directory).unwrap();

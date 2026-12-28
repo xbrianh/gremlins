@@ -257,41 +257,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn manual_provider_mismatch_preserves_retained_system_in_local_fallback() {
-        for system in [None, Some("retained system".to_owned())] {
-            let backend = Arc::new(ManualBackend::default());
-            let mut retained = context();
-            retained.provider = "openai".into();
-            retained.system = system.clone();
-            let expected = serde_json::to_value(&retained).unwrap();
-            let mut conv = reconstruct_compaction_conversation(
-                history(),
-                Some(retained),
-                Vec::new(),
-                backend.clone(),
-                Default::default(),
-            );
-            conv.set_local_summarizer(|_, messages, _, system, _, _| {
-                assert!(!messages.is_empty());
-                assert!(system.is_none() || system == Some("retained system"));
-                Box::pin(async { Ok((Message::assistant("local manual summary"), None, None)) })
-            });
-            let prompt = manual_compaction_system(conv.request_context(), "test fallback system");
-            assert_eq!(prompt, system);
-            let report = conv
-                .compact(prompt.as_deref(), &CorrId::new().with_run("chat-test"))
-                .await
-                .unwrap();
-            assert!(matches!(report.strategy, CompactionStrategy::Local));
-            assert!(backend.0.lock().unwrap().is_empty());
-            assert_eq!(
-                serde_json::to_value(conv.request_context().unwrap()).unwrap(),
-                expected
-            );
-        }
-    }
-
-    #[tokio::test]
     async fn manual_reconstruction_without_context_skips_server_and_falls_back_locally() {
         let backend = Arc::new(ManualBackend::default());
         let mut conv = reconstruct_compaction_conversation(

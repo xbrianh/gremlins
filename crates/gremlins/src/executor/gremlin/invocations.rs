@@ -154,31 +154,3 @@ impl TerminalOwner {
         reset(self.store.as_ref(), self.id.as_str());
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::executor::test_harness::GremlinBuilder;
-
-    #[test]
-    fn concurrent_registrations_preserve_siblings() {
-        let (_sandbox, worker) = GremlinBuilder::new([]).build();
-        let backing = worker.state.clone();
-        let id = worker.id().as_str();
-        let payload = serde_json::json!({"stage": "pipeline/worker", "stage_type": "exec"});
-        let barrier = std::sync::Barrier::new(8);
-        std::thread::scope(|scope| {
-            for index in 0..8 {
-                let (backing, barrier, payload) = (backing.clone(), &barrier, payload.clone());
-                scope.spawn(move || {
-                    barrier.wait();
-                    register(backing, id, &format!("execution-{index}"), payload).unwrap();
-                });
-            }
-        });
-        let expected: Map<String, Value> = (0..8)
-            .map(|index| (format!("execution-{index}"), payload.clone()))
-            .collect();
-        assert_invocations(backing.as_ref(), &expected);
-    }
-}

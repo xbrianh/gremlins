@@ -4,8 +4,6 @@ use std::io;
 use std::path::Path;
 
 #[cfg(test)]
-use super::blob_names::DiagnosticSlot;
-#[cfg(test)]
 use super::contracts::MarkerSlot;
 use super::contracts::FINISHED_MARKER;
 
@@ -38,16 +36,4 @@ pub(in crate::executor::ownership::state) fn self_referential_finished_symlink(d
 #[cfg(test)]
 pub(in crate::executor::ownership::state) fn write_closed(directory: &Path) -> io::Result<()> {
     fs::write(directory.join(MarkerSlot::CLOSED.blob_name()), b"")
-}
-
-#[cfg(test)]
-pub(in crate::executor::ownership::state) fn write_diagnostic_bytes(
-    directory: &Path,
-    suffix: &str,
-    bytes: &[u8],
-) -> io::Result<()> {
-    fs::write(
-        directory.join(DiagnosticSlot::new(suffix).blob_name()),
-        bytes,
-    )
 }

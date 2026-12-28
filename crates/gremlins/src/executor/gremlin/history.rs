@@ -76,17 +76,8 @@ pub(in crate::executor) fn materialize(store: &dyn StateStore) -> Map<String, Va
     state
 }
 
-#[cfg(test)]
-std::thread_local! {
-    pub(in crate::executor) static REPLAYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
 fn replay_boundary(state: &Map<String, Value>) -> Result<Option<u64>, StateError> {
     let boundary = boundary(state)?;
-    #[cfg(test)]
-    if boundary.is_some() {
-        REPLAYS.set(REPLAYS.get() + 1);
-    }
     Ok(boundary)
 }
 

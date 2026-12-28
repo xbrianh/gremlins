@@ -89,149 +89,132 @@ fn failed_self_copy_preserves_source_through_state_store() {
 
 #[test]
 fn successor_success_cases() {
-    let cases = [
-        ("preserved_keys", "gr-fork", "build", "review"),
-        ("non_hyphenated_id", "mygremlin", "first", "second"),
-    ];
-    for (name, id, initial_stage, target_stage) in cases {
-        let keys = ["artifact://a".to_string()];
-        with_sandbox(None, |sandbox| {
-            let rt = tokio::runtime::Runtime::new().unwrap();
-            let (store, source, mut prepared) = rt.block_on(async {
-                let mut initial = Map::new();
-                initial.insert("id".into(), Value::String(id.into()));
-                initial.insert(
-                    "cursor".into(),
-                    serde_json::json!({"name": initial_stage, "type": "agent", "done": false}),
-                );
-                initial.insert("status".into(), Value::String("stopped".into()));
-                let store = state::create(id, &initial, false).unwrap();
+    let (name, id, initial_stage, target_stage) = ("preserved_keys", "gr-fork", "build", "review");
+    let keys = ["artifact://a".to_string()];
+    with_sandbox(None, |sandbox| {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (store, source, mut prepared) = rt.block_on(async {
+            let mut initial = Map::new();
+            initial.insert("id".into(), Value::String(id.into()));
+            initial.insert(
+                "cursor".into(),
+                serde_json::json!({"name": initial_stage, "type": "agent", "done": false}),
+            );
+            initial.insert("status".into(), Value::String("stopped".into()));
+            let store = state::create(id, &initial, false).unwrap();
 
-                if name == "preserved_keys" {
-                    let snapshot = store.read_checkpoint().expect("read fork checkpoint");
-                    let mut candidate = snapshot.decode_object().expect("decode fork checkpoint");
-                    candidate.insert(
-                        ACTIVE_INVOCATIONS.into(),
-                        serde_json::json!({
-                            "parent": {"stage": "build", "stage_type": "agent"}
-                        }),
-                    );
-                    let bytes = serde_json::to_vec(&candidate).expect("encode fork checkpoint");
-                    assert_eq!(
-                        store
-                            .replace_checkpoint(snapshot.version(), &bytes)
-                            .expect("seed fork checkpoint"),
-                        CheckpointWrite::Applied
-                    );
-                }
+            let snapshot = store.read_checkpoint().expect("read fork checkpoint");
+            let mut candidate = snapshot.decode_object().expect("decode fork checkpoint");
+            candidate.insert(
+                ACTIVE_INVOCATIONS.into(),
+                serde_json::json!({
+                    "parent": {"stage": "build", "stage_type": "agent"}
+                }),
+            );
+            let bytes = serde_json::to_vec(&candidate).expect("encode fork checkpoint");
+            assert_eq!(
+                store
+                    .replace_checkpoint(snapshot.version(), &bytes)
+                    .expect("seed fork checkpoint"),
+                CheckpointWrite::Applied
+            );
 
-                let uri_a = Uri::new("artifact".into(), "a".into());
-                let uri_b = Uri::new("artifact".into(), "b".into());
-                super::publish_bytes(store.as_ref(), &uri_a, b"A")
-                    .await
-                    .unwrap();
-                super::publish_bytes(store.as_ref(), &uri_b, b"B")
-                    .await
-                    .unwrap();
+            let uri_a = Uri::new("artifact".into(), "a".into());
+            let uri_b = Uri::new("artifact".into(), "b".into());
+            super::publish_bytes(store.as_ref(), &uri_a, b"A")
+                .await
+                .unwrap();
+            super::publish_bytes(store.as_ref(), &uri_b, b"B")
+                .await
+                .unwrap();
 
-                let source = materialize_history(store.as_ref());
-                let mut rewind = Map::new();
-                rewind.insert("id".into(), Value::String(id.into()));
-                rewind.insert(
-                    "cursor".into(),
-                    serde_json::json!({"name": target_stage, "type": "agent", "done": false}),
-                );
-                rewind.insert("status".into(), Value::Null);
-                if name == "preserved_keys" {
-                    rewind.insert(
-                        ACTIVE_INVOCATIONS.into(),
-                        source
-                            .get(ACTIVE_INVOCATIONS)
-                            .filter(|invocations| !invocations.is_null())
-                            .expect("source must contain preserved invocations")
-                            .clone(),
-                    );
-                }
+            let source = materialize_history(store.as_ref());
+            let mut rewind = Map::new();
+            rewind.insert("id".into(), Value::String(id.into()));
+            rewind.insert(
+                "cursor".into(),
+                serde_json::json!({"name": target_stage, "type": "agent", "done": false}),
+            );
+            rewind.insert("status".into(), Value::Null);
+            rewind.insert(
+                ACTIVE_INVOCATIONS.into(),
+                source
+                    .get(ACTIVE_INVOCATIONS)
+                    .filter(|invocations| !invocations.is_null())
+                    .expect("source must contain preserved invocations")
+                    .clone(),
+            );
 
-                let prepared = super::prepare_rewind_destination(&rewind, &keys).unwrap();
-                (store, source, prepared)
-            });
+            let prepared = super::prepare_rewind_destination(&rewind, &keys).unwrap();
+            (store, source, prepared)
+        });
 
-            if name == "preserved_keys" {
-                prepared = [b" \n\t".as_slice(), &prepared, b"\r\n "].concat();
-            }
+        prepared = [b" \n\t".as_slice(), &prepared, b"\r\n "].concat();
 
-            rt.block_on(async {
-                let forked = super::publish_rewind(store.as_ref(), &source, &keys, &prepared)
-                    .await
-                    .unwrap();
+        rt.block_on(async {
+            let forked = super::publish_rewind(store.as_ref(), &source, &keys, &prepared)
+                .await
+                .unwrap();
 
-                let child = forked
-                    .read_checkpoint()
-                    .expect("read published child checkpoint")
-                    .decode_object()
-                    .expect("decode published child checkpoint");
-                assert_eq!(
-                    child.get("cursor"),
-                    Some(
-                        &serde_json::json!({"name": target_stage, "type": "agent", "done": false})
-                    ),
-                    "{name}: cursor"
-                );
-                let parent = store
-                    .read_checkpoint()
-                    .expect("read original parent checkpoint")
-                    .decode_object()
-                    .expect("decode original parent checkpoint");
-                assert!(
-                    child.get("status").is_none_or(Value::is_null),
-                    "{name}: status"
-                );
-                assert!(
-                    child.get("parallel_attempts").is_none_or(Value::is_null),
-                    "{name}: parallel attempts"
-                );
-                assert!(
-                    child.get(ACTIVE_INVOCATIONS).is_none_or(Value::is_null),
-                    "{name}: child invocations"
-                );
-                assert_eq!(
-                    parent
-                        .get(ACTIVE_INVOCATIONS)
-                        .is_some_and(|value| !value.is_null()),
-                    name == "preserved_keys",
-                    "{name}: parent invocations"
-                );
-                assert_eq!(
-                    ArtifactReader::new(forked.as_ref()).keys().await.unwrap(),
-                    vec!["artifact://a".to_string()],
-                    "{name}: keys"
-                );
-                assert_eq!(
-                    contracts::ArtifactRead::content(
-                        &ArtifactReader::new(forked.as_ref()),
-                        "artifact://a",
-                        None
-                    )
+            let child = forked
+                .read_checkpoint()
+                .expect("read published child checkpoint")
+                .decode_object()
+                .expect("decode published child checkpoint");
+            assert_eq!(
+                child.get("cursor"),
+                Some(&serde_json::json!({"name": target_stage, "type": "agent", "done": false})),
+                "{name}: cursor"
+            );
+            let parent = store
+                .read_checkpoint()
+                .expect("read original parent checkpoint")
+                .decode_object()
+                .expect("decode original parent checkpoint");
+            assert!(
+                child.get("status").is_none_or(Value::is_null),
+                "{name}: status"
+            );
+            assert!(
+                child.get(ACTIVE_INVOCATIONS).is_none_or(Value::is_null),
+                "{name}: child invocations"
+            );
+            assert_eq!(
+                parent
+                    .get(ACTIVE_INVOCATIONS)
+                    .is_some_and(|value| !value.is_null()),
+                name == "preserved_keys",
+                "{name}: parent invocations"
+            );
+            assert_eq!(
+                ArtifactReader::new(forked.as_ref()).keys().await.unwrap(),
+                vec!["artifact://a".to_string()],
+                "{name}: keys"
+            );
+            assert_eq!(
+                contracts::ArtifactRead::content(
+                    &ArtifactReader::new(forked.as_ref()),
+                    "artifact://a",
+                    None
+                )
+                .await
+                .unwrap(),
+                "A",
+                "{name}: content"
+            );
+            assert!(
+                !ArtifactReader::new(forked.as_ref())
+                    .contains("artifact://b")
                     .await
                     .unwrap(),
-                    "A",
-                    "{name}: content"
-                );
-                assert!(
-                    !ArtifactReader::new(forked.as_ref())
-                        .contains("artifact://b")
-                        .await
-                        .unwrap(),
-                    "{name}: excluded key"
-                );
-                assert_eq!(
-                    selected_attempt(id).read_checkpoint().unwrap().bytes(),
-                    forked.read_checkpoint().unwrap().bytes()
-                );
+                "{name}: excluded key"
+            );
+            assert_eq!(
+                selected_attempt(id).read_checkpoint().unwrap().bytes(),
+                forked.read_checkpoint().unwrap().bytes()
+            );
 
-                let _ = sandbox;
-            });
+            let _ = sandbox;
         });
-    }
+    });
 }

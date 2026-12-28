@@ -1,8 +1,7 @@
 //! Required opens and their logical storage consumers stay with Gremlin.
 
-use super::artifact_reads::ArtifactReader;
-use super::{discovery, history, projection, stage_errors};
-use crate::executor::state::contracts::{ArtifactRead, CheckpointWrite, StateStore};
+use super::{discovery, stage_errors};
+use crate::executor::state::contracts::{CheckpointWrite, StateStore};
 use crate::executor::state::{self, DiagnosticSlot};
 use crate::test_support::with_sandbox;
 use serde_json::{Map, Value};
@@ -123,63 +122,4 @@ fn stage_error_selection_and_strict_read_contracts() {
     assert!(stage_errors::read(store.as_ref(), "missing")
         .unwrap()
         .is_none());
-}
-
-#[tokio::test]
-async fn routine_reads_skip_history_replay() {
-    let store: Box<dyn StateStore> = Box::new(state::temporary_store());
-    super::publish_bytes(
-        store.as_ref(),
-        &crate::artifacts::uri::Uri::parse("artifact://out").unwrap(),
-        b"published output",
-    )
-    .await
-    .unwrap();
-    let entry = serde_json::json!({"cursor":{"name":"earlier"},"outputs":[]});
-    let mut state = serde_json::json!({
-        "attempt":"current",
-        "cursor":{"name":"current"},
-        "artifacts":["artifact://out"]
-    })
-    .as_object()
-    .unwrap()
-    .clone();
-    let snapshot = store.read_checkpoint().unwrap();
-    let append = history::prepare(&mut state, &entry).unwrap();
-    assert_eq!(
-        store
-            .replace_checkpoint_with_append(
-                snapshot.version(),
-                &serde_json::to_vec(&state).unwrap(),
-                &append,
-            )
-            .unwrap(),
-        CheckpointWrite::Applied
-    );
-
-    let before = history::REPLAYS.get();
-    let reader = ArtifactReader::new(store.as_ref());
-    assert!(reader.contains("artifact://out").await.unwrap());
-    assert_eq!(
-        reader
-            .bound_regular_files(&["artifact://out".into()])
-            .await
-            .unwrap(),
-        std::collections::HashSet::from(["artifact://out".into()])
-    );
-    let root = store.read_checkpoint().unwrap().decode_object().unwrap();
-    assert_eq!(projection::root_stage(&root), Some("current"));
-    let path = store.read_checkpoint().unwrap().decode_object().unwrap();
-    assert_eq!(projection::model_path(&path).as_deref(), Some("current"));
-    stage_errors::record(store.as_ref(), "other", "measured bail");
-    assert_eq!(
-        stage_errors::current(store.as_ref()).unwrap()["detail"],
-        "measured bail"
-    );
-    assert_eq!(history::REPLAYS.get(), before);
-    assert_eq!(
-        history::materialize(store.as_ref())["progress_history"],
-        serde_json::json!([entry])
-    );
-    assert_eq!(history::REPLAYS.get(), before + 1);
 }

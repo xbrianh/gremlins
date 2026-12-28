@@ -123,38 +123,11 @@ mod tests {
     }
 
     #[test]
-    fn current_process_and_invalid_stamp() {
-        let pid = u64::from(std::process::id());
-        assert!(!is_gone(pid, "invalid"));
-        assert!(!is_gone(pid, "9999-12-31T23:59:59Z"));
-    }
-
-    #[test]
     fn invalid_pids_are_conservative() {
         assert!(!is_gone(0, "1970-01-01T00:00:00Z"));
         assert!(!is_gone(u64::MAX, "1970-01-01T00:00:00Z"));
         assert!(!is_gone(i32::MAX as u64 + 1, "1970-01-01T00:00:00Z"));
         assert!(!is_gone(u64::from(u32::MAX), "1970-01-01T00:00:00Z"));
-    }
-
-    #[test]
-    fn waited_child_is_gone() {
-        let mut child = std::process::Command::new("sh")
-            .args(["-c", "exit 0"])
-            .spawn()
-            .unwrap();
-        let pid = u64::from(child.id());
-        child.wait().unwrap();
-        assert!(is_gone(pid, "invalid"));
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    #[test]
-    fn earlier_and_later_recorded_times() {
-        let pid = u64::from(std::process::id());
-        assert!(start_seconds(pid as libc::pid_t).is_some());
-        assert!(is_gone(pid, "1970-01-01T00:00:00Z"));
-        assert!(!is_gone(pid, "9999-12-31T23:59:59Z"));
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

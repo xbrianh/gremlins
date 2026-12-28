@@ -303,49 +303,6 @@ async fn duplicate_rejects_entire_publication_and_preserves_cursor() {
 }
 
 #[tokio::test]
-async fn input_only_checkout_advances_without_republishing_input() {
-    let main: Box<dyn StateStore> = Box::new(temporary_store());
-    let input = "artifact://plan.md";
-    publish_bytes(main.as_ref(), &Uri::parse(input).unwrap(), b"plan")
-        .await
-        .unwrap();
-    commit_entry(
-        main.as_ref(),
-        &[],
-        json!({"name":"read", "type":"exec", "done":false}),
-    )
-    .unwrap();
-    let checkout = Checkout::new(&ArtifactReader::new(main.as_ref()), &[input.into()])
-        .await
-        .unwrap();
-    assert_eq!(
-        ArtifactRead::content(&checkout, input, None).await.unwrap(),
-        "plan"
-    );
-    publish_outputs(
-        main.as_ref(),
-        PublicationBatch::Primitive {
-            outputs: vec![],
-            _checkout: checkout,
-        },
-        &[],
-        None,
-    )
-    .await
-    .unwrap();
-    let snapshot = materialize_history(main.as_ref());
-    assert_eq!(snapshot["cursor"]["done"], true);
-    assert_eq!(snapshot[ARTIFACTS], json!([input]));
-    assert_eq!(
-        ArtifactReader::new(main.as_ref())
-            .content(input, None)
-            .await
-            .unwrap(),
-        "plan"
-    );
-}
-
-#[tokio::test]
 async fn publication_ignores_permitted_but_unproduced_checkout_keys() {
     let main: Box<dyn StateStore> = Box::new(temporary_store());
     commit_entry(

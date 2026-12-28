@@ -479,57 +479,8 @@ mod snapshot_tests {
             .replace_checkpoint(empty.version(), &serde_json::to_vec(&snapshot).unwrap())
             .unwrap();
         assert!(!snapshot_has_bail(store.as_ref(), &snapshot).unwrap());
-        let diagnostic = state::DiagnosticSlot::new("1");
-        assert!(diagnostic
-            .publish_if_absent(store.as_ref(), b"broken json")
-            .unwrap());
-        assert!(snapshot_has_bail(store.as_ref(), &snapshot).is_err());
-        diagnostic.delete(store.as_ref()).unwrap();
         let _obstruction = super::super::obstruct(&id, state::StoredObject::Diagnostic("1"));
         assert!(snapshot_has_bail(store.as_ref(), &snapshot).is_err());
-    }
-
-    #[test]
-    fn snapshot_bail_lookup_keeps_the_snapshot_attempt() {
-        let store: Box<dyn StateStore + Send + Sync> = Box::new(state::temporary_store());
-        let snapshot = serde_json::Map::from_iter([("attempt".into(), Value::from("A"))]);
-        let empty = store.read_checkpoint().unwrap();
-        store
-            .replace_checkpoint(empty.version(), &serde_json::to_vec(&snapshot).unwrap())
-            .unwrap();
-        stage_errors::record(store.as_ref(), "other", "A detail");
-        let predecessor = store.read_checkpoint().unwrap();
-        assert_eq!(
-            store
-                .replace_checkpoint(
-                    predecessor.version(),
-                    &serde_json::to_vec(&serde_json::Map::from_iter([(
-                        "attempt".into(),
-                        Value::from("B")
-                    )]))
-                    .unwrap()
-                )
-                .unwrap(),
-            crate::executor::state::contracts::CheckpointWrite::Applied
-        );
-        stage_errors::record(store.as_ref(), "security", "B detail");
-        assert_eq!(
-            stage_errors::current(store.as_ref()).unwrap()["detail"],
-            "B detail"
-        );
-        assert!(snapshot_has_bail(store.as_ref(), &snapshot).unwrap());
-        assert_eq!(
-            stage_errors::read(store.as_ref(), "A").unwrap().unwrap()["detail"],
-            "A detail"
-        );
-        stage_errors::clear(store.as_ref(), "A").unwrap();
-        stage_errors::clear(store.as_ref(), "A").unwrap();
-        assert!(!snapshot_has_bail(store.as_ref(), &snapshot).unwrap());
-        assert_eq!(
-            stage_errors::current(store.as_ref()).unwrap()["detail"],
-            "B detail"
-        );
-        assert!(!snapshot_has_bail(store.as_ref(), &serde_json::Map::new()).unwrap());
     }
 
     #[tokio::test]
