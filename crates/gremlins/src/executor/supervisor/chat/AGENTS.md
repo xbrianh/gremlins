@@ -10,7 +10,8 @@ bounded(1) prompt queue.
 | File | Role |
 |---|---|
 | `mod.rs` | Chat request handling and gremlin lifecycle: `handle_chat` (the op handler), chat ID reuse (`reusable_chat_gremlin_id`, `spawn_fresh_chat_gremlin`), and env resolution (`base_process_env`, `resolve_chat_env`). |
-| `turn.rs` | Chat turn execution: the persistent `chat_gremlin_task` / `run_turn` loop, the shared `TurnRunner` terminal-path helper, and `handle_cancel_chat`. |
+| `turn.rs` | Chat turn execution: the persistent `chat_gremlin_task` / `run_turn` loop and `handle_cancel_chat`. |
+| `turn_runner.rs` | `TurnRunner`: shared terminal-path handling and cleanup. |
 | `../chat_handle.rs` | State-layer-neutral type shared by the session task and the turn loop: `ChatGremlinHandle` (prompt channel + persistent cancel token + finished flag). |
 
 ## Architecture
@@ -183,7 +184,7 @@ process environment captured once at startup.
 | Change the turn loop | `turn.rs::run_turn` + `ChatGremlinHandle` / `PromptMsg` |
 | Change the persistent task | `turn.rs::chat_gremlin_task` |
 | Change the handle/queue types | `../chat_handle.rs` |
-| Change cancellation behavior | `turn.rs::handle_cancel_chat`; `TurnRunner` cancel/terminal methods |
+| Change cancellation behavior | `turn.rs::handle_cancel_chat`; `turn_runner.rs::TurnRunner` cancel/terminal methods |
 | Change gremlin reuse policy | `mod.rs::reusable_chat_gremlin_id`, `spawn_fresh_chat_gremlin` |
 | Change env resolution | `mod.rs::resolve_chat_env` |
-| Handle a new terminal path | add a method to `turn.rs::TurnRunner` |
+| Handle a new terminal path | add a method to `turn_runner.rs::TurnRunner` |

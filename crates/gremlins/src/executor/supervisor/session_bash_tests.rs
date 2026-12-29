@@ -8,7 +8,7 @@ use serde_json::json;
 async fn request(value: Value, registry: &Arc<RunRegistry>, session: &SessionTaskHandle) -> Value {
     let (client, server) = tokio::net::UnixStream::pair().unwrap();
     let (_read, write) = server.into_split();
-    let writer = SharedWriter::new(write);
+    let writer = ReplyWriter::new(write);
     handle_session_op(
         "background",
         &value,

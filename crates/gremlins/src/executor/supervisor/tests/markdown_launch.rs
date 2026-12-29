@@ -2,7 +2,7 @@
 #![allow(clippy::await_holding_lock)]
 
 use super::resume_context::drained;
-use super::spawn_test_actor;
+use super::test_registry;
 use crate::executor::gremlin::GremlinView;
 use crate::executor::supervisor::{handle_launch, handle_snapshot};
 use crate::test_support::Sandbox;
@@ -22,7 +22,7 @@ async fn markdown_file_launch_and_snapshot_export() {
     );
     let definition = directory.join("markdown-launch.gremlin.md");
     fs::write(&definition, &source).unwrap();
-    let (registry, _shutdown) = spawn_test_actor().await;
+    let (registry, _shutdown) = test_registry().await;
     let response = handle_launch(
         &json!({"definition":definition,"project_root":project}),
         &registry,

@@ -2,7 +2,7 @@
 #![allow(clippy::await_holding_lock)]
 
 use super::resume_context::{drained, launch, source};
-use super::spawn_test_actor;
+use super::test_registry;
 use crate::executor::gremlin::Attempt;
 use crate::executor::gremlin::GremlinView;
 use crate::executor::supervisor::handle_resume;
@@ -42,8 +42,7 @@ fn assert_not_done(id: &str) {
 }
 
 async fn run(id: &str) {
-    // A fresh actor models daemon restart; no previous live handle survives.
-    let (registry, _shutdown) = spawn_test_actor().await;
+    let (registry, _shutdown) = test_registry().await;
     let response = handle_resume(&json!({"id": id}), &registry).await;
     assert_eq!(response["type"], "ok", "{response}");
     drained(&registry, id).await;
@@ -101,7 +100,7 @@ async fn composite_target_restarts_body_then_ordinary_resume_continues_it() {
             recorded_exec(&sandbox, "outside", false)]}),
     );
     let source_before = fs::read(&path).unwrap();
-    let (registry, shutdown) = spawn_test_actor().await;
+    let (registry, shutdown) = test_registry().await;
     let id = launch(&registry, &path, None).await;
     drop(shutdown);
     let parent = Attempt::select(&id);
@@ -111,7 +110,7 @@ async fn composite_target_restarts_body_then_ordinary_resume_continues_it() {
     fs::remove_file(sandbox.join("ready")).unwrap();
     fs::write(sandbox.join("generation"), "regenerated").unwrap();
 
-    let (registry, shutdown) = spawn_test_actor().await;
+    let (registry, shutdown) = test_registry().await;
     let response = handle_resume(&json!({"id": id, "stage": "outer.inner"}), &registry).await;
     assert_eq!(response["type"], "ok", "{response}");
     drained(&registry, &id).await;
@@ -169,7 +168,7 @@ async fn rewind_rejects_invalid_existing_cursor_and_slash_target_without_side_ef
             ]}
         ]}),
     );
-    let (registry, shutdown) = spawn_test_actor().await;
+    let (registry, shutdown) = test_registry().await;
     let id = launch(&registry, &path, None).await;
     drop(shutdown);
     let original = Attempt::select(&id);
@@ -193,7 +192,7 @@ async fn rewind_rejects_invalid_existing_cursor_and_slash_target_without_side_ef
         }
         let before = original.root_snapshot();
         let executed = fs::read(sandbox.join("executed")).unwrap();
-        let (registry, shutdown) = spawn_test_actor().await;
+        let (registry, shutdown) = test_registry().await;
         let response = handle_resume(&json!({"id": id, "stage": target}), &registry).await;
         assert_eq!(response["type"], "error", "{response}");
         assert!(
@@ -230,7 +229,7 @@ async fn nested_rewind(repeat: bool, parallel: bool) {
             recorded_exec(&sandbox, "after", false)]},
         recorded_exec(&sandbox, "outside", false)]}),
     );
-    let (registry, shutdown) = spawn_test_actor().await;
+    let (registry, shutdown) = test_registry().await;
     let id = launch(&registry, &path, None).await;
     drop(shutdown);
     let parent = Attempt::select(&id);
@@ -249,7 +248,7 @@ async fn nested_rewind(repeat: bool, parallel: bool) {
     } else {
         "outer.inner.target"
     };
-    let (registry, shutdown) = spawn_test_actor().await;
+    let (registry, shutdown) = test_registry().await;
     let response = handle_resume(&json!({"id": id, "stage": target}), &registry).await;
     assert_eq!(response["type"], "ok", "{response}");
     drained(&registry, &id).await;

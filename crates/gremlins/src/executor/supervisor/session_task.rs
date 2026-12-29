@@ -1,17 +1,9 @@
-//! Per-session mini-actor that owns all session-scoped state.
+//! Per-session task that owns session-scoped state and serializes transitions.
 //!
-//! The supervisor used to keep every session in a `sessions` map inside
-//! `ActorState`. This module splits that state out into its own task: one
-//! [`SessionTaskHandle`] per session, talking to a [`SessionTaskMsg`] mailbox.
-//! Session-scoped operations no longer contend with the run map, and the
-//! session's state lives and dies with its task.
-//!
-//! The task's mailbox carries the same request shapes the old actor handled
-//! (`SessionTakeGremlin`, `SessionCancelTurn`, ...). The only cross-task
-//! dependency is the run map, which now lives in the shared [`RunRegistry`]:
-//! operations
-//! that must consult it (`ReinsertGremlin`, `GetChatModel`, teardown) do so via
-//! the registry's async methods.
+//! Each [`SessionTaskHandle`] sends requests through a [`SessionTaskMsg`] mailbox
+//! to the task that owns parked chat gremlins, turn admission, input bindings,
+//! listener and auxiliary socket tasks, and teardown. Run operations consult the
+//! shared [`RunRegistry`] through its async methods.
 
 #[cfg(test)]
 #[path = "session_task_owner_tests.rs"]
@@ -155,11 +147,8 @@ async fn resolve_input(
 
 /// Everything the session task knows about one client session.
 ///
-/// This is the owned counterpart of the old `ClientSession` (which was shared
-/// behind an `Arc<tokio::sync::Mutex<..>>`); the task is the only writer, so
-/// no lock is needed around it.
+/// The task is the only writer, so no lock is needed around this state.
 pub(crate) struct SessionState {
-    #[allow(dead_code)]
     pub session_id: String,
     /// Task that owns the session's `UnixListener`, stashed so teardown can
     /// stop accepting new connections before the socket is unlinked.
@@ -192,8 +181,7 @@ pub(crate) struct SessionState {
     /// spawned. Dropped on teardown, which closes the prompt channel and lets
     /// the task exit.
     pub chat_handle: Option<ChatGremlinHandle>,
-    /// State root, used to unlink the session socket on teardown. Owned by the
-    /// session task because teardown is now session-local.
+    /// State root used to unlink the session socket after teardown.
     pub state_root: PathBuf,
 }
 
@@ -266,9 +254,9 @@ impl SessionState {
         }
     }
 
-    /// True when the session can accept a new session chat prompt:
-    /// no turn is in-flight. A fresh gremlin can be created if
-    /// none is parked yet (first prompt).
+    /// True when the session is open, with no turn, pending admission or chat
+    /// retirement. A live driver must have its gremlin parked; otherwise a
+    /// fresh driver can be created.
     fn is_idle_for_chat(&self) -> bool {
         self.can_admit_chat()
             && self.chat_handle.as_ref().is_none_or(|handle| {
@@ -1168,8 +1156,9 @@ impl SessionTaskHandle {
         rx.await.unwrap_or(Ok(None))
     }
 
-    /// `true` when the session is idle (chat gremlin parked, no turn
-    /// in-flight) and can accept a new session chat prompt.
+    /// Whether the session can admit a prompt: it is open, with no in-flight
+    /// turn, pending admission or chat retirement, and any live driver has
+    /// its gremlin parked.
     #[cfg(test)]
     pub(crate) async fn is_idle_for_chat(&self) -> bool {
         let (respond, rx) = oneshot::channel();
@@ -1537,10 +1526,9 @@ async fn run_session_task(
 
 /// Finish a teardown outside the session loop.
 ///
-/// Order matters and mirrors the old `teardown_session_impl`: stop the
-/// listener, abort aux sockets (so their connection guards run), wait for the
-/// cancelled turn to relinquish its gremlin, then reap the chat gremlins and
-/// drop the parked ones.
+/// Stop the listener before unlinking its socket, and abort and join auxiliary
+/// sockets so their connection guards run. Wait for cancelled chat work before
+/// retiring runs, and retain parked workers until terminal effects settle.
 async fn complete_teardown(job: TeardownJob, registry: Arc<RunRegistry>) {
     if let Some(listener_task) = job.listener_task {
         listener_task.abort();

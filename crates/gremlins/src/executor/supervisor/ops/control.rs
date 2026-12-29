@@ -238,10 +238,6 @@ fn parse_launch_log_level(request: &Value) -> Result<Option<RunLogLevel>, String
     })
 }
 
-#[cfg(test)]
-#[path = "../tests/launch_log_level.rs"]
-mod launch_log_level_tests;
-
 // ---------------------------------------------------------------------------
 // stop
 // ---------------------------------------------------------------------------
@@ -427,6 +423,46 @@ pub(crate) fn validate_launch_inputs(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn launch_rejects_failed_options_write_before_registration() {
+        let sandbox = crate::test_support::Sandbox::new();
+        let (shutdown, _rx) = tokio::sync::watch::channel(false);
+        let registry = Arc::new(RunRegistry::new(shutdown));
+        let gremlin = crate::executor::gremlin::Gremlin::init_chat(
+            &registry.reserve_chat_id().await.unwrap(),
+            &crate::model_uri::ModelURI::parse("openai/true").unwrap(),
+            "helpful",
+            &sandbox.join("project"),
+            &HashMap::new(),
+            std::sync::Arc::new(crate::config::Config::default()),
+        )
+        .unwrap();
+        let id = gremlin.id().to_owned();
+        let lock = registry.lock_inactive(&id).await.unwrap();
+        let preparation = Gremlin::arrange_pipeline_preparation_for_test(gremlin, lock);
+        let attempt = crate::executor::gremlin::Attempt::select(&id);
+        let _blocked = crate::executor::gremlin::block_checkpoint_writes(&id);
+        let response = launch_initialized_with_outcome(
+            &registry,
+            preparation,
+            "test",
+            "test".into(),
+            Some(RunLogLevel::Debug),
+            None,
+        )
+        .await;
+        assert_eq!(response["type"], "error", "{response}");
+        assert!(response["message"]
+            .as_str()
+            .unwrap()
+            .contains("persist launch options"));
+        assert!(!registry.contains_run(&id).await);
+        attempt.assert_removed();
+    }
+
     #[test]
     fn shell_escape_round_trips_arguments() {
         for arg in [

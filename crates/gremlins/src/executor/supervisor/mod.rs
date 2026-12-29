@@ -2,8 +2,8 @@
 //!
 //! The supervisor owns a lock-protected run registry (run map, connection
 //! counter, id locks) and a per-session task registry. The accept loop
-//! dispatches socket requests to the appropriate handlers, which reach the
-//! registry directly instead of through an actor mailbox.
+//! dispatches socket requests to the appropriate handlers, which call registry
+//! methods directly.
 
 pub(crate) mod attachment;
 pub(crate) mod chat;
@@ -44,13 +44,9 @@ use crate::executor::socket;
 use self::run_registry::RunRegistry;
 use crate::executor::gremlin::validate_gremlin_id;
 
-// ── Re-exports needed by external executor modules ──────────────────────
-#[allow(unused_imports)]
-pub(crate) use crate::clients::cancel::CancelToken;
-
 /// Registry mapping `session_id → session_task::SessionTaskHandle`.
 /// Shared between the supervisor accept loop and the control-socket dispatch
-/// so `stop_session_chat_gremlin` can locate owning sessions without the actor.
+/// so `stop_session_chat_gremlin` can find owning sessions by ID.
 pub(crate) type SessionRegistry = Arc<Mutex<HashMap<String, session_task::SessionTaskHandle>>>;
 
 // Items consumed by mod.rs itself.
@@ -61,20 +57,11 @@ pub(crate) use self::ops::{
     stop_session_chat_gremlin,
 };
 pub(crate) use self::run_registry::LaunchResult;
-#[allow(unused_imports)]
-pub(crate) use self::session::handle_session_main;
-
-// Items needed by tests (referenced as `super::TypeName` in tests.rs).
-#[allow(unused_imports)]
-pub(crate) use self::chat::{handle_chat, resolve_chat_env, reusable_chat_gremlin_id};
-#[allow(unused_imports)]
-pub(crate) use self::ops::resolve_filepath_source_values;
-#[allow(unused_imports)]
-pub(crate) use self::ops::{handle_chat_model, handle_compact};
-
-/// The in-flight chat turn for a connection, if any.
-#[allow(unused_imports)]
-pub(crate) use self::chat::CurrentTurn;
+// Tests in executor modules use these session controls.
+#[cfg(test)]
+pub(crate) use self::ops::handle_compact;
+#[cfg(test)]
+pub(crate) use crate::clients::cancel::CancelToken;
 
 /// Validate `"id"` field from a JSON-RPC-style request against [`validate_gremlin_id`].
 pub(crate) fn valid_id(request: &Value) -> Result<&str, Value> {

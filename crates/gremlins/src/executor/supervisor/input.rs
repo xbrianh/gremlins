@@ -21,7 +21,8 @@ use crate::clients::execution_input::{Delivery, InputControl, InputSender, Recei
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 // Intentional daemon-wide backpressure: bound total retained one-shot work
 // across all sessions, even when peers keep executions unsettled.
-static CORRECTIONS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(32);
+static CORRECTIONS: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(input_rules::RECEIPT_LIMIT);
 
 fn command(command: Command<'_>, sender: &InputSender) -> Result<Receipt, String> {
     let (req_id, control) = match command {

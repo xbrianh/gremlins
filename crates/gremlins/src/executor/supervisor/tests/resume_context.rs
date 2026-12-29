@@ -1,7 +1,7 @@
 //! Persisted child programs retain scope and selection context across resume.
 #![allow(clippy::await_holding_lock)]
 
-use super::{spawn_test_actor, TestRegistry};
+use super::{test_registry, TestRegistry};
 use crate::clients::agent::scripted::{named_mock, reply_turn, ScriptedBackend};
 use crate::clients::client::install_test_backend;
 use crate::executor::gremlin::Attempt;
@@ -78,7 +78,7 @@ async fn resume_reloads_project_settings_but_keeps_launch_models() {
             script
         })
         .collect();
-    let (registry, _shutdown) = spawn_test_actor().await;
+    let (registry, _shutdown) = test_registry().await;
     let mut runs = Vec::new();
     for (name, spec) in ["first", "second"].into_iter().zip(&specs) {
         let overlay = sandbox.join(format!("{name}/.gremlins"));

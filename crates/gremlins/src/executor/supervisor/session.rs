@@ -18,19 +18,17 @@ use super::connection::ConnectionGuard;
 
 use super::chat::{handle_cancel_chat, handle_chat};
 use super::ops::{handle_chat_model, handle_compact, handle_session_stop};
-use super::rpc::ReplyWriter as SharedWriter;
+use super::rpc::ReplyWriter;
 use super::run_registry::RunRegistry;
 use super::session_task::SessionTaskHandle;
 use super::{error_response, ok_response, SessionRegistry};
 
 /// Validate `id` as a session identifier.
 pub(crate) fn validate_session_id(id: &str) -> Result<(), String> {
-    if id.is_empty() || id.contains("..") {
-        return Err(format!("invalid session id {id:?}"));
-    }
-    if !id
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+    if id.is_empty()
+        || !id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
     {
         return Err(format!("invalid session id {id:?}"));
     }
@@ -59,7 +57,7 @@ pub(crate) async fn run_session_listener(
 
     // The first connection must be the session main connection. Bound the
     // wait so a client that crashes between `create_session` and connect does
-    // not leave a zombie session in the actor's session map forever.
+    // not leave a zombie session in the session registry forever.
     let first = tokio::time::timeout(SESSION_MAIN_CONNECT_TIMEOUT, listener.accept()).await;
     match first {
         Ok(Ok((stream, _addr))) => {
@@ -69,7 +67,7 @@ pub(crate) async fn run_session_listener(
             let session_task_for_task = session_task.clone();
             let death_tx_for_task = death_tx.clone();
             let _main_handle = tokio::spawn(async move {
-                let writer = SharedWriter::new(write_half);
+                let writer = ReplyWriter::new(write_half);
                 handle_session_main(
                     read_half,
                     writer,
@@ -141,7 +139,7 @@ pub(crate) async fn run_session_listener(
 /// EOF on the reader marks the session closed.
 pub(crate) async fn handle_session_main(
     main_read: OwnedReadHalf,
-    writer: SharedWriter,
+    writer: ReplyWriter,
     session_id: String,
     registry: Arc<RunRegistry>,
     session_task: SessionTaskHandle,
@@ -220,7 +218,7 @@ pub(crate) async fn run_session_main_reader(
     request_tx: mpsc::Sender<Value>,
     session_id: String,
     session_task: SessionTaskHandle,
-    writer: SharedWriter,
+    writer: ReplyWriter,
 ) {
     let mut reader = BufReader::new(main_read);
 
@@ -244,7 +242,7 @@ pub(crate) async fn run_session_main_reader(
 /// Process session-socket requests sequentially (FIFO response order).
 pub(crate) async fn run_session_dispatcher(
     mut request_rx: mpsc::Receiver<Value>,
-    writer: SharedWriter,
+    writer: ReplyWriter,
     session_id: String,
     registry: Arc<RunRegistry>,
     session_task: SessionTaskHandle,
@@ -289,7 +287,7 @@ pub(crate) async fn run_session_dispatcher(
 pub(crate) async fn handle_session_op(
     op: &str,
     request: &Value,
-    writer: &SharedWriter,
+    writer: &ReplyWriter,
     sessions: &SessionRegistry,
     registry: &Arc<RunRegistry>,
     session_task: &SessionTaskHandle,
@@ -308,13 +306,7 @@ pub(crate) async fn handle_session_op(
         "compact" => handle_compact(request, session_task).await,
         "background" => handle_session_background(request, registry, session_task).await,
         "stop" => handle_session_stop(request, registry, session_task, sessions).await,
-        // Keep the definition read's existing reply path explicit; unlike chat,
-        // it is a single reply, not a self-writing handler.
-        "read_definition" => {
-            let resp = handle_read_definition(request, registry).await;
-            let _ = writer.write_json_line(&resp).await;
-            return;
-        }
+        "read_definition" => handle_read_definition(request, registry).await,
         "replace_chat" => match session_task.replace_chat().await {
             Ok(id) => ok_response(serde_json::json!({"chat_run_id": id})),
             Err(error) => error_response(&error),
@@ -404,7 +396,7 @@ async fn handle_session_aux_owned(
             move || registry.connection_down(),
         )
     };
-    let writer = SharedWriter::new(write_half);
+    let writer = ReplyWriter::new(write_half);
     let _read_guard = writer.read_lifetime_guard();
     let mut reader = BufReader::new(read_half);
 
@@ -489,7 +481,7 @@ mod response_boundary_tests {
             );
             let (client, server) = tokio::net::UnixStream::pair().unwrap();
             let (_server_read, server_write) = server.into_split();
-            let writer = SharedWriter::new(server_write);
+            let writer = ReplyWriter::new(server_write);
             handle_session_op(
                 request["op"].as_str().unwrap(),
                 &request,

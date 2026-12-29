@@ -1,7 +1,7 @@
 //! Control-plane log policies exercised against live, blocked exec runs.
 #![allow(clippy::await_holding_lock)]
 
-use super::{spawn_test_actor, TestRegistry};
+use super::{test_registry, TestRegistry};
 use crate::events::{self, CorrId, EventKind, LogLevel, ReceiverHalf, RunLogLevel};
 use crate::executor::{
     gremlin::{log_policy_fixture, Gremlin, GremlinView},
@@ -156,7 +156,7 @@ async fn completed(rx: &mut ReceiverHalf<EventKind>) {
 async fn launch_default_info_and_explicit_warn_filter_bus_and_persisted_log() {
     let sandbox = Sandbox::new();
     let gate = Gate::new(&sandbox);
-    let (registry, _shutdown) = spawn_test_actor().await;
+    let (registry, _shutdown) = test_registry().await;
     for level in [None, Some("warn")] {
         let id = gate.launch(&registry, level).await;
         log_policy_fixture::assert_saved_log_level(&id, level);
@@ -196,7 +196,7 @@ fn snapshot(dir: &std::path::Path) -> std::collections::BTreeMap<PathBuf, Option
 async fn invalid_launch_log_level_has_no_side_effects() {
     let sandbox = Sandbox::new();
     let gate = Gate::new(&sandbox);
-    let (registry, _shutdown) = spawn_test_actor().await;
+    let (registry, _shutdown) = test_registry().await;
     let before = snapshot(&sandbox.join(""));
     for level in [
         json!("trace"),
@@ -261,7 +261,7 @@ async fn stop_waits_for_resume_launch_and_stops_the_resumed_run() {
     .unwrap();
     let id = gremlin.id().to_string();
     gremlin.arrange_running_resume();
-    let (registry, _shutdown) = spawn_test_actor().await;
+    let (registry, _shutdown) = test_registry().await;
     let resume_lock = registry.lock_inactive(&id).await.unwrap();
     let request = json!({"id": id});
     let mut stop = std::pin::pin!(supervisor::handle_stop(&request, &registry));
@@ -300,7 +300,7 @@ async fn resumed_run_is_running_with_active_stage_from_persisted_state() {
     child.wait().unwrap();
 
     for rewind in [false, true] {
-        let (registry, _shutdown) = spawn_test_actor().await;
+        let (registry, _shutdown) = test_registry().await;
         let id = gate.launch(&registry, None).await;
         let response = supervisor::handle_stop(&json!({"id": id}), &registry).await;
         assert_eq!(response["type"], "ok", "{response}");
@@ -334,7 +334,7 @@ async fn resumed_run_is_running_with_active_stage_from_persisted_state() {
 async fn resume_restores_policy_and_finish_and_stop_remove_only_exact_entry() {
     let sandbox = Sandbox::new();
     let gate = Gate::new(&sandbox);
-    let (registry, _shutdown) = spawn_test_actor().await;
+    let (registry, _shutdown) = test_registry().await;
     let original = gate.launch(&registry, Some("warn")).await;
     let response = supervisor::handle_stop(&json!({"id": original}), &registry).await;
     assert_eq!(response["type"], "ok", "{response}");
@@ -377,7 +377,7 @@ async fn resume_restores_policy_and_finish_and_stop_remove_only_exact_entry() {
 #[tokio::test]
 async fn chat_finish_closes_log_and_removes_exact_policy() {
     let sandbox = Sandbox::new();
-    let (registry, _shutdown) = spawn_test_actor().await;
+    let (registry, _shutdown) = test_registry().await;
     let parent = format!("chat-policy-{}", crate::core::entropy::token_hex(8));
     let id = format!("{parent}.child");
     let gremlin = crate::executor::gremlin::Gremlin::arrange_dotted_chat_log_policy(
@@ -414,7 +414,7 @@ async fn dispatch_changes_live_policy_and_persists_it() {
     use tokio::io::BufReader;
     let sandbox = Sandbox::new();
     let gate = Gate::new(&sandbox);
-    let (registry, _shutdown) = spawn_test_actor().await;
+    let (registry, _shutdown) = test_registry().await;
     let id = gate.launch(&registry, None).await;
     let sessions = Arc::new(Mutex::new(HashMap::new()));
     let (client, server) = tokio::net::UnixStream::pair().unwrap();
@@ -458,7 +458,7 @@ async fn dispatch_changes_live_policy_and_persists_it() {
 async fn failed_level_write_preserves_live_and_saved_policy() {
     let sandbox = Sandbox::new();
     let gate = Gate::new(&sandbox);
-    let (registry, _shutdown) = spawn_test_actor().await;
+    let (registry, _shutdown) = test_registry().await;
     let id = gate.launch(&registry, Some("warn")).await;
     let fault = crate::executor::gremlin::block_checkpoint_writes(&id);
     let response =

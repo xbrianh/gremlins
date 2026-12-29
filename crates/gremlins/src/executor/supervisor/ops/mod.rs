@@ -10,7 +10,7 @@ mod settings;
 // Control ops
 pub(crate) use control::{
     handle_launch, handle_resume, handle_rm, handle_session_stop, handle_stop,
-    resolve_filepath_source_values, stop_session_chat_gremlin,
+    stop_session_chat_gremlin,
 };
 
 use serde_json::Value;

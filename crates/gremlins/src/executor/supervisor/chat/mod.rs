@@ -3,14 +3,13 @@
 //!
 //! A session's chat gremlin is driven by a persistent task
 //! ([`turn::spawn_chat_gremlin`]); the session holds a
-//! [`ChatGremlinHandle`] and queues one prompt per operator turn. All
-//! terminal-path handling lives in [`turn`] alongside the task.
+//! [`ChatGremlinHandle`] and queues one prompt per operator turn. [`turn`]
+//! handles prompts that terminate before a turn starts. [`turn_runner`] provides
+//! shared terminal cleanup for started turns.
 //!
-//! All session state lives in the per-session task
-//! ([`super::session_task`]) and all run-map state in [`super::run_registry`]; this
-//! module reaches them exclusively through [`SessionTaskHandle`] and the
-//! [`RunRegistry`]. There is no shared session handle and no `RUN_MAP`
-//! lock — the session task serializes every session-scoped transition.
+//! Session state is owned by the per-session task behind [`SessionTaskHandle`],
+//! and run state is owned by [`RunRegistry`]. The session task serializes
+//! every session-scoped transition.
 
 mod turn;
 mod turn_runner;

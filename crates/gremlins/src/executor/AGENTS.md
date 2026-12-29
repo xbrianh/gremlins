@@ -568,7 +568,8 @@ and spawns `gremlins serve <fd>`; the child reconstructs the lock from the fd.
 - `BootstrapFailed` — a bootstrap command exited non-zero.
 - `StageFailed` — a stage failed, named for the operator; post-client accounting failures retain a boxed `AccountingError` source, while ordinary stage failures have no source.
 - `Accounting` — accounting's typed request conflict, transparent storage/shared causes, direct JSON error or plain diagnostic. Accounting alone owns request identity; storage retains physical `StateError` causes, including shared RunLog failures.
-- `Message`, `Io`, `State` — independent diagnostics and lower-layer errors passed through unchanged.
+- `Message` — diagnostics constructed by the executor or converted from other errors.
+- `Io`, `State` — lower-layer errors passed through unchanged.
 - `TerminalPublication` and `Finalization` — executor wrappers retaining typed causes. Conflict lookup traverses accounting and attributed stages through these wrappers, never storage or diagnostic text. Completion preserves stage attribution only for matching present request IDs; compound or terminal finish failures take precedence.
 
 Leaf runners additionally have their own error types (`AgentError`,

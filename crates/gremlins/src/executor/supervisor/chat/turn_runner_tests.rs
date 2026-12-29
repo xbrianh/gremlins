@@ -431,7 +431,7 @@ async fn background_notices_follow_wake_delivery() {
     let (finished, done) = tokio::sync::watch::channel(false);
     let cancel = super::CancelToken::new();
     session
-        .set_current_turn(super::super::CurrentTurn {
+        .set_current_turn(crate::executor::supervisor::chat::CurrentTurn {
             id: handle.id.clone(),
             turn: Some("previous".into()),
             cancel: cancel.clone(),

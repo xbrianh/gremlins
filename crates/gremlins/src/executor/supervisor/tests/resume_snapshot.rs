@@ -1,7 +1,7 @@
 //! Resume reuses the run's definition snapshot.
 #![allow(clippy::await_holding_lock)]
 
-use super::{spawn_test_actor, TestRegistry};
+use super::{test_registry, TestRegistry};
 use crate::definition::StaticDefinition;
 use crate::executor::gremlin::Attempt;
 use crate::executor::gremlin::Gremlin;
@@ -120,7 +120,7 @@ fn definition(dir: &ResumeFixture) -> Value {
 #[tokio::test]
 async fn handle_resume_waits_for_id_lock() {
     let (_sandbox, _dir) = seeded_attempt();
-    let (registry, _shutdown) = spawn_test_actor().await;
+    let (registry, _shutdown) = test_registry().await;
     let request = json!({"id": ID});
     let lock = registry.acquire_id_lock(ID).await;
     let resume = handle_resume(&request, &registry);
@@ -142,7 +142,7 @@ async fn stage_resume_validates_the_snapshot() {
         .unwrap();
     let before = AttemptBytes::read(&dir);
     let attempts = dir.attempts();
-    let (registry, _shutdown) = spawn_test_actor().await;
+    let (registry, _shutdown) = test_registry().await;
     rejected_response(&registry, &json!({"id": ID, "stage": "run"})).await;
     before.assert_unchanged(&dir);
     assert_eq!(dir.attempts(), attempts);
@@ -155,7 +155,7 @@ async fn resume_corrupt_bail_record_does_not_publish_or_dispatch() {
     let before: Value = serde_json::from_slice(&dir.read_checkpoint()).unwrap();
     let attempt = before["attempt"].as_str().unwrap();
     dir.write_diagnostic(attempt, b"corrupt").unwrap();
-    let (registry, _shutdown) = spawn_test_actor().await;
+    let (registry, _shutdown) = test_registry().await;
     let response = rejected_response(&registry, &json!({"id": ID})).await;
     assert!(response.to_string().contains("failed to read bail record"));
     assert_eq!(
@@ -203,7 +203,7 @@ async fn launched_inherited_branch(sandbox: &Sandbox) -> (TestRegistry, String) 
             ]
         }),
     );
-    let (registry, _shutdown) = spawn_test_actor().await;
+    let (registry, _shutdown) = test_registry().await;
     let response = handle_launch(
         &json!({"definition": path, "project_root": sandbox.join("project")}),
         &registry,
@@ -266,7 +266,7 @@ async fn ordinary_resume_cannot_certify_incomplete_publication_history_for_rewin
     dir.overwrite_checkpoint(&serde_json::to_vec(&recorded).unwrap())
         .unwrap();
 
-    let (registry, _shutdown) = spawn_test_actor().await;
+    let (registry, _shutdown) = test_registry().await;
     resume_with(&registry, json!({"id": ID})).await;
     assert_eq!(dir.attempts().len(), 1);
     assert!(serde_json::from_slice::<Value>(&dir.read_checkpoint())

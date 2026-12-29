@@ -24,8 +24,8 @@ pub(crate) struct ChatGremlinHandle {
     /// The gremlin id the task drives. A reused gremlin must carry the same
     /// id, so the handle is only reused while the parked gremlin matches.
     pub(crate) id: String,
-    /// The bounded(1) prompt channel. A second prompt naturally blocks once a
-    /// turn is in flight, serializing turns without any extra locking.
+    /// The bounded(1) channel carries one admitted prompt. `handle_chat`
+    /// enforces idle admission before submitting it.
     pub(crate) prompt_tx: mpsc::Sender<PromptMsg>,
     /// Persistent cancel token for the task — a permanent stop.
     pub(crate) cancel: Arc<CancelToken>,
@@ -70,9 +70,8 @@ impl ChatGremlinHandle {
 
     /// Queue a turn, returning `false` when the task is gone (closed channel).
     ///
-    /// A `try_send` is attempted first so an idle task never blocks the
-    /// session reader; when the channel is full the send awaits, matching the
-    /// "a second prompt waits for the in-flight turn" behavior.
+    /// Test helper for channel delivery; production prompts pass through
+    /// `handle_chat`, which enforces idle admission before submission.
     #[cfg(test)]
     pub(crate) async fn send(&self, msg: PromptMsg) -> bool {
         match self.prompt_tx.try_send(msg) {

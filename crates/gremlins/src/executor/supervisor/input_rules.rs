@@ -6,6 +6,8 @@ use serde_json::{json, Value};
 use super::input_wire::{self, Command, Descriptor};
 use crate::clients::execution_input::Delivery;
 
+pub(super) const RECEIPT_LIMIT: usize = 32;
+
 fn is_chat(request: &Value) -> bool {
     request.get("op").and_then(Value::as_str) == Some("chat")
 }
@@ -121,7 +123,7 @@ impl PendingReceipts {
     }
 
     pub(super) fn command<'a>(&self, request: &'a Value) -> Result<Command<'a>, Value> {
-        if self.len() >= 32 {
+        if self.len() >= RECEIPT_LIMIT {
             return Err(bound_error(request, "too many pending input receipts"));
         }
         input_wire::command(request).map_err(|message| bound_error(request, &message))
@@ -184,7 +186,7 @@ mod tests {
             );
         }
         assert!(pending.is_empty());
-        for i in 0..32 {
+        for i in 0..RECEIPT_LIMIT {
             pending.queued(json!(i));
         }
         assert_eq!(
@@ -209,7 +211,7 @@ mod tests {
             command_action(&invalid, &empty, 2),
             CommandAction::Reject(empty.command(&invalid).unwrap_err())
         );
-        assert_eq!(pending.len(), 32);
+        assert_eq!(pending.len(), RECEIPT_LIMIT);
     }
 
     #[test]
@@ -467,14 +469,14 @@ mod tests {
         let mut pending = PendingReceipts::new();
         assert!(pending.is_empty());
         let request = json!({"cmd":"message", "req_id":"r", "text":" fix "});
-        for i in 0..32 {
+        for i in 0..RECEIPT_LIMIT {
             assert!(pending.command(&request).is_ok());
             assert_eq!(
                 pending.queued(json!(i)),
-                (i, json!({"type":"queued", "req_id":i}))
+                (i as u64, json!({"type":"queued", "req_id":i}))
             );
         }
-        assert_eq!(pending.len(), 32);
+        assert_eq!(pending.len(), RECEIPT_LIMIT);
         for request in [request.clone(), json!({"stage_id":null})] {
             assert_eq!(
                 pending.command(&request).unwrap_err(),
@@ -486,8 +488,8 @@ mod tests {
             Some(json!({"type":"delivered", "req_id":0}))
         );
         assert!(pending.command(&request).is_ok());
-        assert_eq!(pending.len(), 31);
-        for token in 1..32 {
+        assert_eq!(pending.len(), RECEIPT_LIMIT - 1);
+        for token in 1..RECEIPT_LIMIT as u64 {
             assert_eq!(
                 pending.settled(token, Delivery::Delivered),
                 Some(json!({"type":"delivered", "req_id":token}))
