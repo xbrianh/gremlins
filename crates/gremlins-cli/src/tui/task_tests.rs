@@ -154,7 +154,7 @@ impl Harness {
         }
     }
     fn finish_outer(&mut self) {
-        self.edit(|t| t.finish_turn());
+        self.edit(|t| t.finish_turn(crate::tui::widgets::TurnEnding::Completed));
         let rows = self.rows();
         contains(&rows, &["outer-draft"]);
         assert!(!rows.contains("orphan"));
@@ -308,7 +308,7 @@ fn parent_results_retain_output_once_and_ignore_late_progress() {
             }
             "finish" => h.edit(|t| {
                 t.reconcile_tool_calls(&["Task(find)".into()]);
-                t.finish_turn();
+                t.finish_turn(crate::tui::widgets::TurnEnding::Completed);
             }),
             _ => unreachable!(),
         }
@@ -341,7 +341,7 @@ fn parent_results_retain_output_once_and_ignore_late_progress() {
             h.clean("");
         }
         if !nested {
-            h.edit(|t| t.finish_turn());
+            h.edit(|t| t.finish_turn(crate::tui::widgets::TurnEnding::Completed));
             assert_eq!(transcript_rows(&h.rows()), transcript_rows(&rows));
         }
     });

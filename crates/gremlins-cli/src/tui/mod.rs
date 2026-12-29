@@ -843,8 +843,11 @@ fn render_execution_frame<B: ratatui::backend::Backend>(
                 if !task_event {
                     reasoning.complete(at);
                 }
-                live.finish_turn();
-                live.clear_tool_output();
+                live.finish_turn(if kind == "done" {
+                    crate::tui::widgets::TurnEnding::Completed
+                } else {
+                    crate::tui::widgets::TurnEnding::CutShort
+                });
                 if let Some(reason) = value["reason"].as_str() {
                     live.push_transcript_line(format!("{kind}: {reason}"));
                 }

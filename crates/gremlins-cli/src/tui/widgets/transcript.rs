@@ -1,7 +1,15 @@
+mod call_row;
 mod response;
-mod task_rows;
+mod task_key;
 
-use task_rows::{task_row_key, TaskRows};
+use call_row::CallRow;
+use task_key::task_row_key;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TurnEnding {
+    Completed,
+    CutShort,
+}
 
 use super::lines::*;
 use super::StreamingWidget;
@@ -20,7 +28,7 @@ use ratatui::{
 use response::ResponseStream;
 use std::borrow::Cow;
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 /// The transcript: a single styled FIFO plus the current turn's draft state.
 ///
@@ -36,14 +44,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 pub struct TranscriptWidget {
     /// The single styled FIFO — the only transcript content that overflows.
     scrollable: LineBuffer,
-    /// The current turn's ephemeral live tool-output streams, keyed by
-    /// tool-call id. A stream is created lazily on its first output chunk and
-    /// removed when its tool commits.
-    tools: BTreeMap<String, StreamingWidget>,
-    /// Formatted tool call (`format_tool_call` output) for each live stream.
-    tool_calls_by_id: HashMap<String, String>,
-    /// Task metadata and progress, separate from replaceable tool output.
-    task_rows: TaskRows,
+    /// Live calls in arrival order; each row owns its identity and presentation.
+    calls: Vec<CallRow>,
     /// Tool-call ids already committed to the FIFO, guaranteeing exactly-once
     /// representation even if a duplicate completion event arrives.
     committed_tool_ids: HashSet<String>,
@@ -89,9 +91,7 @@ impl TranscriptWidget {
     pub fn new() -> Self {
         Self {
             scrollable: LineBuffer::new(),
-            tools: BTreeMap::new(),
-            tool_calls_by_id: HashMap::new(),
-            task_rows: TaskRows::new(),
+            calls: Vec::new(),
             committed_tool_ids: HashSet::new(),
             pending_tool_calls: Vec::new(),
             committed_unmatched: HashMap::new(),
@@ -122,25 +122,7 @@ impl TranscriptWidget {
         if (id.is_empty() && call.is_empty()) || self.committed_tool_ids.contains(id) {
             return;
         }
-        // Seal the response accumulator on first chunk so text that
-        // arrived before this tool call appears before the tool's ◇ line.
-        if !self.tools.contains_key(id) {
-            self.seal_response();
-        }
-        let stream = self
-            .tools
-            .entry(id.to_string())
-            .or_insert_with(|| StreamingWidget::tool(Self::STREAM_MAX_ROWS));
-        if let Some(row) = self.task_rows.get(id) {
-            stream.set_title(&row.title());
-        } else if !call.is_empty() {
-            stream.set_title(call);
-        }
-        stream.push_text(text);
-        if !call.is_empty() {
-            self.tool_calls_by_id
-                .insert(id.to_string(), call.to_string());
-        }
+        self.live_row(id, call).push_output(call, text);
     }
 
     /// Consume task-scoped events, including events deliberately dropped.
@@ -167,19 +149,7 @@ impl TranscriptWidget {
         if self.committed_tool_ids.contains(&key) {
             return true;
         }
-        if !self.tools.contains_key(&key) {
-            self.seal_response();
-        }
-        let row = self.task_rows.entry(key.clone()).or_default();
-        row.apply(context, event);
-        let stream = self
-            .tools
-            .entry(key.clone())
-            .or_insert_with(|| StreamingWidget::tool(Self::STREAM_MAX_ROWS));
-        stream.set_title(&row.title());
-        if let EventKind::StreamChunk { text } | EventKind::ReasoningChunk { text } = event {
-            stream.push_text(text);
-        }
+        self.live_row(&key, "").apply_task_event(context, event);
         true
     }
 
@@ -197,44 +167,7 @@ impl TranscriptWidget {
             return;
         }
         if !output.is_empty() {
-            if !self.tools.contains_key(id) {
-                self.seal_response();
-            }
-            let title = self
-                .tools
-                .get(id)
-                .and_then(StreamingWidget::title)
-                .filter(|title| !title.is_empty())
-                .unwrap_or(call)
-                .to_string();
-            let stream = self
-                .tools
-                .entry(id.to_string())
-                .or_insert_with(|| StreamingWidget::tool(Self::STREAM_MAX_ROWS));
-            let row = self.task_rows.remove(id).unwrap_or_default();
-            let (progress, represented) = (row.history, row.represented);
-            *stream = progress;
-            stream.set_title(&title);
-            // Results often repeat the final streamed answer. Keep progress, but
-            // append only text not already represented, including partial overlap.
-            let remaining = if represented.contains(output) {
-                ""
-            } else {
-                let overlap = output
-                    .char_indices()
-                    .map(|(index, _)| index)
-                    .chain(std::iter::once(output.len()))
-                    .filter(|&index| represented.ends_with(&output[..index]))
-                    .max()
-                    .unwrap_or(0);
-                &output[overlap..]
-            };
-            if !remaining.is_empty() {
-                if remaining.len() == output.len() {
-                    stream.flush();
-                }
-                stream.push_text(remaining);
-            }
+            self.live_row(id, call).reconcile_result(call, output);
         }
         self.commit_tool_result(id, call, status);
     }
@@ -255,12 +188,15 @@ impl TranscriptWidget {
         if !id.is_empty() {
             self.committed_tool_ids.insert(id.to_string());
         }
-        self.task_rows.remove(id);
+        let row = self
+            .calls
+            .iter()
+            .position(|row| row.id() == id)
+            .map(|index| self.calls.remove(index));
         self.note_committed_call(call);
 
-        let stream = if let Some(stream) = self.tools.remove(id) {
-            self.tool_calls_by_id.remove(id);
-            stream
+        let stream = if let Some(row) = row {
+            row.into_body()
         } else if !call.is_empty() {
             // Non-streaming tool: seal the accumulator so text that
             // arrived before this tool call appears before the ◇ block.
@@ -278,7 +214,7 @@ impl TranscriptWidget {
     /// so exactly-once holds regardless of whether the result or the
     /// completion event arrived first.
     pub fn reconcile_tool_calls(&mut self, calls: &[String]) {
-        for call in calls {
+        for call in calls.iter().filter(|call| !call.is_empty()) {
             if let Some(count) = self.committed_unmatched.get_mut(call) {
                 if *count > 0 {
                     *count -= 1;
@@ -295,13 +231,19 @@ impl TranscriptWidget {
         self.clear_live_tools();
     }
 
+    fn live_row(&mut self, id: &str, call: &str) -> &mut CallRow {
+        let index = if let Some(index) = self.calls.iter().position(|row| row.id() == id) {
+            index
+        } else {
+            self.seal_response();
+            self.calls.push(CallRow::new(id, call));
+            self.calls.len() - 1
+        };
+        &mut self.calls[index]
+    }
+
     fn clear_live_tools(&mut self) {
-        for stream in self.tools.values_mut() {
-            stream.clear();
-        }
-        self.tools.clear();
-        self.tool_calls_by_id.clear();
-        self.task_rows.clear();
+        self.calls.clear();
     }
 
     fn clear_tool_state(&mut self) {
@@ -319,9 +261,12 @@ impl TranscriptWidget {
     /// pending entry. Otherwise remember it so a later `TurnComplete` does
     /// not re-add an already-committed tool as pending.
     fn note_committed_call(&mut self, call: &str) {
+        if call.is_empty() {
+            return;
+        }
         if let Some(pos) = self.pending_tool_calls.iter().position(|c| c == call) {
             self.pending_tool_calls.remove(pos);
-        } else if !call.is_empty() {
+        } else {
             *self
                 .committed_unmatched
                 .entry(call.to_string())
@@ -332,26 +277,41 @@ impl TranscriptWidget {
     /// Commit any tool calls still pending when the turn finishes. ToolResult
     /// events normally commit each call as it completes; this safety net keeps
     /// a bounded-event-channel drop from silently losing a permanent entry.
-    fn reconcile_pending_tools(&mut self) {
+    fn reconcile_pending_tools(&mut self, ending: TurnEnding) {
         let pending = std::mem::take(&mut self.pending_tool_calls);
         for call in pending {
-            let stream_id = self.tools.iter().find_map(|(stream_id, _)| {
-                self.tool_calls_by_id
-                    .get(stream_id)
-                    .is_some_and(|stream_call| stream_call == &call)
-                    .then_some(stream_id.clone())
-            });
-            if let Some(stream_id) = stream_id {
-                let stream = self.tools.remove(&stream_id).unwrap();
-                self.task_rows.remove(&stream_id);
-                self.committed_tool_ids.insert(stream_id.clone());
-                self.tool_calls_by_id.remove(&stream_id);
-                self.commit_tool_stream_block(stream, ToolStatus::Succeeded);
+            if let Some(index) = self.calls.iter().position(|row| row.matches_call(&call)) {
+                let row = self.calls.remove(index);
+                self.commit_pending_row(row, ending);
             } else if !call.is_empty() {
                 self.seal_response();
-                self.commit_tool_stream_block(Self::title_only_tool(&call), ToolStatus::Succeeded);
+                let row = CallRow::new("", &call);
+                let stream = match ending {
+                    TurnEnding::Completed => row.into_body(),
+                    TurnEnding::CutShort => row.end(ending),
+                };
+                self.commit_ended_stream(stream, ending);
             }
         }
+        for row in std::mem::take(&mut self.calls) {
+            self.commit_pending_row(row, ending);
+        }
+    }
+
+    fn commit_pending_row(&mut self, row: CallRow, ending: TurnEnding) {
+        if !row.id().is_empty() {
+            self.committed_tool_ids.insert(row.id().into());
+        }
+        self.commit_ended_stream(row.end(ending), ending);
+    }
+
+    fn commit_ended_stream(&mut self, stream: StreamingWidget, ending: TurnEnding) {
+        let color = match ending {
+            TurnEnding::Completed => DEFAULT_THEME.subtle,
+            TurnEnding::CutShort => DEFAULT_THEME.danger,
+        };
+        let title = stream.title().map(|text| committed_tool_title(text, color));
+        self.commit_tool_block_with_title(stream, title);
     }
 
     /// Build a committed tool-stream block: flush the trailing partial,
@@ -476,6 +436,14 @@ impl TranscriptWidget {
         // Store the fully styled title in the FIFO, so later rebuilds and
         // resizes cannot lose the result's status colour.
         let title = stream.title().map(|text| completed_tool_line(text, status));
+        self.commit_tool_block_with_title(stream, title);
+    }
+
+    fn commit_tool_block_with_title(
+        &mut self,
+        stream: StreamingWidget,
+        title: Option<Line<'static>>,
+    ) {
         let mut block = self.commit_stream_block(stream);
         if let (Some(title), Some(first)) = (title, block.first_mut()) {
             *first = title;
@@ -727,8 +695,8 @@ impl TranscriptWidget {
     /// Unpin the current turn and clear its draft state. Pending tool results
     /// are reconciled and the dirty response region is rebuilt. Reasoning
     /// remains display-only in the scene's separate band.
-    pub fn finish_turn(&mut self) {
-        self.reconcile_pending_tools();
+    pub fn finish_turn(&mut self, ending: TurnEnding) {
+        self.reconcile_pending_tools(ending);
         self.rebuild_response();
         self.invalidate_desired_cache();
         self.clear_tool_state();
@@ -873,8 +841,8 @@ impl TranscriptWidget {
 
     fn tool_allocations(&self, width: u16, mut rows: u16, ctx: &RenderContext) -> Vec<u16> {
         let mut titles = self.tools_min_height(width, ctx);
-        self.tools
-            .values()
+        self.calls
+            .iter()
             .map(|stream| {
                 titles = titles.saturating_sub(stream.min_height(width, ctx));
                 let allocated = stream
@@ -890,8 +858,8 @@ impl TranscriptWidget {
         let mut needs_gap = !self.fifo_tail_is_blank();
         let mut gaps = 0u16;
         for (stream, allocated) in self
-            .tools
-            .values()
+            .calls
+            .iter()
             .zip(self.tool_allocations(width, rows, ctx))
         {
             if allocated == 0 {
@@ -916,13 +884,13 @@ impl TranscriptWidget {
     }
 
     fn tools_desired_height(&self, width: u16, ctx: &RenderContext) -> u16 {
-        self.tools.values().fold(0u16, |acc, stream| {
+        self.calls.iter().fold(0u16, |acc, stream| {
             acc.saturating_add(stream.desired_height(width, ctx))
         })
     }
 
     fn tools_min_height(&self, width: u16, ctx: &RenderContext) -> u16 {
-        self.tools.values().fold(0u16, |acc, stream| {
+        self.calls.iter().fold(0u16, |acc, stream| {
             acc.saturating_add(stream.min_height(width, ctx))
         })
     }
@@ -1118,15 +1086,15 @@ impl LiveAreaWidget for TranscriptWidget {
     }
 
     fn size_priority(&self) -> i32 {
-        self.tools
-            .values()
+        self.calls
+            .iter()
             .map(|stream| stream.size_priority())
             .fold(10, |acc, p| acc.min(p))
     }
 
     fn overflow_priority(&self) -> i32 {
-        self.tools
-            .values()
+        self.calls
+            .iter()
             .map(|stream| stream.overflow_priority())
             .fold(0, |acc, p| acc.min(p))
     }
@@ -1155,7 +1123,7 @@ impl LiveAreaWidget for TranscriptWidget {
         self.last_width = width;
         self.rebuild_response();
         let inner = width.saturating_sub(1);
-        for stream in self.tools.values_mut() {
+        for stream in self.calls.iter_mut() {
             stream.finalize(inner);
         }
     }
@@ -1224,7 +1192,7 @@ impl LiveAreaWidget for TranscriptWidget {
         let mut y = inner.y + fifo_h;
         let allocations = self.tool_allocations(width, tool_rows, ctx);
         let mut needs_gap = fifo_h > 0 && !self.fifo_tail_is_blank();
-        for (stream, stream_rows) in self.tools.values_mut().zip(allocations) {
+        for (stream, stream_rows) in self.calls.iter_mut().zip(allocations) {
             if stream_rows == 0 {
                 continue;
             }

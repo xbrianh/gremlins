@@ -2731,7 +2731,7 @@ mod tests {
         live.with_target_transcript(target, |transcript, _| {
             transcript.push_transcript_block(vec!["unique operator message".into()]);
             transcript.push_response("unique model response");
-            transcript.finish_turn();
+            transcript.finish_turn(crate::tui::widgets::TurnEnding::Completed);
         });
     }
 
@@ -2888,7 +2888,7 @@ mod tests {
 
         app.live_executions.clear();
         live.with_invocation_transcript(&selector, &invocation(1), |transcript, _| {
-            transcript.finish_turn();
+            transcript.finish_turn(crate::tui::widgets::TurnEnding::Completed);
         });
         compose(&mut live, &app, None).unwrap();
         let states = &live.invocation_states[&selector];
@@ -3121,7 +3121,7 @@ mod tests {
                 .filter(|&y| painted[(1, y)].bg == DEFAULT_THEME.prompt_bg)
                 .collect();
             transcript.push_response("response");
-            transcript.finish_turn();
+            transcript.finish_turn(crate::tui::widgets::TurnEnding::Completed);
             LiveAreaWidget::finalize(&mut transcript, width);
             let overflow = LiveAreaWidget::take_overflow(&mut transcript, 1, width, &ctx);
             let mut live = new_live(width, 12);

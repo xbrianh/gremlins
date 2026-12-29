@@ -4,7 +4,7 @@ use gremlins::events::ToolStatus;
 use ratatui::{
     buffer::{Buffer, CellWidth},
     layout::Rect,
-    style::{Modifier, Style},
+    style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Paragraph, Widget, Wrap},
 };
@@ -39,6 +39,10 @@ pub(crate) fn completed_tool_line(text: &str, status: ToolStatus) -> Line<'stati
     } else {
         DEFAULT_THEME.subtle
     };
+    committed_tool_title(text, color)
+}
+
+pub(super) fn committed_tool_title(text: &str, color: Color) -> Line<'static> {
     Line::from(vec![
         Span::styled("◇ ", Style::default().fg(color)),
         Span::styled(
