@@ -53,10 +53,8 @@ async fn execute(gremlin: &mut Gremlin, spec: &str) {
             .build()
             .unwrap(),
     );
-    let invocation = StageInvocation::enter(gremlin.id.as_str(), node.name(), "agent");
-    run_agent(&node, gremlin, &invocation, None, None)
-        .await
-        .unwrap();
+    let invocation = StageInvocation::enter(gremlin.id().as_str(), node.name(), "agent");
+    run_agent(&node, gremlin, &invocation).await.unwrap();
 }
 
 #[tokio::test]
@@ -69,24 +67,12 @@ async fn concurrent_gremlins_keep_snapshotted_tool_output_caps_after_config_relo
         std::fs::write(&settings_path, format!("max-tool-output-bytes: {cap}\n")).unwrap();
         Arc::new(config::Config::load().unwrap())
     };
-    small.runtime_config = RuntimeConfig::snapshot(reload(256), None);
+    small.runtime_config = RuntimeConfig::snapshot(reload(256));
 
-    let large_dir = sandbox.join("large-state");
-    std::fs::create_dir_all(large_dir.join("artifacts")).unwrap();
-    crate::executor::state::write_state(
-        &large_dir,
-        serde_json::json!({"id": "gr-large-limits", "attempt": "test-0001"})
-            .as_object()
-            .unwrap(),
-    )
-    .unwrap();
+    let prepared = crate::executor::test_harness::prepare_large_limits(&sandbox);
     let large_settings = reload(4096);
-    let mut large = GremlinBuilder::new([]).id("gr-large-limits").at(
-        large_dir,
-        None,
-        sandbox.path().to_path_buf(),
-    );
-    large.runtime_config = RuntimeConfig::snapshot(large_settings, None);
+    let mut large = prepared.finish();
+    large.runtime_config = RuntimeConfig::snapshot(large_settings);
 
     let payload = format!("cap-probe-{}", "x".repeat(1024));
     let path = sandbox.join("probe.txt");
@@ -102,7 +88,7 @@ async fn concurrent_gremlins_keep_snapshotted_tool_output_caps_after_config_relo
     };
     let small_script = script("small-limits");
     let large_script = script("large-limits");
-    let suffix = crate::executor::state::token_hex(8);
+    let suffix = crate::core::entropy::token_hex(8);
     let small_spec = format!("openai/small-limits-{suffix}");
     let large_spec = format!("openai/large-limits-{suffix}");
     for (spec, script) in [(&small_spec, &small_script), (&large_spec, &large_script)] {
@@ -133,7 +119,10 @@ async fn concurrent_gremlins_keep_snapshotted_tool_output_caps_after_config_relo
     };
     let small_result = result(&small_script);
     let large_result = result(&large_script);
-    assert!(small_result.contains("and 256 bytes"), "{small_result}");
+    assert!(
+        small_result.contains("Read limit of 256 bytes"),
+        "{small_result}"
+    );
     assert!(small_result.contains("Nothing was read."), "{small_result}");
     assert!(!small_result.contains("cap-probe-"), "{small_result}");
     assert_eq!(large_result, format!("1|{payload}"));

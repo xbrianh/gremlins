@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    io::Read,
     path::Path,
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -7,224 +7,27 @@ use std::{
     },
 };
 
-use serde_json::{Map, Value};
-
 use crate::events::{emit_corr_event, CorrId, EventKind};
 use crate::{
-    definition::{DefinitionError, ExecutorStage, GremlinDefinition},
-    executor::state::{
-        contracts::{MissingArtifact, StateError, StateStore},
-        StateData,
-    },
+    definition::{DefinitionError, ExecutorStage, GremlinDefinition, StageSpec},
+    executor::{gremlin::Attempt, gremlin::GremlinView},
     model_uri::ModelURI,
     schemas::bootstrap::Bootstrap,
     test_support::Sandbox,
 };
 use tokio::sync::{oneshot, watch};
 
-use super::{chat::create_chat_gremlin, ops::control::handle_stop, run_registry::RunRegistry};
-
-#[derive(Debug)]
-struct CountingStore {
-    inner: Arc<dyn StateStore + Send + Sync>,
-    terminal_writes: Arc<AtomicUsize>,
-    command_probe: Option<Arc<CommandProbe>>,
-}
-
-#[derive(Debug, Default)]
-struct CommandProbe {
-    pid: AtomicUsize,
-    closing: tokio::sync::Notify,
-    release_close: tokio::sync::Notify,
-    closed: AtomicUsize,
-    drains: AtomicUsize,
-}
-
-impl CommandProbe {
-    fn assert_reaped(&self) {
-        let pid = self.pid.load(Ordering::SeqCst) as libc::pid_t;
-        assert!(pid > 0);
-        assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "command still alive");
-        assert_eq!(
-            std::io::Error::last_os_error().raw_os_error(),
-            Some(libc::ESRCH)
-        );
-    }
-}
-
-struct GatedCommandWriter {
-    inner: Box<dyn crate::executor::state::contracts::StreamWriter>,
-    probe: Arc<CommandProbe>,
-}
-
-#[async_trait::async_trait]
-impl crate::executor::state::contracts::StreamWriter for GatedCommandWriter {
-    async fn write(&mut self, bytes: &[u8]) -> Result<(), StateError> {
-        self.inner.write(bytes).await
-    }
-    async fn flush(&mut self) -> Result<(), StateError> {
-        self.inner.flush().await
-    }
-    async fn sync(&mut self) -> Result<(), StateError> {
-        self.inner.sync().await
-    }
-    async fn close(self: Box<Self>) -> Result<(), StateError> {
-        self.probe.closing.notify_one();
-        self.probe.release_close.notified().await;
-        self.inner.close().await?;
-        self.probe.closed.store(1, Ordering::SeqCst);
-        Ok(())
-    }
-}
-
-// The state module's private delegation macro, limited to the sync form needed here.
-macro_rules! delegate {
-    ($field:ident, fn $name:ident(&self $(, $arg:ident: $aty:ty)*) $(-> $ret:ty)?) => {
-        fn $name(&self $(, $arg: $aty)*) $(-> $ret)? {
-            self.$field.$name($($arg),*)
-        }
-    };
-}
-
-#[async_trait::async_trait]
-impl StateStore for CountingStore {
-    async fn append_stream(
-        &self,
-        name: &str,
-    ) -> Result<Box<dyn crate::executor::state::contracts::StreamWriter>, StateError> {
-        let writer = self.inner.append_stream(name).await?;
-        if name.starts_with("command_logs/") {
-            if let Some(probe) = &self.command_probe {
-                return Ok(Box::new(GatedCommandWriter {
-                    inner: writer,
-                    probe: probe.clone(),
-                }));
-            }
-        }
-        Ok(writer)
-    }
-    fn read_stream(
-        &self,
-        name: &str,
-        range: std::ops::Range<u64>,
-    ) -> Result<crate::executor::state::contracts::StreamChunk, StateError> {
-        self.inner.read_stream(name, range)
-    }
-
-    async fn drain_writers(&self) {
-        if let Some(probe) = &self.command_probe {
-            probe.assert_reaped();
-            assert_eq!(
-                probe.closed.load(Ordering::SeqCst),
-                1,
-                "pump not joined before drain"
-            );
-            probe.drains.fetch_add(1, Ordering::SeqCst);
-        }
-        self.inner.drain_writers().await;
-    }
-
-    delegate!(inner, fn state_tree(&self) -> Map<String, Value>);
-    delegate!(inner, fn write_state(&self, data: &Map<String, Value>) -> Result<(), StateError>);
-    delegate!(inner, fn cursor_enter(&self, path: &[String], frame: Value) -> Result<(), StateError>);
-    delegate!(inner, fn cursor_complete(&self, path: &[String]) -> Result<(), StateError>);
-
-    async fn publish_stage_outputs(
-        &self,
-        local: &dyn StateStore,
-        produced_keys: &[String],
-        path: &[String],
-    ) -> Result<(), StateError> {
-        self.inner
-            .publish_stage_outputs(local, produced_keys, path)
-            .await
-    }
-    async fn publish_branch_outputs(
-        &self,
-        local: &dyn StateStore,
-        branch_path: &[String],
-        namespace: &str,
-    ) -> Result<(), StateError> {
-        self.inner
-            .publish_branch_outputs(local, branch_path, namespace)
-            .await
-    }
-    delegate!(inner, fn read_blob(&self, name: &str) -> Result<Vec<u8>, StateError>);
-    delegate!(inner, fn list_blobs(&self, prefix: &str) -> Result<Vec<String>, StateError>);
-    delegate!(inner, fn exists(&self, name: &str) -> bool);
-    delegate!(inner, fn publish_blob_if_absent(&self, name: &str, bytes: &[u8]) -> Result<bool, StateError>);
-    delegate!(inner, fn delete_blob(&self, name: &str) -> Result<(), StateError>);
-    delegate!(inner, fn read_str(&self, field: &str) -> String);
-    delegate!(inner, fn read_field(&self, field: &str) -> Option<Value>);
-    delegate!(inner, fn get_field(&self, field: &str) -> Option<Value>);
-    delegate!(inner, fn patch(&self, delete: &[String], fields: &Map<String, Value>));
-    delegate!(inner, fn patch_map_entry(&self, key: &str, entry_id: &str, value: Option<Value>));
-    delegate!(inner, fn accumulate_token_usage(&self, usage: &HashMap<String, i64>));
-    delegate!(inner, fn read_usage_checkpoint(&self) -> Result<Option<Vec<u8>>, StateError>);
-    async fn write_usage_projections(
-        &self,
-        checkpoint: Option<Vec<u8>>,
-        jsonl: Vec<u8>,
-        token_usage: Value,
-        revision: u64,
-    ) -> Result<crate::usage::RunUsage, StateError> {
-        self.inner
-            .write_usage_projections(checkpoint, jsonl, token_usage, revision)
-            .await
-    }
-    delegate!(inner, fn as_any(&self) -> Option<&dyn std::any::Any>);
-
-    fn write_terminal_state(&self, exit_code: i32) {
-        self.terminal_writes.fetch_add(1, Ordering::SeqCst);
-        self.inner.write_terminal_state(exit_code);
-    }
-
-    async fn data_uri(&self, key: &str) -> Result<String, MissingArtifact> {
-        self.inner.data_uri(key).await
-    }
-    async fn content(
-        &self,
-        uri: &str,
-        path: Option<&str>,
-    ) -> Result<String, Box<dyn std::error::Error>> {
-        self.inner.content(uri, path).await
-    }
-    async fn is_registered(&self, key: &str) -> bool {
-        self.inner.is_registered(key).await
-    }
-    async fn path_for_uri(
-        &self,
-        uri: &crate::artifacts::uri::Uri,
-    ) -> Result<String, Box<dyn std::error::Error>> {
-        self.inner.path_for_uri(uri).await
-    }
-    async fn commit(&self, key: &str, path: &str) -> Result<(), Box<dyn std::error::Error>> {
-        self.inner.commit(key, path).await
-    }
-    async fn write_into_registry(
-        &self,
-        uri: &crate::artifacts::uri::Uri,
-        content: &str,
-    ) -> Result<String, Box<dyn std::error::Error>> {
-        self.inner.write_into_registry(uri, content).await
-    }
-    async fn keys(&self) -> Vec<String> {
-        self.inner.keys().await
-    }
-    async fn fork(
-        &self,
-        id: &str,
-    ) -> Result<Box<dyn StateStore + Send + Sync>, Box<dyn std::error::Error>> {
-        self.inner.fork(id).await
-    }
-}
+use super::{
+    ops::control::handle_stop,
+    run_registry::{LaunchOutcome, RunRegistry},
+};
 
 struct WritingDefinition {
     inner: Box<dyn GremlinDefinition>,
     id: String,
-    store: Arc<dyn StateStore + Send + Sync>,
+    pin: Arc<Attempt>,
     stop: bool,
-    accepted: Arc<std::sync::atomic::AtomicUsize>,
+    accepted: Arc<AtomicUsize>,
 }
 
 #[async_trait::async_trait]
@@ -254,15 +57,20 @@ impl GremlinDefinition for WritingDefinition {
         Box::new(Self {
             inner: self.inner.clone_box(),
             id: self.id.clone(),
-            store: self.store.clone(),
+            pin: self.pin.clone(),
             stop: self.stop,
             accepted: self.accepted.clone(),
         })
     }
+    fn stages(&self) -> &[StageSpec] {
+        &[]
+    }
     fn path(&self) -> &Path {
         self.inner.path()
     }
-    fn goto(&mut self, _: &str) {}
+    fn goto(&mut self, _: &str) -> Result<(), DefinitionError> {
+        Ok(())
+    }
     async fn next_stage(&mut self) -> Result<ExecutorStage, DefinitionError> {
         for i in 0.. {
             emit_corr_event(
@@ -272,67 +80,72 @@ impl GremlinDefinition for WritingDefinition {
                     line: format!("accepted-{i}"),
                 },
             );
-            self.accepted
-                .store(i + 1, std::sync::atomic::Ordering::SeqCst);
+            self.accepted.store(i + 1, Ordering::SeqCst);
             if !self.stop && i == 31 {
                 break;
             }
             tokio::task::yield_now().await;
         }
-        self.store
-            .publish_blob_if_absent("final", b"complete")
-            .unwrap();
+        self.pin.publish_final();
         Ok(ExecutorStage::Done)
     }
 }
 
 async fn race(stop: bool) {
     let sandbox = Sandbox::new();
-    let id = format!("marker-race-{}", crate::executor::state::token_hex(8));
-    let mut gremlin = create_chat_gremlin(
-        &id,
+    let (shutdown, _) = watch::channel(false);
+    let registry = Arc::new(RunRegistry::new(shutdown));
+    let gremlin = crate::executor::gremlin::Gremlin::init_chat(
+        &registry.reserve_chat_id().await.unwrap(),
         &ModelURI::parse("openai/true").unwrap(),
         "helpful",
         sandbox.path(),
         &Default::default(),
-        std::sync::Arc::new(crate::config::Config::default()),
+        Arc::new(crate::config::Config::default()),
     )
     .unwrap();
-    let terminal_writes = Arc::new(AtomicUsize::new(0));
-    let marker = gremlin.state.state_dir().join("finished");
-    gremlin.state = StateData::from_store(
-        gremlin.state.gremlin_id.clone(),
-        Box::new(CountingStore {
-            inner: gremlin.state.store_handle(),
-            terminal_writes: terminal_writes.clone(),
-            command_probe: None,
-        }),
-    );
-    let store = gremlin.state.store_handle();
-    let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    gremlin.definition = Box::new(WritingDefinition {
-        inner: gremlin.definition,
+    let mut gremlin = gremlin;
+    let id = gremlin.id().to_string();
+    let lock = registry.lock_inactive(&id).await.unwrap();
+    let pin = Arc::new(Attempt::select(&id));
+    gremlin.assert_attempt(&pin);
+    let observation = pin.observe_terminal();
+    let view = GremlinView::from(&id).unwrap();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    gremlin.set_fixture_definition(Box::new(WritingDefinition {
+        inner: gremlin.clone_definition(),
         id: id.clone(),
-        store: store.clone(),
+        pin: pin.clone(),
         stop,
         accepted: accepted.clone(),
-    });
-    let (shutdown, _) = watch::channel(false);
-    let registry = Arc::new(RunRegistry::new(shutdown));
+    }));
     registry
-        .launch_run(gremlin, "starting".into(), None, "race".into(), false)
-        .await;
-    let _store_lifetime = store.clone();
+        .launch_locked(
+            lock,
+            gremlin,
+            "starting".into(),
+            None,
+            "race".into(),
+            false,
+            None,
+        )
+        .await
+        .unwrap();
     let progress = accepted.clone();
     let (seen_tx, seen_rx) = oneshot::channel();
     let reader = tokio::spawn(async move {
-        while !marker.exists() {
+        while !view.is_finished() {
             tokio::task::yield_now().await;
         }
         let _ = seen_tx.send(());
-        let count = accepted.load(std::sync::atomic::Ordering::SeqCst);
+        let count = accepted.load(Ordering::SeqCst);
         assert!(count >= 10);
-        let log = String::from_utf8(store.read_stream("log", 0..u64::MAX).unwrap().bytes).unwrap();
+        let mut log = String::new();
+        view.open_log()
+            .unwrap()
+            .unwrap()
+            .read_to_string(&mut log)
+            .unwrap();
         let lines: Vec<_> = log
             .lines()
             .map(|line| crate::log_record::LogRecord::decode(line).unwrap())
@@ -344,28 +157,27 @@ async fn race(stop: bool) {
         for i in 0..count {
             assert!(lines.contains(&format!("accepted-{i}")), "missing {i}");
         }
-        assert_eq!(store.state_tree()["exit_code"], if stop { 1 } else { 0 });
-        assert_eq!(
-            store.read_str("status"),
-            if stop { "stopped" } else { "done" }
+        pin.assert_terminal(
+            if stop { "stopped" } else { "done" },
+            if stop { 1 } else { 0 },
         );
         if !stop {
-            assert_eq!(store.read_blob("final").unwrap(), b"complete");
+            pin.assert_final();
             assert_eq!(count, 32);
         }
     });
     if stop {
         // The definition is actively producing when control-plane stop aborts it.
-        while progress.load(std::sync::atomic::Ordering::SeqCst) < 10 {
+        while progress.load(Ordering::SeqCst) < 10 {
             tokio::task::yield_now().await;
         }
         let response = handle_stop(&serde_json::json!({"id": id}), &registry).await;
         assert_eq!(response["type"], "ok");
-        assert_eq!(terminal_writes.load(Ordering::SeqCst), 1);
+        assert_eq!(observation.marker_attempts(), 1);
     }
     seen_rx.await.unwrap();
     reader.await.unwrap();
-    assert_eq!(terminal_writes.load(Ordering::SeqCst), 1);
+    assert_eq!(observation.marker_attempts(), 1);
 }
 
 #[tokio::test]
@@ -382,37 +194,31 @@ async fn stop_marker_race() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stop_joins_background_command_before_drain_and_finished_marker() {
-    use crate::clients::tools::{
-        command_streams::CommandStreams, handlers::bash::bash_invoke, AgentLoopRuntime, SandboxMode,
-    };
+    use crate::clients::tools::{invoke_with_conversation, AgentLoopRuntime, SandboxMode};
     use crate::events::{EventContext, EventRoute};
 
     tokio::time::timeout(std::time::Duration::from_secs(15), async {
         let sandbox = Sandbox::new();
-        let id = format!("background-marker-{}", crate::executor::state::token_hex(8));
-        let mut gremlin = create_chat_gremlin(
-            &id,
+        let (shutdown, mut shutdown_rx) = watch::channel(false);
+        let registry = Arc::new(RunRegistry::new(shutdown));
+        let gremlin = crate::executor::gremlin::Gremlin::init_chat(
+            &registry.reserve_chat_id().await.unwrap(),
             &ModelURI::parse("openai/true").unwrap(),
             "helpful",
             sandbox.path(),
             &Default::default(),
-            std::sync::Arc::new(crate::config::Config::default()),
+            Arc::new(crate::config::Config::default()),
         )
         .unwrap();
-        let commands = gremlin.background_commands.clone().unwrap();
-        let probe = Arc::new(CommandProbe::default());
-        let terminal_writes = Arc::new(AtomicUsize::new(0));
-        let marker = gremlin.state.state_dir().join("finished");
-        gremlin.state = StateData::from_store(
-            gremlin.state.gremlin_id.clone(),
-            Box::new(CountingStore {
-                inner: gremlin.state.store_handle(),
-                terminal_writes: terminal_writes.clone(),
-                command_probe: Some(probe.clone()),
-            }),
-        );
-        let store = gremlin.state.store_handle();
-        let streams = CommandStreams::new(store.clone());
+        let mut gremlin = gremlin;
+        let id = gremlin.id().to_string();
+        let lock = registry.lock_inactive(&id).await.unwrap();
+        let pin = Arc::new(Attempt::select(&id));
+        gremlin.assert_attempt(&pin);
+        let observation = pin.gate_command_close();
+        let commands = gremlin.command_context(None).background_commands.unwrap();
+        let view = GremlinView::from(&id).unwrap();
+        let streams = gremlin.command_context(None).command_streams.unwrap();
         let runtime = AgentLoopRuntime {
             max_read_tokens: crate::config::RunLimits::default().max_read_tokens,
             max_landscape_tool_tokens: None,
@@ -427,7 +233,7 @@ async fn stop_joins_background_command_before_drain_and_finished_marker() {
             },
             tool_hooks: None,
             sandbox: SandboxMode::AllowAll,
-            policy: crate::clients::tools::runtime::ToolPolicy {
+            policy: crate::clients::tools::ToolPolicy {
                 allowed_tools: None,
                 ..Default::default()
             },
@@ -439,12 +245,15 @@ async fn stop_joins_background_command_before_drain_and_finished_marker() {
         };
         // exec preserves the printed PID, so ESRCH proves the direct child was
         // killed AND reaped, rather than merely left as a zombie.
-        let outcome = bash_invoke(
+        let outcome = invoke_with_conversation(
+            "background-marker",
+            "Bash",
             &runtime,
             r#"{"command":"printf '%s\\n' \"$$\"; exec sleep 300","timeout":1}"#,
-            "background-marker",
+            crate::conversation::new_blank_conversation("", false, None).as_ref(),
         )
-        .await;
+        .await
+        .unwrap();
         assert_eq!(outcome.status, crate::events::ToolStatus::Running);
         let text = outcome.text;
         assert!(
@@ -464,46 +273,91 @@ async fn stop_joins_background_command_before_drain_and_finished_marker() {
             .trim()
             .parse::<usize>()
             .unwrap();
-        probe.pid.store(pid, Ordering::SeqCst);
+        observation.record_command_pid(pid);
         assert_eq!(unsafe { libc::kill(pid as libc::pid_t, 0) }, 0);
 
         let accepted = Arc::new(AtomicUsize::new(0));
-        gremlin.definition = Box::new(WritingDefinition {
-            inner: gremlin.definition,
+        gremlin.set_fixture_definition(Box::new(WritingDefinition {
+            inner: gremlin.clone_definition(),
             id: id.clone(),
-            store: store.clone(),
+            pin: pin.clone(),
             stop: true,
             accepted: accepted.clone(),
-        });
-        let (shutdown, _) = watch::channel(false);
-        let registry = Arc::new(RunRegistry::new(shutdown));
+        }));
+        let (subscription, mut events) = crate::events::subscribe_run(&id);
+        let (receipt_tx, mut receipt) = oneshot::channel();
         registry
-            .launch_run(gremlin, "starting".into(), None, "race".into(), false)
-            .await;
+            .launch_locked(
+                lock,
+                gremlin,
+                "starting".into(),
+                None,
+                "race".into(),
+                true,
+                Some(receipt_tx),
+            )
+            .await
+            .unwrap();
         while accepted.load(Ordering::SeqCst) < 10 {
             tokio::task::yield_now().await;
         }
         let stopping = tokio::spawn({
             let registry = registry.clone();
+            let id = id.clone();
             async move { handle_stop(&serde_json::json!({"id": id}), &registry).await }
         });
 
         // Hold the pump's final close after child.wait(). stop_run must join
         // this pump, not just signal it or rely on dropping the command table.
-        probe.closing.notified().await;
-        probe.assert_reaped();
+        observation.wait_for_command_close().await;
+        observation.assert_command_reaped();
         assert!(!stopping.is_finished());
-        assert!(!marker.exists());
-        assert_eq!(terminal_writes.load(Ordering::SeqCst), 0);
-        assert_eq!(probe.drains.load(Ordering::SeqCst), 0);
-        probe.release_close.notify_one();
+        assert!(!view.is_finished());
+        assert_eq!(observation.marker_attempts(), 0);
+        assert_eq!(observation.drains(), 0);
+        stopping.abort();
+        assert!(stopping.await.unwrap_err().is_cancelled());
+        assert!(!registry.contains_run(&id).await);
+        assert!(!registry.is_idle().await);
+        registry.check_idle();
+        assert!(!shutdown_rx.has_changed().unwrap());
+        assert!(!*shutdown_rx.borrow());
+        assert!(futures::poll!(&mut receipt).is_pending());
+        let lock = registry.lock_inactive(&id);
+        tokio::pin!(lock);
+        assert!(futures::poll!(&mut lock).is_pending());
+        // The observation's Drop also releases the pump if an assertion fails.
+        observation.release_command_close();
 
-        assert_eq!(stopping.await.unwrap()["type"], "ok");
-        assert!(marker.exists());
-        probe.assert_reaped();
-        assert_eq!(probe.closed.load(Ordering::SeqCst), 1);
-        assert!(probe.drains.load(Ordering::SeqCst) > 0);
-        assert_eq!(terminal_writes.load(Ordering::SeqCst), 1);
+        assert_eq!(receipt.await.unwrap(), LaunchOutcome::Stopped);
+        let lock = lock.await.expect("stop must release the run's ID lock");
+        shutdown_rx.wait_for(|idle| *idle).await.unwrap();
+        assert!(registry.is_idle().await);
+        drop(lock);
+        drop(subscription);
+        let mut stopped = 0;
+        loop {
+            match events.recv().await {
+                crate::events::Recv::Event(event) => match event.kind() {
+                    EventKind::RunStopped {} => {
+                        assert_eq!(event.corr_id(), &CorrId::new().with_run(&id));
+                        stopped += 1;
+                    }
+                    EventKind::RunCompleted { .. } | EventKind::RunFailed { .. } => {
+                        panic!("unexpected terminal event: {:?}", event.kind());
+                    }
+                    _ => {}
+                },
+                crate::events::Recv::Closed => break,
+                other => panic!("unexpected lifecycle receive result: {other:?}"),
+            }
+        }
+        assert_eq!(stopped, 1);
+        assert!(view.is_finished());
+        assert_eq!(observation.marker_attempts(), 1);
+        observation.assert_command_reaped();
+        assert_eq!(observation.successful_command_closes(), 1);
+        assert!(observation.drains() > 0);
         assert_eq!(streams.read(stream_id, 0..u64::MAX).unwrap().bytes, output);
         assert!(commands.notices().0.contains("background finished: killed"));
     })

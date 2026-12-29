@@ -3,7 +3,7 @@ use super::replay_tests::scenario;
 use super::{
     test_transport::{bounded, FakeTransport, Operation, Request},
     transport::ReplyEnvelope,
-    DaemonSession, Execution, SessionEvent, SessionRequest,
+    DaemonSession, Execution, LaunchOptions, SessionEvent, SessionRequest,
 };
 use gremlins::events::EventKind;
 use serde_json::{json, Value};
@@ -37,7 +37,8 @@ impl Fixture {
             before_write: Mutex::new(None),
             write_entered: tokio::sync::Notify::new(),
         });
-        let mut session = DaemonSession::from_transport(transport.clone(), "reserved".into());
+        let mut session =
+            DaemonSession::from_transport(transport.clone(), "owner".into(), "reserved".into());
         let events = session.take_events();
         Self {
             transport,
@@ -98,15 +99,10 @@ impl Fixture {
     async fn clear(&mut self) {
         let session = self.session.clone();
         let clear = tokio::spawn(async move { session.clear().await });
-        let Operation::Request {
-            control,
-            request,
-            reply,
-        } = bounded(self.operations.recv()).await.unwrap()
+        let Operation::Send { request, reply } = bounded(self.operations.recv()).await.unwrap()
         else {
             panic!("expected replace_chat")
         };
-        assert!(!control);
         assert_eq!(request, json!({"op":"replace_chat"}));
         reply
             .send(Ok(json!({"type":"ok", "chat_run_id":"next"})))
@@ -118,16 +114,8 @@ fn record(run: &str, turn: &str, event: Value) -> Value {
     json!({"ts":1,"seq":1,"corr_id":format!("r:{run}:x:execution:q:{turn}:y:agent"),"event":event})
 }
 fn append_bytes(run: &str, bytes: &[u8]) {
-    let dir = gremlins::config::state_root().join(format!("{run}-0001"));
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("state.json"), json!({"id":run}).to_string()).unwrap();
-    std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(dir.join("log"))
-        .unwrap()
-        .write_all(bytes)
-        .unwrap();
+    let log = gremlins::store_test_support::seed_replay_log(run);
+    log.append_create().write_all(bytes).unwrap();
 }
 fn append(run: &str, records: &[Value]) {
     append_bytes(
@@ -140,10 +128,12 @@ fn append(run: &str, records: &[Value]) {
     );
 }
 fn ack(reply: oneshot::Sender<Result<ReplyEnvelope, String>>, run: &str) {
-    reply.send(Ok(ReplyEnvelope {
-        value: json!({"type":"ok", "enqueued":true, "session_id":"owner", "chat_run_id":run, "__client_reply_order":99}),
-        order: 1,
-    })).unwrap();
+    reply
+        .send(Ok(ReplyEnvelope {
+            value: json!({"type":"ok", "enqueued":true, "session_id":"owner", "chat_run_id":run}),
+            order: 1,
+        }))
+        .unwrap();
 }
 
 #[tokio::test]
@@ -156,7 +146,7 @@ async fn empty_wake_skips_enqueue_confirmation_only_for_wake_requests() {
     let (request, reply) = bounded(f.requests.recv()).await.unwrap();
     assert_eq!(request["wake"], true);
     let empty = || ReplyEnvelope {
-        value: json!({"type":"ok", "started":false, "__client_reply_order":99}),
+        value: json!({"type":"ok", "started":false}),
         order: 1,
     };
     reply.send(Ok(empty())).unwrap();
@@ -236,12 +226,7 @@ scenario!(
             assert_eq!(turn.as_deref(), Some("one"));
         }
         ack(reply, "reserved");
-        assert!(bounded(first)
-            .await
-            .unwrap()
-            .unwrap()
-            .get("__client_reply_order")
-            .is_none());
+        bounded(first).await.unwrap().unwrap();
         assert_eq!(f.raw().await["id"], "reserved");
         let second = tokio::spawn(
             f.session
@@ -383,8 +368,7 @@ async fn clear_retires_pending_and_unpolled_submits_and_failed_replacement_can_r
     let session = f.session.clone();
     let clearing = tokio::spawn(async move { session.clear().await });
     pending_reply.send(Err("retired".into())).unwrap();
-    let Operation::Request { request, reply, .. } = bounded(f.operations.recv()).await.unwrap()
-    else {
+    let Operation::Send { request, reply } = bounded(f.operations.recv()).await.unwrap() else {
         panic!("expected replacement")
     };
     assert_eq!(request["op"], "replace_chat");
@@ -482,15 +466,10 @@ async fn per_run_log_level_control_requests_preserve_json_and_report_errors() {
                 })
                 .await
         });
-        let Operation::Request {
-            control,
-            request,
-            reply,
-        } = bounded(f.operations.recv()).await.unwrap()
+        let Operation::Request { request, reply } = bounded(f.operations.recv()).await.unwrap()
         else {
             panic!("expected control request")
         };
-        assert!(control);
         assert_eq!(request, expected);
         let result = match &response {
             Ok(value) if value["type"] == "error" => {
@@ -552,26 +531,26 @@ async fn bounded_events_preserve_request_results_across_a_full_queue() {
                 json!({"op":"model", "clear":true, "project_root":"/project"}),
             ),
             5 => (
-                SessionRequest::Launch {
+                SessionRequest::LaunchWithOptions(LaunchOptions {
                     definition: "demo".into(),
                     args: vec![],
                     project_root: "/project".into(),
-                },
+                    ephemeral: false,
+                    model: None,
+                    log_level: None,
+                }),
                 true,
-                json!({"op":"launch", "definition":"demo", "args":[], "project_root":"/project"}),
+                json!({"op":"launch", "definition":"demo", "args":[], "project_root":"/project", "ephemeral":false, "model":null}),
             ),
             _ => (SessionRequest::Model, false, json!({"op":"chat_model"})),
         };
         f.session.request_async(json!(tag), operation);
-        let Operation::Request {
-            control: actual,
-            request,
-            reply,
-        } = bounded(f.operations.recv()).await.unwrap()
-        else {
-            panic!("expected request")
+        let operation = bounded(f.operations.recv()).await.unwrap();
+        let (request, reply) = match (control, operation) {
+            (true, Operation::Request { request, reply })
+            | (false, Operation::Send { request, reply }) => (request, reply),
+            _ => panic!("unexpected request connection"),
         };
-        assert_eq!(actual, control);
         assert_eq!(request, expected);
         reply.send(Ok(json!({"type":"ok"}))).unwrap();
     }
@@ -617,8 +596,7 @@ async fn retirement_waits_for_a_held_wire_write_before_replacing_chat() {
     );
     ack(reply, "obsolete");
     assert!(bounded(prompt).await.unwrap().is_err());
-    let Operation::Request { request, reply, .. } = bounded(f.operations.recv()).await.unwrap()
-    else {
+    let Operation::Send { request, reply } = bounded(f.operations.recv()).await.unwrap() else {
         panic!("expected replacement")
     };
     assert_eq!(request["op"], "replace_chat");

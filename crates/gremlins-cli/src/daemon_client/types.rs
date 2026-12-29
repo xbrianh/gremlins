@@ -29,10 +29,14 @@ pub(crate) struct ChatContext {
     pub context: EventContext,
 }
 
+pub(super) fn record_timestamp(ts: u64) -> Option<chrono::DateTime<chrono::Utc>> {
+    chrono::DateTime::from_timestamp_millis(i64::try_from(ts).ok()?)
+}
+
 impl ChatContext {
     pub(crate) fn from_record(record: &LogRecord) -> Self {
         Self {
-            ts: chrono::DateTime::from_timestamp_millis(record.ts as i64)
+            ts: record_timestamp(record.ts)
                 .expect("record timestamp is within the supported datetime range"),
             corr_id: record.corr_id.clone(),
             context: EventContext {

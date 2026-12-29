@@ -253,13 +253,18 @@ async fn generated_chat_stage_delivers_done_answers() {
         let (_subscription, mut rx) = subscribe_run(&run_id);
         let mut fixture = LoopFixture::new().identified(&run_id);
         let model = crate::model_uri::ModelURI::parse("openai/gpt-4").unwrap();
-        let mut definition = ChatDefinition::new(
-            "chat".into(),
-            fixture.path.clone(),
-            model.clone(),
-            "system".into(),
-        );
-        definition.set_pending("What is the timeout?", &model, "system", None);
+        let mut definition =
+            ChatDefinition::new("chat".into(), fixture.path.clone(), model.clone());
+        definition
+            .set_pending(
+                "What is the timeout?",
+                &model,
+                "system",
+                None,
+                None,
+                Vec::new(),
+            )
+            .unwrap();
         let ExecutorStage::Agent { stage, .. } = definition.next_stage().await.unwrap() else {
             panic!("expected generated chat agent");
         };
@@ -328,13 +333,10 @@ async fn generated_chat_stage_recovers_saved_answer_with_textless_done() {
     let (_subscription, mut rx) = subscribe_run(&run_id);
     let mut fixture = LoopFixture::new().identified(&run_id);
     let model = crate::model_uri::ModelURI::parse("openai/gpt-4").unwrap();
-    let mut definition = ChatDefinition::new(
-        "chat".into(),
-        fixture.path.clone(),
-        model.clone(),
-        "system".into(),
-    );
-    definition.set_pending("hello", &model, "system", None);
+    let mut definition = ChatDefinition::new("chat".into(), fixture.path.clone(), model.clone());
+    definition
+        .set_pending("hello", &model, "system", None, None, Vec::new())
+        .unwrap();
     let ExecutorStage::Agent { stage, .. } = definition.next_stage().await.unwrap() else {
         panic!("expected generated chat agent");
     };
@@ -425,13 +427,10 @@ async fn generated_chat_stage_recovers_saved_answer_with_textless_done() {
 async fn generated_chat_stage_retries_textless_done_after_draft_then_accepts_answer() {
     let mut fixture = LoopFixture::new();
     let model = crate::model_uri::ModelURI::parse("openai/gpt-4").unwrap();
-    let mut definition = ChatDefinition::new(
-        "chat".into(),
-        fixture.path.clone(),
-        model.clone(),
-        "system".into(),
-    );
-    definition.set_pending("hello", &model, "system", None);
+    let mut definition = ChatDefinition::new("chat".into(), fixture.path.clone(), model.clone());
+    definition
+        .set_pending("hello", &model, "system", None, None, Vec::new())
+        .unwrap();
     let ExecutorStage::Agent { stage, .. } = definition.next_stage().await.unwrap() else {
         panic!("expected generated chat agent");
     };

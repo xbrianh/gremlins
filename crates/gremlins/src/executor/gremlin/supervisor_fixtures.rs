@@ -1,0 +1,70 @@
+use std::path::Path;
+
+use serde_json::{json, Value};
+
+use super::Gremlin;
+use crate::executor::gremlin::Attempt;
+use crate::executor::state;
+
+impl Gremlin {
+    pub(in crate::executor) fn commit_fixture_entry(
+        id: &str,
+        cursor: Value,
+    ) -> Result<(), state::contracts::StateError> {
+        let store = super::discovery::required(id)?;
+        super::commit_entry(store.as_ref(), &[], cursor)
+    }
+
+    fn arrange_supervisor_checkpoint(&self, values: &[(&str, Value)]) {
+        self.edit_fixture_checkpoint(values, &[]);
+    }
+
+    pub(in crate::executor) fn arrange_pipeline_input_owner(&self) {
+        self.arrange_supervisor_checkpoint(&[("kind", json!("pipeline"))]);
+    }
+
+    pub(in crate::executor) fn arrange_done_query(&self) {
+        self.arrange_supervisor_checkpoint(&[("status", json!("done")), ("exit_code", json!(0))]);
+    }
+
+    pub(in crate::executor) fn arrange_reaped_query(&self, pid: u32) {
+        self.arrange_supervisor_checkpoint(&[("status", json!("running")), ("pid", json!(pid))]);
+    }
+
+    pub(in crate::executor) fn arrange_running_resume(&self) {
+        self.arrange_supervisor_checkpoint(&[("status", json!("running"))]);
+    }
+
+    pub(in crate::executor) fn arrange_saved_warn(&self) {
+        self.arrange_supervisor_checkpoint(&[("log_level", json!("warn"))]);
+    }
+
+    pub(in crate::executor) fn arrange_serialized_removal(
+        id: &str,
+        project_root: &Path,
+        workspace: &Path,
+        marker: &Path,
+    ) -> Attempt {
+        super::check_gremlin_id(id).unwrap();
+        let initial = json!({
+            "id": id,
+            "status": "stopped",
+            "project_root": project_root,
+            "workdir": workspace
+        });
+        let state = state::create(id, initial.as_object().unwrap(), false).unwrap();
+        let pin = Attempt::select(id);
+        pin.assert_worker_backing(state.as_ref());
+        let definition = json!({
+            "default_model": "unavailable/cleanup-needs-no-client",
+            "stages": [],
+            "land": {"clean_cmds": [format!(
+                "test -d '{}' && touch '{}'",
+                workspace.display(),
+                marker.display()
+            )]}
+        });
+        super::snapshot::save(state.as_ref(), &serde_json::to_vec(&definition).unwrap()).unwrap();
+        pin
+    }
+}

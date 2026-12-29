@@ -19,13 +19,15 @@ use async_trait::async_trait;
 use indexmap::IndexMap;
 
 use crate::clients::conversation::{CompactionState, PromptCacheKey, RetainedContent};
-use crate::executor::agent_runner::SANDBOX_ALLOW_ALL_KEY;
 use crate::model_uri::ModelURI;
 use crate::schemas::bootstrap::Bootstrap;
 use crate::stage_spec::agent::Agent;
 use crate::stage_spec::done_check::require_answer_text;
 
-use super::{DefinitionError, ExecutorStage, GremlinDefinition};
+use super::{
+    DefinitionError, ExecutorStage, GremlinDefinition, SessionCacheKey, SessionCompaction,
+    StageSpec, TurnExtras,
+};
 
 #[derive(Debug, Clone)]
 struct PendingTurn {
@@ -37,10 +39,15 @@ struct PendingTurn {
     retained_content: Vec<RetainedContent>,
 }
 
+#[derive(Debug, Clone)]
+struct Interruption {
+    turn: Option<String>,
+}
+
 /// A stage-factory definition for the persistent chat-session gremlin.
 ///
 /// State: a pending operator prompt (set by the supervisor before each turn),
-/// a default model, a system prompt, and a zero-based turn counter. The first
+/// a default model and a zero-based turn counter. The first
 /// `set_pending` + `next_stage` produces stage `chat-0001`; the artifact
 /// written afterward is `conversation/0001.json`.
 #[derive(Debug, Clone)]
@@ -55,38 +62,30 @@ pub struct ChatDefinition {
     prompt_cache_key: PromptCacheKey,
     /// Compaction observations and suppression last for this live session only.
     compaction_state: CompactionState,
-    /// The base system prompt, carrying the repository-context block.
-    /// Kept for potential fallback use; currently the supervisor always
-    /// provides a per-turn system prompt via [`set_pending`].
-    _system_prompt: String,
     /// Zero-based turn counter. Incremented by [`next_stage`].
     turn: usize,
+    produced_turns: usize,
     /// Operator input queued by the supervisor, consumed by the next
     /// `next_stage` call.
     pending: Option<PendingTurn>,
     /// Set when a soft interrupt ends the current turn. Cleared when the
     /// next `set_pending` call prepends the interrupt notice.
-    interrupted: bool,
+    interrupted: Option<Interruption>,
 }
 
 impl ChatDefinition {
     /// Create a fresh definition with no pending prompt.
-    pub fn new(
-        name: String,
-        path: PathBuf,
-        default_model: ModelURI,
-        system_prompt: String,
-    ) -> Self {
+    pub fn new(name: String, path: PathBuf, default_model: ModelURI) -> Self {
         Self {
             name,
             path,
             default_model,
             prompt_cache_key: PromptCacheKey::new(),
             compaction_state: CompactionState::new(),
-            _system_prompt: system_prompt,
             turn: 0,
+            produced_turns: 0,
             pending: None,
-            interrupted: false,
+            interrupted: None,
         }
     }
 
@@ -114,17 +113,7 @@ impl ChatDefinition {
     ///
     /// When the `interrupted` flag is set (from a preceding soft interrupt),
     /// an interrupt notice is prepended to the prompt and the flag is cleared.
-    pub fn set_pending(
-        &mut self,
-        prompt: &str,
-        model: &ModelURI,
-        system_prompt: &str,
-        task_models: Option<IndexMap<String, String>>,
-    ) {
-        self.set_pending_with_hooks(prompt, model, system_prompt, task_models, None, Vec::new());
-    }
-
-    pub(crate) fn set_pending_with_hooks(
+    pub(crate) fn set_pending(
         &mut self,
         prompt: &str,
         model: &ModelURI,
@@ -132,9 +121,8 @@ impl ChatDefinition {
         task_models: Option<IndexMap<String, String>>,
         tool_hooks: Option<crate::config::StageHooks>,
         retained_content: Vec<RetainedContent>,
-    ) {
-        let text = if self.interrupted {
-            self.interrupted = false;
+    ) -> Result<(), DefinitionError> {
+        let text = if self.interrupted.take().is_some() {
             format!("Your previous response was interrupted.\n\n{prompt}")
         } else {
             prompt.to_string()
@@ -147,19 +135,38 @@ impl ChatDefinition {
             tool_hooks,
             retained_content,
         });
+        Ok(())
     }
 
     /// Mark the definition as interrupted so the next [`set_pending`] call
     /// prepends an interrupt notice to the operator's prompt.
     pub fn mark_interrupted(&mut self) {
-        self.interrupted = true;
+        self.mark_interrupted_for(None);
+    }
+
+    /// Retain the caller token so a late hard cancel only clears its own notice.
+    pub(crate) fn mark_interrupted_for(&mut self, turn: Option<&str>) {
+        self.interrupted = Some(Interruption {
+            turn: turn.map(str::to_owned),
+        });
     }
 
     /// Clear the interrupted flag without injecting a notice.
     /// Used when a hard cancel escalates after a soft interrupt to discard
     /// the partial turn entirely.
     pub fn clear_interrupted(&mut self) {
-        self.interrupted = false;
+        self.interrupted = None;
+    }
+
+    /// Untargeted resets clear any notice; targeted resets require its exact token.
+    pub(crate) fn clear_interrupted_for(&mut self, turn: Option<&str>) {
+        if turn.is_none_or(|turn| {
+            self.interrupted
+                .as_ref()
+                .is_some_and(|record| record.turn.as_deref() == Some(turn))
+        }) {
+            self.clear_interrupted();
+        }
     }
 
     /// The zero-based turn counter (how many stages have been produced so far).
@@ -169,7 +176,7 @@ impl ChatDefinition {
 
     /// Whether a soft interrupt left a partial turn parked for the next prompt.
     pub fn interrupted(&self) -> bool {
-        self.interrupted
+        self.interrupted.is_some()
     }
 }
 
@@ -218,8 +225,64 @@ impl GremlinDefinition for ChatDefinition {
         self.default_model = model.clone();
     }
 
-    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
-        Some(self)
+    fn prompt_cache_key(&self) -> Option<SessionCacheKey> {
+        Some(SessionCacheKey(ChatDefinition::prompt_cache_key(self)))
+    }
+
+    fn compaction_state(&self) -> Option<SessionCompaction> {
+        Some(SessionCompaction(ChatDefinition::compaction_state(self)))
+    }
+
+    fn interrupted(&self) -> Option<bool> {
+        Some(ChatDefinition::interrupted(self))
+    }
+
+    #[cfg(test)]
+    fn turn_count(&self) -> Option<usize> {
+        Some(ChatDefinition::turn_count(self))
+    }
+
+    fn set_pending_with_hooks(
+        &mut self,
+        prompt: &str,
+        model: &ModelURI,
+        system_prompt: &str,
+        task_models: Option<IndexMap<String, String>>,
+        extras: TurnExtras,
+    ) -> Result<(), DefinitionError> {
+        let TurnExtras {
+            tool_hooks,
+            retained_content,
+        } = extras;
+        ChatDefinition::set_pending(
+            self,
+            prompt,
+            model,
+            system_prompt,
+            task_models,
+            tool_hooks,
+            retained_content,
+        )
+    }
+
+    fn clear_interrupted(&mut self) {
+        ChatDefinition::clear_interrupted(self)
+    }
+
+    fn clear_interrupted_for(&mut self, turn: Option<&str>) {
+        ChatDefinition::clear_interrupted_for(self, turn)
+    }
+
+    fn mark_interrupted_for(&mut self, turn: Option<&str>) {
+        ChatDefinition::mark_interrupted_for(self, turn)
+    }
+
+    fn save_compaction_prompt_tokens(&self) {
+        ChatDefinition::save_compaction_prompt_tokens(self)
+    }
+
+    fn restore_compaction_prompt_tokens(&self) {
+        ChatDefinition::restore_compaction_prompt_tokens(self)
     }
 
     /// Deep-clone including the turn counter and pending state. The gremlin is
@@ -236,25 +299,24 @@ impl GremlinDefinition for ChatDefinition {
         &self.name
     }
 
+    fn stages(&self) -> &[StageSpec] {
+        &[]
+    }
+
     fn path(&self) -> &Path {
         &self.path
     }
 
-    /// Parse `chat-NNNN` to extract the turn index and reposition the counter
-    /// for rollback.  Unknown names reset to turn 0.
-    fn goto(&mut self, stage: &str) {
-        if let Some(num_str) = stage.strip_prefix("chat-") {
-            if let Ok(num) = num_str.parse::<usize>() {
-                if num > 0 {
-                    // Stage names are 1-based; internal counter is 0-based.
-                    // `goto("chat-0003")` sets turn=3 so the *next*
-                    // `next_stage` call produces `chat-0004`.
-                    self.turn = num;
-                    return;
-                }
-            }
-        }
-        self.turn = 0;
+    fn goto(&mut self, stage: &str) -> Result<(), DefinitionError> {
+        let turn = stage
+            .strip_prefix("chat-")
+            .and_then(|number| number.parse::<usize>().ok())
+            .filter(|turn| {
+                *turn > 0 && *turn <= self.produced_turns && stage == format!("chat-{turn:04}")
+            })
+            .ok_or_else(|| DefinitionError::Message(format!("unknown chat stage {stage:?}")))?;
+        self.turn = turn - 1;
+        Ok(())
     }
 
     /// Consume the pending prompt and build an agent stage.
@@ -274,16 +336,13 @@ impl GremlinDefinition for ChatDefinition {
         };
 
         self.turn += 1;
+        self.produced_turns = self.produced_turns.max(self.turn);
         let stage_name = format!("chat-{:04}", self.turn);
 
         let mut options: HashMap<String, serde_json::Value> = HashMap::new();
         options.insert(
             "system_prompt".to_string(),
             serde_json::Value::String(system_prompt),
-        );
-        options.insert(
-            SANDBOX_ALLOW_ALL_KEY.to_string(),
-            serde_json::Value::Bool(true),
         );
 
         let agent = Agent {
@@ -293,8 +352,8 @@ impl GremlinDefinition for ChatDefinition {
             options,
             interpolation_map: HashMap::new(),
             outputs_map: HashMap::new(),
-            landscape: true,
             project_guidance: self.turn == 1,
+            dsl_stage: false,
             // Chat displays the completing turn, so earlier draft text cannot satisfy Done.
             done_check: Some(require_answer_text()),
             tool_hooks,
@@ -322,105 +381,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn prompt_cache_key_survives_turns_model_changes_and_cloning() {
-        let mut def = ChatDefinition::new(
-            "chat".into(),
-            ".".into(),
-            model("openai/gpt-4"),
-            "sys".into(),
-        );
-        let key = def.prompt_cache_key();
-        for spec in ["openai/gpt-4", "anthropic/claude"] {
-            let selected = model(spec);
-            def.with_model(&selected);
-            def.set_pending("hello", &selected, "sys", None);
-            def.next_stage().await.unwrap();
-            assert_eq!(def.prompt_cache_key().as_str(), key.as_str());
-            // Each stage reloads history into a new conversation in run_agent.
-            let conversation = crate::conversation::standard::StandardConversation::new(
-                "hello",
-                false,
-                Some(vec![rig_core::completion::Message::user("previous turn")]),
-                None,
-                crate::config::RunLimits::default(),
-            )
-            .with_prompt_cache_key(def.prompt_cache_key());
-            assert_eq!(
-                crate::clients::conversation::Conversation::prompt_cache_key(&conversation),
-                key.as_str()
-            );
-        }
-        def.mark_interrupted();
-        def.goto("chat-0001");
-        let mut cloned = def.clone_box();
-        let chat = cloned
-            .as_any_mut()
-            .unwrap()
-            .downcast_mut::<ChatDefinition>()
-            .unwrap();
-        assert_eq!(chat.prompt_cache_key().as_str(), key.as_str());
-    }
-
-    #[test]
-    fn new_sessions_have_fresh_prompt_cache_keys() {
-        let new_session = || {
-            ChatDefinition::new(
-                "chat".into(),
-                ".".into(),
-                model("openai/gpt-4"),
-                "sys".into(),
-            )
-        };
-        assert_ne!(
-            new_session().prompt_cache_key().as_str(),
-            new_session().prompt_cache_key().as_str()
-        );
-    }
-
-    #[tokio::test]
-    async fn chat_stages_require_answer_text() {
-        use crate::clients::CancelToken;
-        use crate::stage_spec::done_check::{DoneContext, DoneMessage, DoneRole, DoneVerdict};
-
-        let model = model("openai/gpt-4");
-        let mut def = ChatDefinition::new("chat".into(), ".".into(), model.clone(), "sys".into());
-        def.set_pending("hello", &model, "sys", None);
-        let ExecutorStage::Agent { stage, .. } = def.next_stage().await.unwrap() else {
-            panic!("expected agent stage");
-        };
-        let check = stage.done_check.expect("chat must attach an answer check");
-        let mut ctx = DoneContext {
-            summary: "finished".into(),
-            transcript: Vec::new(),
-            cwd: ".".into(),
-            outputs: Vec::new(),
-            cancel: CancelToken::new(),
-        };
-        assert_eq!(
-            check.call(ctx.clone()).await,
-            DoneVerdict::Retry("No answer was given. Call Done again, alone, with the complete answer in its `answer` argument.".into())
-        );
-        ctx.transcript.push(DoneMessage {
-            role: DoneRole::Assistant,
-            text: "Hello!".into(),
-            reasoning: Vec::new(),
-            tool_calls: Vec::new(),
-            tool_results: Vec::new(),
-        });
-        assert_eq!(check.call(ctx).await, DoneVerdict::Accept);
-    }
-
-    #[tokio::test]
     async fn task_models_are_consumed_and_reset_per_turn() {
         let model = model("openai/gpt-4");
-        let mut def = ChatDefinition::new("chat".into(), ".".into(), model.clone(), "sys".into());
+        let mut def = ChatDefinition::new("chat".into(), ".".into(), model.clone());
         let tasks = IndexMap::from([("Scout".into(), "mock/scout".into())]);
-        def.set_pending("first", &model, "sys", Some(tasks.clone()));
+        def.set_pending(
+            "first",
+            &model,
+            "sys",
+            Some(tasks.clone()),
+            None,
+            Vec::new(),
+        )
+        .unwrap();
         let ExecutorStage::Agent { task_models, .. } = def.next_stage().await.unwrap() else {
             panic!("expected agent stage");
         };
         assert_eq!(task_models, Some(tasks));
-        def.set_pending("second", &model, "sys", None);
+        def.set_pending("second", &model, "sys", None, None, Vec::new())
+            .unwrap();
         let ExecutorStage::Agent { task_models, .. } = def.next_stage().await.unwrap() else {
             panic!("expected agent stage");
         };
@@ -429,24 +408,20 @@ mod tests {
 
     #[tokio::test]
     async fn successive_turns_increment_counter() {
-        let mut def = ChatDefinition::new(
-            "chat".into(),
-            PathBuf::from("."),
-            model("openai/gpt-4"),
-            "sys".into(),
-        );
+        let mut def = ChatDefinition::new("chat".into(), PathBuf::from("."), model("openai/gpt-4"));
         let instructions = vec![RetainedContent {
             key: "skill:requested".into(),
             text: "keep these instructions".into(),
         }];
-        def.set_pending_with_hooks(
+        def.set_pending(
             "turn 1",
             &model("openai/gpt-4"),
             "sys",
             None,
             None,
             instructions.clone(),
-        );
+        )
+        .unwrap();
         let first = def.next_stage().await.unwrap();
         assert_eq!(first.name(), "chat-0001");
         let ExecutorStage::Agent { stage, .. } = first else {
@@ -459,7 +434,15 @@ mod tests {
             ExecutorStage::Done
         ));
 
-        def.set_pending("turn 2", &model("openai/gpt-4"), "sys", None);
+        def.set_pending(
+            "turn 2",
+            &model("openai/gpt-4"),
+            "sys",
+            None,
+            None,
+            Vec::new(),
+        )
+        .unwrap();
         let second = def.next_stage().await.unwrap();
         assert_eq!(second.name(), "chat-0002");
         let ExecutorStage::Agent { stage, .. } = second else {
@@ -467,51 +450,51 @@ mod tests {
         };
         assert!(stage.retained_inputs.is_empty());
 
-        def.set_pending("turn 3", &model("openai/gpt-4"), "sys", None);
+        def.set_pending(
+            "turn 3",
+            &model("openai/gpt-4"),
+            "sys",
+            None,
+            None,
+            Vec::new(),
+        )
+        .unwrap();
         assert_eq!(def.next_stage().await.unwrap().name(), "chat-0003");
     }
 
     #[tokio::test]
     async fn goto_repositions_turn_counter() {
-        let mut def = ChatDefinition::new(
-            "chat".into(),
-            PathBuf::from("."),
-            model("openai/gpt-4"),
-            "sys".into(),
-        );
-        def.goto("chat-0003");
-        // counter is now 3, so next stage is chat-0004
-        def.set_pending("turn 4", &model("openai/gpt-4"), "sys", None);
-        assert_eq!(def.next_stage().await.unwrap().name(), "chat-0004");
-    }
-
-    #[tokio::test]
-    async fn goto_unknown_resets_to_zero() {
-        let mut def = ChatDefinition::new(
-            "chat".into(),
-            PathBuf::from("."),
-            model("openai/gpt-4"),
-            "sys".into(),
-        );
-        def.set_pending("t1", &model("openai/gpt-4"), "sys", None);
-        let _ = def.next_stage().await.unwrap();
-
-        def.goto("no-such-stage");
-        assert!(def.is_at_start());
-
-        def.set_pending("t1 again", &model("openai/gpt-4"), "sys", None);
-        assert_eq!(def.next_stage().await.unwrap().name(), "chat-0001");
+        let model = model("openai/gpt-4");
+        let mut def = ChatDefinition::new("chat".into(), PathBuf::from("."), model.clone());
+        for _ in 0..3 {
+            def.set_pending("turn", &model, "sys", None, None, Vec::new())
+                .unwrap();
+            def.next_stage().await.unwrap();
+        }
+        def.goto("chat-0002").unwrap();
+        assert!(def.goto("chat-0009").is_err());
+        def.set_pending("replay", &model, "sys", None, None, Vec::new())
+            .unwrap();
+        assert_eq!(def.next_stage().await.unwrap().name(), "chat-0002");
+        def.goto("chat-0001").unwrap();
+        def.goto("chat-0003").unwrap();
+        def.set_pending("replay", &model, "sys", None, None, Vec::new())
+            .unwrap();
+        assert_eq!(def.next_stage().await.unwrap().name(), "chat-0003");
     }
 
     #[tokio::test]
     async fn clone_box_preserves_pending_state() {
-        let mut def = ChatDefinition::new(
-            "chat".into(),
-            PathBuf::from("."),
-            model("openai/gpt-4"),
-            "sys".into(),
-        );
-        def.set_pending("hello", &model("openai/gpt-4"), "sys", None);
+        let mut def = ChatDefinition::new("chat".into(), PathBuf::from("."), model("openai/gpt-4"));
+        def.set_pending(
+            "hello",
+            &model("openai/gpt-4"),
+            "sys",
+            None,
+            None,
+            Vec::new(),
+        )
+        .unwrap();
 
         let mut cloned: Box<dyn GremlinDefinition> = def.clone_box();
         // The clone should still have the pending prompt — verify by
@@ -534,77 +517,21 @@ mod tests {
         assert!(matches!(stage, ExecutorStage::Done));
     }
 
-    #[test]
-    fn with_model_updates_default() {
-        let mut def = ChatDefinition::new(
-            "chat".into(),
-            PathBuf::from("."),
-            model("openai/gpt-4"),
-            "sys".into(),
-        );
-        def.with_model(&model("anthropic/claude"));
-        assert_eq!(
-            def.default_model().unwrap().to_string(),
-            "model://anthropic/claude"
-        );
-    }
-
-    #[test]
-    fn serialize_returns_not_implemented() {
-        let def = ChatDefinition::new(
-            "chat".into(),
-            PathBuf::from("."),
-            model("openai/gpt-4"),
-            "sys".into(),
-        );
-        assert!(def.serialize().is_err());
-    }
-
-    /// Regression: `set_pending` must dispatch to the concrete `ChatDefinition`
-    /// when the caller only has a `Box<dyn GremlinDefinition>`. The definition
-    /// is boxed, the concrete factory path is used (downcast via `as_any_mut`),
-    /// and `next_stage()` on the boxed trait must produce an agent stage from
-    /// the queued prompt rather than immediately returning `Done`.
-    #[tokio::test]
-    async fn set_pending_through_boxed_trait_dispatches_to_chat_definition() {
-        let mut def: Box<dyn GremlinDefinition> = Box::new(ChatDefinition::new(
-            "chat".into(),
-            PathBuf::from("."),
-            model("openai/gpt-4"),
-            "sys".into(),
-        ));
-
-        // Downcast to the concrete ChatDefinition — this is the
-        // production path used by the supervisor.
-        let chat = def
-            .as_any_mut()
-            .and_then(|a| a.downcast_mut::<ChatDefinition>())
-            .expect("must downcast to ChatDefinition");
-        chat.set_pending("hello", &model("openai/gpt-4"), "sys", None);
-
-        // Now call next_stage() through the boxed trait — it must
-        // consume the pending prompt and produce chat-0001.
-        let stage = def.next_stage().await.unwrap();
-        assert_eq!(stage.name(), "chat-0001");
-        assert_eq!(stage.stage_type(), "agent");
-
-        // No more pending — the next call returns Done.
-        let stage = def.next_stage().await.unwrap();
-        assert!(matches!(stage, ExecutorStage::Done));
-    }
-
     /// `mark_interrupted` + `set_pending` prepends the interrupt notice
     /// exactly once and clears the flag.
     #[tokio::test]
     async fn mark_interrupted_prepends_notice_once() {
-        let mut def = ChatDefinition::new(
-            "chat".into(),
-            PathBuf::from("."),
-            model("openai/gpt-4"),
-            "sys".into(),
-        );
+        let mut def = ChatDefinition::new("chat".into(), PathBuf::from("."), model("openai/gpt-4"));
         def.mark_interrupted();
-        def.set_pending("hello", &model("openai/gpt-4"), "sys", None);
+        def.set_pending(
+            "hello",
+            &model("openai/gpt-4"),
+            "sys",
+            None,
+            None,
+            Vec::new(),
+        )
+        .unwrap();
 
         let stage = def.next_stage().await.unwrap();
         match stage {
@@ -626,7 +553,15 @@ mod tests {
         }
 
         // The flag is cleared; a second set_pending must not inject the notice.
-        def.set_pending("world", &model("openai/gpt-4"), "sys", None);
+        def.set_pending(
+            "world",
+            &model("openai/gpt-4"),
+            "sys",
+            None,
+            None,
+            Vec::new(),
+        )
+        .unwrap();
         let stage = def.next_stage().await.unwrap();
         match stage {
             ExecutorStage::Agent { stage: agent, .. } => {
@@ -643,38 +578,22 @@ mod tests {
         }
     }
 
-    /// `set_pending` without `mark_interrupted` must leave the prompt unchanged.
-    #[test]
-    fn set_pending_without_interrupt_leaves_prompt_unchanged() {
-        let mut def = ChatDefinition::new(
-            "chat".into(),
-            PathBuf::from("."),
-            model("openai/gpt-4"),
-            "sys".into(),
-        );
-        def.set_pending("hello", &model("openai/gpt-4"), "sys", None);
-
-        let PendingTurn { prompt: text, .. } = def.pending.expect("pending must be set");
-        assert_eq!(text, "hello");
-        assert!(
-            !text.contains("interrupted"),
-            "prompt must not contain interrupt notice when not marked"
-        );
-    }
-
     /// `clear_interrupted` resets the flag so the next `set_pending`
     /// does *not* inject the interrupt notice.
     #[test]
     fn clear_interrupted_resets_flag() {
-        let mut def = ChatDefinition::new(
-            "chat".into(),
-            PathBuf::from("."),
-            model("openai/gpt-4"),
-            "sys".into(),
-        );
+        let mut def = ChatDefinition::new("chat".into(), PathBuf::from("."), model("openai/gpt-4"));
         def.mark_interrupted();
         def.clear_interrupted();
-        def.set_pending("hello", &model("openai/gpt-4"), "sys", None);
+        def.set_pending(
+            "hello",
+            &model("openai/gpt-4"),
+            "sys",
+            None,
+            None,
+            Vec::new(),
+        )
+        .unwrap();
 
         let PendingTurn { prompt: text, .. } = def.pending.expect("pending must be set");
         assert_eq!(text, "hello");

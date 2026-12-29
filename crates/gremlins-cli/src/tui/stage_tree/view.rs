@@ -488,8 +488,9 @@ mod tests {
     }
 
     fn visible_keys(tree: &StageTree, area: Rect, preferred: Option<&[RowKey]>) -> Vec<RowKey> {
-        let app = App::new();
-        let mut ctx = render_context(&app, "0");
+        let app = App::new("test-project".to_owned());
+
+        let mut ctx = render_context(&app, "0", None, |_| false);
         ctx.watch_tree = Some(tree);
         render_window(area, &mut Buffer::empty(area), &ctx, preferred)
     }
@@ -498,8 +499,9 @@ mod tests {
     fn render_window_returns_five_painted_keys_and_matches_wrapper() {
         let tree = window_tree();
         let area = Rect::new(0, 0, 40, 6);
-        let app = App::new();
-        let mut ctx = render_context(&app, "0");
+        let app = App::new("test-project".to_owned());
+
+        let mut ctx = render_context(&app, "0", None, |_| false);
         ctx.watch_tree = Some(&tree);
         let mut buf = Buffer::empty(area);
         let keys = render_window(area, &mut buf, &ctx, None);
@@ -545,8 +547,9 @@ mod tests {
         for area in [Rect::new(0, 0, 0, 6), Rect::new(0, 0, 40, 0)] {
             assert!(visible_keys(&tree, area, Some(&preferred)).is_empty());
         }
-        let app = App::new();
-        let ctx = render_context(&app, "0");
+        let app = App::new("test-project".to_owned());
+
+        let ctx = render_context(&app, "0", None, |_| false);
         // Keep the dirty/clear assertion explicitly separate from zero-area cases.
         let area = Rect::new(0, 0, 40, 1);
         let mut buf = Buffer::empty(area);
@@ -585,7 +588,7 @@ mod tests {
 
     #[test]
     fn following_tree_narrow_keeps_metadata_marker_and_independent_cursor() {
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         app.active_runs
             .insert("root".into(), ActiveRun::new("failed"));
         let mut tree = StageTree::new("root".into());
@@ -598,7 +601,8 @@ mod tests {
         tree.cursor = RowKey::Stage("next".into());
         let area = Rect::new(0, 0, 20, 8);
         let mut buf = Buffer::empty(area);
-        let mut ctx = render_context(&app, "1");
+
+        let mut ctx = render_context(&app, "1", None, |_| false);
         ctx.watch_tree = Some(&tree);
         render(area, &mut buf, &ctx);
         let rows = text(&buf);
@@ -633,9 +637,10 @@ mod tests {
 
     #[test]
     fn following_tree_root_only_clears_dirty_buffer() {
-        let app = App::new();
+        let app = App::new("test-project".to_owned());
         let tree = StageTree::new("root".into());
-        let mut ctx = render_context(&app, "0");
+
+        let mut ctx = render_context(&app, "0", None, |_| false);
         ctx.watch_tree = Some(&tree);
         let area = Rect::new(0, 0, 40, 4);
         let mut buf = Buffer::empty(area);
@@ -660,7 +665,7 @@ mod tests {
 
     #[test]
     fn following_tree_child_path_collision_keeps_marker_and_cursor_distinct() {
-        let app = App::new();
+        let app = App::new("test-project".to_owned());
         let mut tree = StageTree::new("root".into());
         tree.rows.push(stage("same", vec![true], Status::Running));
         let mut child = stage("same", vec![false], Status::Running);
@@ -668,7 +673,8 @@ mod tests {
         child.kind = RowKind::Child;
         tree.rows.push(child);
         tree.cursor = RowKey::Child("same".into());
-        let mut ctx = render_context(&app, "0");
+
+        let mut ctx = render_context(&app, "0", None, |_| false);
         ctx.watch_tree = Some(&tree);
         let area = Rect::new(0, 0, 40, 3);
         let mut buf = Buffer::empty(area);
@@ -681,7 +687,7 @@ mod tests {
 
     #[test]
     fn following_tree_root_status_comes_only_from_active_runs() {
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         let mut tree = StageTree::new("root".into());
         tree.observe(&serde_json::json!({
             "ts": 1, "seq": 1, "corr_id": "r:root",
@@ -694,7 +700,8 @@ mod tests {
                 app.active_runs
                     .insert("root".into(), ActiveRun::new(status));
             }
-            let mut ctx = render_context(&app, "1");
+
+            let mut ctx = render_context(&app, "1", None, |_| false);
             ctx.watch_tree = Some(&tree);
             let mut buf = Buffer::empty(area);
             render(area, &mut buf, &ctx);
@@ -711,14 +718,15 @@ mod tests {
 
     #[test]
     fn following_tree_scrolls_cursor_without_wrapping_and_handles_tiny_widths() {
-        let app = App::new();
+        let app = App::new("test-project".to_owned());
         let mut tree = StageTree::new("root".into());
         for i in 0..8 {
             tree.rows
                 .push(stage(&i.to_string(), vec![i < 7], Status::Pending));
         }
         tree.cursor = RowKey::Stage("7".into());
-        let mut ctx = render_context(&app, "0");
+
+        let mut ctx = render_context(&app, "0", None, |_| false);
         ctx.watch_tree = Some(&tree);
         let area = Rect::new(0, 0, 20, 2);
         let mut buf = Buffer::empty(area);
@@ -813,8 +821,9 @@ mod tests {
     }
 
     fn render_tree(tree: &StageTree, width: u16, height: u16) -> Buffer {
-        let app = App::new();
-        let mut ctx = render_context(&app, "0");
+        let app = App::new("test-project".to_owned());
+
+        let mut ctx = render_context(&app, "0", None, |_| false);
         ctx.watch_tree = Some(tree);
         let area = Rect::new(0, 0, width, height);
         let mut buf = Buffer::empty(area);

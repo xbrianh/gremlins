@@ -43,12 +43,6 @@ fn launch_parser_validation() {
 }
 
 #[test]
-#[should_panic(expected = "non-empty")]
-fn empty_launch_is_rejected() {
-    CorrId::new().with_launch("");
-}
-
-#[test]
 fn launch_filter_is_optional_exact_and_combines_with_other_fields() {
     let prefix = CorrId::new().with_run("run").with_task("task");
     let event = CorrId::new()

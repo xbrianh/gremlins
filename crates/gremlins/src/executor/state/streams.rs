@@ -1,5 +1,5 @@
+use super::contracts::{check_writer, BlockingWriters};
 use super::contracts::{StateError, StreamChunk, StreamWriter, STREAM_PART_SIZE};
-use super::filesystem::{check_writer, BlockingWriters};
 use std::future::Future;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
@@ -33,8 +33,11 @@ pub(super) struct AppendWriter {
     directory: PathBuf,
     root: PathBuf,
     directory_synced: bool,
+    owner: Option<Arc<tempfile::TempDir>>,
     #[cfg(test)]
     hook: Option<WriteHook>,
+    #[cfg(test)]
+    close_observation: Option<super::terminal_fixture::CloseObservation>,
 }
 
 impl AppendWriter {
@@ -61,11 +64,25 @@ impl AppendWriter {
             flushing: None,
             poisoned: false,
             directory: path.parent().unwrap().to_path_buf(),
+            #[cfg(test)]
+            close_observation: super::terminal_fixture::command_close(&root, &path),
             root,
             directory_synced: false,
+            owner: None,
             #[cfg(test)]
             hook: None,
         })
+    }
+
+    pub(super) fn new_owned(
+        path: PathBuf,
+        root: PathBuf,
+        writers: BlockingWriters,
+        owner: Option<Arc<tempfile::TempDir>>,
+    ) -> Result<Self, StateError> {
+        let mut writer = Self::new(path, root, writers)?;
+        writer.owner = owner;
+        Ok(writer)
     }
 
     fn check(&self) -> Result<(), StateError> {
@@ -104,11 +121,13 @@ impl StreamWriter for AppendWriter {
             let bytes = std::mem::take(&mut self.pending);
             let file = self.file.clone();
             let writers = self.writers.clone();
+            let owner = self.owner.clone();
             #[cfg(test)]
             let hook = self.hook.take();
             self.flushing = Some(Box::pin(async move {
                 writers
                     .run(move |lease| {
+                        let _owner = owner;
                         let result = (|| {
                             check_writer(lease)?;
                             let mut file = &file.0;
@@ -147,9 +166,11 @@ impl StreamWriter for AppendWriter {
         let directories =
             (!self.directory_synced).then(|| (self.directory.clone(), self.root.clone()));
         let writers = self.writers.clone();
+        let owner = self.owner.clone();
         self.flushing = Some(Box::pin(async move {
             writers
                 .run(move |lease| {
+                    let _owner = owner;
                     check_writer(lease)?;
                     crate::core::durable::sync(&file.0)?;
                     if let Some((directory, root)) = directories {
@@ -172,13 +193,35 @@ impl StreamWriter for AppendWriter {
     }
 
     async fn close(mut self: Box<Self>) -> Result<(), StateError> {
-        self.flush().await
+        #[cfg(not(test))]
+        {
+            self.flush().await
+        }
+        #[cfg(test)]
+        {
+            let observation = self.close_observation.take();
+            if let Some(observation) = &observation {
+                observation.entering().await;
+            }
+            self.flush().await?;
+            drop(self);
+            if let Some(observation) = observation {
+                observation.succeeded();
+            }
+            Ok(())
+        }
     }
 }
 
 pub(super) fn read(path: PathBuf, range: std::ops::Range<u64>) -> Result<StreamChunk, StateError> {
+    read_file(std::fs::File::open(path)?, range)
+}
+
+fn read_file(
+    mut file: std::fs::File,
+    range: std::ops::Range<u64>,
+) -> Result<StreamChunk, StateError> {
     let max_bytes = range.end.saturating_sub(range.start);
-    let mut file = std::fs::File::open(path)?;
     let len = file.metadata()?.len();
     let mut bytes = Vec::new();
     if range.start < len && max_bytes != 0 {

@@ -1,6 +1,6 @@
 #![cfg(unix)]
 
-use gremlins::{events::EventKind, log_record::LogRecord};
+use gremlins::{events::EventKind, log_record::LogRecord, store_test_support::capture_cli_level};
 use std::{
     fs,
     path::Path,
@@ -52,8 +52,8 @@ fn wait_until(description: &str, mut ready: impl FnMut() -> bool) {
 
 #[test]
 fn live_daemon_and_run_log_levels_control_exec_output() {
-    let root = tempfile::tempdir().unwrap();
-    let root = root.path();
+    let sandbox = tempfile::tempdir().unwrap();
+    let root = sandbox.path();
     for args in [
         vec!["init", "-q"],
         vec![
@@ -107,9 +107,9 @@ fn live_daemon_and_run_log_levels_control_exec_output() {
     );
     let id = String::from_utf8(output.stdout).unwrap().trim().to_owned();
     let state_root = root.join("state");
-    let run = state_root.join(format!("{id}-0001"));
+    let observation = capture_cli_level(&sandbox, &id);
     wait_until("first exec stage", || root.join("entered-initial").exists());
-    assert!(!run.join("finished").exists());
+    assert!(!observation.finished());
 
     log_level(root, None, None, "info");
     log_level(root, None, Some("debug"), "info -> debug");
@@ -121,19 +121,19 @@ fn live_daemon_and_run_log_levels_control_exec_output() {
     wait_until("second exec stage", || {
         root.join("entered-filtered").exists()
     });
-    assert!(!run.join("finished").exists());
+    assert!(!observation.finished());
     log_level(root, Some(&id), Some("info"), "warn -> info");
     log_level(root, Some(&id), None, "info");
     fs::remove_file(&gates[1]).unwrap();
     wait_until("third exec stage", || root.join("entered-kept").exists());
     fs::remove_file(&gates[2]).unwrap();
-    wait_until("finished run", || run.join("finished").exists());
+    wait_until("finished run", || observation.finished());
     let mut offline = None;
     wait_until("daemon shutdown", || {
         offline = gremlins::executor::socket::GremlinsDaemonLock::try_acquire(&state_root).unwrap();
         offline.is_some()
     });
-    let blob = fs::read_to_string(run.join("log")).unwrap();
+    let blob = observation.log().unwrap();
     let lines: Vec<_> = blob
         .lines()
         .map(|line| LogRecord::decode(line).unwrap())

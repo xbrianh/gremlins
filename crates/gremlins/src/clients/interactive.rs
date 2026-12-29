@@ -69,11 +69,6 @@ impl InteractiveHandle {
         *self.inputs.lock().unwrap() = registry;
     }
 
-    #[cfg(test)]
-    pub(crate) fn input_sender(&self, identity: &ExecutionIdentity) -> Option<InputSender> {
-        self.inputs.lock().unwrap().sender(identity)
-    }
-
     pub(crate) fn resolve_input(
         &self,
         run_id: &str,
@@ -131,6 +126,10 @@ impl Drop for InteractiveSessionFactory {
 }
 
 impl InteractiveSessionFactory {
+    pub(crate) fn bind_inputs(&self, registry: InputRegistry) {
+        self.handle.set_input_registry(registry);
+    }
+
     pub(crate) fn new() -> (Self, InteractiveHandle) {
         let handle = InteractiveHandle::default();
         (
@@ -250,16 +249,6 @@ impl InteractiveSession {
                     None => std::future::pending().await,
                 }
             } => {},
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn next_input(&mut self) -> Option<InputCommand> {
-        let input = self.input.as_mut()?;
-        tokio::select! {
-            biased;
-            _ = self.lifetime.end.wait() => None,
-            command = input.recv() => command,
         }
     }
 

@@ -1,23 +1,21 @@
 //! The gremlin handle: identity, environment, workspace, and state.
 //!
 //! A [`Gremlin`] is the runtime handle for one run — the thing the run loop
-//! drives a stage tree through. It owns the resolved [`GremlinDefinition`], the
-//! [`StateData`] handle, and it is the single
-//! place where a gremlin's environment is assembled.
+//! drives a stage tree through. It owns the resolved [`GremlinDefinition`] and
+//! keeps its selected backing private. It is the single place where a gremlin's
+//! environment is assembled.
 //!
-//! Three constructors cover the lifecycles the Python executor had:
-//! [`Gremlin::init`] starts a fresh run in its own workspace directory,
-//! [`Gremlin::from`] reconstructs a handle from a persisted state directory
-//! (for status checks, cleanup, and recovery), and [`Gremlin::fork`] spins off
-//! a child that inherits the parent's artifacts, environment, and — optionally
-//! — a fresh workspace.
+//! External callers launch fresh runs through [`Gremlin::init`], inspect
+//! persisted runs through `GremlinView::from(id)`, and prepare isolated land
+//! checkouts through [`LandPreparation::open`]. Executor callers reopen a
+//! writable worker through `Gremlin::open(id)` while holding the registry's ID
+//! lock for that inactive run. Reopening does not set up the runtime or change
+//! recovery semantics. Holding a `Gremlin` is the only mutation capability; the
+//! ID lock only keeps two of them from existing for one run.
 //!
-//! Construction is cheap on purpose. `create` and `from` populate only the
-//! path and identity fields; the definition, the artifact registry, and the
-//! resolved environment are deferred to
-//! [`Gremlin::init_runtime`], which [`Gremlin::run`] calls before it drives a
-//! single stage. A caller that only wants a handle — to read metadata, or to
-//! `clean` — never pays for the runtime.
+//! Definition loading, registry construction, and environment resolution are
+//! deferred to [`Gremlin::init_runtime`], which [`Gremlin::run`] calls before
+//! driving a stage.
 //!
 //! The environment rules are the subtle part and live in [`resolve_env`]: the
 //! `GREMLIN*` system variables for the run ID, project root and workdir are
@@ -27,50 +25,210 @@
 //! on top afterwards — a script can shape the environment but can never
 //! redirect the harness's own paths.
 
-mod definition_read;
+const ACTIVE_INVOCATIONS: &str = "active_invocations";
+
+#[cfg(test)]
+mod artifact_contract_tests;
+mod artifact_reads;
+pub(in crate::executor) use artifact_reads::optional_content;
+pub(in crate::executor) use artifact_reads::{decode_artifact_content, ArtifactReader};
+mod binding_edits;
+#[cfg(test)]
+use binding_edits::prepare_binding_namespace;
+pub(in crate::executor) use binding_edits::publish_bytes;
+#[cfg(test)]
+use binding_edits::publish_file;
+#[cfg(not(test))]
+use binding_edits::{prepare_binding_namespace, publish_file};
+mod bootstrap_outputs;
+mod checkpoint_edit;
+mod definition;
+mod definition_loading;
+pub(in crate::executor) use definition::TurnCheckpoint;
+mod conversations;
+pub(in crate::executor) use conversations::pipeline_conversation_uri;
+#[cfg(test)]
+mod accounting_fixtures;
+#[cfg(test)]
+#[path = "accounting_support_tests.rs"]
+pub(crate) mod accounting_test_support;
+#[cfg(test)]
+mod agent_fixtures;
+#[cfg(test)]
+mod chatgpt_fixture;
+#[cfg(test)]
+pub(in crate::executor) mod log_policy_fixture;
+#[cfg(test)]
+pub(crate) use chatgpt_fixture::ChatGptOutputObserver;
+mod compaction;
+mod history;
+#[cfg(test)]
+mod history_contract_tests;
+#[cfg(test)]
+mod parallel_run_fixtures;
+#[cfg(test)]
+mod selected_history_tests;
+#[cfg(test)]
+mod selected_reopen_tests;
+#[cfg(test)]
+pub(in crate::executor) use parallel_run_fixtures::write_invalid_checkpoint_json;
+#[cfg(test)]
+mod attempt_fixtures;
+#[cfg(test)]
+pub(in crate::executor) use attempt_fixtures::Attempt;
+
+/// Obstruct `object` of the attempt Gremlin would open for `id`, until the guard drops.
+#[cfg(test)]
+pub(in crate::executor) fn obstruct(id: &str, object: state::StoredObject) -> state::Obstruction {
+    state::obstruct(id, discovery::fixture_attempt(id).as_deref(), object)
+}
+
+/// Fail checkpoint writes of the attempt Gremlin would open for `id`, until the guard drops.
+#[cfg(test)]
+pub(in crate::executor) fn block_checkpoint_writes(id: &str) -> impl Drop {
+    state::block_checkpoint_writes(id, discovery::fixture_attempt(id).as_deref())
+}
+mod primitives;
+#[cfg(test)]
+mod rewind_contract_tests;
+#[cfg(test)]
+mod run_fixtures;
+#[cfg(test)]
+pub(in crate::executor) use history::materialize as materialize_history;
+#[cfg(test)]
+use history::{prepare as prepare_history_append, read_planning_state};
+mod invocations;
+pub(in crate::executor) use invocations::InvocationRegistration;
 mod fork;
+mod land;
 mod launch;
+pub(in crate::executor) use launch::{PreparedPipeline, ReadyPipeline};
+mod orphan_stop;
+pub(in crate::executor) use orphan_stop::PersistedStop;
+mod progress;
+pub use progress::ParallelTry;
+mod projection;
+#[cfg(test)]
+mod supervisor_fixtures;
+#[cfg(test)]
+pub(crate) mod test_harness;
+#[cfg(test)]
+use progress::commit_entry;
+pub(in crate::executor) use progress::{
+    branch_cursor_frame, branch_cursor_path, cursor_frame, sequence_cursor_path,
+};
+#[cfg(test)]
+mod progress_tests;
+mod resume;
+pub(in crate::executor) mod snapshot;
+#[cfg(test)]
+pub(in crate::executor) use resume::{prepare_rewind_destination, publish_rewind};
+mod discovery;
+#[cfg(test)]
+mod required_store_tests;
 mod runtime;
 mod scratchpad;
 #[cfg(test)]
 #[path = "script_tests.rs"]
 mod script_tests;
 mod scripts;
+mod stage_errors;
+pub use discovery::{ChatAttemptSummary, ChatPrefetchReader};
 mod status;
 mod view;
+mod worker_mutations;
 mod workspace;
-pub use super::accounting::UsageLedger;
+pub use crate::executor::accounting::UsageLedger;
 pub use crate::usage::RunUsage;
-pub(crate) use definition_read::definition_bytes_from_store;
-pub use definition_read::{DefinitionReadError, DefinitionSnapshotError};
+pub use land::{LandPreparation, LandPrepared};
+pub(in crate::executor) use resume::RewindSeed;
+pub use snapshot::DefinitionSnapshotError;
 pub use status::{list_runs, ActiveInvocation, GremlinStatus, RunListing};
 pub use view::GremlinView;
+pub(in crate::executor) use workspace::ChildResult;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use indexmap::IndexMap;
 use serde_json::{Map, Value};
 
 use crate::artifacts::uri::Uri;
 use crate::clients::cancel::CancelToken;
-use crate::clients::client::Client;
 use crate::clients::execution_input::InputRegistry;
 use crate::clients::interactive::{InteractiveSession, InteractiveSessionFactory};
 use crate::config;
 use crate::core::env_file;
-use crate::definition::{
-    ExecutorStage, GremlinDefinition, ResolvedModelSelection, StaticDefinition,
+use crate::definition::{ExecutorStage, GremlinDefinition, StaticDefinition};
+use crate::executor::accounting::AccountingError;
+use crate::executor::chat_conversation::{
+    chat_turn_from_stage_name, clear_chat_turn_artifact, finalize_chat_conversation_turn,
 };
+use crate::executor::run::RunCompletion;
+#[cfg(test)]
+use crate::executor::state;
 use crate::executor::state::contracts::{
-    StateError, StateStore, StreamReader, FINISHED_MARKER, RUN_LOG_BLOB,
+    ArtifactRead, CheckpointWrite, MarkerSlot, StateError, StateStore,
 };
-use crate::executor::state::{self, StateData};
-use crate::executor::str_field;
 use crate::executor::RunError;
 use crate::model_uri::ModelURI;
 use crate::schemas::bootstrap::Bootstrap;
+
+fn strict_checkpoint(store: &dyn StateStore) -> Result<Map<String, Value>, StateError> {
+    store.read_checkpoint()?.decode_object()
+}
+
+/// Read for status display, returning an empty map when the checkpoint can't be read.
+fn status_checkpoint(store: &dyn StateStore) -> Map<String, Value> {
+    strict_checkpoint(store).unwrap_or_default()
+}
+
+fn discard_failed_initial_checkpoint(
+    id: &GremlinId,
+    store: &dyn StateStore,
+    initial: &Map<String, Value>,
+) {
+    let mut matches = Vec::new();
+    for candidate in store.deletion_candidates() {
+        let candidate = match candidate {
+            Ok(candidate) => candidate,
+            Err(error) => {
+                log::warn!("gremlin {id}: could not observe failed creation: {error}");
+                continue;
+            }
+        };
+        match discovery::confirmed_checkpoint(id, candidate.checkpoint()) {
+            Ok(object) if &object == initial => matches.push(candidate),
+            Ok(_) => {}
+            Err(error) => log::warn!("gremlin {id}: retained unconfirmed creation: {error}"),
+        }
+    }
+    if matches.len() == 1 {
+        if let Err(error) = matches.pop().unwrap().remove() {
+            log::warn!("gremlin {id}: could not remove failed creation: {error}");
+        }
+    } else if matches.len() > 1 {
+        log::warn!("gremlin {id}: retained ambiguous failed creation");
+    }
+}
+
+fn str_field(map: &Map<String, Value>, field: &str) -> String {
+    map.get(field)
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned()
+}
+
+fn scalar_string(value: Option<&Value>) -> String {
+    match value {
+        Some(Value::String(value)) => value.clone(),
+        _ => String::new(),
+    }
+}
+
+fn recorded_parent_id(store: &dyn StateStore) -> Result<String, StateError> {
+    Ok(scalar_string(strict_checkpoint(store)?.get("parent_id")))
+}
 
 /// Configuration knobs for [`Gremlin::init`].
 ///
@@ -80,8 +238,10 @@ use crate::schemas::bootstrap::Bootstrap;
 #[derive(Debug, Clone, Default)]
 pub struct GremlinConfig {
     /// When `true`, state and workspace are both backed by
-    /// [`tempfile::TempDir`]s that vanish when the gremlin is dropped.
-    /// The runtime operates identically regardless of backing.
+    /// [`tempfile::TempDir`]s. Direct execution transfers their ownership to its
+    /// [`DirectRunResult`]; they vanish when that result is dropped or consumed.
+    /// An unexecuted worker releases them on drop. The runtime operates
+    /// identically regardless of backing.
     pub ephemeral: bool,
     /// Additional filesystem roots to expose to the agent's tools
     /// sandbox beyond the worktree and artifact directory.
@@ -90,13 +250,13 @@ pub struct GremlinConfig {
 }
 
 /// Private enum for workspace storage: persistent path or temp dir.
-pub enum WorkDir {
+enum WorkDir {
     Persistent(PathBuf),
     Temp(tempfile::TempDir),
 }
 
 impl WorkDir {
-    pub fn path(&self) -> &Path {
+    fn path(&self) -> &Path {
         match self {
             WorkDir::Persistent(p) => p.as_path(),
             WorkDir::Temp(t) => t.path(),
@@ -105,7 +265,7 @@ impl WorkDir {
 }
 
 /// Allocate run-local temporary storage without persisting its location.
-pub(crate) fn scratchpad(id: &GremlinId, ephemeral: bool) -> std::io::Result<WorkDir> {
+fn scratchpad(id: &GremlinId, ephemeral: bool) -> std::io::Result<WorkDir> {
     if ephemeral {
         tempfile::TempDir::new().map(WorkDir::Temp)
     } else {
@@ -115,31 +275,10 @@ pub(crate) fn scratchpad(id: &GremlinId, ephemeral: bool) -> std::io::Result<Wor
     }
 }
 
-/// State keys that describe *this* run's live execution and must never leak
-/// into a forked child, which starts its own from scratch.
-pub(crate) const FORK_TRANSIENT: [&str; 14] = [
-    "workdir",
-    "parallel_attempts",
-    "active_invocations",
-    "active_children",
-    "token_usage",
-    "stage",
-    "stage_updated_at",
-    "sub_stage",
-    "active_sequence",
-    "ended_at",
-    "status",
-    "pid",
-    "pid_recorded_at",
-    "exit_code",
-];
-
 /// A validated gremlin id.
 ///
-/// The only way to obtain one is [`validate_gremlin_id`], so a `GremlinId` in
-/// hand is proof that the value is safe for use as a path component without
-/// encoding: each dot-separated component is `[A-Za-z0-9_-]+`. The string is
-/// never empty, never starts or ends with `.`, and never contains `..` or `:`.
+/// Each dot-separated segment is `[A-Za-z0-9_-]+`, with spelling preserved.
+/// Validation proves logical syntax only, not ownership or permission.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct GremlinId(String);
 
@@ -174,9 +313,25 @@ impl std::fmt::Display for GremlinId {
 /// Leading, trailing, and consecutive dots are rejected, as are colons and
 /// the empty string.
 pub fn validate_gremlin_id(id: &str) -> Result<GremlinId, String> {
-    state::validate_gremlin_id_format(id)
+    check_gremlin_id(id)
         .map_err(|e| format!("gremlin_id contains illegal characters: {id:?}: {e}"))?;
     Ok(GremlinId(id.to_string()))
+}
+
+fn check_gremlin_id(id: &str) -> Result<(), StateError> {
+    if id
+        .split(gremlins_magic_bus::HIERARCHY_SEPARATOR)
+        .all(|segment| {
+            !segment.is_empty()
+                && segment
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        })
+    {
+        Ok(())
+    } else {
+        Err(StateError::Other(format!("invalid gremlin id {id:?}")))
+    }
 }
 
 /// Run-owned settings and environment needed by the run loop.
@@ -188,27 +343,11 @@ pub(crate) struct RuntimeConfig {
     pub(crate) settings: Arc<config::Config>,
     pub limits: config::RunLimits,
     pub(crate) clear_scratchpad: bool,
-    /// Explicit resume replacement, already resolved and independent of config.
-    pub resolved_model_selection: Option<ResolvedModelSelection>,
-    /// Exact-match stage→client mappings from config.
-    pub stage_models_exact: HashMap<String, String>,
-    /// Prefix-match stage→client mappings from config.
-    pub stage_models_prefix: HashMap<String, String>,
-    /// Exact-match stage→client mappings from the selected default model
-    /// profile's `model-by-stage`, if any.
-    pub profile_stage_models_exact: HashMap<String, String>,
-    /// Prefix-match stage→client mappings from the selected default model
-    /// profile's `model-by-stage`, if any.
-    pub profile_stage_models_prefix: HashMap<String, String>,
-    /// The default model from settings.yaml, if any.
-    pub default_model: Option<String>,
-    /// The default task-models from settings.yaml, if any.
-    pub default_task_models: Option<IndexMap<String, String>>,
     /// The base process environment captured at startup, before any
     /// bootstrap or system vars are layered on.
     pub base_process_env: HashMap<String, String>,
-    /// The run registry: `launch_child` / `stop_child` and the agent loop
-    /// reach through this to register/stop runs without a global lock.
+    /// Shared registry for child launches and agent-loop coordination.
+    /// Child cleanup uses launch-bound `ChildStop`, not an ID-only registry lookup.
     pub registry: Option<Arc<crate::executor::supervisor::run_registry::RunRegistry>>,
 }
 
@@ -220,13 +359,6 @@ impl Default for RuntimeConfig {
             settings,
             limits: config::RunLimits::default(),
             clear_scratchpad,
-            resolved_model_selection: None,
-            stage_models_exact: HashMap::new(),
-            stage_models_prefix: HashMap::new(),
-            profile_stage_models_exact: HashMap::new(),
-            profile_stage_models_prefix: HashMap::new(),
-            default_model: None,
-            default_task_models: None,
             base_process_env: HashMap::new(),
             registry: None,
         }
@@ -234,160 +366,714 @@ impl Default for RuntimeConfig {
 }
 
 impl RuntimeConfig {
-    /// Metadata only; never installed as a replacement dispatch selection.
-    fn launch_model_selection(
-        &self,
-        definition: &StaticDefinition,
-        model_override: Option<&str>,
-    ) -> Value {
-        let cfg = &self.settings;
-        let fallback = definition.default_model.as_ref().map(ToString::to_string);
-        let requested = model_override
-            .filter(|value| !value.is_empty())
-            .or(self.default_model.as_deref())
-            .or(fallback.as_deref());
-        let profile = requested
-            .and_then(config::profile_name)
-            .and_then(|name| cfg.model_profiles().get(name));
-        let mut exact = self.stage_models_exact.clone();
-        exact.extend(self.profile_stage_models_exact.clone());
-        let mut prefix = self.stage_models_prefix.clone();
-        prefix.extend(self.profile_stage_models_prefix.clone());
-        let tasks = config::merge_task_models_runtime(
-            definition.default_task_models.as_ref(),
-            None,
-            profile.and_then(|profile| profile.task_models.as_ref()),
-        )
-        .map(|models| {
-            models
-                .into_iter()
-                .map(|(key, model)| {
-                    let resolved = config::resolve_model_reference(&model, cfg)
-                        .ok()
-                        .unwrap_or(model);
-                    (key, resolved)
-                })
-                .collect::<IndexMap<_, _>>()
-        });
-        serde_json::json!({
-            "requested": requested,
-            "default_model": fallback,
-            "stage_models_exact": exact,
-            "stage_models_prefix": prefix,
-            "task_models": tasks,
-            // Keep layer boundaries: a profile prefix beats a global exact.
-            "profile_stage_models_exact": self.profile_stage_models_exact,
-            "profile_stage_models_prefix": self.profile_stage_models_prefix,
-            "global_stage_models_exact": self.stage_models_exact,
-            "global_stage_models_prefix": self.stage_models_prefix,
-        })
-    }
-
-    /// Snapshot config and environment, merging CLI profile stage mappings
-    /// over the global default profile without changing dispatch precedence.
-    pub(crate) fn snapshot(cfg: Arc<config::Config>, model_override: Option<&str>) -> Self {
+    /// Snapshot settings and the process environment for a run.
+    pub(crate) fn snapshot(cfg: Arc<config::Config>) -> Self {
         let mut runtime = Self {
             base_process_env: std::env::vars().collect(),
             ..Self::default()
         };
-        runtime.apply_settings(cfg, model_override);
+        runtime.apply_settings(cfg);
         runtime
     }
 
-    fn apply_settings(&mut self, cfg: Arc<config::Config>, model_override: Option<&str>) {
-        let (stage_exact, stage_prefix) = cfg.default_model_by_stage();
-        let (stage_exact, stage_prefix) = (stage_exact.clone(), stage_prefix.clone());
-        let (profile_exact, profile_prefix) = cfg.profile_model_by_stage();
-        let mut profile_stage_exact = profile_exact.clone();
-        let mut profile_stage_prefix = profile_prefix.clone();
-
-        if let Some(profile_name) = model_override.and_then(config::profile_name) {
-            if let Some(map) = cfg.model_by_stage_for_profile(profile_name) {
-                let (exact, prefix) = config::parse_stage_models(Some(map));
-                profile_stage_exact.extend(exact);
-                profile_stage_prefix.extend(prefix);
-            }
-        }
-
+    fn apply_settings(&mut self, cfg: Arc<config::Config>) {
         self.limits = cfg.limits().clone();
         self.clear_scratchpad = cfg.clear_scratchpad_after_pipeline_stage();
-        self.default_model = cfg.default_model().map(String::from);
-        self.default_task_models = cfg.default_task_models().cloned();
         self.settings = cfg;
-        self.stage_models_exact = stage_exact;
-        self.stage_models_prefix = stage_prefix;
-        self.profile_stage_models_exact = profile_stage_exact;
-        self.profile_stage_models_prefix = profile_stage_prefix;
     }
 }
 
-/// One gremlin run, reconstructed from its state directory.
+/// The writable runtime handle for one gremlin run.
 pub struct Gremlin {
-    pub id: GremlinId,
+    id: GremlinId,
     /// Where the definition source lives, resolved at construction time but not
     /// read until [`Gremlin::init_runtime`]. `None` means no definition could be
     /// located — a handle that reaches `init_runtime` without one is an error.
-    pub definition_path: Option<PathBuf>,
-    /// The CLI `--model` value this run was launched with, replayed when the
-    /// definition is finally loaded.
-    pub model_override: Option<String>,
-    pub definition: Box<dyn GremlinDefinition>,
-    pub workdir: Option<WorkDir>,
-    pub(crate) scratchpad: WorkDir,
-    pub project_root: PathBuf,
-    pub(crate) state: StateData,
-    pub env: HashMap<String, String>,
-    pub(crate) scripts: Option<Arc<tempfile::TempDir>>,
-    pub loop_iter: String,
+    pub(in crate::executor) definition_path: Option<PathBuf>,
+    definition: Box<dyn GremlinDefinition>,
+    workdir: Option<WorkDir>,
+    scratchpad: WorkDir,
+    pub(in crate::executor) project_root: PathBuf,
+    state: Arc<dyn StateStore + Send + Sync>,
+    pub(in crate::executor) env: HashMap<String, String>,
+    pub(in crate::executor) scripts: Option<Arc<tempfile::TempDir>>,
+    pub(in crate::executor) loop_iter: String,
     /// The CLI/source values this run was launched with, keyed by source name.
     ///
     /// Bootstrap's argument bindings read from here: a source key that is
     /// absent or empty is an optional source with nothing to bind.
-    pub stage_inputs: HashMap<String, String>,
-    pub(crate) runtime_config: RuntimeConfig,
+    pub(in crate::executor) stage_inputs: HashMap<String, String>,
+    pub(in crate::executor) runtime_config: RuntimeConfig,
     /// Dispatch mirror of the durable cursor, loaded by `init_runtime` on ordinary
     /// resume (or seeded by tests). Consumed when advancing to fresh children or
     /// completing stages; retained on errors. The state store remains authoritative.
-    pub(crate) resume_cursor: Option<serde_json::Value>,
+    pub(in crate::executor) resume_cursor: Option<serde_json::Value>,
     /// Supervisor-owned cancel token. When set, the run loop passes it to the
     /// backend so `gremlins stop` cancels in-flight agent loops.
-    pub(crate) cancel_token: Option<Arc<CancelToken>>,
-    pub(crate) background_commands: Option<crate::clients::tools::BackgroundCommands>,
+    pub(in crate::executor) cancel_token: Option<Arc<CancelToken>>,
+    background_commands: Option<crate::clients::tools::BackgroundCommands>,
     /// Installed by the supervisor for this run only (never inherited by forks).
-    pub(crate) interactive_sessions: Option<InteractiveSessionFactory>,
-    pub(crate) is_daemon_run: bool,
-    /// True only when this execution encounters a typed bail, not a stage failure.
+    pub(in crate::executor) interactive_sessions: Option<InteractiveSessionFactory>,
+    /// Terminal authority has been transferred to registered membership.
+    pub(in crate::executor) is_daemon_run: bool,
     /// Execution-scoped input endpoints shared with parallel children.
-    pub(crate) execution_inputs: InputRegistry,
+    pub(in crate::executor) execution_inputs: InputRegistry,
     /// Clean commands inherited from the pipeline definition. Forked children
     /// carry a copy so that workspace teardown (e.g. git worktree remove)
     /// runs even though the child's own definition (a StageSpec) has none.
-    pub(crate) clean_cmds: Vec<String>,
-    /// Task-client overrides inherited from an enclosing composite stage
-    /// (sequence or parallel). Set during fork; used by run_stage_scoped
-    /// when no explicit enclosing_task_models is passed.
-    pub(crate) enclosing_task_models: Option<IndexMap<String, String>>,
-    /// Explicit model inherited from an enclosing composite stage when this
-    /// gremlin was forked for a parallel child. Consulted by
-    /// `run_stage_scoped` before profile `model-by-stage` resolution so a
-    /// parallel group's `model:` (or its outer composite's `model:`) keeps
-    /// beating the selected profile's stage map.
-    pub(crate) enclosing_model: Option<ModelURI>,
-    pub(crate) session_access: crate::clients::tools::runtime::SessionAccess,
+    pub(in crate::executor) clean_cmds: Vec<String>,
+    pub(in crate::executor) session_access: crate::clients::tools::SessionAccess,
     /// Additional sandbox roots carried forward from [`GremlinConfig`].
     /// Threaded through [`Gremlin::cwd_extra_sandbox_roots`] →
     /// [`crate::clients::backend::RunParams::extra_sandbox_roots`] →
     /// the agent-loop sandbox assembly.
-    pub(crate) extra_sandbox_roots: Vec<PathBuf>,
+    pub(in crate::executor) extra_sandbox_roots: Vec<PathBuf>,
     /// A definition holding native (non-serializable) stage functions, kept
     /// alive in process until [`Gremlin::init_runtime`] installs it.
-    pub(crate) native_definition: Option<StaticDefinition>,
-    /// Shared with the supervisor so abort cannot drop queued native usage.
-    pub(crate) accounting: Arc<std::sync::OnceLock<Arc<super::accounting::AccountingCollector>>>,
-    pub(crate) run_log: Option<super::run_log::RunLog>,
+    pub(in crate::executor) native_definition: Option<StaticDefinition>,
+    /// Shared with registered completion so abort cannot drop queued native usage.
+    pub(in crate::executor) accounting:
+        Arc<std::sync::OnceLock<Arc<crate::executor::accounting::AccountingCollector>>>,
+    pub(in crate::executor) run_log: Option<crate::executor::run_log::RunLog>,
+}
+
+/// Completed direct execution, retaining its exact backing and temporary resources.
+/// Artifact reads observe that backing at call time, not a frozen output snapshot.
+#[must_use]
+pub struct DirectRunResult {
+    store: Arc<dyn StateStore + Send + Sync>,
+    // Ownership keeps temporary resources alive; they are deliberately not exposed.
+    _workdir: Option<WorkDir>,
+    _scratchpad: WorkDir,
+    _scripts: Option<Arc<tempfile::TempDir>>,
+    outcome: Result<i32, RunError>,
+}
+
+impl DirectRunResult {
+    pub fn outcome(&self) -> &Result<i32, RunError> {
+        &self.outcome
+    }
+
+    pub fn into_outcome(self) -> Result<i32, RunError> {
+        self.outcome
+    }
+}
+
+#[cfg(test)]
+mod result_assertions {
+    use super::*;
+    use crate::executor::state::contracts::ArtifactRead;
+
+    impl DirectRunResult {
+        pub(crate) async fn assert_artifact_registered(&self, key: &str, expected: bool) {
+            assert_eq!(
+                ArtifactRead::contains(&ArtifactReader::new(self.store.as_ref()), key)
+                    .await
+                    .unwrap(),
+                expected,
+                "artifact: {key}"
+            );
+        }
+
+        pub(crate) async fn assert_committed_file(&self, key: &str) {
+            ArtifactReader::new(self.store.as_ref())
+                .read_bound_bytes(key)
+                .await
+                .expect("committed artifact payload");
+        }
+    }
+}
+
+#[cfg(test)]
+fn materialized_equality(baseline: Map<String, Value>) -> impl Fn(&Gremlin) + 'static {
+    move |worker| {
+        assert_eq!(
+            history::materialize(worker.state.as_ref()).unwrap(),
+            baseline
+        )
+    }
+}
+
+#[cfg(test)]
+impl Gremlin {
+    fn edit_fixture_checkpoint(&self, values: &[(&str, Value)], removals: &[&str]) {
+        let store = self.state.as_ref();
+        let checkpoint = store.read_checkpoint().expect("read fixture checkpoint");
+        let mut candidate = checkpoint
+            .decode_object()
+            .expect("decode fixture checkpoint");
+        assert_eq!(candidate["id"].as_str(), Some(self.id().as_str()));
+        for key in removals {
+            candidate.remove(*key);
+        }
+        for (key, value) in values {
+            candidate.insert((*key).into(), value.clone());
+        }
+        let bytes = serde_json::to_vec(&candidate).expect("encode fixture checkpoint");
+        assert_eq!(
+            store
+                .replace_checkpoint(checkpoint.version(), &bytes)
+                .expect("replace fixture checkpoint"),
+            CheckpointWrite::Applied
+        );
+    }
+
+    pub(in crate::executor) async fn assert_chat_transcript(
+        &self,
+        assertion: impl FnOnce(
+            &[rig_core::completion::Message],
+            &[crate::clients::conversation::RetainedContent],
+        ),
+    ) {
+        self.assert_chat_transcript_with_context(|messages, _, retained| {
+            assertion(messages, retained);
+        })
+        .await;
+    }
+
+    async fn assert_chat_transcript_with_context(
+        &self,
+        assertion: impl FnOnce(
+            &[rig_core::completion::Message],
+            Option<&crate::clients::compaction::ResolvedRequestContext>,
+            &[crate::clients::conversation::RetainedContent],
+        ),
+    ) {
+        let (messages, context, retained) =
+            crate::executor::chat_conversation::read_chat_conversation_with_context(
+                &ArtifactReader::new(self.state.as_ref()),
+                None,
+            )
+            .await
+            .unwrap();
+        assertion(&messages, context.as_ref(), &retained);
+    }
+
+    pub(in crate::executor) fn assert_materialized_unchanged(&self) -> impl Fn(&Self) + 'static {
+        materialized_equality(history::materialize(self.state.as_ref()).unwrap())
+    }
+
+    pub(in crate::executor) async fn assert_artifact_registered(&self, key: &str, expected: bool) {
+        assert_eq!(
+            super::state::contracts::ArtifactRead::contains(
+                &ArtifactReader::new(self.state.as_ref()),
+                key
+            )
+            .await
+            .unwrap(),
+            expected,
+            "artifact: {key}"
+        );
+    }
+
+    pub(in crate::executor) async fn assert_artifact_text(&self, uri: &str, expected: &str) {
+        let actual = super::state::contracts::ArtifactRead::content(
+            &ArtifactReader::new(self.state.as_ref()),
+            uri,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(actual, expected, "artifact: {uri}");
+    }
+
+    pub(in crate::executor) async fn saved_chat_conversation(&self, turn: usize) -> String {
+        let uri = crate::executor::chat_conversation::conversation_uri(turn);
+        super::state::contracts::ArtifactRead::content(
+            &ArtifactReader::new(self.state.as_ref()),
+            &uri,
+            None,
+        )
+        .await
+        .unwrap()
+    }
+}
+
+impl DirectRunResult {
+    /// Read the same live artifact backing retained from execution.
+    pub async fn content(
+        &self,
+        uri_str: &str,
+        json_path: Option<&str>,
+    ) -> Result<String, Box<dyn std::error::Error>> {
+        super::state::contracts::ArtifactRead::content(
+            &ArtifactReader::new(self.store.as_ref()),
+            uri_str,
+            json_path,
+        )
+        .await
+    }
+}
+
+pub(in crate::executor) struct TerminalFinish {
+    pub(in crate::executor) publication: Result<i32, StateError>,
+    direct: DirectFinish,
+}
+
+struct DirectFinish {
+    accounting: Result<(), RunError>,
+    close: Result<(), StateError>,
+}
+
+impl TerminalFinish {
+    fn into_direct(self) -> Result<(), RunError> {
+        let DirectFinish { accounting, close } = self.direct;
+        if let Err(error) = self.publication {
+            let mut error = RunError::TerminalPublication(Box::new(error.into()));
+            if let Err(close) = close {
+                error = RunError::from(close).with_finalization(error);
+            }
+            if let Err(accounting) = accounting {
+                error = accounting.with_finalization(error);
+            }
+            return Err(error);
+        }
+        match (accounting, close) {
+            (Err(accounting), Err(close)) => {
+                Err(accounting.with_finalization(RunError::from(close)))
+            }
+            (Err(error), Ok(())) => Err(error),
+            (Ok(()), close) => close.map_err(RunError::from),
+        }
+    }
+}
+
+enum TerminalMode {
+    Registered(crate::executor::run_log::RunLog),
+    Direct {
+        run_log: Option<crate::executor::run_log::RunLog>,
+        accounting_result: Result<(), RunError>,
+    },
+}
+
+/// Exact turn cleanup retained outside the stage task when the worker is lost.
+pub(in crate::executor) struct ChatTurnCleanup {
+    turn: Option<usize>,
+    id: GremlinId,
+    store: Arc<dyn StateStore + Send + Sync>,
+    accounting: Arc<std::sync::OnceLock<Arc<crate::executor::accounting::AccountingCollector>>>,
+}
+
+impl ChatTurnCleanup {
+    pub(in crate::executor) async fn flush_accounting(&self) -> Result<(), AccountingError> {
+        match self.accounting.get() {
+            Some(collector) => collector.flush().await,
+            None => Ok(()),
+        }
+    }
+
+    pub(in crate::executor) fn report_run_error(&self, detail: &str) {
+        Gremlin::record_run_error(self.id.as_str(), &self.store, detail);
+    }
+
+    pub(in crate::executor) async fn finalize_replacement(&self) {
+        if let Some(turn) = self.turn {
+            if let Err(error) = finalize_chat_conversation_turn(self.store.as_ref(), turn).await {
+                log::warn!("chat: failed to reclaim superseded conversation payloads: {error}");
+            }
+        }
+    }
+
+    pub(in crate::executor) async fn discard_artifact(&self) {
+        if let Some(turn) = self.turn {
+            clear_chat_turn_artifact(self.store.as_ref(), turn).await;
+        }
+    }
+}
+
+/// Terminal authority retained by membership even when abort destroys the worker.
+pub(in crate::executor) struct TerminalOwner {
+    id: GremlinId,
+    store: Arc<dyn StateStore + Send + Sync>,
+    accounting: Arc<std::sync::OnceLock<Arc<crate::executor::accounting::AccountingCollector>>>,
+    mode: TerminalMode,
+    background_commands: Option<crate::clients::tools::BackgroundCommands>,
+}
+
+fn recorded_model_label(store: &dyn StateStore) -> Result<Option<String>, StateError> {
+    let model = scalar_string(strict_checkpoint(store)?.get("model"));
+    Ok((!model.is_empty()).then_some(model))
 }
 
 impl Gremlin {
+    /// Borrow this worker's fixed identity, not authority to open a run.
+    pub fn id(&self) -> &GremlinId {
+        &self.id
+    }
+
+    pub(in crate::executor) fn recorded_model_label(&self) -> Result<Option<String>, StateError> {
+        recorded_model_label(self.state.as_ref())
+    }
+}
+
+fn terminal_error(step: &str, error: StateError) -> StateError {
+    StateError::Other(format!("{step}: {error}"))
+}
+
+impl TerminalOwner {
+    pub(in crate::executor) async fn stop_background_commands(&self) {
+        if let Some(commands) = &self.background_commands {
+            commands.stop_all().await;
+        }
+    }
+
+    pub(in crate::executor) fn list_background_commands(&self) -> Vec<Value> {
+        self.background_commands
+            .as_ref()
+            .map(|commands| commands.list())
+            .unwrap_or_default()
+    }
+
+    pub(in crate::executor) fn background_output(
+        &self,
+        prefix: &str,
+    ) -> Option<impl std::future::Future<Output = Result<String, String>> + Send + 'static> {
+        let commands = self.background_commands.clone()?;
+        let prefix = prefix.to_owned();
+        Some(async move { commands.output(&prefix).await })
+    }
+
+    pub(in crate::executor) fn stop_background_command(
+        &self,
+        prefix: &str,
+    ) -> Option<impl std::future::Future<Output = Result<String, String>> + Send + 'static> {
+        let commands = self.background_commands.clone()?;
+        let prefix = prefix.to_owned();
+        Some(async move { commands.stop(&prefix).await })
+    }
+
+    /// Retain the exact registered attempt without accessing its backing.
+    pub(in crate::executor) fn capture(&self) -> view::RegisteredObservation {
+        view::RegisteredObservation::capture(self.id.clone(), Arc::clone(&self.store))
+    }
+
+    /// Read the recorded definition label without status projection or history replay.
+    pub(in crate::executor) fn definition_name(&self) -> String {
+        status::definition_name(&status_checkpoint(self.store.as_ref()))
+    }
+
+    pub(in crate::executor) fn persist_log_level(
+        &self,
+        level: crate::events::RunLogLevel,
+    ) -> Result<(), StateError> {
+        checkpoint_edit::edit_checkpoint(self.store.as_ref(), |tree| {
+            tree.insert("log_level".into(), Value::String(level.to_string()));
+            Ok::<_, StateError>(checkpoint_edit::Change::Write(()))
+        })
+    }
+
+    /// Capture the recorded model after stop's producer and accounting barriers.
+    pub(in crate::executor) fn recorded_model(&self) -> Result<Option<String>, StateError> {
+        recorded_model_label(self.store.as_ref())
+    }
+
+    pub(in crate::executor) fn record_error(&self, detail: &str) {
+        Gremlin::record_run_error(self.id.as_str(), &self.store, detail);
+    }
+
+    /// Stop calls this only after joining all admitted producers and commands.
+    pub(in crate::executor) async fn flush_accounting(&self) {
+        if let Some(collector) = self.accounting.get() {
+            if let Err(error) = collector.flush().await {
+                self.record_error(&format!("accounting flush failed: {error}"));
+            }
+        }
+    }
+
+    /// Consume authority after all producers have stopped. Publication is the last write.
+    pub(in crate::executor) async fn finish(self, mut exit_code: i32) -> TerminalFinish {
+        self.store.drain_writers().await;
+        if let Some(collector) = self.accounting.get() {
+            collector.close().await;
+        }
+        let run_log = match &self.mode {
+            TerminalMode::Registered(log) => Some(log),
+            TerminalMode::Direct { run_log, .. } => run_log.as_ref(),
+        };
+        let close_result = match run_log {
+            Some(log) => log.close().await,
+            None => Ok(()),
+        };
+        if let Err(error) = &close_result {
+            stage_errors::record(
+                self.store.as_ref(),
+                "other",
+                &format!("run log close failed: {error}"),
+            );
+            exit_code = 1;
+        }
+        let direct = match self.mode {
+            TerminalMode::Registered(_) => {
+                crate::events::remove_run_log_level(self.id.as_str());
+                DirectFinish {
+                    accounting: Ok(()),
+                    close: Ok(()),
+                }
+            }
+            TerminalMode::Direct {
+                accounting_result, ..
+            } => DirectFinish {
+                accounting: accounting_result,
+                close: close_result,
+            },
+        };
+        TerminalFinish {
+            publication: Gremlin::publish_terminal_state(
+                self.id.as_str(),
+                self.store.as_ref(),
+                exit_code,
+            )
+            .map(|()| exit_code),
+            direct,
+        }
+    }
+}
+
+impl Gremlin {
+    pub(in crate::executor) async fn invalidate_chat_turn(&self, stage_name: &str) {
+        if let Some(turn) = chat_turn_from_stage_name(stage_name) {
+            clear_chat_turn_artifact(self.state.as_ref(), turn).await;
+        }
+    }
+
+    pub(in crate::executor) fn bind_chat_turn_cleanup(&self, stage_name: &str) -> ChatTurnCleanup {
+        ChatTurnCleanup {
+            turn: chat_turn_from_stage_name(stage_name),
+            id: self.id.clone(),
+            store: self.state.clone(),
+            accounting: Arc::clone(&self.accounting),
+        }
+    }
+
+    /// Decode the launching worker's saved policy; absent or invalid means no override.
+    pub(in crate::executor) fn persisted_log_level(&self) -> Option<crate::events::RunLogLevel> {
+        let checkpoint = self
+            .state
+            .as_ref()
+            .read_checkpoint()
+            .and_then(|snapshot| snapshot.decode_object())
+            .ok()?;
+        let value = checkpoint.get("log_level").filter(|value| !value.is_null());
+        crate::events::RunLogLevel::from_json(value).ok().flatten()
+    }
+
+    /// Transfer once, after channel setup and before dispatch or parking.
+    pub(in crate::executor) fn transfer_registered_completion(&mut self) -> TerminalOwner {
+        assert!(
+            !self.is_daemon_run,
+            "registered completion already transferred"
+        );
+        assert!(
+            self.interactive_sessions.is_some(),
+            "registered channels not installed"
+        );
+        let run_log = self
+            .run_log
+            .as_ref()
+            .expect("registered run log not installed")
+            .clone();
+        self.is_daemon_run = true;
+        TerminalOwner {
+            id: self.id.clone(),
+            store: self.state.clone(),
+            accounting: Arc::clone(&self.accounting),
+            mode: TerminalMode::Registered(run_log),
+            background_commands: self.background_commands.clone(),
+        }
+    }
+
+    pub(in crate::executor) fn record_stage_error(&self, class: &str, detail: &str) {
+        stage_errors::record(self.state.as_ref(), class, detail);
+    }
+
+    pub(in crate::executor) fn report_run_error(&self, detail: &str) {
+        Self::record_run_error(self.id.as_str(), &self.state, detail);
+    }
+
+    /// Persist the first stage error and emit one correlated line per report.
+    fn record_run_error(id: &str, store: &Arc<dyn StateStore + Send + Sync>, detail: &str) {
+        stage_errors::record(store.as_ref(), "other", detail);
+        crate::events::emit_corr_event(
+            &crate::events::CorrId::new().with_run(id),
+            crate::events::EventKind::log_line(
+                crate::events::LogLevel::Error,
+                format!("error: {detail}"),
+            ),
+        );
+    }
+
+    pub(in crate::executor) fn publish_setup_failure(&self) -> Result<(), StateError> {
+        assert!(
+            !self.is_daemon_run,
+            "terminal authority already transferred"
+        );
+        Self::publish_terminal_state(self.id.as_str(), self.state.as_ref(), 1)
+    }
+
+    /// Consume a direct worker after the worker cut and retain only artifact backing.
+    pub(in crate::executor) async fn finish(
+        mut self,
+        outcome: Result<RunCompletion, RunError>,
+        exit_code: i32,
+        accounting_result: Result<(), RunError>,
+    ) -> DirectRunResult {
+        assert!(
+            !self.is_daemon_run,
+            "terminal authority already transferred"
+        );
+        let owner = TerminalOwner {
+            id: self.id.clone(),
+            store: self.state.clone(),
+            accounting: std::mem::take(&mut self.accounting),
+            background_commands: None,
+            mode: TerminalMode::Direct {
+                run_log: self.run_log.take(),
+                accounting_result,
+            },
+        };
+        let finish = owner.finish(exit_code).await.into_direct();
+        let outcome = Self::complete_run(outcome, finish);
+        self.into_direct_result(outcome)
+    }
+
+    /// Preparation failures close their resources without publishing a terminal marker.
+    pub(in crate::executor) async fn finish_early(mut self, error: RunError) -> DirectRunResult {
+        assert!(
+            !self.is_daemon_run,
+            "terminal authority already transferred"
+        );
+        self.state.as_ref().drain_writers().await;
+        if let Some(collector) = std::mem::take(&mut self.accounting).get() {
+            collector.close().await;
+        }
+        let error = match self.run_log.take() {
+            Some(log) => match log.close().await {
+                Ok(()) => error,
+                Err(close) => error.with_finalization(close.into()),
+            },
+            None => error,
+        };
+        self.into_direct_result(Err(error))
+    }
+
+    #[cfg(test)]
+    pub(in crate::executor) async fn retire_fixture(&mut self) {
+        assert!(!self.is_daemon_run, "cannot retire a registered fixture");
+        self.state.as_ref().drain_writers().await;
+        if let Some(collector) = std::mem::take(&mut self.accounting).get() {
+            collector.close().await;
+        }
+        if let Some(log) = self.run_log.take() {
+            log.close().await.expect("fixture log must close");
+        }
+    }
+
+    fn into_direct_result(self, outcome: Result<RunCompletion, RunError>) -> DirectRunResult {
+        DirectRunResult {
+            store: self.state.clone(),
+            _workdir: self.workdir,
+            _scratchpad: self.scratchpad,
+            _scripts: self.scripts,
+            outcome: outcome.map(RunCompletion::exit_code),
+        }
+    }
+
+    /// Call only after all run-owned writers have been drained and closed.
+    fn publish_terminal_state(
+        id: &str,
+        store: &dyn StateStore,
+        exit_code: i32,
+    ) -> Result<(), StateError> {
+        if MarkerSlot::FINISHED
+            .try_exists(store)
+            .map_err(|error| terminal_error("terminal publication preflight", error))?
+        {
+            return Err(StateError::Other(format!(
+                "terminal publication preflight: run {id} already has a finished marker"
+            )));
+        }
+        let ended_at = crate::core::clock::now_stamp();
+        checkpoint_edit::edit_checkpoint(store, |tree| {
+            tree.remove(ACTIVE_INVOCATIONS);
+            tree.insert(
+                "status".into(),
+                if exit_code == 0 { "done" } else { "stopped" }.into(),
+            );
+            tree.insert("exit_code".into(), exit_code.into());
+            tree.insert("ended_at".into(), ended_at.clone().into());
+            Ok::<_, StateError>(checkpoint_edit::Change::Write(()))
+        })
+        .map_err(|error| terminal_error("terminal state patch", error))?;
+        let published = MarkerSlot::FINISHED
+            .publish_if_absent(store, b"")
+            .map_err(|error| terminal_error("terminal marker publication", error))?;
+        if !published {
+            return Err(StateError::Other(
+                "terminal marker publication: finished marker collision".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Bind an input as a project file or verbatim text, never resolving it from process cwd.
+    pub(in crate::executor) async fn bind_argument(
+        &self,
+        source_key: &str,
+        uri_str: &str,
+    ) -> Result<(), RunError> {
+        let value = match self.stage_inputs.get(source_key) {
+            Some(value) if !value.is_empty() => value,
+            _ => return Ok(()),
+        };
+        let uri = Uri::parse(uri_str).map_err(|error| RunError::BootstrapFailed {
+            exit_code: 1,
+            stderr: error.to_string(),
+        })?;
+
+        let direct = Path::new(value);
+        let from_project = (!self.project_root.as_os_str().is_empty())
+            .then(|| self.project_root.join(value))
+            .filter(|path| path.is_file());
+        let store = self.state.as_ref();
+        let bound = if direct.is_absolute() && direct.is_file() {
+            publish_file(store, &uri, direct).await
+        } else if let Some(path) = from_project {
+            publish_file(store, &uri, &path).await
+        } else {
+            publish_bytes(store, &uri, value.as_bytes()).await
+        };
+        bound
+            .map_err(|error| RunError::BootstrapFailed {
+                exit_code: 1,
+                stderr: error.to_string(),
+            })
+            .map(|_| ())
+    }
+
+    /// Publish to a finished run's persisted backing. The caller holds its ID lock.
+    pub(in crate::executor) async fn put_finished_artifact(
+        id: &str,
+        artifact: &str,
+        content: &str,
+    ) -> Result<(), String> {
+        let state = discovery::required(id).map_err(|e| format!("gremlin {id}: {e}"))?;
+        let checkpoint = strict_checkpoint(state.as_ref()).map_err(|e| e.to_string())?;
+        let status = scalar_string(checkpoint.get("status"));
+        if status != "done" && status != "stopped" {
+            return Err(format!(
+                "gremlin {id}: status is {status:?} — artifact writes require done or stopped"
+            ));
+        }
+        if artifact.is_empty() {
+            return Err("missing 'artifact' field".to_owned());
+        }
+        let uri =
+            Uri::parse(artifact).map_err(|e| format!("invalid artifact URI {artifact:?}: {e}"))?;
+        publish_bytes(state.as_ref(), &uri, content.as_bytes())
+            .await
+            .map_err(|e| format!("failed to write artifact {artifact:?}: {e}"))
+    }
+
     pub(crate) fn ensure_scratchpad(&self) -> std::io::Result<PathBuf> {
         scratchpad::ensure(&self.scratchpad)?;
         Ok(self.scratchpad.path().to_path_buf())
@@ -395,6 +1081,63 @@ impl Gremlin {
 
     pub(crate) fn clear_scratchpad(&self) -> std::io::Result<()> {
         scratchpad::clear(&self.scratchpad)
+    }
+
+    pub(in crate::executor) fn configure_chat_turn(
+        &mut self,
+        project_root: PathBuf,
+        env: HashMap<String, String>,
+        session_access: crate::clients::tools::SessionAccess,
+        limits: config::RunLimits,
+        clear_scratchpad: bool,
+    ) {
+        self.project_root = project_root;
+        self.env = env;
+        self.session_access = session_access;
+        self.runtime_config.limits = limits;
+        self.runtime_config.clear_scratchpad = clear_scratchpad;
+    }
+
+    pub(in crate::executor) fn attach_cancel_token(&mut self, token: Arc<CancelToken>) {
+        self.cancel_token = Some(token);
+    }
+
+    pub(in crate::executor) fn detach_cancel_token(&mut self) {
+        self.cancel_token = None;
+    }
+
+    pub(in crate::executor) fn bind_registry(
+        &mut self,
+        registry: Arc<crate::executor::supervisor::run_registry::RunRegistry>,
+    ) {
+        self.runtime_config.registry = Some(registry);
+    }
+
+    pub(in crate::executor) fn registration_cancel_token(&self) -> Arc<CancelToken> {
+        self.cancel_token.clone().unwrap_or_else(CancelToken::new)
+    }
+
+    pub(in crate::executor) fn collect_chat_notices(
+        &self,
+    ) -> (String, Option<crate::clients::tools::NoticeReceipt>) {
+        self.background_commands
+            .as_ref()
+            .map(|commands| commands.notices())
+            .unwrap_or_default()
+    }
+
+    pub(in crate::executor) fn attach_interactive_sessions(
+        &mut self,
+        sessions: InteractiveSessionFactory,
+    ) {
+        sessions.bind_inputs(self.execution_inputs.clone());
+        self.interactive_sessions = Some(sessions);
+    }
+
+    pub(in crate::executor) fn chat_command_context(
+        &self,
+    ) -> crate::clients::tools::CommandContext {
+        self.command_context(Some(self.env.clone()))
     }
 
     /// Build command resources at the executor boundary, before entering client code.
@@ -406,8 +1149,8 @@ impl Gremlin {
             cwd: Some(self.cwd()),
             base_env: Some(self.env.clone()),
             extra_env,
-            command_streams: Some(crate::clients::tools::command_streams::CommandStreams::new(
-                self.state.store_handle(),
+            command_streams: Some(crate::clients::tools::CommandStreams::new(
+                crate::executor::state::ToolStreams::new(self.state.clone()),
             )),
             background_commands: self.background_commands.clone(),
             max_tool_output_bytes: self.runtime_config.limits.max_tool_output_bytes,
@@ -415,128 +1158,99 @@ impl Gremlin {
     }
 }
 
+fn is_finished(store: &dyn StateStore) -> bool {
+    MarkerSlot::FINISHED.exists(store)
+}
+
+fn stored_exit_code(store: &dyn StateStore) -> Option<i64> {
+    let checkpoint = store
+        .read_checkpoint()
+        .and_then(|snapshot| snapshot.decode_object())
+        .ok()?;
+    checkpoint.get("exit_code").and_then(Value::as_i64)
+}
+
+fn exit_code(store: &dyn StateStore) -> Option<i32> {
+    stored_exit_code(store).and_then(|code| i32::try_from(code).ok())
+}
+
+fn usage_ledger(store: &dyn StateStore) -> Result<UsageLedger, AccountingError> {
+    crate::executor::accounting::journal::NativeJournal::snapshot(store)
+        .map(|journal| journal.into_ledger())
+}
+
 impl Gremlin {
+    fn checkpoint_is_chat(checkpoint: &Map<String, Value>) -> bool {
+        checkpoint.get("kind").and_then(Value::as_str) == Some("chat")
+    }
+
+    fn is_chat_for_resume(&self) -> Result<bool, StateError> {
+        let checkpoint = strict_checkpoint(self.state.as_ref())?;
+        Ok(Self::checkpoint_is_chat(&checkpoint))
+    }
+
     /// Read metadata without loading the definition or initializing the runtime.
     pub fn status_view(&self) -> GremlinStatus {
-        let mut view = GremlinStatus::from_tree(
+        GremlinStatus::persisted(
             self.id.as_str(),
-            &self.state.state_tree(),
-            self.state.state_dir(),
-        );
-        view.project_root = self.project_root.clone();
-        view.workdir = self
-            .workdir
-            .as_ref()
-            .map(|w| w.path().to_path_buf())
-            .unwrap_or_default();
-        view.bail_info = self.state.stage_error();
-        view
+            &status_checkpoint(self.state.as_ref()),
+            self.state.as_ref(),
+        )
+    }
+
+    pub(in crate::executor) fn observed_usage(&self) -> RunUsage {
+        RunUsage::from_tree(&status_checkpoint(self.state.as_ref()))
     }
 
     /// Read native accounting without recovery, projection writes, or runtime initialization.
-    pub fn usage_ledger(&self) -> Result<UsageLedger, StateError> {
-        super::state::usage_journal::NativeJournal::snapshot(self.state.store_ref())
-            .map(|journal| UsageLedger::new(journal.into_records()))
-    }
-
-    /// Read active stage invocations without initializing the runtime.
-    pub fn active_invocations(&self) -> Vec<ActiveInvocation> {
-        status::active_invocations(&self.state.state_tree(), &self.state.state_dir())
-    }
-
-    /// Read the committed definition. Only runs without a revision use the definition alias.
-    pub fn definition_bytes(&self) -> Result<Vec<u8>, DefinitionReadError> {
-        definition_bytes_from_store(self.state.store_ref())
+    /// Accounting errors retain typed request conflicts and underlying storage failures.
+    pub fn usage_ledger(&self) -> Result<UsageLedger, AccountingError> {
+        usage_ledger(self.state.as_ref())
     }
 
     /// Parse the saved definition without initializing or advancing the runtime.
     pub fn definition_snapshot(&self) -> Result<StaticDefinition, DefinitionSnapshotError> {
-        let bytes = self
-            .definition_bytes()
-            .map_err(DefinitionSnapshotError::Read)?;
-        StaticDefinition::deserialize_owned(&bytes).map_err(DefinitionSnapshotError::Parse)
-    }
-
-    /// Persisted parallel-group tries keyed by `/`-joined structural path,
-    /// each carrying the local `group` name and its child-id `ordinal`.
-    pub fn parallel_tries(&self) -> Option<serde_json::Value> {
-        self.state.read_field("parallel_tries")
-    }
-
-    /// Read artifact content, optionally selecting a JSON path.
-    pub async fn content(
-        &self,
-        uri_str: &str,
-        json_path: Option<&str>,
-    ) -> Result<String, Box<dyn std::error::Error>> {
-        self.state.content(uri_str, json_path).await
-    }
-
-    /// Resolve a land exec block against this run's artifacts without initializing
-    /// its runtime or exposing its backing state store.
-    pub async fn prepare_land_exec(
-        &self,
-        exec: &crate::definition::Exec,
-    ) -> Result<super::exec_runner::ExecPrepared, super::exec_runner::ExecError> {
-        super::exec_runner::prepare_exec(
-            exec,
-            self.state.store_ref(),
-            self.state.store_ref(),
-            "",
-            &HashMap::new(),
-        )
-        .await
-    }
-
-    /// Open the run log (append-only, newline-terminated lines) for reading.
-    /// Returns `NotFound` if the run has not logged yet.
-    pub fn open_log(&self) -> Result<StreamReader, StateError> {
-        match StreamReader::new(self.state.store_handle(), RUN_LOG_BLOB) {
-            Err(StateError::Io(error))
-                if error.kind() == std::io::ErrorKind::NotFound
-                    && !self.state.store_ref().exists("state.json") =>
-            {
-                Err(StateError::Other("run state no longer exists".into()))
-            }
-            result => result,
-        }
+        snapshot::load(self.state.as_ref())
     }
 
     /// True once the finished marker exists. By the finished-marker guarantee,
     /// the log is complete and `exit_code()` is set when this returns true.
     /// Performs an uncached stat on every call.
     pub fn is_finished(&self) -> bool {
-        self.state.store_handle().exists(FINISHED_MARKER)
+        is_finished(self.state.as_ref())
     }
 
     /// The run's recorded exit code, if any (the same field status/info read).
     pub fn exit_code(&self) -> Option<i32> {
-        self.state
-            .read_field("exit_code")
-            .and_then(|value| value.as_i64())
-            .and_then(|code| i32::try_from(code).ok())
+        exit_code(self.state.as_ref())
     }
 
-    /// Adapt a live executor to the model resolution inputs.
-    pub(crate) fn resolve_client(
-        &self,
-        stage: &ExecutorStage,
-        enclosing_model: Option<&ModelURI>,
-    ) -> Result<Client, RunError> {
-        super::model_resolution::resolve_client_with_context(
-            stage,
-            &self.runtime_config,
-            self.state.store_ref(),
-            self.definition.default_model(),
-            enclosing_model,
-        )
+    /// Successful recovery requires publication, not merely terminal fields.
+    pub(in crate::executor) fn has_published_success(&self) -> bool {
+        self.exit_code() == Some(0)
+            && MarkerSlot::FINISHED
+                .read(self.state.as_ref())
+                .is_ok_and(|marker| marker.is_empty())
     }
 
-    pub(crate) fn ensure_run_log(&mut self) -> super::run_log::RunLog {
+    pub(in crate::executor) fn install_registered_run_log(
+        &mut self,
+    ) -> crate::executor::run_log::RunLog {
+        let subscription = crate::events::subscribe_run(self.id.as_str());
+        let log = crate::executor::run_log::RunLog::start(
+            self.state.clone(),
+            self.id.to_string(),
+            Some(subscription),
+        );
+        self.run_log = Some(log.clone());
+        log
+    }
+
+    pub(crate) fn ensure_run_log(&mut self) -> crate::executor::run_log::RunLog {
         self.run_log
             .get_or_insert_with(|| {
-                super::run_log::RunLog::start(
-                    self.state.store_handle(),
+                crate::executor::run_log::RunLog::start(
+                    self.state.clone(),
                     self.id.as_str().to_owned(),
                     None,
                 )
@@ -546,22 +1260,24 @@ impl Gremlin {
 
     pub(crate) fn ensure_accounting(
         &mut self,
-    ) -> Result<Arc<super::accounting::AccountingCollector>, super::state::contracts::StateError>
-    {
+    ) -> Result<
+        Arc<crate::executor::accounting::AccountingCollector>,
+        super::state::contracts::StateError,
+    > {
         if let Some(collector) = self.accounting.get() {
             return Ok(collector.clone());
         }
         let log = self.ensure_run_log();
-        let collector = super::accounting::AccountingCollector::start(
+        let collector = crate::executor::accounting::AccountingCollector::start(
             self.id.as_str(),
-            self.state.store_handle(),
+            self.state.clone(),
             log,
-        )?;
+        );
         let _ = self.accounting.set(collector.clone());
         Ok(collector)
     }
 
-    pub(crate) async fn flush_accounting(&self) -> Result<(), super::state::contracts::StateError> {
+    pub(crate) async fn flush_accounting(&self) -> Result<(), AccountingError> {
         if let Some(collector) = self.accounting.get() {
             collector.flush().await?;
         }
@@ -580,21 +1296,67 @@ impl Gremlin {
             })
     }
 
-    /// Reconstruct a handle from a persisted state directory, without touching
-    /// the definition, the client, or the environment.
+    /// Admit relaunch on this retained backing.
+    pub(in crate::executor) fn admit_relaunch(&mut self) -> Result<(), RunError> {
+        MarkerSlot::FINISHED
+            .delete(self.state.as_ref())
+            .map_err(RunError::State)
+    }
+
+    /// Reopen an inactive run. The caller holds its ID lock through preparation
+    /// and publication or registration. Reconstruct a writable handle for executor operations
+    /// such as cleanup and recovery, without loading the definition, building
+    /// the client, or resolving the environment.
     ///
-    /// This is the cheap read: it resolves the paths a caller needs to inspect
-    /// a run — its workspace, its project, its definition — and nothing more. A
-    /// caller that only wants to read metadata, or to `clean` the run up,
-    /// never pays for a definition parse, a client build, or a bootstrap `source`.
+    /// Read-only callers use [`GremlinView::from`] instead.
     ///
-    /// `from` is deliberately lenient about a missing or unloadable snapshot —
-    /// status checks must still work — but strict about the state directory itself.
-    /// The definition is loaded later, by [`Gremlin::init_runtime`], where a
-    /// missing snapshot becomes a hard error.
-    pub fn from(id: &str) -> Result<Gremlin, RunError> {
-        let (gremlin_id, state_data, raw) = view::open_run_state(id)?;
-        let project_root = view::project_root_from_tree(&raw);
+    /// Opening validates the state directory but does not require a loadable
+    /// definition snapshot. The definition is loaded later, by
+    /// [`Gremlin::init_runtime`], where a missing or unloadable snapshot becomes
+    /// a hard error.
+    pub(in crate::executor) fn open(id: &str) -> Result<Gremlin, RunError> {
+        let (_, store, raw) = view::open_run_state(id)?;
+        let stage_inputs = raw.get("stage_inputs").cloned();
+        Self::assemble_reopened(id, store, raw, stage_inputs)
+    }
+
+    fn open_confirmed(id: &str) -> Result<Gremlin, RunError> {
+        let requested = validate_gremlin_id(id).map_err(RunError::Message)?;
+        let (store, raw) = discovery::confirmed_store(&requested)?;
+        let stage_inputs = raw.get("stage_inputs").cloned();
+        let mut gremlin = Self::assemble_reopened(id, store, raw.clone(), stage_inputs)?;
+        let attachment = snapshot::read(gremlin.state.as_ref())
+            .map_err(RunError::from)
+            .and_then(|bytes| gremlin.attach_clean_bytes(&bytes));
+        if let Err(error) = attachment {
+            log::warn!(
+                "gremlin {requested}: could not load definition for clean commands: {error}"
+            );
+        }
+        if !gremlin.clean_cmds().is_empty() {
+            match scripts::materialize_scripts_with(gremlin.state.as_ref(), |parent| {
+                let id = validate_gremlin_id(parent).map_err(RunError::Message)?;
+                discovery::confirmed_store(&id).map(|(store, _)| store)
+            }) {
+                Ok(scripts) => gremlin.scripts = Some(scripts),
+                Err(error) => {
+                    log::warn!("gremlin {requested}: could not load cleanup scripts: {error}");
+                    gremlin.definition = Box::new(StaticDefinition::stub());
+                }
+            }
+        }
+        Ok(gremlin)
+    }
+
+    fn assemble_reopened(
+        id: &str,
+        store: Box<dyn StateStore + Send + Sync>,
+        raw: Map<String, Value>,
+        stage_inputs: Option<Value>,
+    ) -> Result<Gremlin, RunError> {
+        let gremlin_id = validate_gremlin_id(id).map_err(RunError::Message)?;
+        let selected_store = Arc::<dyn StateStore + Send + Sync>::from(store);
+        let project_root = status::project_root(&raw);
         let recorded_path = str_field(&raw, "definition_path");
         let workdir = str_field(&raw, "workdir");
 
@@ -607,11 +1369,8 @@ impl Gremlin {
             .then(|| PathBuf::from(&recorded_path))
             .map(|path| path.canonicalize().unwrap_or(path));
 
-        // `stage_inputs` is what bootstrap's `bind_argument` resolves against;
-        // an absent or null field is an empty map, exactly as the Python
-        // `state_json.get("stage_inputs") or {}` read it.
-        let stage_inputs: HashMap<String, String> = state_data
-            .read_field("stage_inputs")
+        // `stage_inputs` is what this worker's `bind_argument` resolves against.
+        let stage_inputs: HashMap<String, String> = stage_inputs
             .and_then(|value| match value {
                 Value::Object(map) => Some(
                     map.into_iter()
@@ -628,35 +1387,12 @@ impl Gremlin {
         if let Some(path) = &definition_path {
             stub.path = path.clone();
         }
-        let definition: Box<dyn GremlinDefinition> = Box::new(stub);
-
-        // Restore the CLI model override if one was recorded at launch.
-        let model_override = {
-            let mo = str_field(&raw, "model_override");
-            if mo.is_empty() {
-                None
-            } else {
-                Some(mo.to_string())
-            }
-        };
+        let definition = Box::new(stub);
 
         let runtime_config = RuntimeConfig {
             base_process_env: std::env::vars().collect(),
             ..RuntimeConfig::default()
         };
-        let enclosing_model = raw
-            .get("enclosing_model")
-            .and_then(Value::as_str)
-            .filter(|value| !value.is_empty())
-            .map(ModelURI::parse)
-            .transpose()
-            .map_err(RunError::Message)?;
-        let enclosing_task_models = raw
-            .get("enclosing_task_models")
-            .filter(|value| !value.is_null())
-            .map(|value| serde_json::from_value(value.clone()))
-            .transpose()
-            .map_err(|e| RunError::Message(format!("invalid enclosing task models: {e}")))?;
 
         let scratchpad = scratchpad(&gremlin_id, false).map_err(|error| {
             RunError::Message(format!("failed to allocate scratchpad: {error}"))
@@ -665,11 +1401,10 @@ impl Gremlin {
             scratchpad,
             id: gremlin_id,
             definition_path,
-            model_override,
             definition,
             workdir,
             project_root,
-            state: state_data,
+            state: selected_store,
             env: HashMap::new(),
             scripts: None,
             loop_iter: "1".to_string(),
@@ -681,8 +1416,6 @@ impl Gremlin {
             is_daemon_run: false,
             execution_inputs: InputRegistry::default(),
             clean_cmds: Vec::new(),
-            enclosing_task_models,
-            enclosing_model,
             session_access: Default::default(),
             extra_sandbox_roots: Vec::new(),
             native_definition: None,
@@ -692,15 +1425,8 @@ impl Gremlin {
         })
     }
 
-    /// Install the settings selected by the handler reopening this run.
     pub(crate) fn install_config(&mut self, config: Arc<config::Config>) {
-        let selection_profile = self
-            .state
-            .read_field("model_selection_profile")
-            .map(|value| value.as_str().unwrap_or("").to_owned())
-            .unwrap_or_else(|| self.model_override.clone().unwrap_or_default());
-        self.runtime_config
-            .apply_settings(config, Some(&selection_profile));
+        self.runtime_config.apply_settings(config);
     }
 
     /// Load only the clean commands from the run's hermetic `definition.json`
@@ -719,20 +1445,13 @@ impl Gremlin {
     /// success. A missing or unparseable snapshot is an error; the caller
     /// keeps the handle's previous (stub) definition and decides whether to
     /// continue teardown without clean commands.
-    pub fn attach_clean_cmds(&mut self) -> Result<(), RunError> {
-        if self.state.read_field("definition_revision").is_none() {
-            return Err(RunError::Message(format!(
-                "gremlin {}: definition snapshot not found",
-                self.id
-            )));
-        }
+    fn attach_clean_cmds(&mut self) -> Result<(), RunError> {
+        let bytes = self.read_snapshot()?;
+        self.attach_clean_bytes(&bytes)
+    }
 
-        let bytes = self
-            .state
-            .read_definition()
-            .map_err(|error| RunError::Message(error.to_string()))?;
-
-        let definition = StaticDefinition::from_expanded_bytes(&bytes, None, None)
+    fn attach_clean_bytes(&mut self, bytes: &[u8]) -> Result<(), RunError> {
+        let definition = StaticDefinition::from_expanded_bytes(bytes)
             .map_err(|error| RunError::Message(error.to_string()))?;
 
         let clean_cmds = definition.clean_cmds().to_vec();
@@ -740,11 +1459,18 @@ impl Gremlin {
             let display_path = self
                 .definition_path
                 .clone()
-                .unwrap_or_else(|| self.definition.path().to_path_buf());
+                .unwrap_or_else(|| self.path().to_path_buf());
             self.definition = Box::new(StaticDefinition::with_clean_cmds(display_path, clean_cmds));
         }
 
         Ok(())
+    }
+
+    /// Borrow the worker-owned workspace path, or `None` when no workspace is owned.
+    ///
+    /// This does not select an execution directory or transfer directory ownership.
+    pub fn workdir(&self) -> Option<&Path> {
+        self.workdir.as_ref().map(WorkDir::path)
     }
 
     /// The directory commands run in: the workspace, else the project root, else
@@ -760,17 +1486,17 @@ impl Gremlin {
     }
 
     /// The framework substitution variables for a stage.
-    pub fn framework_subs(&self, stage_name: &str) -> HashMap<String, String> {
+    pub fn framework_subs(&self, stage_name: &str) -> Result<HashMap<String, String>, StateError> {
         let mut subs = framework_subs(
             stage_name,
             &self.cwd().to_string_lossy(),
-            self.definition
-                .default_model()
-                .map(ModelURI::model)
-                .unwrap_or(""),
+            self.default_model().map(ModelURI::model).unwrap_or(""),
         );
-        subs.insert("kind".to_string(), self.state.read_str("kind"));
-        subs
+        subs.insert(
+            "kind".to_string(),
+            scalar_string(strict_checkpoint(self.state.as_ref())?.get("kind")),
+        );
+        Ok(subs)
     }
 }
 
@@ -807,15 +1533,13 @@ fn project_root_for(definition_path: &Path) -> PathBuf {
 /// An empty value is skipped, matching the Python initializer this replaces: a
 /// stage input the operator left blank is indistinguishable from one they never
 /// supplied, and registering it would create an empty artifact that a later
-/// `skip_if_exists` check would read as satisfied. Failures are logged and
-/// skipped too — a stage input that cannot be written is worth complaining
-/// about, but it must not abort a launch, because the stage that wanted the
-/// artifact will report it precisely.
+/// `skip_if_exists` check would read as satisfied. Payload write failures are
+/// logged; checkpoint read, validation and publication failures fail launch.
 async fn register_stage_inputs(
     state: &dyn StateStore,
     bootstrap: &Bootstrap,
     stage_inputs: &HashMap<String, String>,
-) {
+) -> Result<(), RunError> {
     let source_keys: Vec<String> = bootstrap
         .source
         .as_ref()
@@ -826,18 +1550,23 @@ async fn register_stage_inputs(
             continue;
         }
         let uri_str = format!("artifact://{key}");
-        if state.is_registered(&uri_str).await {
+        if ArtifactReader::new(state)
+            .contains(&uri_str)
+            .await
+            .map_err(|error| RunError::Message(error.to_string()))?
+        {
             continue;
         }
         match Uri::parse(&uri_str) {
             Ok(uri) => {
-                if let Err(error) = state.write_into_registry(&uri, value).await {
-                    log::warn!("launch: could not register stage input {key:?}: {error}");
-                }
+                binding_edits::publish_stage_input(state, &uri, value.as_bytes())
+                    .await
+                    .map_err(|error| RunError::Message(error.to_string()))?;
             }
             Err(error) => log::warn!("launch: invalid stage input URI {uri_str:?}: {error}"),
         }
     }
+    Ok(())
 }
 
 /// A fork's identity field: the caller's value when non-empty, else the
@@ -960,50 +1689,111 @@ pub(crate) fn resolve_env(
 
 #[cfg(test)]
 mod tests {
-    async fn init_stub(gremlin: &mut Gremlin) {
-        assert!(gremlin.definition.is_stub());
-        gremlin.init_runtime(None).await.unwrap();
-    }
-
     fn workspace_path(gremlin: &Gremlin) -> PathBuf {
-        gremlin
-            .workdir
-            .as_ref()
-            .expect("a workspace")
-            .path()
-            .to_path_buf()
+        gremlin.workdir().expect("a workspace").to_path_buf()
     }
 
     use super::*;
+    use crate::executor::supervisor::run_registry::RunRegistry;
     use crate::executor::test_harness::GremlinBuilder;
 
-    use crate::executor::state::FileSystemStateStore;
     use crate::test_support::{EnvGuard, GitSandbox, Sandbox};
 
     // Sandbox guards may span awaits: these tests use current-thread runtimes.
 
     #[tokio::test]
+    async fn run_log_close_failure_publishes_failure_in_both_modes() {
+        use crate::events::{CorrId, EventKind};
+
+        for registered in [true, false] {
+            let (_sandbox, mut gremlin) = GremlinBuilder::new([]).random_id().build();
+            let id = gremlin.id().clone();
+            gremlin.install_registered_run_log();
+            let _fault = obstruct(id.as_str(), state::StoredObject::Log);
+            crate::events::emit_corr_event(
+                &CorrId::new().with_run(id.as_str()),
+                EventKind::info("pending display record"),
+            );
+            if registered {
+                let (sessions, _handle) = InteractiveSessionFactory::new();
+                gremlin.interactive_sessions = Some(sessions);
+                let finish = gremlin.transfer_registered_completion().finish(0).await;
+                assert_eq!(finish.publication.unwrap(), 1);
+            } else {
+                let result = gremlin.finish(Ok(RunCompletion::Exit(0)), 0, Ok(())).await;
+                assert!(result.into_outcome().is_err());
+            }
+            let status = GremlinView::from(id.as_str()).unwrap().status_view();
+            assert_eq!(status.status, "stopped", "registered={registered}");
+            assert_eq!(
+                status.common_json()["exit_code"],
+                1,
+                "registered={registered}"
+            );
+            let error = status.bail_info.unwrap();
+            assert!(
+                error["detail"]
+                    .as_str()
+                    .unwrap()
+                    .contains("run log close failed"),
+                "registered={registered}: {error:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn repeating_sequence_cancels_during_interval() {
+        use crate::builders::SequenceBuilder;
+        use crate::events::EventKind;
+        use crate::executor::test_harness::exec;
+        use crate::test_support::Subscription;
+
+        let stage = SequenceBuilder::new("poll")
+            .max_iterations(2)
+            .interval(60.0)
+            .stage(exec("tick", "true"))
+            .build()
+            .unwrap();
+        let (_sandbox, mut gremlin) = GremlinBuilder::new([stage]).land(None).random_id().build();
+        let cancel = CancelToken::new();
+        gremlin.cancel_token = Some(cancel.clone());
+        let mut events = Subscription::for_run(&gremlin);
+        let cancellation = async {
+            events
+                .until("first iteration finished", |kind| {
+                    matches!(kind, EventKind::StageBoundary { active: false, .. })
+                })
+                .await;
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            cancel.cancel();
+        };
+        let run = async {
+            tokio::time::timeout(std::time::Duration::from_secs(2), gremlin.run(None))
+                .await
+                .expect("cancellation must interrupt the 60-second interval")
+                .into_outcome()
+        };
+        let (outcome, ()) = tokio::join!(run, cancellation);
+        assert!(matches!(outcome, Err(RunError::Cancelled)));
+    }
+
+    #[tokio::test]
     async fn open_log_and_finished_read_the_store() {
+        use crate::executor::state::contracts::AppendSlot;
         use std::io::{Read, Seek, SeekFrom};
 
-        let dir = tempfile::tempdir().unwrap();
-        let gremlin = GremlinBuilder::new([]).stub().id("gr-log-reader").at(
-            dir.path().to_path_buf(),
-            None,
-            dir.path().to_path_buf(),
-        );
-        gremlin.state.write_state(&Map::new()).unwrap();
-        assert!(matches!(gremlin.open_log(), Err(StateError::Io(error))
-            if error.kind() == std::io::ErrorKind::NotFound));
-        let mut writer = gremlin
-            .state
-            .store_handle()
-            .append_stream(RUN_LOG_BLOB)
+        let sandbox = Sandbox::new();
+        let mut gremlin = super::test_harness::log_reader(&sandbox);
+        let view = GremlinView::from("gr-log-reader").unwrap();
+        assert_eq!(view.id().as_str(), "gr-log-reader");
+        assert!(view.open_log().unwrap().is_none());
+        let mut writer = AppendSlot::RUN_LOG
+            .append(gremlin.state.as_ref())
             .await
             .unwrap();
         writer.write(b"first\nsecond\n").await.unwrap();
         writer.flush().await.unwrap();
-        let mut reader = gremlin.open_log().unwrap();
+        let mut reader = view.open_log().unwrap().unwrap();
         let mut text = String::new();
         reader.read_to_string(&mut text).unwrap();
         assert_eq!(text, "first\nsecond\n");
@@ -1015,104 +1805,140 @@ mod tests {
         assert_eq!(text, "third\n");
         assert_eq!(reader.seek(SeekFrom::End(0)).unwrap(), 19);
 
-        assert!(!gremlin.is_finished());
-        assert_eq!(gremlin.exit_code(), None);
-        gremlin.state.write_terminal_state(17);
-        assert!(gremlin.is_finished());
-        assert_eq!(gremlin.exit_code(), Some(17));
-        gremlin.state.store_handle().clear_finished().unwrap();
-        assert!(!gremlin.is_finished(), "finished checks must not be cached");
+        assert!(!view.is_finished());
+        assert_eq!(view.exit_code(), None);
+        Gremlin::publish_terminal_state(gremlin.id().as_str(), gremlin.state.as_ref(), 17).unwrap();
+        assert!(view.is_finished());
+        assert_eq!(view.exit_code(), Some(17));
+        gremlin.admit_relaunch().unwrap();
+        assert!(!view.is_finished(), "finished checks must not be cached");
+    }
+
+    #[tokio::test]
+    async fn run_decisions_fail_on_an_unreadable_checkpoint() {
+        for operation in ["artifact", "conversation", "runtime", "stop"] {
+            let _sandbox = Sandbox::new();
+            let id = "gr-invalid-state";
+            let _fixture = state::invalid_state_fixture(state::InvalidStateCase::EmptyObject);
+            let store = discovery::required(id).unwrap();
+            let snapshot = store.read_checkpoint().unwrap();
+            let mut checkpoint = serde_json::json!({"id": id, "status": "done"});
+            if operation == "conversation" {
+                checkpoint["kind"] = serde_json::json!("chat");
+            }
+            assert_eq!(
+                store
+                    .replace_checkpoint(
+                        snapshot.version(),
+                        &serde_json::to_vec(&checkpoint).unwrap()
+                    )
+                    .unwrap(),
+                CheckpointWrite::Applied,
+            );
+            if operation == "runtime" {
+                snapshot::save(store.as_ref(), HERMETIC_DEFINITION.as_bytes()).unwrap();
+            }
+            let mut reopened = Gremlin::open(id).unwrap();
+            if operation == "runtime" {
+                reopened.init_runtime(None).await.unwrap();
+            }
+            let _obstruction = obstruct(id, state::StoredObject::Checkpoint);
+            let underlying = store
+                .read_checkpoint()
+                .expect_err("checkpoint must be obstructed")
+                .to_string();
+            match operation {
+                "artifact" => assert_eq!(
+                    Gremlin::put_finished_artifact(id, "artifact://result", "output")
+                        .await
+                        .unwrap_err()
+                        .to_string(),
+                    underlying,
+                ),
+                "conversation" => assert!(matches!(
+                    reopened.begin_agent_conversation("chat-turn-1").await,
+                    Err(RunError::State(StateError::Io(_)))
+                )),
+                "runtime" => assert!(matches!(
+                    reopened.init_runtime(None).await,
+                    Err(RunError::State(StateError::Io(_)))
+                )),
+                "stop" => match Gremlin::stop_orphan(id) {
+                    PersistedStop::UpdateFailed(message) => assert_eq!(message, underlying),
+                    _ => panic!("stop accepted an unreadable checkpoint"),
+                },
+                _ => unreachable!(),
+            }
+        }
     }
 
     #[test]
-    fn from_reports_invalid_state_details() {
+    fn view_from_reports_invalid_state_details() {
         let _sandbox = Sandbox::new();
-        let state_dir = config::state_root().join("gr-invalid-state-0001");
-        std::fs::create_dir_all(&state_dir).unwrap();
-
-        // Attempt discovery requires valid JSON with a matching id; bypass it
-        // so malformed blobs reach Gremlin::from's state validation.
-        struct ResolverGuard;
-        impl Drop for ResolverGuard {
-            fn drop(&mut self) {
-                StateData::unregister_backend_resolver("from_reports_invalid_state_details");
-            }
+        use state::InvalidStateCase::{Array, BrokenJson, EmptyObject};
+        for case in [BrokenJson, Array] {
+            let _fixture = state::invalid_state_fixture(case);
+            assert!(matches!(
+                GremlinView::from("gr-invalid-state"),
+                Err(RunError::State(StateError::Json(_)))
+            ));
         }
-        let _resolver = ResolverGuard;
-        let backend_dir = state_dir.clone();
-        StateData::register_backend_resolver("from_reports_invalid_state_details", move |id| {
-            (id == "gr-invalid-state").then(|| {
-                Ok(
-                    Box::new(FileSystemStateStore::from_path(backend_dir.clone()))
-                        as Box<dyn state::contracts::StateStore + Send + Sync>,
-                )
-            })
-        });
-
-        for (contents, expected) in [
-            ("{broken", "invalid run state JSON"),
-            ("[]", "run state must be a JSON object"),
-            ("{}", "run state must be a non-empty JSON object"),
-        ] {
-            std::fs::write(state_dir.join("state.json"), contents).unwrap();
-            let error = match Gremlin::from("gr-invalid-state") {
-                Ok(_) => panic!("invalid state was accepted"),
-                Err(error) => error.to_string(),
-            };
-            assert!(error.contains(expected), "{error}");
-            assert!(error.contains("gr-invalid-state"), "{error}");
-        }
+        let _fixture = state::invalid_state_fixture(EmptyObject);
+        let error = match GremlinView::from("gr-invalid-state") {
+            Ok(_) => panic!("empty state was accepted"),
+            Err(error) => error.to_string(),
+        };
+        assert!(
+            error.contains("run state must be a non-empty JSON object"),
+            "{error}"
+        );
+        assert!(error.contains("gr-invalid-state"), "{error}");
     }
 
     // --- id validation ---
 
     #[test]
     fn gremlin_id_cases() {
-        let cases: [(&str, &[&str], bool); 7] = [
-            ("accepts_safe_ids", &["abc", "a-b_c9", "A1", "a.b"], true),
+        let cases: [(&str, &[&str], bool); 3] = [
+            (
+                "accepts_safe_ids",
+                &["abc", "a-b_c9", "A1", "a.b", "_", "a-0001"],
+                true,
+            ),
             (
                 "rejects_traversal_and_junk",
-                &["", "..", "a..b", "a/b", "a b", ".a", "a."],
+                &[
+                    "", ".", "..", "a..b", "a/b", "a\\b", "a b", ".a", "a.", "a=b", "é", "a\nb",
+                    "P:C",
+                ],
                 false,
             ),
             (
                 "accepts_hierarchical_ids",
-                &["parent.child", "a.b.c", "plan.build", "x.x.x.x"],
+                &[
+                    "parent.child",
+                    "a.b.c",
+                    "plan.build",
+                    "x.x.x.x",
+                    "parent.group.child",
+                    "P.C",
+                    "parent.0001",
+                ],
                 true,
             ),
-            (
-                "rejects_colon_at_boundaries_or_doubled",
-                &[":bad", "bad:", "a::b", ":", "a:b::c"],
-                false,
-            ),
-            (
-                "rejects_colon_with_dotdot",
-                &["a:..:b", "..:a", "a:.."],
-                false,
-            ),
-            ("rejects_empty_component", &[".a", "a..b", "a."], false),
-            ("rejects_colon_ids", &["P:C", "a:b:c", "a.b:c"], false),
         ];
         for (name, ids, accepted) in cases {
             for &id in ids {
                 if accepted {
-                    let validated =
-                        validate_gremlin_id(id).unwrap_or_else(|e| panic!("{name}: {id:?}: {e}"));
-                    assert_eq!(validated.as_str(), id, "{name}: {id:?}");
+                    validate_gremlin_id(id).unwrap_or_else(|e| panic!("{name}: {id:?}: {e}"));
                 } else {
                     let error = validate_gremlin_id(id).expect_err(&format!("{name}: {id:?}"));
-                    assert!(
-                        error.contains(&format!("{id:?}")),
-                        "{name}: message should name the id {id:?}: {error}"
+                    assert_eq!(
+                        error,
+                        format!("gremlin_id contains illegal characters: {id:?}: invalid gremlin id {id:?}"),
+                        "{name}: {id:?}"
                     );
                 }
-            }
-            if name == "rejects_traversal_and_junk" {
-                let id = validate_gremlin_id("a-b_c9").unwrap_or_else(|e| panic!("{name}: {e}"));
-                assert_eq!(&*id, "a-b_c9", "{name}: deref");
-                assert_eq!(id.to_string(), "a-b_c9", "{name}: display");
-                assert_eq!(id.as_str(), "a-b_c9", "{name}: as_str");
-                assert_eq!(id.into_string(), "a-b_c9", "{name}: into_string");
             }
         }
     }
@@ -1248,15 +2074,6 @@ mod tests {
 
     // --- framework substitutions ---
 
-    #[test]
-    fn framework_subs_carries_the_three_vars() {
-        let subs = framework_subs("plan", "/w", "xai/grok-4");
-        assert_eq!(subs.len(), 3);
-        assert_eq!(subs["name"], "plan");
-        assert_eq!(subs["cwd"], "/w");
-        assert_eq!(subs["model"], "xai/grok-4");
-    }
-
     // --- lifecycle ---
 
     macro_rules! git_fixture {
@@ -1304,56 +2121,31 @@ mod tests {
         init_definition(fx, "gr-test", &load_definition(fx), ephemeral).unwrap()
     }
 
-    async fn fork_child(parent: &Gremlin, id: &str, definition: StaticDefinition) -> Gremlin {
-        fork_grouped_child(parent, id, "", "", "", definition).await
+    async fn fork_child(parent: &Gremlin, child_id: &str, definition: StaticDefinition) -> Gremlin {
+        fork_grouped_child(parent, child_id, "", "", "", definition).await
     }
 
     async fn fork_grouped_child(
         parent: &Gremlin,
-        id: &str,
+        child_id: &str,
         parent_id: &str,
         group: &str,
         key: &str,
         definition: StaticDefinition,
     ) -> Gremlin {
         parent
-            .fork(id, parent_id, group, key, None, Box::new(definition), None)
+            .fork_with_context(child_id, parent_id, group, key, None, Box::new(definition))
             .await
             .unwrap()
     }
 
     fn definition_snapshot(gremlin: &Gremlin) -> Value {
-        serde_json::from_slice(&gremlin.state.read_definition().unwrap()).unwrap()
+        serde_json::from_slice(&snapshot::read(gremlin.state.as_ref()).unwrap()).unwrap()
     }
 
-    fn assert_definition(gremlin: &Gremlin, name: &str) {
-        assert_eq!(gremlin.definition.name(), name);
-        assert_eq!(
-            gremlin.definition.default_model().unwrap().to_string(),
-            "model://openai/true"
-        );
-    }
-
-    async fn assert_resumed_stage(gremlin: &mut Gremlin, check_type: bool) {
-        assert_definition(gremlin, "definition");
-        let stage = gremlin.definition.next_stage().await.unwrap();
-        assert_eq!(stage.name(), "run");
-        if check_type {
-            assert_eq!(stage.stage_type(), "exec");
-        }
-        assert_done(gremlin).await;
-    }
-
-    async fn assert_done(gremlin: &mut Gremlin) {
-        assert!(matches!(
-            gremlin.definition.next_stage().await.unwrap(),
-            crate::definition::ExecutorStage::Done
-        ));
-    }
-
-    fn read_state(path: &Path) -> Value {
-        let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{path:?}: {e}"));
-        serde_json::from_str(&text).unwrap_or_else(|e| panic!("{path:?}: {e}"))
+    fn first_child_checkpoint(_root: &Path, child_id: &str) -> Value {
+        let store = discovery::required(child_id).unwrap_or_else(|e| panic!("{child_id}: {e}"));
+        Value::Object(store.read_checkpoint().unwrap().decode_object().unwrap())
     }
 
     #[tokio::test]
@@ -1363,9 +2155,15 @@ mod tests {
         let workdir = workspace_path(&gremlin);
         assert!(workdir.is_dir(), "{workdir:?}");
 
-        assert!(gremlin.state.exists("state.json"));
-        let raw = gremlin.state.state_tree();
-        assert_eq!(raw["id"], gremlin.id.as_str());
+        assert!(state::checkpoint_entry_present(gremlin.state.as_ref()));
+        let raw = gremlin
+            .state
+            .as_ref()
+            .read_checkpoint()
+            .unwrap()
+            .decode_object()
+            .unwrap();
+        assert_eq!(raw["id"], gremlin.id().as_str());
         assert_eq!(raw["status"], "running");
         assert_eq!(raw["pid"].as_i64().unwrap(), std::process::id() as i64);
         assert!(raw["definition_path"]
@@ -1375,7 +2173,7 @@ mod tests {
         // Construction is cheap: the model label is blank until the run
         // loads the definition, and nothing has been parsed yet.
         assert_eq!(raw["model"], "");
-        assert!(gremlin.definition.is_stub());
+        assert!(gremlin.is_stub());
         assert!(gremlin.env.is_empty());
 
         // The workspace is on record, and the returned handle agrees with
@@ -1384,148 +2182,221 @@ mod tests {
 
         // Lazy init is what fills in the runtime fields.
         gremlin.init_runtime(None).await.unwrap();
-        assert_eq!(gremlin.definition.name(), "demo");
-        assert_eq!(gremlin.env["GREMLINS_GREMLIN_ID"], gremlin.id.as_str());
-        assert!(gremlin.state.artifact_uri_display().ends_with("artifacts"));
-        let raw = gremlin.state.state_tree();
+        assert_eq!(gremlin.name(), "demo");
+        assert_eq!(gremlin.env["GREMLINS_GREMLIN_ID"], gremlin.id().as_str());
+        assert!(gremlin
+            .status_view()
+            .artifact_dir()
+            .display()
+            .to_string()
+            .ends_with("artifacts"));
+        let raw = gremlin
+            .state
+            .as_ref()
+            .read_checkpoint()
+            .unwrap()
+            .decode_object()
+            .unwrap();
         assert_eq!(raw["model"], "model://openai/true");
 
         // Idempotent: a second call is a no-op, not a re-parse.
-        let path_before = gremlin.definition.path().to_path_buf();
+        let path_before = gremlin.path().to_path_buf();
         gremlin.init_runtime(None).await.unwrap();
-        assert_eq!(gremlin.definition.path(), path_before);
+        assert_eq!(gremlin.path(), path_before);
     }
 
     #[tokio::test]
-    async fn create_then_from_roundtrips() {
+    async fn create_then_reopen_roundtrips() {
         let (_fx, mut launched) = git_fixture!(false);
-        let id = launched.id.to_string();
-        let mut opened = Gremlin::from(&id).unwrap();
-
-        assert_eq!(opened.id, launched.id);
-        assert_eq!(opened.scratchpad.path(), launched.scratchpad.path());
-        assert_eq!(
-            opened.state.state_uri_display(),
-            launched.state.state_uri_display()
-        );
-        assert_eq!(opened.project_root, launched.project_root);
-        assert_eq!(
-            opened.workdir.as_ref().map(|w| w.path()),
-            launched.workdir.as_ref().map(|w| w.path())
-        );
-        assert_eq!(opened.definition_path, launched.definition_path);
-
+        let id = launched.id().to_string();
+        let scratchpad = launched.scratchpad.path().to_path_buf();
+        let state_display = launched.status_view().state_dir.display().to_string();
+        let project_root = launched.project_root.clone();
+        let workdir = workspace_path(&launched);
+        let definition_path = launched.definition_path.clone();
         launched.init_runtime(None).await.unwrap();
+        let definition_name = launched.name().to_string();
+        drop(launched);
+
+        let mut opened = Gremlin::open(&id).unwrap();
+        assert_eq!(opened.id().as_str(), id);
+        assert_eq!(opened.scratchpad.path(), scratchpad);
+        assert_eq!(
+            opened.status_view().state_dir.display().to_string(),
+            state_display
+        );
+        assert_eq!(opened.project_root, project_root);
+        assert_eq!(workspace_path(&opened), workdir);
+        assert_eq!(opened.definition_path, definition_path);
+
         opened.init_runtime(None).await.unwrap();
-        assert_eq!(opened.definition.name(), launched.definition.name());
+        assert_eq!(opened.name(), definition_name);
         assert_eq!(opened.env["GREMLINS_GREMLIN_ID"], id);
     }
 
     #[tokio::test]
-    async fn from_then_clean_needs_no_run() {
-        let (fx, created) = git_fixture!(false);
-        let id = created.id.to_string();
+    async fn removal_purges_without_running() {
+        const CHILD: &str = "GREMLINS_PURGE_WARNINGS_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "executor::ownership::gremlin::tests::removal_purges_without_running",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "purge child failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        struct Warnings(std::sync::atomic::AtomicUsize);
+        impl log::Log for Warnings {
+            fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+                metadata.level() == log::Level::Warn
+            }
+            fn log(&self, record: &log::Record<'_>) {
+                if self.enabled(record.metadata())
+                    && record
+                        .target()
+                        .starts_with("gremlins::executor::ownership::gremlin")
+                {
+                    self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            fn flush(&self) {}
+        }
+        static WARNINGS: Warnings = Warnings(std::sync::atomic::AtomicUsize::new(0));
+        log::set_logger(&WARNINGS).unwrap();
+        log::set_max_level(log::LevelFilter::Warn);
+        let fx = git_fixture!();
+        let created = init_definition(&fx, "gr-purge1234", &load_definition(&fx), false).unwrap();
+        let id = created.id().to_string();
         let workdir = workspace_path(&created);
         let scratchpad = created.ensure_scratchpad().unwrap();
+        let attempt = super::Attempt::select(&id);
+        attempt.assert_worker_backing(created.state.as_ref());
+        let checkpoint = attempt.record_bytes();
+        let repeated_requested = format!(
+            r#"{{"id":"foreign",{}"#,
+            String::from_utf8(checkpoint.clone())
+                .unwrap()
+                .trim_start_matches('{')
+        );
+        let confirmed = [2, 3].map(|number| state::seed_attempt(&id, number, &checkpoint));
+        let ambiguous: [(u32, &[u8]); 4] = [
+            (4, b"{malformed"),
+            (5, b"{}"),
+            (6, br#"{"id":"another-run"}"#),
+            (7, repeated_requested.as_bytes()),
+        ];
+        let retained: Vec<_> = ambiguous
+            .into_iter()
+            .map(|(number, bytes)| {
+                let key = state::seed_attempt(&id, number, bytes);
+                let blobs = state::open_attempt(&id, &key).list_blobs("").unwrap();
+                (key, blobs)
+            })
+            .collect();
+        let decoy = format!("{id}-prefix");
+        let decoy_key = state::seed_attempt(&decoy, 1, &checkpoint);
+        assert!(created.is_stub());
         drop(created);
 
-        // A handle reconstructed purely for cleanup: no `run`, so the
-        // definition was never loaded, and `clean` must not need it.
-        let handle = Gremlin::from(&id).unwrap();
-        assert!(handle.definition.is_stub());
-        handle.clean(true).await;
+        // Purge the inactive run without initializing a worker.
+        let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(false);
+        let registry = Arc::new(RunRegistry::new(shutdown_tx));
+        registry.remove_run(&id, true).await.unwrap();
 
-        assert!(!fx.join("state").join(&id).exists());
+        assert!(GremlinView::from(&id).is_err());
+        attempt.assert_removed();
+        let remaining = state::attempt_keys(&id);
+        assert!(confirmed.iter().all(|key| !remaining.contains(key)));
+        for (key, blobs) in retained {
+            assert!(remaining.contains(&key), "ambiguous attempt {key} removed");
+            assert_eq!(
+                state::open_attempt(&id, &key).list_blobs("").unwrap(),
+                blobs
+            );
+        }
+        assert_eq!(state::attempt_keys(&decoy), [decoy_key]);
+        assert!(WARNINGS.0.load(std::sync::atomic::Ordering::Relaxed) > 0);
         assert!(!workdir.exists(), "workspace should be gone");
         assert!(!scratchpad.exists(), "scratchpad should be gone");
     }
 
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
-    async fn clean_preserves_state_dir_with_closed_marker() {
-        let (_fx, created) = git_fixture!(false);
-        let id = created.id.to_string();
-        let workdir = workspace_path(&created);
-        let state_dir = created.state.state_dir();
-        drop(created);
-
-        // clean(false) preserves the state directory with a closed marker.
-        let handle = Gremlin::from(&id).unwrap();
-        handle.clean(false).await;
-
-        // State dir still exists with a closed marker.
-        assert!(state_dir.is_dir(), "state directory should be preserved");
-        assert!(
-            state_dir.join("closed").is_file(),
-            "closed marker should exist"
-        );
-        // Workspace is removed.
-        assert!(!workdir.exists(), "workspace should be removed");
-    }
-
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
-    async fn from_then_run_triggers_lazy_init() {
+    async fn reopen_then_run_triggers_lazy_init() {
         let (fx, launched) = git_fixture!(false);
-        let id = launched.id.to_string();
-        let revision = launched.state.read_field("definition_revision").unwrap();
-        // The compatibility blob and source are not authoritative after commit.
-        std::fs::remove_file(launched.state.state_dir().join("definition.json")).unwrap();
+        let id = launched.id().to_string();
+        super::Attempt::select(&id).assert_worker_backing(launched.state.as_ref());
+        // The snapshot, not the source file, defines the run.
         std::fs::write(fx.definition_path(), "invalid source").unwrap();
         drop(launched);
 
-        let mut handle = Gremlin::from(&id).unwrap();
-        assert!(handle.definition.is_stub());
+        let handle = Gremlin::open(&id).unwrap();
+        assert!(handle.is_stub());
 
-        // The resume path: reconstruct cheaply, then drive the run. The
-        // definition must have been loaded by the time `run` returns.
-        assert_eq!(handle.run(None).await.unwrap(), 0);
-        assert_eq!(handle.definition.name(), "demo");
-        assert_eq!(
-            handle.state.read_field("definition_revision"),
-            Some(revision)
-        );
-        assert_eq!(
-            handle
-                .state
-                .read_field("definition_history")
-                .unwrap()
-                .as_array()
-                .unwrap()
-                .len(),
-            1
-        );
+        // Run consumes the lazy worker; inspect its retained snapshot privately.
+        let result = handle.run(None).await;
+        assert!(matches!(result.outcome(), Ok(0)));
+        let definition = snapshot::load(result.store.as_ref()).unwrap();
+        assert_eq!(definition.name(), "demo");
     }
 
     #[tokio::test]
-    async fn reopened_child_keeps_cleanup_without_parent_land_actions() {
+    async fn child_removal_keeps_cleanup_without_parent_land_actions() {
         let fx = GitSandbox::with_definition(
             r#"{
                 "default_model": "openai/true",
                 "stages": [],
                 "land": {
                     "land_cmds": ["touch parent-land-ran"],
-                    "clean_cmds": ["touch \"$GREMLINS_PROJECT_ROOT/child-clean-ran\""]
+                    "clean_cmds": ["\"$GREMLINS_BIN/cleanup\" > \"$GREMLINS_PROJECT_ROOT/child-clean-ran\""]
                 }
             }"#,
         );
         if fx.is_skipped() {
             return;
         }
+        let bin = StaticDefinition::overlay_for(fx.definition_path()).join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(
+            bin.join("cleanup"),
+            "#!/bin/sh\nprintf 'ancestor script\\n'\n",
+        )
+        .unwrap();
         let definition = load_definition(&fx);
         let parent = init_definition(&fx, "gr-clean-parent", &definition, false).unwrap();
         let branch = definition.clone_with_stages(Vec::new());
         assert!(branch.land.is_none());
-        let child = fork_child(&parent, "gr-clean-child", branch).await;
+        let (shutdown_tx, _shutdown_rx) = tokio::sync::watch::channel(false);
+        let registry = Arc::new(RunRegistry::new(shutdown_tx));
+        let child = fork_grouped_child(
+            &parent,
+            "gr-clean-child",
+            parent.id().as_str(),
+            "",
+            "",
+            branch,
+        )
+        .await;
         let snapshot = definition_snapshot(&child);
         assert!(snapshot["land"].get("land_cmds").is_none());
         assert_eq!(snapshot["land"]["clean_cmds"].as_array().unwrap().len(), 1);
+        let id = child.id().to_string();
         drop(child);
 
-        let mut reopened = Gremlin::from("gr-clean-child").unwrap();
-        reopened.attach_clean_cmds().unwrap();
-        reopened.clean(true).await;
-        assert!(fx.repo_path().join("child-clean-ran").exists());
+        registry.remove_run(&id, true).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(fx.repo_path().join("child-clean-ran")).unwrap(),
+            "ancestor script\n"
+        );
         assert!(!fx.repo_path().join("parent-land-ran").exists());
     }
 
@@ -1533,53 +2404,56 @@ mod tests {
     async fn fork_copies_artifacts_and_seeds_child_state() {
         let (fx, parent) = git_fixture!(false);
 
+        let store = parent.state.as_ref();
+        let checkpoint = store.read_checkpoint().unwrap();
+        let mut candidate = checkpoint.decode_object().unwrap();
+        candidate.remove("definition_args");
+        candidate.insert("metadata".into(), Value::Null);
+        candidate.insert(
+            ACTIVE_INVOCATIONS.into(),
+            serde_json::json!({"running": {"stage": "build", "stage_type": "agent"}}),
+        );
+        assert_eq!(
+            store
+                .replace_checkpoint(
+                    checkpoint.version(),
+                    &serde_json::to_vec(&candidate).unwrap()
+                )
+                .unwrap(),
+            CheckpointWrite::Applied,
+        );
+
         let parent_note = Uri::parse("artifact://note.txt").unwrap();
-        parent
-            .state
-            .write_into_registry(&parent_note, "hello")
+        publish_bytes(parent.state.as_ref(), &parent_note, b"hello")
             .await
             .unwrap();
 
         let child_provider: Box<dyn GremlinDefinition> = Box::new(load_definition(&fx));
-        let model = ModelURI::parse("openai/true").unwrap();
-        let task_models = IndexMap::from([("review".to_string(), "openai/true".to_string())]);
         let child = parent
-            .fork_with_context(
-                "gr-child",
-                "",
-                "",
-                "",
-                None,
-                child_provider,
-                Some(&model),
-                Some(&task_models),
-            )
+            .fork_with_context("gr-child", "", "", "", None, child_provider)
             .await
             .unwrap();
         assert_ne!(child.scratchpad.path(), parent.scratchpad.path());
-        assert!(child.state.exists("definition.json"));
-        assert_eq!(child.enclosing_model.as_ref(), Some(&model));
-        assert_eq!(child.enclosing_task_models.as_ref(), Some(&task_models));
+        state::assert_definition_mirror_present(child.state.as_ref(), true);
 
+        let child_artifact_display = child.status_view().artifact_dir().display().to_string();
         assert_ne!(
-            child.state.artifact_uri_display(),
-            parent.state.artifact_uri_display()
+            child_artifact_display,
+            parent.status_view().artifact_dir().display().to_string()
         );
-        assert!(child.state.artifact_uri_display().ends_with("artifacts"));
-        assert_eq!(
-            child
-                .state
-                .content("artifact://note.txt", None)
-                .await
-                .unwrap(),
-            "hello"
-        );
+        assert!(child_artifact_display.ends_with("artifacts"));
+        child
+            .assert_artifact_text("artifact://note.txt", "hello")
+            .await;
 
-        let raw = child.state.state_tree();
+        let raw = history::materialize(child.state.as_ref()).unwrap();
+        assert_eq!(raw.get("definition_args"), Some(&serde_json::json!([])));
+        assert_eq!(raw.get("metadata"), Some(&Value::Null));
         assert_eq!(raw["id"], "gr-child");
         assert_eq!(raw["status"], "running");
-        assert_eq!(raw["enclosing_model"], "model://openai/true");
-        assert_eq!(raw["enclosing_task_models"]["review"], "openai/true");
+        assert!(raw.get(ACTIVE_INVOCATIONS).is_none());
+        assert_eq!(raw["progress_history_complete"], true);
+        assert_eq!(raw["progress_history"], serde_json::json!([]));
         assert!(raw["pid"].is_null());
         assert!(raw.get("token_usage").is_none());
 
@@ -1604,8 +2478,8 @@ mod tests {
         // Mirrors the reference implementation: an empty argument falls
         // back to whatever the parent state carries (usually the parent's
         // own parent, or nothing at all), never to the parent's own id.
-        fork_child(&parent, "gr-a", load_definition(&fx)).await;
-        fork_grouped_child(
+        let _child_a = fork_child(&parent, "gr-a", load_definition(&fx)).await;
+        let _child_b = fork_grouped_child(
             &parent,
             "gr-b",
             "gr-root",
@@ -1616,15 +2490,11 @@ mod tests {
         .await;
 
         for (child_id, expected) in [("gr-a", ""), ("gr-b", "gr-root")] {
-            let raw = read_state(
-                &fx.join("state")
-                    .join(format!("{child_id}-0001"))
-                    .join("state.json"),
-            );
+            let raw = first_child_checkpoint(&fx.join(""), child_id);
             assert_eq!(raw["parent_id"], expected, "{child_id}");
         }
 
-        let grouped = read_state(&fx.join("state").join("gr-b-0001").join("state.json"));
+        let grouped = first_child_checkpoint(&fx.join(""), "gr-b");
         assert_eq!(grouped["group_name"], "group");
         assert_eq!(grouped["child_key"], "key");
     }
@@ -1632,92 +2502,78 @@ mod tests {
     // --- cleanup ---
 
     struct CleanupFixture {
-        _sandbox: tempfile::TempDir,
-        state_dir: PathBuf,
+        _sandbox: Sandbox,
+        state: Box<dyn StateStore + Send + Sync>,
         workdir: PathBuf,
         gremlin: Gremlin,
     }
 
     impl CleanupFixture {
-        fn new(id: &str, workspace: Option<&str>, state: bool) -> Self {
-            let sandbox = tempfile::tempdir().unwrap();
-            let state_dir = sandbox.path().join("state").join(id);
+        fn new(id: &str, workspace: Option<&str>) -> Self {
+            let sandbox = Sandbox::new();
+            let initial = serde_json::json!({"id": id});
+            let state = state::create(id, initial.as_object().unwrap(), false).unwrap();
             let workdir = sandbox.path().join(workspace.unwrap_or("unused"));
-            std::fs::create_dir_all(state_dir.join("artifacts")).unwrap();
-            if state {
-                std::fs::write(state_dir.join("state.json"), "{}").unwrap();
-            }
             if workspace.is_some() {
                 std::fs::create_dir_all(&workdir).unwrap();
             }
-            let gremlin = GremlinBuilder::new([]).stub().id(id).at(
-                state_dir.clone(),
+            let gremlin = GremlinBuilder::new([]).stub().id(id).cleanup(
+                discovery::required(id).unwrap(),
                 workspace.map(|_| WorkDir::Persistent(workdir.clone())),
-                PathBuf::new(),
             );
             Self {
                 _sandbox: sandbox,
-                state_dir,
+                state,
                 workdir,
                 gremlin,
             }
         }
     }
 
+    fn state_exists(state: &dyn StateStore) -> bool {
+        state.read_checkpoint().is_ok()
+    }
+
     #[tokio::test]
     async fn clean_true_removes_everything() {
-        let fx = CleanupFixture::new("gr-clean", Some("workspace"), true);
+        let fx = CleanupFixture::new("gr-clean", Some("workspace"));
         std::fs::write(fx.workdir.join("file"), "data").unwrap();
         fx.gremlin.clean(true).await;
 
-        assert!(!fx.state_dir.exists(), "state dir should be gone");
+        assert!(!state_exists(fx.state.as_ref()), "state dir should be gone");
         assert!(!fx.workdir.exists(), "workspace should be gone");
     }
 
     #[tokio::test]
     async fn clean_false_leaves_state_dir_with_closed_marker() {
-        let fx = CleanupFixture::new("gr-clean-keep", Some("workspace-keep"), true);
+        let fx = CleanupFixture::new("gr-clean-keep", Some("workspace-keep"));
         fx.gremlin.clean(false).await;
 
         assert!(!fx.workdir.exists(), "workspace should be gone");
-        assert!(fx.state_dir.is_dir(), "state dir should remain");
+        assert!(state_exists(fx.state.as_ref()), "state should remain");
         assert!(
-            fx.state_dir.join("closed").is_file(),
+            MarkerSlot::CLOSED.exists(fx.state.as_ref()),
             "closed marker should be present"
         );
     }
 
     #[tokio::test]
     async fn clean_succeeds_without_a_workspace() {
-        let fx = CleanupFixture::new("gr-clean-nowt", None, false);
+        let fx = CleanupFixture::new("gr-clean-nowt", None);
         fx.gremlin.clean(true).await;
-        let state_dir = fx.state_dir;
-
-        assert!(!state_dir.exists());
-    }
-
-    #[tokio::test]
-    async fn clean_falls_back_to_rmtree_outside_a_git_repo() {
-        let mut fx = CleanupFixture::new("gr-clean-nogit", Some("workspace-nogit"), false);
-        let workdir = fx.workdir;
-        std::fs::write(workdir.join("file"), "data").unwrap();
-        fx.gremlin.project_root = fx._sandbox.path().join("not-a-repo");
-        std::fs::create_dir_all(&fx.gremlin.project_root).unwrap();
-        fx.gremlin.clean(true).await;
-
-        assert!(!workdir.exists(), "rmtree fallback should remove it");
+        assert!(!state_exists(fx.state.as_ref()));
     }
 
     // --- hermetic snapshot resume ---
 
     /// A minimal self-contained definition JSON that an executor test can write
     /// directly into a state directory.
-    const HERMETIC_DEFINITION: &str = r#"{"default_model": "openai/true", "stages": [{"name": "run", "type": "exec", "options": {"cmds": ["echo hello"]}}]}"#;
+    const HERMETIC_DEFINITION: &str = r#"{"name": "definition", "default_model": "openai/true", "stages": [{"name": "run", "type": "exec", "options": {"cmds": ["echo hello"]}}]}"#;
 
     struct ResumeFixture {
         sandbox: Sandbox,
         id: String,
-        state_dir: PathBuf,
+        state: super::test_harness::ResumeFixture,
         project_root: PathBuf,
         workdir: PathBuf,
     }
@@ -1725,117 +2581,39 @@ mod tests {
     impl ResumeFixture {
         fn new(id: &str) -> Self {
             let sandbox = Sandbox::new();
-            let state_dir = sandbox.join("state").join(format!("{id}-0001"));
+            let state = super::test_harness::ResumeFixture::new(&sandbox, id);
             let project_root = sandbox.join("project");
             let workdir = sandbox.join("workspace");
-            for path in [
-                state_dir.join("artifacts"),
-                project_root.clone(),
-                workdir.clone(),
-            ] {
+            for path in [project_root.clone(), workdir.clone()] {
                 std::fs::create_dir_all(path).unwrap();
             }
             Self {
                 sandbox,
                 id: id.into(),
-                state_dir,
+                state,
                 project_root,
                 workdir,
             }
         }
 
-        fn open(&self) -> Gremlin {
-            Gremlin::from(&self.id).unwrap()
-        }
-
-        fn write_state(&self, source: &Path, finished: bool) {
+        fn write_state(&self, source: impl serde::Serialize, finished: bool) {
             let state = serde_json::json!({
                 "id": self.id, "kind": "demo", "project_root": self.project_root,
                 "definition_path": source, "workdir": self.workdir,
                 "status": if finished { "finished" } else { "running" }, "pid": null,
                 "exit_code": if finished { Some(0) } else { None }, "model": "", "attempt": "0001",
             });
-            std::fs::write(
-                self.state_dir.join("state.json"),
-                serde_json::to_string_pretty(&state).unwrap(),
-            )
-            .unwrap();
-            let alias = self.state_dir.join("definition.json");
-            if let Ok(bytes) = std::fs::read(&alias) {
-                std::fs::remove_file(&alias).unwrap();
-                FileSystemStateStore::from_path(self.state_dir.clone())
-                    .initialize_definition(&bytes)
-                    .unwrap();
-            }
+            self.state
+                .overwrite_checkpoint(serde_json::to_string_pretty(&state).unwrap().as_bytes())
+                .unwrap();
         }
-
-        fn hermetic(id: &str, body: &str) -> Self {
-            let mut fx = Self::new(id);
-            fx.workdir = PathBuf::new();
-            let path = fx.state_dir.join("definition.json");
-            std::fs::write(&path, body).unwrap();
-            fx.write_state(&path, false);
-            fx
-        }
-    }
-
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
-    async fn from_with_hermetic_snapshot_loads_saved_definition() {
-        let fx = ResumeFixture::hermetic("gr-hermetic", HERMETIC_DEFINITION);
-        assert!(fx.state_dir.join("definition.json").is_file());
-
-        let mut gremlin = fx.open();
-        assert_eq!(gremlin.project_root, fx.project_root);
-        init_stub(&mut gremlin).await;
-
-        // project_root came from state.json, not from a walk.
-        assert_eq!(gremlin.project_root, fx.project_root);
-        assert_resumed_stage(&mut gremlin, true).await;
     }
 
     // --- clean_cmds execution ---
 
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
-    async fn clean_runs_clean_cmds_before_teardown() {
-        let fx = ResumeFixture::new("gr-clean-cmds");
-        let state_dir = &fx.state_dir;
-
-        // A marker file that the clean command will create.
-        let marker = fx.sandbox.join("clean-ran");
-
-        // Write a hermetic definition with clean_cmds.
-        let definition_json = format!(
-            r#"{{"default_model": "openai/true", "stages": [], "land": {{"land_cmds": ["echo land"], "clean_cmds": ["touch {marker_path}"]}}}}"#,
-            marker_path = marker.display(),
-        );
-        let definition_path = state_dir.join("definition.json");
-        std::fs::write(&definition_path, &definition_json).unwrap();
-
-        fx.write_state(&definition_path, true);
-
-        let mut gremlin = fx.open();
-        init_stub(&mut gremlin).await;
-        assert!(!gremlin.definition.is_stub());
-        assert_eq!(gremlin.definition.clean_cmds().len(), 1);
-
-        gremlin.clean(true).await;
-
-        // The clean command must have run before teardown.
-        assert!(
-            marker.exists(),
-            "clean_cmds should have run and created the marker"
-        );
-        assert!(
-            !state_dir.exists(),
-            "state dir should be gone after clean(true)"
-        );
-    }
-
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
-    async fn attach_clean_cmds_snapshot_cases() {
+    async fn reopen_attach_clean_cmds_snapshot_cases() {
         let cases = [
             (
                 "loads_snapshot_without_source_definition",
@@ -1845,7 +2623,7 @@ mod tests {
             (
                 "missing_snapshot_reports_error_and_clean_continues",
                 "gr-attach-missing",
-                Some("definition snapshot not found"),
+                Some("failed to read definition snapshot"),
             ),
             (
                 "malformed_snapshot_reports_error_and_clean_continues",
@@ -1857,7 +2635,7 @@ mod tests {
         for (name, id, expected_error) in cases {
             let fx = ResumeFixture::new(id);
             let ResumeFixture {
-                state_dir,
+                state,
                 workdir,
                 project_root,
                 ..
@@ -1875,11 +2653,9 @@ mod tests {
                 bootstrap_path = bootstrap_ran.display(),
             );
             match expected_error {
-                None => {
-                    std::fs::write(state_dir.join("definition.json"), &definition_json).unwrap()
-                }
-                Some("definition snapshot not found") => {}
-                Some(_) => std::fs::write(state_dir.join("definition.json"), b"\xff\xfe").unwrap(),
+                None => state.write_definition(definition_json.as_bytes()).unwrap(),
+                Some("failed to read definition snapshot") => {}
+                Some(_) => state.write_definition(b"\xff\xfe").unwrap(),
             }
 
             let recorded_source = if expected_error.is_none() {
@@ -1889,9 +2665,9 @@ mod tests {
             };
             fx.write_state(recorded_source, true);
 
-            let mut gremlin = fx.open();
+            let mut gremlin = Gremlin::open(&fx.id).unwrap();
             assert!(
-                gremlin.definition.is_stub(),
+                gremlin.is_stub(),
                 "{name}: initial definition should be a stub"
             );
             assert!(
@@ -1906,14 +2682,14 @@ mod tests {
                     "{name}: error should name {expected_error}: {error}"
                 );
                 assert!(
-                    gremlin.definition.is_stub(),
+                    gremlin.is_stub(),
                     "{name}: failed attach should keep the stub"
                 );
             } else {
                 gremlin.attach_clean_cmds().expect(name);
-                assert_eq!(gremlin.definition.clean_cmds().len(), 1, "{name}");
+                assert_eq!(gremlin.clean_cmds().len(), 1, "{name}");
                 assert_eq!(
-                    gremlin.definition.path(),
+                    gremlin.path(),
                     source_definition.as_path(),
                     "{name}: clean-only definition should keep the recorded source path as its display path"
                 );
@@ -1924,30 +2700,25 @@ mod tests {
             if expected_error.is_none() {
                 assert!(marker.exists(), "{name}: snapshot clean command must run");
             }
-            for (path, label) in [
-                (&bootstrap_ran, "bootstrap.env must not run"),
-                (state_dir, "state teardown must continue"),
-                (workdir, "workspace teardown must continue"),
+            for (exists, label) in [
+                (bootstrap_ran.exists(), "bootstrap.env must not run"),
+                (state.exists(), "state teardown must continue"),
+                (workdir.exists(), "workspace teardown must continue"),
             ] {
-                assert!(!path.exists(), "{name}: {label}: {}", path.display());
+                assert!(!exists, "{name}: {label}");
             }
         }
     }
 
     #[tokio::test]
-    async fn clean_skips_cmds_for_stub_definition() {
-        let fx = CleanupFixture::new("gr-clean-stub", Some("workspace"), true);
-        assert!(fx.gremlin.definition.is_stub());
-        fx.gremlin.clean(true).await;
-
-        assert!(!fx.state_dir.exists(), "state dir should be gone");
-    }
-    #[tokio::test]
     async fn ephemeral_init_uses_temp_dirs() {
         let (_fx, gremlin) = git_fixture!(true);
 
         // State and workspace are temp-backed.
-        assert!(gremlin.state.exists("state.json"), "state dir exists");
+        assert!(
+            state::checkpoint_entry_present(gremlin.state.as_ref()),
+            "state dir exists"
+        );
         let workdir = workspace_path(&gremlin);
 
         assert!(workdir.exists(), "workdir exists");
@@ -1958,10 +2729,13 @@ mod tests {
             (config::work_root(), "workdir"),
         ] {
             assert!(
-                !root.join(gremlin.id.as_str()).exists(),
+                !root.join(gremlin.id().as_str()).exists(),
                 "no {label} under config root"
             );
         }
+
+        // A live temporary run is not discoverable through persisted state.
+        assert!(GremlinView::from(gremlin.id().as_str()).is_err());
 
         // Drop the gremlin — TempDirs clean up.
         drop(gremlin);
@@ -1987,7 +2761,7 @@ mod tests {
 
     async fn native_check(gremlin: &mut Gremlin) -> crate::builders::DoneCheck {
         use crate::definition::ExecutorStage;
-        let ExecutorStage::Sequence(seq) = gremlin.definition.next_stage().await.unwrap() else {
+        let ExecutorStage::Sequence(seq) = gremlin.next_stage().await.unwrap() else {
             panic!("expected sequence");
         };
         let ExecutorStage::Agent { stage, .. } = &seq.stages[0] else {
@@ -2004,9 +2778,6 @@ mod tests {
         let fx = git_fixture!();
         let definition = nested_definition(true);
         assert_eq!(definition.native_check_stage(), Some("inner"));
-        let err = definition.serialize().unwrap_err().to_string();
-        assert!(err.contains("inner"), "{err}");
-
         let err = init_definition(&fx, "gr-native", &definition, false)
             .err()
             .expect("persistent launch must fail")
@@ -2019,15 +2790,9 @@ mod tests {
         let fx = git_fixture!();
         let mut gremlin =
             init_definition(&fx, "gr-native-ok", &nested_definition(true), true).unwrap();
-        assert!(!gremlin.state.exists("definition.json"));
+        state::assert_definition_mirror_present(gremlin.state.as_ref(), false);
         gremlin.init_runtime(None).await.unwrap();
         native_check(&mut gremlin).await;
-
-        let plain = nested_definition(false);
-        let bytes = plain.serialize().unwrap();
-        let reloaded = StaticDefinition::deserialize_owned(&bytes).unwrap();
-        assert_eq!(reloaded.native_check_stage(), None);
-        assert_eq!(reloaded.stage_names(), plain.stage_names());
     }
 
     #[tokio::test]
@@ -2047,7 +2812,7 @@ mod tests {
             nested_definition(true),
         )
         .await;
-        assert!(!child.state.exists("definition.json"));
+        state::assert_definition_mirror_present(child.state.as_ref(), false);
         child.init_runtime(None).await.unwrap();
         let verdict = native_check(&mut child)
             .await
@@ -2069,7 +2834,7 @@ mod tests {
         let child = fork_child(&parent, "gr-child", load_definition(&fx)).await;
 
         // Child state dir is temp-backed (not under config::state_root).
-        let child_state_display = child.state.state_uri_display();
+        let child_state_display = child.status_view().state_dir.display().to_string();
         assert!(
             !child_state_display.starts_with(&config::state_root().to_string_lossy().into_owned()),
             "child state is temp-backed"
@@ -2094,162 +2859,12 @@ mod tests {
         assert!(!parent_scratchpad.exists());
     }
 
-    #[test]
-    fn ephemeral_from_is_rejected() {
-        // An ephemeral gremlin leaves nothing under config::state_root(),
-        // so Gremlin::from() naturally returns an error.
-        let result = Gremlin::from("ephemeral-nonexistent");
-        assert!(result.is_err(), "from() should fail for ephemeral gremlin");
-    }
-
     #[tokio::test]
-    async fn ephemeral_clean_is_noop() {
+    async fn ephemeral_clean_removes_confirmed_state_before_last_owner_drops() {
         let (_fx, gremlin) = git_fixture!(true);
-
-        // clean() on an ephemeral gremlin is harmless — TempDir destructor
-        // handles actual cleanup.
+        let backing = gremlin.state.clone();
+        assert!(state::checkpoint_entry_present(backing.as_ref()));
         gremlin.clean(true).await;
-    }
-
-    #[tokio::test]
-    async fn launch_profile_audit_does_not_activate_replacement_dispatch() {
-        let sandbox = Sandbox::with_config(Some(
-            r#"
- default-model: profile/base
- default-model-by-stage:
-   fallback: openai/global
- default-task-models:
-   Scout: profile/task
- model-profiles:
-   task:
-     model: openrouter/test-task
-   base:
-     model: openai/base
-     model-by-stage:
-       inherited: openai/inherited
-   launch:
-     model: openai/launch
-     model-by-stage:
-       plan: openai/profile-plan
-       review*: openai/profile-review
-     task-models:
-       Implement: profile/task
- "#,
-        ));
-        let settings = Arc::new(config::Config::load().unwrap());
-        let path = sandbox.join("demo.json");
-        std::fs::write(
-            &path,
-            r#"{
-            "name": "demo",
-            "stages": [{"type": "agent", "name": "plan", "model": "openai/pinned", "prompt": ["test prompt"]}]
-        }"#,
-        )
-        .unwrap();
-        let definition =
-            StaticDefinition::from_source_file(&path, Some("profile/launch"), &settings).unwrap();
-        let mut gremlin = Gremlin::init(
-            "audit",
-            &path,
-            &definition,
-            &HashMap::new(),
-            Some("profile/launch"),
-            &GremlinConfig::default(),
-            settings,
-        )
-        .unwrap();
-        let state = gremlin.state.state_tree();
-        let audit = &state["definition_history"][0];
-        assert_eq!(audit["requested_selection"], "profile/launch");
-        let selection = &audit["resolved_selection"];
-        assert_eq!(
-            selection["default_model"],
-            definition.default_model.as_ref().unwrap().to_string()
-        );
-        for (map, key, expected) in [
-            ("stage_models_exact", "plan", "openai/profile-plan"),
-            ("stage_models_exact", "inherited", "openai/inherited"),
-            ("stage_models_exact", "fallback", "openai/global"),
-            ("stage_models_prefix", "review", "openai/profile-review"),
-            ("task_models", "Scout", "openrouter/test-task"),
-            ("task_models", "Implement", "openrouter/test-task"),
-        ] {
-            assert_eq!(selection[map][key], expected, "{map}.{key}");
-        }
-        let snapshot = definition_snapshot(&gremlin);
-        assert!(snapshot.get("resolved_model_selection").is_none());
-        gremlin.init_runtime(None).await.unwrap();
-        assert!(gremlin.runtime_config.resolved_model_selection.is_none());
-        let stage = gremlin.definition.next_stage().await.unwrap();
-        let client = gremlin.resolve_client(&stage, None).unwrap();
-        assert_eq!(client.model(), "pinned");
-        let mut unpinned = stage;
-        if let crate::definition::ExecutorStage::Agent { model, .. } = &mut unpinned {
-            *model = None;
-        }
-        let enclosing = ModelURI::parse("openai/enclosing").unwrap();
-        let client = gremlin.resolve_client(&unpinned, Some(&enclosing)).unwrap();
-        assert_eq!(client.model(), "enclosing");
-        let client = gremlin.resolve_client(&unpinned, None).unwrap();
-        assert_eq!(client.model(), "profile-plan");
-    }
-
-    // --- RuntimeConfig::snapshot model-override merge ---
-
-    #[test]
-    fn snapshot_profile_model_override_merges_stage_models() {
-        let _sandbox = Sandbox::with_config(Some(
-            r#"default-model: "profile/deep"
-model-profiles:
-  deep:
-    model: openai/deep
-    model-by-stage:
-      plan: openai/deep-plan
-      review: openai/deep-review
-  drag:
-    model: openai/drag
-    model-by-stage:
-      plan: openai/drag-plan
-      compile: openai/drag-compile
-"#,
-        ));
-        let settings = Arc::new(config::Config::load().unwrap());
-
-        for (selection, expected) in [
-            (
-                Some("profile/drag"),
-                vec![
-                    ("plan", "openai/drag-plan"),
-                    ("compile", "openai/drag-compile"),
-                    ("review", "openai/deep-review"),
-                ],
-            ),
-            (
-                Some("opernouter/anthropic/claude-sonnet-4"),
-                vec![
-                    ("plan", "openai/deep-plan"),
-                    ("review", "openai/deep-review"),
-                ],
-            ),
-            (
-                None,
-                vec![
-                    ("plan", "openai/deep-plan"),
-                    ("review", "openai/deep-review"),
-                ],
-            ),
-        ] {
-            let config = RuntimeConfig::snapshot(settings.clone(), selection);
-            for (stage, model) in expected {
-                assert_eq!(
-                    config.profile_stage_models_exact.get(stage).unwrap(),
-                    model,
-                    "selection {selection:?}, stage {stage}"
-                );
-            }
-            if selection != Some("profile/drag") {
-                assert!(!config.profile_stage_models_exact.contains_key("compile"));
-            }
-        }
+        assert!(!state::checkpoint_entry_present(backing.as_ref()));
     }
 }

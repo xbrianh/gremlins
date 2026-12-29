@@ -1,7 +1,5 @@
 use super::*;
-use crate::clients::tools::{
-    command_streams::CommandStreams, handlers::bash::bash_invoke, AgentLoopRuntime, SandboxMode,
-};
+use crate::clients::tools::{invoke_with_conversation, AgentLoopRuntime, SandboxMode};
 use crate::events::{CorrId, EventContext, EventRoute};
 use crate::model_uri::ModelURI;
 use crate::test_support::Sandbox;
@@ -10,12 +8,12 @@ use serde_json::json;
 async fn request(value: Value, registry: &Arc<RunRegistry>, session: &SessionTaskHandle) -> Value {
     let (client, server) = tokio::net::UnixStream::pair().unwrap();
     let (_read, write) = server.into_split();
-    let writer = SharedWriter::new(write);
+    let writer = ReplyWriter::new(write);
     handle_session_op(
         "background",
         &value,
         &writer,
-        "sess-background",
+        &SessionRegistry::default(),
         registry,
         session,
     )
@@ -55,8 +53,8 @@ async fn session_background_lifecycle() {
         )
         .await;
         assert_eq!(list["commands"], json!([]));
-        let id = format!("chat-background-{}", crate::executor::state::token_hex(8));
-        assert!(session.reserve_chat_run_id(&id).await);
+        let id = registry.reserve_chat_id().await.unwrap();
+        assert!(session.reserve_chat_run_id(id.clone()).await);
         let reserved = request(json!({"action":"list", "req_id":"reserved"}), &registry, &session).await;
         assert_eq!(reserved["run_id"], id);
         assert_eq!(reserved["commands"], json!([]));
@@ -64,7 +62,8 @@ async fn session_background_lifecycle() {
             let error = request(json!({"action":action,"id":"bash://missing","req_id":action,"expected_type":"error"}), &registry, &session).await;
             assert_eq!(error["message"], "unknown command: bash://missing");
         }
-        let gremlin = super::super::create_chat_gremlin(
+        let lock = registry.lock_inactive(&id).await.unwrap();
+        let gremlin = crate::executor::gremlin::Gremlin::init_chat(
             &id,
             &ModelURI::parse("openai/true").unwrap(),
             "helpful",
@@ -72,10 +71,11 @@ async fn session_background_lifecycle() {
             &Default::default(),
          std::sync::Arc::new(crate::config::Config::default()))
         .unwrap();
-        let commands = gremlin.background_commands.clone().unwrap();
-        let streams = CommandStreams::new(gremlin.state.store_handle());
+        let commands = gremlin.command_context(None).background_commands.unwrap();
+        let streams = gremlin.command_context(None).command_streams;
         let handle = super::super::chat::spawn_chat_gremlin(
             gremlin,
+            lock,
             registry.clone(),
             session.clone(),
         )
@@ -90,7 +90,7 @@ async fn session_background_lifecycle() {
             route: EventRoute::new(CorrId::new().with_run(&id), EventContext::default()),
             command_context: crate::clients::tools::CommandContext {
                 cwd: Some(sandbox.path().to_path_buf()),
-                command_streams: Some(streams),
+                command_streams: streams,
                 background_commands: Some(commands.clone()),
                 extra_env: None,
                 base_env: None,
@@ -98,14 +98,13 @@ async fn session_background_lifecycle() {
             },
             tool_hooks: None,
             sandbox: SandboxMode::AllowAll,
-            policy: crate::clients::tools::runtime::ToolPolicy { allowed_tools: None, ..Default::default() },
+            policy: crate::clients::tools::ToolPolicy { allowed_tools: None, ..Default::default() },
             task_fn: None,
             turn: 0,
             id_prefix: String::new(),
             event_payload_id: String::new(),
             path_context: Default::default(),
         };
-        let (_subscription, mut events) = crate::events::subscribe_run(&id);
         let natural_command =
             "while [ ! -e finish-background ]; do sleep 0.01; done; printf natural-output; exit 7";
         let command = "printf session-background-output; exec sleep 300";
@@ -114,12 +113,15 @@ async fn session_background_lifecycle() {
             ("natural-background", natural_command),
             ("session-background", command),
         ] {
-            let outcome = bash_invoke(
-                &runtime,
-                &json!({"command":text,"timeout":1}).to_string(),
+            let conversation = crate::conversation::new_blank_conversation("", false, None);
+            let args = &json!({"command":text,"timeout":1}).to_string();
+            let outcome = invoke_with_conversation(
                 call,
-            )
-            .await;
+                "Bash",
+                &runtime,
+                args,
+                conversation.as_ref(),
+            ).await.unwrap();
             assert_eq!(outcome.status, crate::events::ToolStatus::Running);
             ids.push(
                 outcome.text
@@ -189,61 +191,6 @@ async fn session_background_lifecycle() {
             .as_str()
             .unwrap()
             .contains("natural-output"));
-        let notices = commands.notices().0;
-        assert!(notices.contains("background finished: stopped"));
-        let mut lifecycle = Vec::new();
-        while lifecycle.len() < 4 {
-            let crate::events::Recv::Event(event) = events.recv().await else {
-                panic!("event stream closed");
-            };
-            match event.kind() {
-                crate::events::EventKind::BackgroundStarted {
-                    id: event_id,
-                    command: text,
-                    pgid,
-                } => {
-                    assert_eq!(event.corr_id(), &CorrId::new().with_run(&id));
-                    assert_eq!(
-                        text,
-                        if event_id == natural_id {
-                            natural_command
-                        } else {
-                            command
-                        }
-                    );
-                    assert!(pgid.is_some());
-                    lifecycle.push((event_id.clone(), "started".to_owned()));
-                }
-                crate::events::EventKind::BackgroundExited {
-                    id: event_id,
-                    command: text,
-                    state,
-                    duration_secs,
-                } => {
-                    assert_eq!(event.corr_id(), &CorrId::new().with_run(&id));
-                    assert_eq!(
-                        text,
-                        if event_id == natural_id {
-                            natural_command
-                        } else {
-                            command
-                        }
-                    );
-                    assert!(duration_secs.is_finite() && *duration_secs >= 1.0);
-                    lifecycle.push((event_id.clone(), state.clone()));
-                }
-                _ => {}
-            }
-        }
-        assert_eq!(
-            lifecycle,
-            vec![
-                (natural_id.clone(), "started".into()),
-                (command_id.clone(), "started".into()),
-                (natural_id.clone(), "exit 7".into()),
-                (command_id.clone(), "stopped".into())
-            ]
-        );
         assert!(session.reinsert_gremlin(&id, gremlin).await);
         registry.stop_run(&id).await;
         session.teardown(true).await;

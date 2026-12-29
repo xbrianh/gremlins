@@ -10,7 +10,7 @@ use crate::schemas::error::SchemaError;
 /// or resolve models. JSON input is read strictly and returned unchanged.
 pub fn bundle_definition(path: &Path) -> Result<serde_json::Value, SchemaError> {
     let value = if markdown_definition_name(path).is_some() {
-        let overlay_dir = super::expanded::overlay_for(path);
+        let overlay_dir = super::StaticDefinition::overlay_for(path);
         super::markdown::parse(path, &overlay_dir)?
     } else if path
         .extension()

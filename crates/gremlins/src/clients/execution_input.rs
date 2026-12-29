@@ -1,4 +1,4 @@
-//! Execution-scoped command inboxes, independent of debugger attachments.
+//! Execution-scoped command inboxes.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
@@ -125,12 +125,6 @@ impl InputRegistry {
         let matched = matches.next()?;
         // Never select an arbitrary inbox when an incomplete identity is ambiguous.
         matches.next().is_none().then_some(matched)
-    }
-
-    pub(crate) fn sender(&self, identity: &ExecutionIdentity) -> Option<InputSender> {
-        let shared = self.entries.lock().unwrap().get(identity)?.upgrade()?;
-        let active = shared.state.lock().unwrap().sender.is_some();
-        active.then_some(InputSender { shared })
     }
 }
 
@@ -305,14 +299,6 @@ impl InputReceiver {
             }
             notified.await;
         }
-    }
-
-    pub(crate) async fn recv(&mut self) -> Option<InputCommand> {
-        self.shared.state.lock().unwrap().sender.as_ref()?;
-        // Channel closure wakes this receive on revocation, unlike wait_pending,
-        // which must only interrupt a stream for accepted input.
-        let queued = self.receiver.recv().await?;
-        self.command(queued).ok()
     }
 
     pub(crate) fn try_recv(&mut self) -> Result<InputCommand, mpsc::error::TryRecvError> {
@@ -499,7 +485,10 @@ mod tests {
     async fn controls_are_distinct_and_receipted() {
         let registry = InputRegistry::default();
         let (mut receiver, revoker) = registry.register(identity("controls"), |_| {});
-        let sender = registry.sender(&identity("controls")).unwrap();
+        let sender = registry
+            .resolve("run", "controls", Some("stage"))
+            .map(|(_, sender)| sender)
+            .unwrap();
         for control in [
             InputControl::Pause,
             InputControl::Step,
@@ -511,7 +500,7 @@ mod tests {
                 .unwrap();
             assert!(receiver.pending());
             receiver.wait_pending().await;
-            let InputCommand::Control(command) = receiver.recv().await.unwrap() else {
+            let InputCommand::Control(command) = receiver.try_recv().unwrap() else {
                 panic!("expected control");
             };
             assert!(!receiver.pending());
@@ -541,7 +530,10 @@ mod tests {
     fn pending_wakes_only_on_accepted_sends() {
         let registry = InputRegistry::default();
         let (mut receiver, revoker) = registry.register(identity("wake"), |_| {});
-        let sender = registry.sender(&identity("wake")).unwrap();
+        let sender = registry
+            .resolve("run", "wake", Some("stage"))
+            .map(|(_, sender)| sender)
+            .unwrap();
         let flag = Arc::new(Flag::default());
         let waker = Waker::from(flag.clone());
         let mut cx = Context::from_waker(&waker);
@@ -592,41 +584,13 @@ mod tests {
     }
 
     #[test]
-    fn recv_wakes_on_revocation_and_rejects_buffered_input() {
-        // Cover both an empty channel and input arriving before revocation but
-        // not yet observed by the receiver.
-        for queued in [false, true] {
-            let registry = InputRegistry::default();
-            let (mut receiver, revoker) = registry.register(identity("recv"), |_| {});
-            let sender = registry.sender(&identity("recv")).unwrap();
-            let flag = Arc::new(Flag::default());
-            let waker = Waker::from(flag.clone());
-            let mut cx = Context::from_waker(&waker);
-            {
-                let receive = receiver.recv();
-                tokio::pin!(receive);
-                assert!(receive.as_mut().poll(&mut cx).is_pending());
-                let receipt =
-                    queued.then(|| sender.try_send("queued".into(), "text".into()).unwrap());
-                revoker.revoke();
-                assert!(flag.0.load(Ordering::SeqCst));
-                assert!(matches!(receive.as_mut().poll(&mut cx), Poll::Ready(None)));
-                if let Some(mut receipt) = receipt {
-                    assert_eq!(receipt.try_recv(), Ok(Delivery::NotDelivered));
-                }
-            }
-            // Revocation before the first poll must also return immediately.
-            let receive = receiver.recv();
-            tokio::pin!(receive);
-            assert!(matches!(receive.as_mut().poll(&mut cx), Poll::Ready(None)));
-        }
-    }
-
-    #[test]
     fn wait_pending_stays_asleep_on_revocation() {
         let registry = InputRegistry::default();
         let (receiver, revoker) = registry.register(identity("pending"), |_| {});
-        let sender = registry.sender(&identity("pending")).unwrap();
+        let sender = registry
+            .resolve("run", "pending", Some("stage"))
+            .map(|(_, sender)| sender)
+            .unwrap();
         let flag = Arc::new(Flag::default());
         let waker = Waker::from(flag.clone());
         let mut cx = Context::from_waker(&waker);
@@ -651,14 +615,23 @@ mod tests {
                 cancel.cancel();
             }
             let (mut receiver, revoker) = registry.register(id.clone(), |revoker| {
-                assert!(registry.sender(&id).is_none());
+                assert!(registry
+                    .resolve(&id.run_id, &id.stage_run_id, Some(&id.stage_name))
+                    .map(|(_, sender)| sender)
+                    .is_none());
                 cancel.listen(revoker);
                 if !cancel_before_registration {
                     cancel.cancel();
                 }
-                assert!(registry.sender(&id).is_none());
+                assert!(registry
+                    .resolve(&id.run_id, &id.stage_run_id, Some(&id.stage_name))
+                    .map(|(_, sender)| sender)
+                    .is_none());
             });
-            assert!(registry.sender(&id).is_none());
+            assert!(registry
+                .resolve(&id.run_id, &id.stage_run_id, Some(&id.stage_name))
+                .map(|(_, sender)| sender)
+                .is_none());
             let retained = InputSender {
                 shared: revoker.shared.clone(),
             };
@@ -677,7 +650,10 @@ mod tests {
     fn dropping_one_sender_preserves_queue_and_other_sender() {
         let registry = InputRegistry::default();
         let (mut receiver, _revoker) = registry.register(identity("one"), |_| {});
-        let first = registry.sender(&identity("one")).unwrap();
+        let first = registry
+            .resolve("run", "one", Some("stage"))
+            .map(|(_, sender)| sender)
+            .unwrap();
         let second = first.clone();
         let mut receipt = first
             .try_send("request".into(), "correction".into())
@@ -698,7 +674,10 @@ mod tests {
     fn receipts_complete_independently_even_with_duplicate_request_ids() {
         let registry = InputRegistry::default();
         let (mut receiver, _revoker) = registry.register(identity("one"), |_| {});
-        let sender = registry.sender(&identity("one")).unwrap();
+        let sender = registry
+            .resolve("run", "one", Some("stage"))
+            .map(|(_, sender)| sender)
+            .unwrap();
         let mut first = sender.try_send("same".into(), "first".into()).unwrap();
         let mut second = sender.try_send("same".into(), "second".into()).unwrap();
         let correction = receive(&mut receiver);
@@ -713,7 +692,10 @@ mod tests {
     fn capacity_rejection_does_not_accept_or_overwrite() {
         let registry = InputRegistry::default();
         let (mut receiver, _revoker) = registry.register(identity("one"), |_| {});
-        let sender = registry.sender(&identity("one")).unwrap();
+        let sender = registry
+            .resolve("run", "one", Some("stage"))
+            .map(|(_, sender)| sender)
+            .unwrap();
         let mut receipts = Vec::new();
         for i in 0..INPUT_CAPACITY {
             receipts.push(sender.try_send(i.to_string(), "text".into()).unwrap());
@@ -739,7 +721,10 @@ mod tests {
     fn revoke_settles_queued_and_in_flight_but_preserves_delivery() {
         let registry = InputRegistry::default();
         let (mut receiver, revoker) = registry.register(identity("one"), |_| {});
-        let sender = registry.sender(&identity("one")).unwrap();
+        let sender = registry
+            .resolve("run", "one", Some("stage"))
+            .map(|(_, sender)| sender)
+            .unwrap();
         let clone = sender.clone();
         let mut delivered = sender.try_send("done".into(), "text".into()).unwrap();
         receive(&mut receiver).incorporate(|_, _| {});
@@ -756,7 +741,10 @@ mod tests {
             clone.try_send("late".into(), "text".into()).unwrap_err(),
             InputRejected::Revoked
         );
-        assert!(registry.sender(&identity("one")).is_none());
+        assert!(registry
+            .resolve("run", "one", Some("stage"))
+            .map(|(_, sender)| sender)
+            .is_none());
         assert!(matches!(
             receiver.try_recv(),
             Err(mpsc::error::TryRecvError::Disconnected)
@@ -767,7 +755,10 @@ mod tests {
     fn receiver_drop_revokes_polled_corrections() {
         let registry = InputRegistry::default();
         let (mut receiver, _revoker) = registry.register(identity("one"), |_| {});
-        let sender = registry.sender(&identity("one")).unwrap();
+        let sender = registry
+            .resolve("run", "one", Some("stage"))
+            .map(|(_, sender)| sender)
+            .unwrap();
         let mut receipt = sender.try_send("request".into(), "text".into()).unwrap();
         let correction = receive(&mut receiver);
         drop(receiver);
@@ -783,7 +774,10 @@ mod tests {
     fn incorporation_commits_before_concurrent_revocation() {
         let registry = InputRegistry::default();
         let (mut receiver, revoker) = registry.register(identity("one"), |_| {});
-        let sender = registry.sender(&identity("one")).unwrap();
+        let sender = registry
+            .resolve("run", "one", Some("stage"))
+            .map(|(_, sender)| sender)
+            .unwrap();
         let mut receipt = sender.try_send("request".into(), "text".into()).unwrap();
         let correction = receive(&mut receiver);
         let (started, revoking) = std::sync::mpsc::channel();
@@ -805,19 +799,10 @@ mod tests {
         });
         assert_eq!(conversation, "text");
         assert_eq!(receipt.try_recv(), Ok(Delivery::Delivered));
-        assert!(registry.sender(&identity("one")).is_none());
-    }
-
-    #[test]
-    fn registry_does_not_keep_endpoints_alive() {
-        let registry = InputRegistry::default();
-        let (receiver, revoker) = registry.register(identity("one"), |_| {});
-        let weak = Arc::downgrade(&revoker.shared);
-        drop(receiver);
-        drop(revoker);
-        assert!(weak.upgrade().is_none());
-        assert!(registry.sender(&identity("one")).is_none());
-        let (_receiver, _revoker) = registry.register(identity("one"), |_| {});
+        assert!(registry
+            .resolve("run", "one", Some("stage"))
+            .map(|(_, sender)| sender)
+            .is_none());
     }
 
     #[test]
@@ -866,7 +851,10 @@ mod tests {
     async fn closed_wakes_all_waiters_and_latches_after_revocation() {
         let registry = InputRegistry::default();
         let (receiver, revoker) = registry.register(identity("one"), |_| {});
-        let sender = registry.sender(&identity("one")).unwrap();
+        let sender = registry
+            .resolve("run", "one", Some("stage"))
+            .map(|(_, sender)| sender)
+            .unwrap();
         assert!(!sender.is_closed());
         let flag = Arc::new(Flag::default());
         let waker = Waker::from(flag.clone());
@@ -891,7 +879,10 @@ mod tests {
     async fn closed_observes_receiver_drop_and_does_not_follow_replacement() {
         let registry = InputRegistry::default();
         let (receiver, _revoker) = registry.register(identity("one"), |_| {});
-        let old = registry.sender(&identity("one")).unwrap();
+        let old = registry
+            .resolve("run", "one", Some("stage"))
+            .map(|(_, sender)| sender)
+            .unwrap();
         // Constructing the future must not create a missed-notification window.
         let closed = old.closed();
         drop(receiver);

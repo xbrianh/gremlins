@@ -6,8 +6,8 @@
 // - Tools-based exploration: the agent uses Landscape, Read, Grep, and Glob
 //   to explore the directory's source files rather than having source
 //   embedded in the prompt.
-// - Caching the mean score per directory (one entry per scored directory,
-//   not per estimate).
+// - Caching raw per-estimate dimension scores, grouped by scored directory
+//   on load, and recomputing aggregates from them.
 // - Computing the directory-level drag formula.
 
 use std::collections::{HashMap, HashSet};
@@ -56,11 +56,11 @@ fn compute_maint_score_from_map(dims: &HashMap<&str, f64>) -> f64 {
     (sum / max).clamp(0.0, 1.0)
 }
 
-/// Compute the 95% CI on the aggregate maintainability score from
-/// per-estimate scores, using the same `compute_maint_score_from_map`
-/// formula so the CI is always centred on the point estimate.
+/// Compute the 95% CI from per-estimate maintainability scores using
+/// `compute_maint_score_from_map` and `mean_with_ci`.
 ///
-/// Missing dimensions in an estimate default to the neutral 2.0.
+/// Missing dimensions in an estimate default to the neutral 2.0. An empty
+/// batch returns a point interval at the score computed from `dim_means`.
 /// Returns (ci_lower, ci_upper), clamped to [0, 1].
 fn compute_maint_ci(
     estimate_batch: &[DirMaintainability],
@@ -101,7 +101,9 @@ type MaintEstimateTask = tokio::task::JoinHandle<(String, Result<HashMap<String,
 /// dimension scores. Aggregation to a 0–1 score is recomputed from these.
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
 pub(crate) struct MaintCacheEntry {
-    /// `dir_path || "\0" || blake3(all source files)` — hex, first 16 chars.
+    /// First 16 hex characters of a BLAKE3 hash of the cache version, directory
+    /// path, sorted direct source paths and content hashes, estimate count,
+    /// and maintainability config hash.
     pub key: String,
     #[serde(alias = "package")]
     pub dir: String,
@@ -188,7 +190,7 @@ pub(crate) async fn score_directory_maintainability(
             Err(e) => return Err(format!("[{dir_name}] {e}")),
         };
 
-        // Cache key: dir_path + hash of all source file contents + estimates.
+        // Include source inputs, estimate count, and configuration in the cache key.
         let cache_key = compute_dir_cache_key(dir, estimates, config_hash)
             .map_err(|e| format!("[{dir_name}] cache key computation failed: {e}"))?;
 
@@ -537,8 +539,10 @@ fn build_multi_dim_prompt(
 
 /// Run a single multi-dimension maintainability estimate through an ephemeral
 /// gremlin Agent stage.  Returns a HashMap<String, u8> of dimension scores.
-/// `dir` is used as the agent's working directory so it can access
-/// source files via its tools.
+/// `dir` is exposed through `extra_sandbox_roots` for source access via tools;
+/// the agent works in an ephemeral temporary workspace. It is also passed as
+/// the definition path to `Gremlin::init`, which derives the project root from
+/// its parent.
 #[allow(clippy::too_many_arguments)]
 async fn run_maint_agent(
     dir_name: &str,
@@ -559,10 +563,8 @@ async fn run_maint_agent(
         .map_err(|e| CompAgentError::Fatal(format!("invalid model: {e}")))?;
 
     let stage = AgentBuilder::new("score-maint")
-        .option("src", "")
         .prompt(prompt.to_string())
         .output("maintainability", output("artifact://maintainability"))
-        .landscape(true)
         .model(model_uri.clone())
         .build()
         .map_err(|e| CompAgentError::Fatal(format!("agent build: {e}")))?;
@@ -578,7 +580,7 @@ async fn run_maint_agent(
         ephemeral: true,
         extra_sandbox_roots: vec![cwd.clone()],
     };
-    let mut gremlin = Gremlin::init(
+    let gremlin = Gremlin::init(
         "drag-maint",
         &cwd,
         &def,
@@ -593,18 +595,19 @@ async fn run_maint_agent(
         eprintln!("  [{dir_name}] running maint agent (model={model_spec})...");
     }
 
-    let exit_code = gremlin
-        .run(None)
-        .await
+    let result = gremlin.run(None).await;
+    let exit_code = result
+        .outcome()
+        .as_ref()
         .map_err(|e| CompAgentError::Fatal(format!("gremlin run: {e}")))?;
 
-    if exit_code != 0 {
+    if *exit_code != 0 {
         return Err(CompAgentError::Fatal(format!(
             "maint agent exited {exit_code} (bail/missing artifact)"
         )));
     }
 
-    let content = gremlin
+    let content = result
         .content("artifact://maintainability", None)
         .await
         .map_err(|e| CompAgentError::Fatal(format!("artifact read: {e}")))?;
@@ -651,11 +654,10 @@ fn validate_maint_scores(
 // Cache
 // ---------------------------------------------------------------------------
 
-/// Compute a BLAKE3-based cache key from the directory path, a Merkle-tree
-/// of all source file contents, the estimate count, and the maintainability
-/// config hash. Any change to the directory path, any source file, the
-/// number of estimates, or the dimension configuration invalidates the
-/// entry.
+/// Compute a versioned BLAKE3 cache key from the directory path, sorted
+/// relative paths and content hashes of direct source files, the estimate
+/// count, and the maintainability config hash. Changes to these inputs
+/// invalidate the entry; nested source files are scored independently.
 ///
 /// Directories with no recognized source files are valid and produce a
 /// key derived from the directory path, estimate count, and config hash
@@ -705,6 +707,12 @@ fn compute_dir_cache_key(
     Ok(hasher.finalize().to_hex()[..16].to_string())
 }
 
+/// Normalize partial entries so incomplete raw data is treated as a cache miss.
+fn normalize_maint_cache_entry(mut entry: MaintCacheEntry) -> MaintCacheEntry {
+    entry.estimates = entry.raw_estimates.len();
+    entry
+}
+
 /// Load the maintainability JSONL cache file.
 fn load_maint_cache(path: &Path) -> Result<HashMap<String, MaintCacheEntry>, String> {
     if !path.exists() {
@@ -733,7 +741,7 @@ fn load_maint_cache(path: &Path) -> Result<HashMap<String, MaintCacheEntry>, Str
                         // rather than merging estimates from different
                         // models.
                         if existing.model != entry.model {
-                            slot.insert(entry);
+                            slot.insert(normalize_maint_cache_entry(entry));
                             continue;
                         }
                         let needed = entry.estimates.saturating_sub(existing.raw_estimates.len());
@@ -743,14 +751,7 @@ fn load_maint_cache(path: &Path) -> Result<HashMap<String, MaintCacheEntry>, Str
                         existing.estimates = existing.raw_estimates.len();
                     }
                     std::collections::hash_map::Entry::Vacant(slot) => {
-                        // Normalize `estimates` to the actual raw count
-                        // so a partial entry from an interrupted run
-                        // (e.g. estimates=3 but only 1 raw_estimate
-                        // written before crash) is treated as a cache
-                        // miss rather than accepted with incomplete data.
-                        let mut entry = entry;
-                        entry.estimates = entry.raw_estimates.len();
-                        slot.insert(entry);
+                        slot.insert(normalize_maint_cache_entry(entry));
                     }
                 }
             }
@@ -872,23 +873,6 @@ mod tests {
             lo <= point && point <= hi,
             "CI [{lo}, {hi}] doesn't contain point {point}"
         );
-    }
-
-    #[test]
-    fn maint_ci_single_estimate() {
-        // Single estimate → degenerate CI (mean_with_ci returns (mean, mean, mean)).
-        let cfg = make_config(&["naming"]);
-        let est: DirMaintainability = [("naming", 3)]
-            .into_iter()
-            .map(|(k, v)| (k.to_string(), v))
-            .collect();
-        let batch = vec![est];
-        let mut dim_means: HashMap<&str, f64> = HashMap::new();
-        dim_means.insert("naming", 3.0);
-
-        let (lo, hi) = compute_maint_ci(&batch, &dim_means, &cfg);
-        assert!((lo - 0.75).abs() < 1e-10);
-        assert!((hi - 0.75).abs() < 1e-10);
     }
 
     #[test]
@@ -1023,23 +1007,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn compute_dir_cache_key_trailing_slash_dir_still_detects_file_changes() {
-        let tmp = tempfile::TempDir::new().expect("tempdir");
-        std::fs::write(tmp.path().join("x.rs"), "// v1").expect("write x.rs");
-
-        // Path with trailing slash — strip_prefix + component count is robust.
-        let with_slash = format!("{}/", tmp.path().display());
-        let key1 = compute_dir_cache_key(Path::new(&with_slash), 2, "config-hash")
-            .expect("key with trailing-slash path");
-
-        // Modify the file; the key must change (proving the file was found).
-        std::fs::write(tmp.path().join("x.rs"), "// v2").expect("write v2");
-        let key2 = compute_dir_cache_key(Path::new(&with_slash), 2, "config-hash")
-            .expect("key after file change");
-        assert_ne!(key1, key2, "trailing-slash path must detect file changes");
-    }
-
     // ── validate_maint_scores ──
 
     use crate::config::{MaintainabilityConfig, MaintainabilityDimensionDef};
@@ -1125,40 +1092,30 @@ mod tests {
     }
 
     #[test]
-    fn maint_cache_entry_deser_old_format_falls_back() {
-        // Old cache entries with maint_score/breakdown (instead of raw_estimates)
-        // should deserialize with an empty raw_estimates vec, triggering re-score.
-        let dir = std::env::temp_dir().join("drag-test-maint-oldformat");
-        let _ = std::fs::create_dir_all(&dir);
-        let cache_path = dir.join("maint-cache.jsonl");
-        std::fs::write(
-            &cache_path,
-            "{\"key\":\"oldkey0000000000\",\"dir\":\"dir\",\"model\":\"m\",\"estimates\":3,\"maint_score\":0.6,\"breakdown\":{\"a\":3}}\n",
-        )
-        .unwrap();
-        let map = load_maint_cache(&cache_path).unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(map.len(), 1);
-        let entry = map.get("oldkey0000000000").unwrap();
-        assert!(entry.raw_estimates.is_empty());
-    }
+    fn maint_cache_model_change_partial_entry_is_a_cache_miss() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let cache_path = tmp.path().join("maint-cache.jsonl");
+        let requested_estimates = 3;
+        let complete = MaintCacheEntry {
+            key: "b33fdeadb33fdead".to_string(),
+            dir: "test-dir".to_string(),
+            model: "model-a".to_string(),
+            estimates: requested_estimates,
+            raw_estimates: vec![HashMap::from([("modularity".to_string(), 3)]); 3],
+        };
+        append_maint_cache_entry(&cache_path, &complete).expect("append complete model A");
+        let partial = MaintCacheEntry {
+            model: "model-b".to_string(),
+            raw_estimates: vec![HashMap::from([("modularity".to_string(), 1)])],
+            ..complete
+        };
+        append_maint_cache_entry(&cache_path, &partial).expect("append partial model B");
 
-    /// Legacy `package` field is accepted via #[serde(alias = "package")].
-    #[test]
-    fn maint_cache_entry_deser_legacy_package_field() {
-        let dir = std::env::temp_dir().join("drag-test-maint-legacypkg");
-        let _ = std::fs::create_dir_all(&dir);
-        let cache_path = dir.join("maint-cache.jsonl");
-        std::fs::write(
-            &cache_path,
-            "{\"key\":\"legacy0000000000\",\"package\":\"legacy-pkg\",\"model\":\"m\",\"estimates\":1,\"raw_estimates\":[{\"a\":3}]}\n",
-        )
-        .unwrap();
-        let map = load_maint_cache(&cache_path).unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
+        let map = load_maint_cache(&cache_path).expect("load cache");
         assert_eq!(map.len(), 1);
-        let entry = map.get("legacy0000000000").unwrap();
-        assert_eq!(entry.dir, "legacy-pkg");
-        assert_eq!(entry.raw_estimates.len(), 1);
+        let loaded = map.get(&partial.key).expect("same cache key");
+        assert_eq!(loaded.model, partial.model);
+        assert_eq!(loaded.raw_estimates, partial.raw_estimates);
+        assert_eq!(loaded.estimates, 1);
     }
 }

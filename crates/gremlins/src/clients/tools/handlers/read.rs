@@ -1,4 +1,4 @@
-use std::io::{BufRead, Cursor};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use crate::clients::tools::command_streams::{CommandSnapshot, CommandStreams};
 use crate::clients::tools::registry::{push_u64_arg, str_detail, ToolHandler};
 use crate::clients::tools::runtime::{AgentLoopRuntime, ToolOutcome, ToolResult};
-use crate::clients::tools::util::{blocking_result, parse_args, req_str};
+use crate::clients::tools::util::{blocking_result, parse_args, req_str, truncate_to_bytes};
 use crate::core::paths::{enforce, io_enforce, resolve};
 use crate::landscape::count_tokens;
 use crate::tool_catalog::TOOL_SPECS;
@@ -97,6 +97,13 @@ pub(crate) async fn read_invoke(ctx: &AgentLoopRuntime, args_json: &str) -> Resu
         )
     })
     .await
+    .map_err(|error| {
+        if cap != 0 && error.len() as u64 > cap {
+            truncate_to_bytes(&error, cap as usize)
+        } else {
+            error
+        }
+    })
 }
 
 fn read_sync(
@@ -117,8 +124,8 @@ fn read_sync(
                 return Err(err);
             }
         }
-        Box::new(Cursor::new(
-            std::fs::read_to_string(&path).map_err(|e| format!("Error: {e}"))?,
+        Box::new(BufReader::new(
+            std::fs::File::open(&path).map_err(|e| format!("Error: {e}"))?,
         ))
     };
     let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
@@ -126,49 +133,42 @@ fn read_sync(
         .get("limit")
         .and_then(|v| v.as_u64())
         .map(|n| n as usize);
-    let page = (|| -> Result<(String, usize, bool), String> {
-        // Skip without retaining even a single oversized skipped line.
-        let mut skipped = 0;
-        while skipped < offset {
-            let bytes = reader.fill_buf().map_err(|e| format!("Error: {e}"))?;
-            if bytes.is_empty() {
-                return Ok((String::new(), 0, false));
+    // Skip without retaining even a single oversized skipped line.
+    let mut skipped = 0;
+    while skipped < offset {
+        let bytes = reader.fill_buf().map_err(|e| format!("Error: {e}"))?;
+        if bytes.is_empty() {
+            return Ok(String::new());
+        }
+        let count = match bytes.iter().position(|&b| b == b'\n') {
+            Some(index) => {
+                skipped += 1;
+                index + 1
             }
-            let count = match bytes.iter().position(|&b| b == b'\n') {
-                Some(index) => {
-                    skipped += 1;
-                    index + 1
-                }
-                None => bytes.len(),
-            };
-            reader.consume(count);
-        }
-        let mut range = ReadRange::default();
-        let mut emitted = 0;
-        while limit.is_none_or(|limit| emitted < limit) {
-            if !scan_line(reader.as_mut(), offset + emitted + 1, &mut range, &budget)? {
-                break;
-            }
-            emitted += 1;
-        }
-        let has_more = !reader
-            .fill_buf()
-            .map_err(|e| format!("Error: {e}"))?
-            .is_empty();
-        if range.exceeded {
-            return Err(range.refusal(file_path, offset, &budget));
-        }
-        Ok((range.output, emitted, has_more))
-    })();
-    let (mut numbered, emitted_line_count, has_more) = page?;
-
-    if has_more {
-        let next_offset = offset + emitted_line_count;
-        numbered.push_str(&format!(
-            "\n[Read with offset={next_offset} to continue...]"
-        ));
+            None => bytes.len(),
+        };
+        reader.consume(count);
     }
-    Ok(numbered)
+    let mut range = ReadRange::default();
+    while limit.is_none_or(|limit| range.lines < limit) {
+        if !scan_line(
+            reader.as_mut(),
+            offset + range.lines + 1,
+            &mut range,
+            &budget,
+        )? {
+            break;
+        }
+    }
+    let has_more = !reader
+        .fill_buf()
+        .map_err(|e| format!("Error: {e}"))?
+        .is_empty();
+    range.finish(file_path, offset, &budget, has_more)
+}
+
+fn continuation_hint(offset: usize) -> String {
+    format!("\n[Read with offset={offset} to continue...]")
 }
 
 fn scan_line(
@@ -184,7 +184,6 @@ fn scan_line(
     {
         return Ok(false);
     }
-    let start = range.output.len();
     range.lines += 1;
     range.add(&format!("{number}|"), budget);
     let mut decoder = LossyDecoder::default();
@@ -209,7 +208,16 @@ fn scan_line(
             break;
         }
     }
-    range.finish_line(start, budget)?;
+    let has_more = !reader
+        .fill_buf()
+        .map_err(|e| format!("Error: {e}"))?
+        .is_empty();
+    let hint_bytes = if has_more {
+        continuation_hint(number).len() as u64
+    } else {
+        0
+    };
+    range.finish_line(hint_bytes, budget)?;
     Ok(true)
 }
 
@@ -277,56 +285,117 @@ struct ReadBudget {
 #[derive(Default)]
 struct ReadRange {
     output: String,
+    line: String,
     lines: usize,
     bytes: u64,
     tokens: u64,
     fitting_lines: usize,
-    exceeded: bool,
+    tokens_exceeded: bool,
+    bytes_exceeded: bool,
 }
 
 impl ReadRange {
     fn add(&mut self, text: &str, budget: &ReadBudget) {
         self.bytes += text.len() as u64;
-        if budget.bytes != 0 && self.bytes > budget.bytes {
-            self.refuse();
+        if !self.byte_fits(0, budget) {
+            self.bytes_exceeded = true;
+            self.output = String::new();
         }
-        if !self.exceeded {
-            self.output.push_str(text);
+        if self.tokens_exceeded {
+            return;
+        }
+        // o200k_base has at most 128 bytes per token, including special tokens.
+        let line_bound = budget
+            .tokens
+            .saturating_sub(self.tokens)
+            .saturating_mul(128);
+        if (self.line.len() as u64).saturating_add(text.len() as u64) > line_bound {
+            self.tokens_exceeded = true;
+            self.line = String::new();
+            self.output = String::new();
+        } else {
+            self.line.push_str(text);
         }
     }
 
-    fn refuse(&mut self) {
-        self.exceeded = true;
-        self.output = String::new();
+    fn byte_fits(&self, hint_bytes: u64, budget: &ReadBudget) -> bool {
+        budget.bytes == 0
+            || self
+                .bytes
+                .checked_add(hint_bytes)
+                .is_some_and(|bytes| bytes <= budget.bytes)
     }
 
-    fn finish_line(&mut self, start: usize, budget: &ReadBudget) -> Result<(), String> {
-        if !self.exceeded {
-            self.tokens +=
-                count_tokens(&self.output[start..]).map_err(|e| format!("Error: {e}"))? as u64;
-            if self.tokens > budget.tokens {
-                self.refuse();
-            } else {
-                self.fitting_lines += 1;
+    fn finish_line(&mut self, hint_bytes: u64, budget: &ReadBudget) -> Result<(), String> {
+        if !self.tokens_exceeded {
+            self.tokens += count_tokens(&self.line).map_err(|e| format!("Error: {e}"))? as u64;
+            self.tokens_exceeded = self.tokens > budget.tokens;
+        }
+        if self.tokens_exceeded || self.bytes_exceeded {
+            self.output = String::new();
+        } else {
+            self.output.push_str(&self.line);
+            if self.byte_fits(hint_bytes, budget) {
+                self.fitting_lines = self.lines;
             }
         }
+        if self.tokens_exceeded {
+            self.line = String::new();
+        } else {
+            self.line.clear();
+        }
         Ok(())
+    }
+
+    fn finish(
+        mut self,
+        path: &str,
+        offset: usize,
+        budget: &ReadBudget,
+        has_more: bool,
+    ) -> Result<String, String> {
+        let hint = if has_more {
+            continuation_hint(offset + self.lines)
+        } else {
+            String::new()
+        };
+        self.bytes_exceeded = !self.byte_fits(hint.len() as u64, budget);
+        if self.tokens_exceeded || self.bytes_exceeded {
+            return Err(self.refusal(path, offset, budget));
+        }
+        self.output.push_str(&hint);
+        Ok(self.output)
     }
 
     fn refusal(&self, path: &str, offset: usize, budget: &ReadBudget) -> String {
         let first = offset + 1;
         let last = offset + self.lines;
-        let mut message = format!(
-            "Error: lines {first}–{last} of {path} ({} lines, {} bytes) are over the Read limit of {} tokens",
-            self.lines, self.bytes, budget.tokens,
-        );
-        if budget.bytes != 0 && self.bytes > budget.bytes {
-            message.push_str(&format!(" and {} bytes", budget.bytes));
+        let mut message = String::from("Error: Read limit of ");
+        if self.tokens_exceeded {
+            message.push_str(&format!("{} tokens", budget.tokens));
+            if self.bytes_exceeded {
+                message.push_str(" and ");
+            }
         }
-        message.push_str(". Nothing was read.");
-        if self.fitting_lines == 0 {
-            message.push_str(&format!(" Line {first} alone exceeds the limit."));
+        if self.bytes_exceeded {
+            message.push_str(&format!("{} bytes", budget.bytes));
+        }
+        message.push_str(" exceeded. Nothing was read.");
+        if self.lines == 0 {
+            message.push_str(&format!(
+                " Empty range at offset {offset} (0 lines, 0 bytes) of {path}. The continuation hint exceeds the byte limit."
+            ));
         } else {
+            message.push_str(&format!(
+                " Lines {first}–{last} ({} lines, {} bytes) of {path}.",
+                self.lines, self.bytes,
+            ));
+        }
+        if self.lines != 0 && self.fitting_lines == 0 {
+            message.push_str(&format!(
+                " A page containing line {first} alone exceeds the limit."
+            ));
+        } else if self.fitting_lines != 0 {
             message.push_str(&format!(
                 " From offset {offset}, limit={} or less fits.",
                 self.fitting_lines
@@ -347,16 +416,13 @@ mod tests {
     use super::*;
 
     use std::io::Read;
-    use std::sync::Arc;
 
-    use crate::executor::state::FileSystemStateStore;
+    use crate::executor::state::handler_tool_streams;
 
     #[tokio::test]
     async fn command_pages_match_file_pages_across_buffer_boundaries() {
         let dir = tempfile::tempdir().unwrap();
-        let streams = CommandStreams::new(Arc::new(FileSystemStateStore::from_path(
-            dir.path().join("state"),
-        )));
+        let streams = CommandStreams::new(handler_tool_streams(&dir));
         // Split a multibyte character across the first snapshot refill.
         let mut body = "x".repeat(65535);
         body.push_str("é\r\nhit one\r\ncontext\nhit two\nlast unterminated");
@@ -391,8 +457,8 @@ mod tests {
         let mut snapshot = CommandSnapshot::open(Some(&streams), &id).unwrap();
         writer.write(b"later append").await.unwrap();
         writer.close().await.unwrap();
-        let mut visible = String::new();
-        snapshot.read_to_string(&mut visible).unwrap();
-        assert_eq!(visible, body);
+        let mut visible = Vec::new();
+        snapshot.read_to_end(&mut visible).unwrap();
+        assert_eq!(visible, body.as_bytes());
     }
 }

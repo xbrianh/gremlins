@@ -135,8 +135,7 @@ fn hooks_flatten_in_scope_order_through_recipes_and_roundtrip() {
         json!([{"command": "echo header"}])
     );
     let restored =
-        StaticDefinition::from_expanded_bytes(&serde_json::to_vec(&expanded).unwrap(), None, None)
-            .unwrap();
+        StaticDefinition::from_expanded_bytes(&serde_json::to_vec(&expanded).unwrap()).unwrap();
     assert_eq!(restored.to_expanded_json(), expanded);
 }
 

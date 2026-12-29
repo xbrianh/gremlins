@@ -55,26 +55,25 @@ These principles govern every use of the bus in the gremlins codebase:
    delivery is not guaranteed lossless. The agent loop has no knowledge
    that a viewer exists.
 
-These principles drove the streaming refactor in #2273 (the
-`gremlins-magic-bus` crate extraction). Before the refactor, the agent
-loop accumulated events into closures that were passed down to the chat
-layer — aggregation on the sender side. After the refactor, every event
-is emitted at its origin and the chat layer subscribes independently.
+Never pass closures down a call chain to accumulate events for a consumer:
+that is aggregation on the sender side. Emit at the origin and let the consumer
+subscribe.
 
 ## Module layout
 
 | File | Contents |
 |---|---|
 | `lib.rs` | Module declarations and the crate's public re-exports |
-| `bus.rs` | `Bus<P>` — live fan-out registry, subscription filtering, and serialized routing |
-| `corr_id.rs` | `CorrId` — segment-aware correlation id, prefix matching, tagged string form + parser |
-| `event.rs` | `DispatchEvent<P>` and `Timestamp` — the typed envelope |
+| `bus.rs` | `Bus<P>` — live fan-out registry, subscription filtering, sequence stamping, and serialized routing |
+| `corr_id.rs` | `CorrId` and `HIERARCHY_SEPARATOR` — exclusive daemon root or lifecycle identity, prefix matching, tagged string form + parser |
+| `event.rs` | `DispatchEvent<P>`, `EventContext`, and `Timestamp` — the typed envelope and optional descriptive metadata |
 | `policy.rs` | `DeliveryPolicy` and `SubscriberRegistration` — delivery semantics |
 | `receiver.rs` | `ReceiverHalf<P>`, `Recv<P>`, `TryRecvError` — the half a subscriber polls |
 | `subscriber.rs` | `Subscriber<P>` handle and `SubscriberMailbox<P>` — producer side + channel construction |
 
 Public surface (re-exported from `lib.rs`): `Bus`, `CorrId`, `ParseCorrIdError`,
-`DispatchEvent`, `Timestamp`, `DeliveryPolicy`, `SubscriberRegistration`,
+`HIERARCHY_SEPARATOR`, `DispatchEvent`, `EventContext`, `Timestamp`,
+`DeliveryPolicy`, `SubscriberRegistration`,
 `ReceiverHalf`, `Recv`, `TryRecvError`, `Subscriber`, and `SubscriberError`.
 Connection helpers (`SharedWriter`, `ConnectionGuard`) live in
 `gremlins::executor::supervisor::connection`; Unix-domain socket and daemon-lock
@@ -93,24 +92,31 @@ run -> stage -> task -> launch -> turn -> tool
 - Every field is optional; the empty `CorrId::new()` matches everything.
 - Prefix matching is **segment-aware, not string-based**: `r:ab` must not match
   `r:abc`. A `None` prefix field is a wildcard for that segment only.
-- Run filters retain colon-component ancestor matching: run `parent` matches
-  `parent:child`, but not `parentish`. Other fields match exactly.
+- Run, stage, and task filters match the same value or descendants at `.`
+  boundaries (`HIERARCHY_SEPARATOR`): `parent` matches `parent.child`, but not
+  `parentish` or `parent:child`. Colons are opaque; other fields match exactly.
+- A daemon root identifies a daemon independently of the run lifecycle and is
+  exclusive with every other segment. Builders panic on mixed roots; parsing
+  rejects them with `ParseCorrIdError::MixedDaemonRoot`. Daemon filters match
+  exactly, including dots.
 - `with_stage_run_id(impl Into<String>)` sets an optional opaque stage-run id;
   `stage_run_id() -> Option<&str>` borrows it. Colons have no hierarchy meaning
   in stage-run ids. An omitted stage-run filter is a wildcard, including for
-  legacy events without a stage-run id. A set filter requires an exact value.
+  events without a stage-run id. A set filter requires an exact value.
   This field is routing metadata only; the bus does not attribute events at
   registration or dequeue time.
 - Stage-type metadata semantics are canonical in
   [`corr_id.rs`, “Stage type”](src/corr_id.rs). Keep that documentation authoritative
   rather than duplicating the contract here or in other bus modules.
-- The tagged string form is `r:<run>:s:<stage>:k:<task>:l:<launch>:t:<turn>:c:<tool>:x:<stage_run_id>:q:<turn_token>:y:<stage_type>`,
+- A daemon root renders as `d:<daemon>`. Otherwise the tagged string form is
+  `r:<run>:s:<stage>:k:<task>:l:<launch>:t:<turn>:c:<tool>:x:<stage_run_id>:q:<turn_token>:y:<stage_type>`,
   in that fixed order, with stage type last and unset segments omitted.
   String values may contain `:` and `\`, escaped
   as `\:` and `\\` on render, so `to_string().parse::<CorrId>()` always
   round-trips. String segments must be non-empty.
-- String builders (`with_run`, `with_stage`, `with_tool`, `with_stage_run_id`,
-  `with_turn_token`, `with_stage_type`) panic on empty values; `try_parse` rejects
+- String builders (`with_daemon`, `with_run`, `with_stage`, `with_task`,
+  `with_launch`, `with_tool`, `with_stage_run_id`, `with_turn_token`,
+  `with_stage_type`) panic on empty values; `try_parse` rejects
   them with `ParseCorrIdError::EmptyValue`.
 
 ### Delivery policies
@@ -130,6 +136,12 @@ Bounded and lag-tolerant channels require a non-zero capacity
 
 - The bus routes events only to current subscribers. Late subscribers receive
   only subsequent emissions; consumer-owned folded state is separate from the bus.
+- Both emission paths stamp a bus-local, strictly increasing `seq`, starting at
+  one, under the routing mutex before correlation or predicate filtering, even
+  when no subscribers match. Every recipient of an emission sees the same
+  sequence and `EventContext`. Context is optional descriptive metadata and does
+  not participate in correlation matching. Newly constructed events have sequence
+  zero; direct subscriber sends do not assign a sequence.
 - Both emission paths serialize routing and nonbackpressured mailbox enqueue
   under one state mutex. `emit` uses nonblocking sends and drops bounded delivery
   when capacity is unavailable.
@@ -164,8 +176,10 @@ Bounded and lag-tolerant channels require a non-zero capacity
 - **No I/O or awaits under the state mutex.** Subscription registration, routing,
   filtering, nonblocking enqueue, and the first poll of bounded capacity
   reservations happen under that lock. Capacity waits happen after unlocking.
-- **Poison panics are intentional.** `.expect("bus state poisoned")` prevents
-  silently continuing after a panic during subscription or routing updates.
+- **Poison panics are intentional outside drop cleanup.** Registration, routing,
+  and explicit unsubscription use `.expect("bus state poisoned")`. Drop-time
+  unregistration recovers poisoned state so cleanup during unwinding does not
+  double-panic because of poison.
 - **Segment matching is exact.** Never replace `matches_prefix` with
   `str::starts_with` — that reintroduces the `r:ab` matching `r:abc` bug the
   segment parser exists to prevent.

@@ -5,7 +5,7 @@ use super::Gremlin;
 use crate::config;
 use crate::definition::StaticDefinition;
 use crate::executor::state::contracts::StateStore;
-use crate::executor::state::StateData;
+use crate::executor::state::SavedEntry;
 use crate::executor::RunError;
 
 pub(super) fn save_scripts(path: &Path, store: &dyn StateStore) -> Result<(), RunError> {
@@ -38,14 +38,10 @@ fn save_directory(root: &Path, directory: &Path, store: &dyn StateStore) -> Resu
         {
             let bytes = std::fs::read(&path).map_err(|e| path_error(&path, e))?;
             let relative = path.strip_prefix(root).unwrap();
-            let name = format!(
-                "bin/{}",
-                relative
-                    .to_str()
-                    .ok_or_else(|| path_error(&path, "non-UTF-8 path"))?
-            );
-            if !store
-                .publish_blob_if_absent(&name, &bytes)
+            let relative = relative
+                .to_str()
+                .ok_or_else(|| path_error(&path, "non-UTF-8 path"))?;
+            if !SavedEntry::publish_if_absent(store, relative, &bytes)
                 .map_err(|e| path_error(&path, e))?
             {
                 return Err(path_error(&path, "blob already exists"));
@@ -63,40 +59,50 @@ impl Gremlin {
         if let Some(scripts) = &self.scripts {
             return Ok(scripts.clone());
         }
-        let mut ancestor = None;
-        let mut parent = self.state.read_str("parent_id");
-        let mut seen = std::collections::HashSet::new();
-        while !parent.is_empty() {
-            if !seen.insert(parent.clone()) {
-                return Err(RunError::Message("cyclic script ancestry".into()));
-            }
-            let state = StateData::open(&parent)?;
-            parent = state.read_str("parent_id");
-            ancestor = Some(state);
-        }
-        let store = ancestor.as_ref().unwrap_or(&self.state).store_ref();
-        let root = config::work_root();
-        std::fs::create_dir_all(&root)?;
-        let directory = tempfile::Builder::new()
-            .prefix("gremlins-bin-")
-            .tempdir_in(root)?;
-        for name in store.list_blobs("bin/")? {
-            let relative = Path::new(&name)
-                .strip_prefix("bin")
-                .map_err(|e| path_error(Path::new(&name), e))?;
-            if relative
-                .components()
-                .any(|c| !matches!(c, std::path::Component::Normal(_)))
-            {
-                return Err(path_error(Path::new(&name), "invalid script path"));
-            }
-            let path = directory.path().join(relative);
-            std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| path_error(&path, e))?;
-            std::fs::write(&path, store.read_blob(&name)?).map_err(|e| path_error(&path, e))?;
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
-                .map_err(|e| path_error(&path, e))?;
-        }
-        Ok(Arc::new(directory))
+        materialize_scripts(self.state.as_ref())
     }
+}
+
+pub(super) fn materialize_scripts(
+    state: &dyn StateStore,
+) -> Result<Arc<tempfile::TempDir>, RunError> {
+    materialize_scripts_with(state, |id| Ok(super::discovery::required(id)?))
+}
+
+pub(super) fn materialize_scripts_with(
+    state: &dyn StateStore,
+    open: impl Fn(&str) -> Result<Box<dyn StateStore + Send + Sync>, RunError>,
+) -> Result<Arc<tempfile::TempDir>, RunError> {
+    let mut ancestor = None;
+    let mut parent = super::recorded_parent_id(state)?;
+    let mut seen = std::collections::HashSet::new();
+    while !parent.is_empty() {
+        if !seen.insert(parent.clone()) {
+            return Err(RunError::Message("cyclic script ancestry".into()));
+        }
+        let store = open(&parent)?;
+        parent = super::recorded_parent_id(store.as_ref())?;
+        ancestor = Some(store);
+    }
+    write_scripts(ancestor.as_ref().map_or(state, |store| store.as_ref()))
+}
+
+fn write_scripts(store: &dyn StateStore) -> Result<Arc<tempfile::TempDir>, RunError> {
+    let root = config::work_root();
+    std::fs::create_dir_all(&root)?;
+    let directory = tempfile::Builder::new()
+        .prefix("gremlins-bin-")
+        .tempdir_in(root)?;
+    for entry in SavedEntry::list(store)? {
+        let relative = entry
+            .relative()
+            .map_err(|error| RunError::Message(format!("scripts {error}")))?;
+        let path = directory.path().join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| path_error(&path, e))?;
+        std::fs::write(&path, entry.read(store)?).map_err(|e| path_error(&path, e))?;
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .map_err(|e| path_error(&path, e))?;
+    }
+    Ok(Arc::new(directory))
 }

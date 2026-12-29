@@ -1,0 +1,62 @@
+//! Creator-owned physical evidence for the status and session query suites.
+use super::filesystem::FileSystemStateStore;
+use serde_json::{Map, Value};
+
+#[cfg(test)]
+use super::contracts::StateStore;
+#[cfg(test)]
+use std::path::PathBuf;
+
+#[cfg(feature = "store-test-support")]
+pub(crate) fn persist_compact_usage_listing(initial: &Map<String, Value>) {
+    FileSystemStateStore::create("gr-ls-usage", initial, false).unwrap();
+}
+
+#[cfg(test)]
+pub(in crate::executor) struct QueryDiskEvidence {
+    directory: PathBuf,
+    second_leaf: String,
+}
+
+#[cfg(test)]
+pub(in crate::executor) fn status_query_fixture(
+    id: &str,
+    initial: &Map<String, Value>,
+) -> (Box<dyn StateStore>, QueryDiskEvidence) {
+    let store = FileSystemStateStore::create(id, initial, false).unwrap();
+    let evidence = QueryDiskEvidence {
+        directory: store.root_dir().to_owned(),
+        second_leaf: format!("{id}-0002"),
+    };
+    (Box::new(store), evidence)
+}
+
+#[cfg(test)]
+impl QueryDiskEvidence {
+    pub(in crate::executor) fn write_finished(&self) {
+        super::marker_fixture::write_finished_bytes(&self.directory, b"").unwrap();
+    }
+
+    #[cfg(unix)]
+    pub(in crate::executor) fn obstruct_finished_lookup(&self) {
+        super::marker_fixture::self_referential_finished_symlink(&self.directory);
+    }
+
+    pub(in crate::executor) fn checkpoint_bytes(&self) -> Vec<u8> {
+        std::fs::read(self.directory.join("state.json")).unwrap()
+    }
+
+    pub(in crate::executor) fn second_sibling(&self, checkpoint: &[u8]) -> Self {
+        let directory = self.directory.with_file_name(&self.second_leaf);
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join("state.json"), checkpoint).unwrap();
+        Self {
+            directory,
+            second_leaf: self.second_leaf.clone(),
+        }
+    }
+
+    pub(in crate::executor) fn write_closed(&self) {
+        super::marker_fixture::write_closed(&self.directory).unwrap();
+    }
+}

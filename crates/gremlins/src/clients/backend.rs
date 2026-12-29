@@ -67,7 +67,7 @@ pub struct RunParams {
     /// roles) is replayed verbatim; the run's `prompt` is applied on top as
     /// the next user message.
     pub(crate) prepopulated_conversation: Box<dyn Conversation>,
-    pub(crate) session_access: crate::clients::tools::runtime::SessionAccess,
+    pub(crate) session_access: crate::clients::tools::SessionAccess,
     /// Additional filesystem roots to add to the tool sandbox beyond the
     /// worktree and artifact directory. Threaded from [`GremlinConfig`].
     pub extra_sandbox_roots: Vec<PathBuf>,

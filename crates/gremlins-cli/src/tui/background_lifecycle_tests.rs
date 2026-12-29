@@ -10,11 +10,11 @@ use ratatui::backend::TestBackend;
 use serde_json::{json, Value};
 
 fn fixture() -> (App, LiveArea<TestBackend>) {
-    let mut app = App::new();
+    let mut app = App::new("test-project".to_owned());
     app.set_chat_run_id("home".into());
     app.selected_target = app.session_chat_target();
     let mut live = LiveArea::with_backend(TestBackend::new(100, 24), 100, 24);
-    screen_app::sync_app_state(&mut live, &app);
+    live.bind_target(&app.selected_target);
     let tag = refresh(&mut app);
     background::reply(&mut app, &mut live, &tag, Ok(commands("home", 3)));
     assert!(background::take_refresh_request(&mut app).is_none());
@@ -79,7 +79,7 @@ async fn background_wake_submission_keeps_selected_draft_and_routes_home() {
     assert_eq!(app.input.text(), "unsent operator draft");
     assert_eq!(app.input_cursor, 7);
     assert!(app.input_history.is_empty());
-    assert!(!app.active_request);
+    assert!(!live.target_active_request(&app.selected_target));
     assert!(live.target_has_current_turn(&app.session_chat_target()));
     assert!(!live.target_has_current_turn(&other));
     assert!(!rendered(&app, &mut live).contains("background commands finished"));
@@ -118,9 +118,10 @@ async fn background_wake_no_turn_preserves_prior_transcript() {
     let text = rendered(&app, &mut live);
     assert!(text.contains("prior transcript"));
     assert!(!text.contains("background commands finished"));
-    assert!(!app.active_request);
+    assert!(!live.target_active_request(&app.selected_target));
     assert_eq!(
-        app.conversation_status(&app.session_chat_target()),
+        app.conversation_status(&app.session_chat_target(), |target| live
+            .target_active_request(target)),
         super::ConversationStatus::Idle
     );
 }

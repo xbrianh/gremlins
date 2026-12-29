@@ -1,34 +1,37 @@
 //! Read-only run metadata.
+
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 
+use super::{projection, str_field, ACTIVE_INVOCATIONS};
+
 use crate::usage::RunUsage;
 
-use crate::executor::{
-    state::{self, contracts::ACTIVE_INVOCATIONS},
-    str_field,
-};
+use crate::executor::state::contracts::{AppendSlot, StateStore};
 
 mod process;
 
-fn persisted_status(tree: &Map<String, Value>, state_dir: &Path) -> String {
+fn persisted_status(tree: &Map<String, Value>, finished_marker_absent: bool) -> String {
     let status = str_field(tree, "status");
     let pid_recorded_at = str_field(tree, "pid_recorded_at");
     let pid = tree.get("pid").and_then(Value::as_u64);
     if status == "running"
-        && matches!(
-            state_dir
-                .join(state::contracts::FINISHED_MARKER)
-                .try_exists(),
-            Ok(false)
-        )
+        && finished_marker_absent
         && pid.is_some_and(|pid| process::is_gone(pid, &pid_recorded_at))
     {
         "orphan".into()
     } else {
         status
     }
+}
+
+/// Classify recorded status using only confirmed absence on the selected backing.
+/// Probe failures and marker presence both retain running without checking the PID.
+fn classify(tree: &Map<String, Value>, store: &dyn StateStore) -> String {
+    let absent = str_field(tree, "status") == "running"
+        && matches!(super::MarkerSlot::FINISHED.try_exists(store), Ok(false));
+    persisted_status(tree, absent)
 }
 
 /// A recorded stage invocation in a running gremlin.
@@ -41,12 +44,12 @@ pub struct ActiveInvocation {
 
 pub(super) fn active_invocations(
     tree: &Map<String, Value>,
-    state_dir: &Path,
+    store: &dyn StateStore,
 ) -> Vec<ActiveInvocation> {
     // Reuse status semantics, including the marker's suppression of orphan detection.
     // Terminal writes atomically set status and remove active_invocations before
     // writing the marker, so a separate marker filter is unnecessary.
-    if persisted_status(tree, state_dir) != "running" {
+    if classify(tree, store) != "running" {
         return Vec::new();
     }
     let Some(entries) = tree.get(ACTIVE_INVOCATIONS).and_then(Value::as_object) else {
@@ -73,6 +76,34 @@ fn parse_entry(id: &str, entry: &Value) -> Option<ActiveInvocation> {
     })
 }
 
+/// An opaque backing location for presentation, never filesystem access.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DisplayLabel(String);
+
+impl DisplayLabel {
+    pub fn display(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<String> for DisplayLabel {
+    fn from(label: String) -> Self {
+        Self(label)
+    }
+}
+
+impl From<&str> for DisplayLabel {
+    fn from(label: &str) -> Self {
+        Self(label.into())
+    }
+}
+
+impl std::fmt::Display for DisplayLabel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 /// A read-only snapshot, reporting abandoned running records as orphan.
 #[derive(Debug, Clone)]
 pub struct GremlinStatus {
@@ -82,7 +113,8 @@ pub struct GremlinStatus {
     pub definition: String,
     pub project_root: PathBuf,
     pub workdir: PathBuf,
-    pub state_dir: PathBuf,
+    /// Presentation-only location supplied by the selected backing, not an I/O path.
+    pub state_dir: DisplayLabel,
     pub started_at: String,
     pub model: String,
     pub attempt: String,
@@ -92,34 +124,67 @@ pub struct GremlinStatus {
     pub usage: RunUsage,
     /// Raw recorded usage for JSON/CLI consumers.
     pub token_usage: Option<Value>,
+    artifact_dir: DisplayLabel,
+    log_file: DisplayLabel,
     recorded: Map<String, Value>,
 }
 
+/// Display the recorded definition without requiring a valid status or replaying history.
+pub(super) fn definition_name(tree: &Map<String, Value>) -> String {
+    let recorded = str_field(tree, "definition_path");
+    crate::core::discovery::definition_display_name(Path::new(&recorded))
+        .unwrap_or_else(|| str_field(tree, "kind"))
+}
+
+pub(super) fn project_root(tree: &Map<String, Value>) -> PathBuf {
+    str_field(tree, "project_root").into()
+}
+
 impl GremlinStatus {
-    pub(crate) fn from_tree(id: &str, tree: &Map<String, Value>, state_dir: PathBuf) -> Self {
+    pub(super) fn persisted(id: &str, tree: &Map<String, Value>, store: &dyn StateStore) -> Self {
+        Self::project(
+            id,
+            tree,
+            store.state_uri_display().into(),
+            store.artifact_uri_display().into(),
+            AppendSlot::RUN_LOG.display(store).into(),
+            classify(tree, store),
+            super::stage_errors::current(store),
+        )
+    }
+
+    fn project(
+        id: &str,
+        tree: &Map<String, Value>,
+        state_dir: DisplayLabel,
+        artifact_dir: DisplayLabel,
+        log_file: DisplayLabel,
+        status: String,
+        bail_info: Option<Map<String, Value>>,
+    ) -> Self {
         let mut projected = tree.clone();
-        state::projection::project(&mut projected);
+        projection::project(&mut projected);
         let tree = &projected;
-        let recorded = str_field(tree, "definition_path");
-        let definition = crate::core::discovery::definition_display_name(Path::new(&recorded))
-            .unwrap_or_else(|| str_field(tree, "kind"));
+        let definition = definition_name(tree);
         Self {
             id: id.to_owned(),
-            status: persisted_status(tree, &state_dir),
+            status,
             stage: tree
                 .get("sub_stage")
                 .and_then(Value::as_str)
                 .map(str::to_owned)
                 .unwrap_or_else(|| str_field(tree, "stage")),
             definition,
-            project_root: str_field(tree, "project_root").into(),
+            project_root: project_root(tree),
             workdir: str_field(tree, "workdir").into(),
             state_dir,
+            artifact_dir,
+            log_file,
             started_at: str_field(tree, "started_at"),
             model: str_field(tree, "model"),
             attempt: str_field(tree, "attempt"),
             kind: str_field(tree, "kind"),
-            bail_info: None,
+            bail_info,
             usage: RunUsage::from_tree(tree),
             token_usage: tree.get("token_usage").cloned(),
             recorded: ["ended_at", "exit_code", "pid"]
@@ -134,44 +199,26 @@ impl GremlinStatus {
         }
     }
 
-    pub(crate) fn live(
-        id: &str,
-        tree: &Map<String, Value>,
-        state_dir: PathBuf,
-        bail: Option<Map<String, Value>>,
-    ) -> Self {
-        let mut view = Self::from_tree(id, tree, state_dir);
-        view.status = "running".into();
-        view.bail_info = bail;
-        view
+    pub(super) fn live(id: &str, tree: &Map<String, Value>, store: &dyn StateStore) -> Self {
+        Self::project(
+            id,
+            tree,
+            store.state_uri_display().into(),
+            store.artifact_uri_display().into(),
+            AppendSlot::RUN_LOG.display(store).into(),
+            "running".into(),
+            super::stage_errors::current(store),
+        )
     }
 
-    /// Recorded end time, when it is a string.
-    #[cfg(test)]
-    pub(crate) fn ended_at(&self) -> Option<&str> {
-        self.recorded["ended_at"].as_str()
+    /// Presentation-only location of this attempt's artifact space.
+    pub fn artifact_dir(&self) -> DisplayLabel {
+        self.artifact_dir.clone()
     }
 
-    /// Recorded exit code, when it fits in a signed 32-bit integer.
-    #[cfg(test)]
-    pub(crate) fn exit_code(&self) -> Option<i32> {
-        self.recorded["exit_code"].as_i64()?.try_into().ok()
-    }
-
-    /// Recorded process ID, when it fits in an unsigned 32-bit integer.
-    #[cfg(test)]
-    pub(crate) fn pid(&self) -> Option<u32> {
-        self.recorded["pid"].as_u64()?.try_into().ok()
-    }
-
-    /// Directory containing this attempt's artifacts.
-    pub fn artifact_dir(&self) -> PathBuf {
-        self.state_dir.join("artifacts")
-    }
-
-    /// Path to this attempt's operational log.
-    pub fn log_file(&self) -> PathBuf {
-        self.state_dir.join("log")
+    /// Presentation-only location of this attempt's operational log.
+    pub fn log_file(&self) -> DisplayLabel {
+        self.log_file.clone()
     }
 
     /// Recorded end time, with null rendered as an empty cell.
@@ -194,8 +241,8 @@ impl GremlinStatus {
         let value = serde_json::json!({
             "id": self.id, "status": self.status, "stage": self.stage,
             "definition": self.definition, "project_root": self.project_root.to_string_lossy(),
-            "workdir": self.workdir.to_string_lossy(), "state_dir": self.state_dir.to_string_lossy(),
-            "artifact_dir": self.artifact_dir().to_string_lossy(),
+            "workdir": self.workdir.to_string_lossy(), "state_dir": self.state_dir.display(),
+            "artifact_dir": self.artifact_dir().display(),
             "started_at": self.started_at, "ended_at": self.recorded["ended_at"],
             "exit_code": self.recorded["exit_code"], "pid": self.recorded["pid"], "model": self.model,
             "attempt": self.attempt, "kind": self.kind, "token_usage": self.token_usage,
@@ -209,10 +256,7 @@ impl GremlinStatus {
     /// Status fields plus operational log location and bail details.
     pub fn info_json(&self) -> Map<String, Value> {
         let mut map = self.common_json();
-        map.insert(
-            "log_file".into(),
-            self.log_file().to_string_lossy().into_owned().into(),
-        );
+        map.insert("log_file".into(), self.log_file().to_string().into());
         map.insert(
             "bail_info".into(),
             self.bail_info
@@ -237,18 +281,17 @@ pub struct RunListing {
 /// Closed, unreadable, and empty state entries are omitted.
 pub fn list_runs() -> Vec<RunListing> {
     let mut runs = Vec::new();
-    for (id, path) in state::list_state_dirs() {
-        if path.with_file_name("closed").exists() {
-            continue;
-        }
-        let tree = state::read_state_json(Some(&path));
-        if tree.is_empty() {
-            continue;
-        }
-        let view = GremlinStatus::from_tree(
-            &id,
+    for attempt in super::discovery::catalogue() {
+        let tree = attempt.snapshot;
+        let status = persisted_status(&tree, attempt.finished_marker_absent);
+        let view = GremlinStatus::project(
+            &attempt.id,
             &tree,
-            path.parent().unwrap_or(Path::new("")).to_path_buf(),
+            attempt.display_state_dir.into(),
+            attempt.display_artifact_dir.into(),
+            attempt.display_blob.into(),
+            status,
+            attempt.bail_info,
         );
         let launch_cmd = tree
             .get("metadata")
@@ -257,8 +300,7 @@ pub fn list_runs() -> Vec<RunListing> {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned();
-        let root_stage =
-            state::projection::string(state::projection::borrowed_field(&tree, "stage"));
+        let root_stage = projection::root_stage(&tree).unwrap_or_default().to_owned();
         runs.push(RunListing {
             view,
             root_stage,

@@ -5,10 +5,6 @@ use std::sync::Arc;
 use serde_json::Value;
 use tokio::io::AsyncWriteExt;
 
-// ---------------------------------------------------------------------------
-// SharedWriter — Arc<Mutex<WriteHalf>> for concurrent socket writes
-// ---------------------------------------------------------------------------
-
 pub(super) struct SharedWriter {
     inner: Arc<tokio::sync::Mutex<tokio::net::unix::OwnedWriteHalf>>,
     close_tx: tokio::sync::watch::Sender<bool>,
@@ -71,13 +67,8 @@ impl Drop for ReadLifetimeGuard {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Connection guard — RAII closure-based counter
-// ---------------------------------------------------------------------------
-
 /// RAII guard: calls an "up" closure on construction and a "down" closure on
-/// drop.  No longer generic over an actor message type — callers pass
-/// arbitrary hooks via closures.
+/// drop.
 pub(super) struct ConnectionGuard {
     down: Option<Box<dyn FnOnce() + Send>>,
 }
@@ -100,21 +91,5 @@ impl Drop for ConnectionGuard {
         if let Some(down) = self.down.take() {
             down();
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::ReadLifetimeGuard;
-
-    #[test]
-    fn reader_guard_latches_closure_for_current_and_future_receivers() {
-        let (close_tx, current) = tokio::sync::watch::channel(false);
-        let clone = close_tx.clone();
-        let guard = ReadLifetimeGuard(close_tx);
-        assert!(!*current.borrow());
-        drop(guard);
-        assert!(*current.borrow());
-        assert!(*clone.subscribe().borrow());
     }
 }

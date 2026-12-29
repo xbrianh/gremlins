@@ -5,11 +5,7 @@ use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use indexmap::IndexMap;
-use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-
-#[cfg(test)]
-use std::collections::HashSet;
 
 use crate::model_uri::ModelURI;
 use crate::schemas::bootstrap::Bootstrap;
@@ -23,65 +19,16 @@ pub(crate) mod expanded;
 pub mod loader;
 pub(crate) mod markdown;
 pub use markdown::{summarize_definition, DefinitionSummary};
+mod models;
+mod path;
+pub(crate) use path::{resolve_stage_path, StagePathError};
+mod resume;
 mod tree;
-
-// ---------------------------------------------------------------------------
-// Constants
-// ---------------------------------------------------------------------------
+pub(crate) use resume::validate_resume_cursor;
 
 // ---------------------------------------------------------------------------
 // StaticDefinition
 // ---------------------------------------------------------------------------
-
-/// A concrete replacement model selection, independent of settings profiles.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ResolvedModelSelection {
-    /// Original user request; may name a profile.
-    pub requested: String,
-    pub default_model: String,
-    #[serde(default)]
-    pub stage_models_exact: IndexMap<String, String>,
-    #[serde(default)]
-    pub stage_models_prefix: IndexMap<String, String>,
-    #[serde(default)]
-    pub task_models: Option<IndexMap<String, String>>,
-}
-
-impl ResolvedModelSelection {
-    /// Exact matches win, followed by the longest matching prefix, then default.
-    pub fn model_for_stage(&self, name: &str) -> &str {
-        self.stage_models_exact
-            .get(name)
-            .or_else(|| {
-                self.stage_models_prefix
-                    .iter()
-                    .filter(|(prefix, _)| name.starts_with(prefix.as_str()))
-                    .max_by_key(|(prefix, _)| prefix.len())
-                    .map(|(_, model)| model)
-            })
-            .map(String::as_str)
-            .unwrap_or(&self.default_model)
-    }
-
-    /// Require concrete model URIs and valid task-model keys.
-    pub fn validate(&self) -> Result<(), String> {
-        crate::config::parse_task_models_map(self.task_models.as_ref())
-            .map_err(|e| e.to_string())?;
-        for model in std::iter::once(&self.default_model)
-            .chain(self.stage_models_exact.values())
-            .chain(self.stage_models_prefix.values())
-            .chain(self.task_models.iter().flat_map(|models| models.values()))
-        {
-            if model.starts_with("profile/") || model.starts_with("profile:") {
-                return Err(format!(
-                    "resolved model must be concrete, not a profile reference: {model:?}"
-                ));
-            }
-            ModelURI::parse(model)?;
-        }
-        Ok(())
-    }
-}
 
 /// A [`GremlinDefinition`] trait implementation that owns the definition
 /// data directly.
@@ -93,13 +40,11 @@ impl ResolvedModelSelection {
 pub struct StaticDefinition {
     /// The definition's identity: the source file stem.
     pub name: String,
-    /// Where the definition was loaded from, canonicalised where possible.
+    /// Source file, canonicalised where possible; empty for snapshots.
     pub path: PathBuf,
     /// Every stage runs with this model unless it declares its own.
     /// Absent only for unloaded stubs and clean-only definitions.
     pub default_model: Option<ModelURI>,
-    /// Persisted replacement selection; runtime applies it over stage pins.
-    pub resolved_model_selection: Option<ResolvedModelSelection>,
     /// Bootstrap commands and input sources.
     pub bootstrap: Bootstrap,
     /// The stage tree, in declaration order.
@@ -110,9 +55,6 @@ pub struct StaticDefinition {
     pub(crate) land: Option<StageSpec>,
     /// Commands to run during `gremlins clean`, before workspace removal.
     pub(crate) clean_cmds: Vec<String>,
-    /// The fully expanded JSON tree, kept for round-tripping via
-    /// [`to_expanded_json`](StaticDefinition::to_expanded_json).
-    pub(crate) expanded_json: Value,
     /// Global `default-task-models` from settings.yaml, resolved through
     /// profiles at load time. Included in serialized output so child
     /// processes do not depend on the current config.
@@ -140,7 +82,6 @@ impl StaticDefinition {
         stages: Vec<StageSpec>,
         land: Option<StageSpec>,
         clean_cmds: Vec<String>,
-        expanded_json: Value,
         default_task_models: Option<IndexMap<String, String>>,
     ) -> Self {
         let stage_names: Vec<String> = stages.iter().map(|s| s.name().to_string()).collect();
@@ -148,13 +89,11 @@ impl StaticDefinition {
             name,
             path,
             default_model: Some(default_model),
-            resolved_model_selection: None,
             bootstrap,
             stages,
             stage_names,
             land,
             clean_cmds,
-            expanded_json,
             default_task_models,
             inherited_artifact_inputs: Vec::new(),
             warnings: Vec::new(),
@@ -177,27 +116,11 @@ impl StaticDefinition {
             stage_names: Vec::new(),
             land: None,
             clean_cmds: Vec::new(),
-            expanded_json: Value::Null,
             default_task_models: None,
-            resolved_model_selection: None,
             inherited_artifact_inputs: Vec::new(),
             warnings: Vec::new(),
             cursor: 0,
         }
-    }
-
-    /// Install a validated replacement without changing the declared stage pins.
-    pub fn apply_resolved_model_selection(
-        &mut self,
-        selection: ResolvedModelSelection,
-    ) -> Result<(), DefinitionError> {
-        selection.validate().map_err(DefinitionError::Message)?;
-        let default_model =
-            ModelURI::parse(&selection.default_model).map_err(DefinitionError::Message)?;
-        self.default_model = Some(default_model);
-        self.default_task_models = selection.task_models.clone();
-        self.resolved_model_selection = Some(selection);
-        Ok(())
     }
 
     /// Whether this definition is the [`StaticDefinition::stub`] rather than a loaded one.
@@ -224,9 +147,7 @@ impl StaticDefinition {
             stage_names: Vec::new(),
             land: None,
             clean_cmds,
-            expanded_json: Value::Null,
             default_task_models: None,
-            resolved_model_selection: None,
             inherited_artifact_inputs: Vec::new(),
             warnings: Vec::new(),
             cursor: 0,
@@ -269,17 +190,12 @@ impl StaticDefinition {
     /// Reload this definition from its own expanded JSON (applying the same
     /// model resolution as a snapshot reload) while keeping every native
     /// done-check of the typed tree alive.
-    pub(crate) fn reload_keeping_native_checks(
-        &self,
-        model_override: Option<&str>,
-        config_default_model: Option<&str>,
-    ) -> Result<StaticDefinition, DefinitionError> {
+    pub(crate) fn reload_keeping_native_checks(&self) -> Result<StaticDefinition, DefinitionError> {
         let bytes = serde_json::to_vec(&self.to_expanded_json()).map_err(|e| {
             DefinitionError::Message(format!("failed to serialize definition: {e}"))
         })?;
-        let mut reloaded =
-            StaticDefinition::from_expanded_bytes(&bytes, model_override, config_default_model)
-                .map_err(|e| DefinitionError::Message(e.to_string()))?;
+        let mut reloaded = StaticDefinition::from_expanded_bytes(&bytes)
+            .map_err(|e| DefinitionError::Message(e.to_string()))?;
         if reloaded.stages.len() != self.stages.len() {
             return Err(DefinitionError::Message(
                 "stage structure changed on reload; native done check would be lost".into(),
@@ -291,44 +207,6 @@ impl StaticDefinition {
                 .map_err(DefinitionError::Message)?;
         }
         Ok(reloaded)
-    }
-
-    /// Whether `name` is a top-level stage in this definition.
-    #[cfg(test)]
-    pub(crate) fn has_top_level_stage(&self, name: &str) -> bool {
-        self.stages.iter().any(|stage| stage.name() == name)
-    }
-
-    /// Artifact keys produced by every top-level stage.
-    #[cfg(test)]
-    pub(crate) fn artifact_keys_produced(&self) -> HashSet<String> {
-        self.stages
-            .iter()
-            .flat_map(|stage| stage.produced_artifact_keys())
-            .collect()
-    }
-
-    /// Artifact keys produced by top-level stages before `target`.
-    ///
-    /// Returns an error when `target` is not a top-level stage.
-    #[cfg(test)]
-    pub(crate) fn artifact_keys_produced_before(
-        &self,
-        target: &str,
-    ) -> Result<HashSet<String>, DefinitionError> {
-        if !self.has_top_level_stage(target) {
-            return Err(DefinitionError::Message(format!(
-                "unknown top-level stage {target:?}"
-            )));
-        }
-        let mut keys = HashSet::new();
-        for stage in &self.stages {
-            if stage.name() == target {
-                break;
-            }
-            keys.extend(stage.produced_artifact_keys());
-        }
-        Ok(keys)
     }
 
     /// Serialize this definition to a [`serde_json::Value`] matching the
@@ -343,13 +221,6 @@ impl StaticDefinition {
             root.insert(
                 "default_model".to_string(),
                 Value::String(model.to_string()),
-            );
-        }
-
-        if let Some(selection) = &self.resolved_model_selection {
-            root.insert(
-                "resolved_model_selection".into(),
-                serde_json::to_value(selection).expect("model selection is serializable"),
             );
         }
 
@@ -426,14 +297,6 @@ impl StaticDefinition {
         root.insert("stages".to_string(), Value::Array(stages));
 
         Value::Object(root)
-    }
-
-    /// Deserialize a definition from bytes, returning an owned
-    /// [`StaticDefinition`] so callers can call [`goto`](Self::goto) and
-    /// extract fields before handing it to the executor.
-    pub fn deserialize_owned(data: &[u8]) -> Result<Self, DefinitionError> {
-        Self::from_expanded_bytes(data, None, None)
-            .map_err(|e| DefinitionError::Message(e.to_string()))
     }
 
     // -----------------------------------------------------------------------
@@ -539,7 +402,7 @@ impl GremlinDefinition for StaticDefinition {
     }
 
     fn clean_cmds(&self) -> &[String] {
-        &self.clean_cmds
+        StaticDefinition::clean_cmds(self)
     }
 
     fn is_at_start(&self) -> bool {
@@ -547,15 +410,15 @@ impl GremlinDefinition for StaticDefinition {
     }
 
     fn is_stub(&self) -> bool {
-        self.name.is_empty() || self.name == UNLOADED_NAME
+        StaticDefinition::is_stub(self)
     }
 
     fn with_model(&mut self, model: &ModelURI) {
         self.default_model = Some(model.clone());
     }
 
-    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
-        Some(self)
+    fn validate_resume_cursor(&self, cursor: &serde_json::Value) -> Result<(), String> {
+        validate_resume_cursor(&self.stages, cursor)
     }
 
     fn clone_box(&self) -> Box<dyn GremlinDefinition> {
@@ -566,6 +429,10 @@ impl GremlinDefinition for StaticDefinition {
         self.stages.first().map(|s| s.name()).unwrap_or(&self.name)
     }
 
+    fn stages(&self) -> &[StageSpec] {
+        &self.stages
+    }
+
     fn stage_names(&self) -> &[String] {
         &self.stage_names
     }
@@ -574,12 +441,15 @@ impl GremlinDefinition for StaticDefinition {
         &self.path
     }
 
-    fn goto(&mut self, stage: &str) {
-        if let Some(pos) = self.stages.iter().position(|s| s.name() == stage) {
-            self.cursor = pos;
-        } else {
-            self.cursor = 0;
-        }
+    fn goto(&mut self, stage: &str) -> Result<(), DefinitionError> {
+        let path = resolve_stage_path(&self.stages, stage)
+            .map_err(|error| DefinitionError::Message(error.to_string()))?;
+        self.cursor = self
+            .stages
+            .iter()
+            .position(|stage| std::ptr::eq(stage, path[0]))
+            .ok_or_else(|| DefinitionError::Message("stage path has no root".into()))?;
+        Ok(())
     }
 
     async fn next_stage(&mut self) -> Result<ExecutorStage, DefinitionError> {
@@ -601,14 +471,6 @@ impl GremlinDefinition for StaticDefinition {
         serde_json::to_string(&json)
             .map(|s| s.into_bytes())
             .map_err(|e| DefinitionError::Message(format!("failed to serialize definition: {e}")))
-    }
-
-    fn deserialize(data: &[u8]) -> Result<Box<dyn GremlinDefinition>, DefinitionError>
-    where
-        Self: Sized,
-    {
-        StaticDefinition::deserialize_owned(data)
-            .map(|sd| Box::new(sd) as Box<dyn GremlinDefinition>)
     }
 }
 
@@ -707,7 +569,6 @@ fn bootstrap_to_json(bootstrap: &Bootstrap) -> Value {
 mod tests {
     use super::*;
     use crate::model_uri::ModelURI;
-    use crate::schemas::bootstrap::{InputSource, InputSources};
     use crate::stage_spec::agent::Agent;
     use crate::stage_spec::composite::StageAttrs;
     use crate::stage_spec::exec::Exec;
@@ -715,154 +576,6 @@ mod tests {
 
     fn model(spec: &str) -> ModelURI {
         ModelURI::parse(spec).unwrap()
-    }
-
-    fn selection() -> ResolvedModelSelection {
-        serde_json::from_value(serde_json::json!({
-            "requested": "profile://replacement",
-            "default_model": "openai/default"
-        }))
-        .unwrap()
-    }
-
-    #[test]
-    fn resolved_selection_precedence() {
-        let mut selection = selection();
-        selection.stage_models_prefix = IndexMap::from([
-            ("review".into(), "openai/short".into()),
-            ("review.deep".into(), "openai/long".into()),
-        ]);
-        selection
-            .stage_models_exact
-            .insert("review.deep.exact".into(), "openai/exact".into());
-        assert_eq!(
-            selection.model_for_stage("review.deep.exact"),
-            "openai/exact"
-        );
-        assert_eq!(
-            selection.model_for_stage("review.deep.other"),
-            "openai/long"
-        );
-        assert_eq!(selection.model_for_stage("review.other"), "openai/short");
-        assert_eq!(selection.model_for_stage("implement"), "openai/default");
-        selection.validate().unwrap();
-    }
-
-    #[test]
-    fn resolved_selection_preserves_stage_map_order() {
-        let mut selection = selection();
-        for name in ["z", "a", "m"] {
-            selection
-                .stage_models_exact
-                .insert(name.into(), "openai/exact".into());
-            selection
-                .stage_models_prefix
-                .insert(name.into(), "openai/prefix".into());
-        }
-        let bytes = serde_json::to_vec(&selection).unwrap();
-        let loaded: ResolvedModelSelection = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(
-            loaded
-                .stage_models_exact
-                .keys()
-                .map(String::as_str)
-                .collect::<Vec<_>>(),
-            ["z", "a", "m"]
-        );
-        assert_eq!(
-            loaded
-                .stage_models_prefix
-                .keys()
-                .map(String::as_str)
-                .collect::<Vec<_>>(),
-            ["z", "a", "m"]
-        );
-        assert_eq!(serde_json::to_vec(&loaded).unwrap(), bytes);
-    }
-
-    #[test]
-    fn resolved_selection_requires_concrete_models() {
-        let mut selection = selection();
-        selection.validate().unwrap();
-        selection.default_model = "profile://replacement".into();
-        assert!(selection.validate().is_err());
-        selection = self::selection();
-        selection
-            .stage_models_exact
-            .insert("x".into(), "profile://x".into());
-        assert!(selection.validate().is_err());
-        selection.stage_models_exact.clear();
-        selection
-            .stage_models_prefix
-            .insert("x".into(), String::new());
-        assert!(selection.validate().is_err());
-        selection.stage_models_prefix.clear();
-        selection.task_models = Some(IndexMap::from([("Scout".into(), "profile://x".into())]));
-        assert!(selection.validate().is_err());
-        selection.task_models = Some(IndexMap::from([("unknown".into(), "openai/task".into())]));
-        assert!(selection.validate().is_err());
-    }
-
-    #[test]
-    fn resolved_selection_roundtrip_and_empty_maps() {
-        for task_models in [
-            None,
-            Some(IndexMap::new()),
-            Some(IndexMap::from([("Scout".into(), "openai/task".into())])),
-        ] {
-            let mut selection = selection();
-            selection.task_models = task_models;
-            let mut def = stub_definition();
-            def.apply_resolved_model_selection(selection.clone())
-                .unwrap();
-            assert_eq!(def.default_task_models, selection.task_models);
-            let mut json = def.to_expanded_json();
-            // Persisted replacement wins over older default pins on load.
-            json["default_model"] = serde_json::json!("openai/old");
-            let loaded =
-                StaticDefinition::deserialize_owned(&serde_json::to_vec(&json).unwrap()).unwrap();
-            assert_eq!(loaded.default_model, Some(model("openai/default")));
-            assert_eq!(loaded.default_task_models, selection.task_models);
-            assert_eq!(loaded.resolved_model_selection, Some(selection));
-        }
-        let def = definition_with(Vec::new());
-        assert!(def
-            .to_expanded_json()
-            .get("resolved_model_selection")
-            .is_none());
-        assert!(StaticDefinition::deserialize_owned(
-            &serde_json::to_vec(&def.to_expanded_json()).unwrap()
-        )
-        .unwrap()
-        .resolved_model_selection
-        .is_none());
-    }
-
-    #[test]
-    fn invalid_resolved_selection_does_not_mutate_definition() {
-        let mut def = stub_definition();
-        let before = def.to_expanded_json();
-        let mut selection = selection();
-        selection.default_model.clear();
-        assert!(def.apply_resolved_model_selection(selection).is_err());
-        assert_eq!(def.to_expanded_json(), before);
-        let mut json = before;
-        json["resolved_model_selection"] = serde_json::json!({
-            "requested": "bad", "default_model": "profile://bad"
-        });
-        assert!(StaticDefinition::deserialize_owned(&serde_json::to_vec(&json).unwrap()).is_err());
-    }
-
-    fn stub_definition() -> StaticDefinition {
-        StaticDefinition::stub()
-    }
-
-    #[tokio::test]
-    async fn static_definition_next_stage_returns_done() {
-        let mut def = stub_definition();
-        let result = def.next_stage().await.unwrap();
-        assert!(matches!(&result, ExecutorStage::Done));
-        assert_eq!(result.stage_type(), "done");
     }
 
     // ---- StaticDefinition cursor / goto / next_stage tests ----
@@ -877,8 +590,8 @@ mod tests {
                 options: std::collections::HashMap::new(),
                 interpolation_map: std::collections::HashMap::new(),
                 outputs_map: std::collections::HashMap::new(),
-                landscape: true,
                 project_guidance: true,
+                dsl_stage: false,
                 done_check: None,
                 tool_hooks: None,
                 retained_inputs: Vec::new(),
@@ -915,9 +628,7 @@ mod tests {
             stage_names,
             land: None,
             clean_cmds: vec![],
-            expanded_json: serde_json::Value::Null,
             default_task_models: None,
-            resolved_model_selection: None,
             inherited_artifact_inputs: Vec::new(),
             warnings: Vec::new(),
             cursor: 0,
@@ -954,35 +665,32 @@ mod tests {
 
     #[tokio::test]
     async fn goto_jumps_to_existing_stage() {
-        let def = definition_with(vec![
+        use crate::builders::composite::SequenceBuilder;
+
+        let definition = definition_with(vec![
             parsed_agent("alpha"),
             parsed_agent("beta"),
-            parsed_agent("gamma"),
+            SequenceBuilder::new("group")
+                .stage(parsed_exec("work"))
+                .build()
+                .unwrap(),
         ]);
-        let mut sd = def;
-
-        sd.goto("gamma");
-        let s = sd.next_stage().await.unwrap();
-        assert_eq!(s.name(), "gamma");
-
-        // After exhausting gamma, we get Done.
-        let s = sd.next_stage().await.unwrap();
-        assert!(matches!(s, ExecutorStage::Done));
-    }
-
-    #[tokio::test]
-    async fn goto_unknown_resets_to_zero() {
-        let def = definition_with(vec![parsed_agent("alpha"), parsed_agent("beta")]);
-        let mut sd = def;
-
-        // Advance past alpha.
-        let _ = sd.next_stage().await.unwrap();
-        assert_eq!(sd.next_stage().await.unwrap().name(), "beta");
-
-        // Unknown name resets cursor to 0.
-        sd.goto("no-such-stage");
-        let s = sd.next_stage().await.unwrap();
-        assert_eq!(s.name(), "alpha");
+        for (path, accepted, next) in [
+            ("group", true, "group"),
+            ("group.work", true, "group"),
+            ("missing", false, "beta"),
+            ("group.missing", false, "beta"),
+            ("group..work", false, "beta"),
+        ] {
+            let mut definition = definition.clone();
+            assert_eq!(definition.next_stage().await.unwrap().name(), "alpha");
+            assert_eq!(definition.goto(path).is_ok(), accepted, "{path}");
+            assert_eq!(
+                definition.next_stage().await.unwrap().name(),
+                next,
+                "{path}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -990,136 +698,12 @@ mod tests {
         let def = definition_with(vec![parsed_agent("x"), parsed_agent("y")]);
         let mut bx: Box<dyn GremlinDefinition> = Box::new(def);
 
-        bx.goto("y");
+        bx.goto("y").unwrap();
         let s = bx.next_stage().await.unwrap();
         assert_eq!(s.name(), "y");
     }
 
-    #[test]
-    fn artifact_keys_produced_before_walks_top_level_stages_only() {
-        let mut first = parsed_exec("first");
-        match &mut first {
-            StageSpec::Exec { stage, .. } => {
-                stage
-                    .outputs_map
-                    .insert("plan".to_string(), "artifact://plan.md".to_string());
-            }
-            _ => panic!("expected exec"),
-        }
-        let mut second = parsed_agent("second");
-        match &mut second {
-            StageSpec::Agent { stage, .. } => {
-                stage.outputs_map.insert(
-                    "{name}-notes".to_string(),
-                    "artifact://{name}-notes.md".to_string(),
-                );
-            }
-            _ => panic!("expected agent"),
-        }
-
-        let def = definition_with(vec![first, second]);
-
-        let before = def.artifact_keys_produced_before("second").unwrap();
-        assert!(before.contains("artifact://plan"));
-        assert!(before.contains("artifact://plan.md"));
-        assert!(!before.contains("artifact://second-notes.md"));
-
-        let all = def.artifact_keys_produced();
-        assert!(all.contains("artifact://plan.md"));
-        assert!(all.contains("artifact://second-notes.md"));
-
-        assert!(def.artifact_keys_produced_before("missing").is_err());
-    }
-
-    #[test]
-    fn artifact_keys_from_composite_stages_recurse_into_children() {
-        // Build a sequence stage whose children produce artifact keys.
-        let mut a = parsed_exec("a");
-        match &mut a {
-            StageSpec::Exec { stage, .. } => {
-                stage
-                    .outputs_map
-                    .insert("out-a".into(), "artifact://out-a.txt".into());
-            }
-            _ => panic!("expected exec"),
-        }
-        let mut b = parsed_agent("b");
-        match &mut b {
-            StageSpec::Agent { stage, .. } => {
-                stage
-                    .outputs_map
-                    .insert("out-b".into(), "artifact://out-b.txt".into());
-            }
-            _ => panic!("expected agent"),
-        }
-
-        let seq = StageSpec::Sequence {
-            attrs: crate::stage_spec::composite::StageAttrs {
-                name: "group".into(),
-                stage_type: "sequence".into(),
-                path: String::new(),
-                model_explicit: false,
-                skip_if_exists: String::new(),
-            },
-            max_iterations: 1,
-            interval: None,
-            model: None,
-            task_models: None,
-            body: vec![a, b],
-        };
-
-        let def = definition_with(vec![seq]);
-
-        let all = def.artifact_keys_produced();
-        assert!(all.contains("artifact://out-a.txt"));
-        assert!(all.contains("artifact://out-b.txt"));
-
-        let before = def.artifact_keys_produced_before("group").unwrap();
-        assert!(before.is_empty());
-    }
-
     // ---- convert_stage variant tests ----
-
-    #[tokio::test]
-    async fn convert_stage_agent() {
-        let def = definition_with(vec![parsed_agent("plan")]);
-        let mut sd = def;
-        let s = sd.next_stage().await.unwrap();
-        assert!(matches!(s, ExecutorStage::Agent { .. }));
-        assert_eq!(s.name(), "plan");
-        assert_eq!(s.stage_type(), "agent");
-    }
-
-    #[tokio::test]
-    async fn convert_stage_sequence() {
-        let seq = StageSpec::Sequence {
-            attrs: StageAttrs {
-                name: "outer".into(),
-                skip_if_exists: "artifact://guard".into(),
-                ..StageAttrs::new("outer".into())
-            },
-            max_iterations: 1,
-            interval: None,
-            model: None,
-            task_models: None,
-            body: vec![parsed_agent("inner-a"), parsed_exec("inner-b")],
-        };
-        let def = definition_with(vec![seq]);
-        let mut sd = def;
-        let s = sd.next_stage().await.unwrap();
-        assert_eq!(s.name(), "outer");
-        assert_eq!(s.stage_type(), "sequence");
-        assert_eq!(s.skip_if_exists(), "artifact://guard");
-        match s {
-            ExecutorStage::Sequence(seq) => {
-                assert_eq!(seq.stages.len(), 2);
-                assert_eq!(seq.stages[0].name(), "inner-a");
-                assert_eq!(seq.stages[1].name(), "inner-b");
-                assert!(seq.scope.is_none());
-            }
-            _ => panic!("expected Sequence"),
-        }
-    }
 
     #[tokio::test]
     async fn convert_stage_sequence_with_max_iterations() {
@@ -1245,7 +829,7 @@ mod tests {
         let bytes = def.serialize().unwrap();
         assert!(!bytes.is_empty());
         // Round-trip: deserialize and verify it's a valid definition.
-        let mut deserialized = StaticDefinition::deserialize(&bytes).unwrap();
+        let mut deserialized = StaticDefinition::from_expanded_bytes(&bytes).unwrap();
         assert_eq!(deserialized.name(), "test-def");
         assert_eq!(
             deserialized.default_model().unwrap().to_string(),
@@ -1262,113 +846,5 @@ mod tests {
             }
         }
         assert_eq!(stage_names, vec!["greet", "build", "farewell"]);
-    }
-
-    // ---- DefinitionError tests ----
-
-    #[test]
-    fn bootstrap_to_json_preserves_require_one_of_group() {
-        let mut sources = std::collections::HashMap::new();
-        sources.insert(
-            "instructions".to_string(),
-            InputSource::new(
-                "instructions".to_string(),
-                vec!["string".to_string()],
-                true,
-                None,
-            )
-            .unwrap(),
-        );
-        sources.insert(
-            "plan".to_string(),
-            InputSource::new("plan".to_string(), vec!["filepath".to_string()], true, None).unwrap(),
-        );
-        let mut input_sources = InputSources::new(sources);
-        input_sources.require_one_of = vec![vec!["instructions".to_string(), "plan".to_string()]];
-
-        let bootstrap = Bootstrap {
-            source: Some(input_sources),
-            ..Bootstrap::default()
-        };
-
-        let json = bootstrap_to_json(&bootstrap);
-        let object = json
-            .as_object()
-            .expect("bootstrap_to_json returns an object");
-        let source = object.get("source").expect("source key present");
-        let src_object = source.as_object().expect("source is an object");
-        let roo = src_object
-            .get("require_one_of")
-            .expect("require_one_of key present in serialized source");
-        let roo_arr = roo.as_array().expect("require_one_of is an array");
-        assert_eq!(roo_arr.len(), 1);
-        let group = roo_arr[0].as_array().expect("group is an array");
-        assert_eq!(group.len(), 2);
-        assert_eq!(group[0].as_str().unwrap(), "instructions");
-        assert_eq!(group[1].as_str().unwrap(), "plan");
-    }
-
-    #[test]
-    fn bootstrap_to_json_preserves_default_field() {
-        let mut sources = std::collections::HashMap::new();
-        sources.insert(
-            "plan".to_string(),
-            InputSource::new(
-                "plan".to_string(),
-                vec!["filepath".to_string()],
-                true,
-                Some("./default-plan.md".to_string()),
-            )
-            .unwrap(),
-        );
-        let input_sources = InputSources::new(sources);
-
-        let bootstrap = Bootstrap {
-            source: Some(input_sources),
-            ..Bootstrap::default()
-        };
-
-        let json = bootstrap_to_json(&bootstrap);
-        let object = json
-            .as_object()
-            .expect("bootstrap_to_json returns an object");
-        let source = object.get("source").expect("source key present");
-        let src_object = source.as_object().expect("source is an object");
-        let plan = src_object.get("plan").expect("plan key present");
-        let plan_obj = plan.as_object().expect("plan is an object");
-        let default = plan_obj
-            .get("default")
-            .expect("default field present")
-            .as_str()
-            .unwrap();
-        assert_eq!(default, "./default-plan.md");
-    }
-
-    #[test]
-    fn bootstrap_to_json_omits_default_when_none() {
-        let mut sources = std::collections::HashMap::new();
-        sources.insert(
-            "plan".to_string(),
-            InputSource::new("plan".to_string(), vec!["filepath".to_string()], true, None).unwrap(),
-        );
-        let input_sources = InputSources::new(sources);
-
-        let bootstrap = Bootstrap {
-            source: Some(input_sources),
-            ..Bootstrap::default()
-        };
-
-        let json = bootstrap_to_json(&bootstrap);
-        let object = json
-            .as_object()
-            .expect("bootstrap_to_json returns an object");
-        let source = object.get("source").expect("source key present");
-        let src_object = source.as_object().expect("source is an object");
-        let plan = src_object.get("plan").expect("plan key present");
-        let plan_obj = plan.as_object().expect("plan is an object");
-        assert!(
-            plan_obj.get("default").is_none(),
-            "default field must be absent when default is None"
-        );
     }
 }

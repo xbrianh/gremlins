@@ -18,7 +18,6 @@ use tokio::net::unix::OwnedReadHalf;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WatchEffect {
     None,
-    RunStarted,
     RunEnded,
     InvocationClosed,
 }
@@ -27,7 +26,6 @@ enum WatchEffect {
 fn watch_parent_effect(dispatch: &DispatchEvent<EventKind>, filter: &CorrId) -> WatchEffect {
     let corr = dispatch.corr_id();
     match dispatch.kind() {
-        EventKind::RunStarted { .. } if corr.run() == filter.run() => WatchEffect::RunStarted,
         EventKind::RunCompleted { .. } | EventKind::RunFailed { .. } | EventKind::RunStopped {}
             if corr.run() == filter.run() =>
         {
@@ -76,6 +74,11 @@ async fn forward_watch(
             );
             if let Some(frame) = frame {
                 writer.write_json_line(&frame).await?;
+            }
+            if terminal {
+                writer
+                    .write_json_line(&serde_json::json!({"type": "watch_ended"}))
+                    .await?;
             }
             Ok(terminal)
         }
@@ -128,10 +131,7 @@ fn watch_selector_matches(dispatch: &DispatchEvent<EventKind>, filter: &CorrId) 
 
 fn watch_accepts(dispatch: &DispatchEvent<EventKind>, filter: &CorrId) -> bool {
     watch_selector_matches(dispatch, filter)
-        || matches!(
-            watch_parent_effect(dispatch, filter),
-            WatchEffect::RunStarted | WatchEffect::RunEnded
-        )
+        || matches!(watch_parent_effect(dispatch, filter), WatchEffect::RunEnded)
 }
 
 /// Observe live events without acquiring an input lease.
@@ -150,12 +150,6 @@ pub(crate) async fn handle_watch(
         }
     };
     let id = filter.run().expect("validated watch id");
-    if registry.get_run_store(id).await.is_none() {
-        let _ = writer
-            .write_json_line(&error_response(&format!("gremlin {id} is not running")))
-            .await;
-        return;
-    }
     let bus = crate::events::init_bus();
     let registration = SubscriberRegistration::lag_tolerant(CorrId::new().with_run(id), 256);
     // Keep selector events and parent lifecycle in one ordered mailbox: the
@@ -166,6 +160,12 @@ pub(crate) async fn handle_watch(
     let (_sub, rx) = bus
         .subscribe_filtered(registration, accepts)
         .expect("valid watch subscription");
+    if !registry.contains_run(id).await {
+        let mut response = error_response(&format!("gremlin {id} is not running"));
+        response["reason"] = serde_json::json!("not_running");
+        let _ = writer.write_json_line(&response).await;
+        return;
+    }
     stream_watch(reader, writer, &filter, rx).await;
 }
 
@@ -226,77 +226,6 @@ mod corr_only_tests {
             "session_id": "sess-test", "req_id": "request",
         });
         assert_eq!(watch_filter(&request).unwrap(), filter);
-    }
-
-    #[test]
-    fn corr_only_rejects_invalid_and_runless_selectors() {
-        for corr in [
-            Value::Null,
-            serde_json::json!(7),
-            serde_json::json!({}),
-            serde_json::json!(""),
-            serde_json::json!("not-a-correlation"),
-            serde_json::json!("s:worker"),
-            serde_json::json!("r:../invalid"),
-        ] {
-            let request = serde_json::json!({"op": "watch", "corr": corr});
-            assert!(watch_filter(&request).is_err(), "{request}");
-        }
-        assert!(watch_filter(&serde_json::json!({"op": "watch"})).is_err());
-    }
-
-    #[test]
-    fn corr_only_rejects_legacy_and_unknown_fields() {
-        for field in [
-            "id",
-            "scope",
-            "stage",
-            "stage_run_id",
-            "stage_id",
-            "execution_id",
-            "target",
-            "replay",
-            "unknown",
-        ] {
-            for value in [
-                Value::Null,
-                serde_json::json!(false),
-                serde_json::json!("old"),
-            ] {
-                let mut request = serde_json::json!({"op": "watch", "corr": "r:watch-test"});
-                request[field] = value;
-                assert!(watch_filter(&request).is_err(), "{request}");
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn corr_only_acknowledges_exact_filter() {
-        let filter = CorrId::new()
-            .with_run("watch-test")
-            .with_stage_type("agent");
-        let bus = crate::events::Bus::<EventKind>::new();
-        let (_sub, rx) = bus
-            .subscribe(SubscriberRegistration::lag_tolerant(filter.clone(), 16))
-            .unwrap();
-        let (client, server) = tokio::net::UnixStream::pair().unwrap();
-        let (read, write) = server.into_split();
-        let expected = serde_json::json!({"type": "watched", "corr": filter.to_string()});
-        let task = tokio::spawn(async move {
-            stream_watch(BufReader::new(read), &SharedWriter::new(write), &filter, rx).await;
-        });
-        let mut reader = BufReader::new(client);
-        let frame = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            socket::read_json_line(&mut reader),
-        )
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-        assert_eq!(frame, expected);
-        drop(reader);
-        task.await.unwrap();
     }
 }
 

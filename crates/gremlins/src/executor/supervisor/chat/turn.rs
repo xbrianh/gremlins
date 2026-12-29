@@ -11,10 +11,11 @@
 //! For each prompt the task:
 //!
 //! 1. takes the gremlin out of its session,
-//! 2. installs a *fresh* per-turn [`CancelToken`] on it,
-//! 3. runs exactly one agent loop turn (`next_stage` → `run_chat_stage`),
-//!    publishing events to the bus, and
-//! 4. restores the run-map cancel token and re-parks the gremlin.
+//! 2. after wake release, atomically admits setup through cleanup with a fresh
+//!    per-turn [`CancelToken`] and shared producer lifetime,
+//! 3. runs exactly one agent loop turn (`next_stage` → `run_chat_stage`), and
+//! 4. conditionally restores the token and parks under live membership before
+//!    releasing the lifetime and signaling turn completion.
 //!
 //! Two cancel tokens govern the task. A *persistent* token (the handle's
 //! [`ChatGremlinHandle::cancel`]) stops the task for good — when it fires the
@@ -30,120 +31,103 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use serde_json::{Map, Value};
+use serde_json::Value;
 use tokio::sync::{mpsc, watch};
 
 use super::super::rpc::ReplyWriter as SharedWriter;
 use crate::clients::cancel::CancelToken;
 use crate::clients::client::Client as ModelClient;
-use crate::definition::ChatDefinition;
 use crate::events::{emit_corr_event, CorrId, EventKind};
-use crate::executor::chat_conversation;
 use crate::executor::gremlin::Gremlin;
 use crate::executor::stage_boundary::{stage_path, StageInvocation};
-use crate::executor::state::contracts::ACTIVE_INVOCATIONS;
 
 use super::super::chat_handle::ChatGremlinHandle;
+use super::super::error_response;
 use super::super::prompt_msg::{PromptMsg, WakeDecision};
-use super::super::run_registry::RunRegistry;
-use super::super::session_task::SessionTaskHandle;
+use super::super::run_registry::{IdLock, RunRegistry, StoppedRun};
+use super::super::session_task::{CancelMode, SessionTaskHandle, TurnCancellation};
 use super::turn_runner::{TurnRunner, TurnRunnerCfg};
 use super::{ok_response, CurrentTurn};
 
-/// Spawn the persistent task that drives a chat gremlin.
-///
-/// Registers the gremlin (parking it in its session and installing the run-map
-/// entry) via the registry, then spawns a task that loops on the returned
-/// handle's prompt channel. A fresh persistent [`CancelToken`] is created here
-/// and stored on the handle.
-///
-/// Returns `None` when the registry is gone or the session no longer exists.
-pub(crate) async fn spawn_chat_gremlin(
+/// Commit a fresh chat and hand its accepted prompt channel to one driver.
+/// The handoff task owns the decision, and the chat's ID lock, independently
+/// of the requesting waiter.
+pub(in crate::executor::supervisor) async fn spawn_chat_gremlin(
     gremlin: Gremlin,
+    lock: IdLock,
     registry: Arc<RunRegistry>,
     session_task: SessionTaskHandle,
 ) -> Option<ChatGremlinHandle> {
-    spawn_chat_gremlin_inner(gremlin, registry, session_task, false).await
+    let (handle, prompt_rx) = chat_channel(gremlin.id().to_string());
+    let decision = session_task.commit_fresh_chat(gremlin, handle.clone())?;
+    let (result, received) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let accepted = decision.await.unwrap_or(false);
+        drop(lock);
+        if accepted {
+            start_chat_driver(&handle, registry, session_task, prompt_rx);
+            let _ = result.send(Some(handle));
+        } else {
+            let _ = result.send(None);
+        }
+    });
+    received.await.ok().flatten()
 }
 
-/// Restart a parked chat's driver without creating a new run-map entry.
+/// Restart only the exact existing registration and atomically return its handle.
 pub(super) async fn spawn_redriven_chat_gremlin(
     gremlin: Gremlin,
     registry: Arc<RunRegistry>,
     session_task: SessionTaskHandle,
 ) -> Option<ChatGremlinHandle> {
-    spawn_chat_gremlin_inner(gremlin, registry, session_task, true).await
+    let (handle, prompt_rx) = chat_channel(gremlin.id().to_string());
+    let gremlin = registry
+        .redrive_chat_gremlin(&handle.id, gremlin, handle.cancel.clone())
+        .await?;
+    let (result, received) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        if session_task
+            .park_redriven_chat(gremlin, handle.clone())
+            .await
+        {
+            start_chat_driver(&handle, registry, session_task, prompt_rx);
+            let _ = result.send(Some(handle));
+        } else {
+            registry.stop_run(&handle.id).await;
+            let _ = result.send(None);
+        }
+    });
+    received.await.ok().flatten()
 }
 
-async fn spawn_chat_gremlin_inner(
-    gremlin: Gremlin,
-    registry: Arc<RunRegistry>,
-    session_task: SessionTaskHandle,
-    redrive: bool,
-) -> Option<ChatGremlinHandle> {
-    gremlin
-        .state
-        .store_ref()
-        .patch(&[ACTIVE_INVOCATIONS.into()], &Map::new());
-
-    let id = gremlin.id.to_string();
-    let cancel = CancelToken::new();
-    let finished = Arc::new(AtomicBool::new(false));
-    let (prompt_tx, prompt_rx) = mpsc::channel::<PromptMsg>(1);
-
-    // Re-drive must not resurrect a run removed by stop or teardown.
-    // The gremlin lives in the session between turns.
-    let gremlin = if redrive {
-        registry
-            .redrive_chat_gremlin(id.clone(), gremlin, cancel.clone())
-            .await?
-    } else {
-        registry
-            .register_chat_gremlin(id.clone(), gremlin, cancel.clone())
-            .await
-    };
-    // Claim ownership *before* parking: `reinsert_gremlin` only accepts the
-    // gremlin if the session already lists `id` in its chat-id set, and
-    // `add_chat_id` rejects a session that is already tearing down so a
-    // concurrent teardown cannot strand a live run-map entry.
-    if !session_task.add_chat_id(&id).await {
-        let _ = registry.stop_run(&id).await;
-        return None;
-    }
-    if !session_task.reinsert_gremlin(&id, gremlin).await {
-        // The session is gone (its loop already exited). Drop the run-map
-        // entry we just installed so it does not orphan `maybe_shutdown`.
-        let _ = registry.stop_run(&id).await;
-        return None;
-    }
-
+fn chat_channel(id: String) -> (ChatGremlinHandle, mpsc::Receiver<PromptMsg>) {
+    let (prompt_tx, prompt_rx) = mpsc::channel(1);
     let handle = ChatGremlinHandle {
         id,
         prompt_tx,
-        cancel,
-        finished: finished.clone(),
+        cancel: CancelToken::new(),
+        finished: Arc::new(AtomicBool::new(false)),
     };
-    // Store the handle on the session so later turns (and `cancel_chat`) can
-    // reach the task's prompt channel and persistent cancel token.
-    session_task.set_chat_handle(Some(handle.clone())).await;
+    (handle, prompt_rx)
+}
 
-    let task_id = handle.id.clone();
-    let task_cancel = handle.cancel.clone();
-    let task_registry = Arc::clone(&registry);
-    let task_session = session_task.clone();
-    tokio::spawn(async move {
-        chat_gremlin_task(
-            task_id,
-            task_cancel,
-            task_registry,
-            task_session,
-            finished,
-            prompt_rx,
-        )
-        .await;
-    });
-
-    Some(handle)
+fn start_chat_driver(
+    handle: &ChatGremlinHandle,
+    registry: Arc<RunRegistry>,
+    session_task: SessionTaskHandle,
+    prompt_rx: mpsc::Receiver<PromptMsg>,
+) {
+    let id = handle.id.clone();
+    let cancel = handle.cancel.clone();
+    let finished = handle.finished.clone();
+    tokio::spawn(chat_gremlin_task(
+        id,
+        cancel,
+        registry,
+        session_task,
+        finished,
+        prompt_rx,
+    ));
 }
 
 /// The persistent chat-gremlin task: one turn per queued prompt, until the
@@ -204,8 +188,8 @@ fn publish_unstarted_end(id: &str, turn: Option<&str>) {
 
 /// Run exactly one turn for `prompt`, publishing events to the bus.
 ///
-/// Takes the gremlin out of its session, installs a fresh per-turn cancel token
-/// on it, runs the stage, then re-parks it on every exit path.
+/// Takes the worker, resolves wake release, then admits before any backing write.
+/// Completion conditionally restores the token and attempts guarded parking.
 async fn run_turn(
     id: &str,
     persistent: &Arc<CancelToken>,
@@ -235,7 +219,7 @@ async fn run_turn(
 
     // A control-side stop can remove the gremlin before the queued prompt runs.
     // Emit a terminal event even if a wake has not yet been acknowledged.
-    let Some(mut gremlin) = session_task.take_gremlin(id).await else {
+    let Some(mut gremlin) = session_task.take_turn_gremlin(id, persistent.clone()).await else {
         log::debug!("chat turn {id}: gremlin gone, skipping turn");
         if wake {
             emit_corr_event(
@@ -251,11 +235,7 @@ async fn run_turn(
         return;
     };
 
-    let (background_notices, notice_receipt) = gremlin
-        .background_commands
-        .as_ref()
-        .map(|commands| commands.notices())
-        .unwrap_or_default();
+    let (background_notices, notice_receipt) = gremlin.collect_chat_notices();
     if wake && notice_receipt.is_none() {
         session_task.reinsert_gremlin(id, gremlin).await;
         if let Some(decision) = wake_decision {
@@ -273,6 +253,21 @@ async fn run_turn(
             Err(returned_decision) => drop(returned_decision),
         }
     }
+
+    // Admission follows wake release: stop never waits for an acknowledgment.
+    let turn_cancel = CancelToken::new();
+    let Some(producer) = registry
+        .admit_chat_turn(id, persistent, turn_cancel.clone())
+        .await
+    else {
+        if let Some(receipt) = notice_receipt {
+            receipt.restore();
+        }
+        persistent.cancel();
+        drop(gremlin);
+        publish_unstarted_end(id, turn.as_deref());
+        return;
+    };
 
     // ── Prepare the gremlin for this turn ──────────────────────────────
 
@@ -294,10 +289,8 @@ async fn run_turn(
     }
 
     // A fresh per-turn child cancel token.
-    let turn_cancel = CancelToken::new();
     let (done_tx, done_rx) = watch::channel(false);
     let done_tx = Arc::new(done_tx);
-    let hard = Arc::new(AtomicBool::new(false));
 
     // Validate setup without creating an interactive execution target.
     let llm_client = ModelClient::from_uri(chat_model.clone());
@@ -308,18 +301,30 @@ async fn run_turn(
         }),
         Err(error) => Err(error.clone()),
     };
-    gremlin.cancel_token = Some(turn_cancel.clone());
+    gremlin.attach_cancel_token(turn_cancel.clone());
 
     // Announce the in-flight turn so cancel / stop / compact can find it.
-    session_task
+    if !session_task
         .set_current_turn(CurrentTurn {
             id: id.to_string(),
             turn: turn.clone(),
-            cancel: turn_cancel.clone(),
+            cancel: TurnCancellation::new(turn_cancel.clone()),
             done: done_rx.clone(),
-            hard: hard.clone(),
         })
-        .await;
+        .await
+    {
+        if let Some(receipt) = notice_receipt {
+            receipt.restore();
+        }
+        registry
+            .restore_chat_turn_cancel(id, &turn_cancel, persistent.clone())
+            .await;
+        persistent.cancel();
+        drop(gremlin);
+        drop(producer);
+        publish_unstarted_end(id, turn.as_deref());
+        return;
+    }
 
     let corr_id = turn_corr(id, turn.as_deref());
     let mut runner = TurnRunner::new(TurnRunnerCfg {
@@ -331,9 +336,15 @@ async fn run_turn(
         session_task: session_task.clone(),
         corr_id,
         done: done_tx,
-        hard: hard.clone(),
         notice_receipt,
+        producer,
     });
+
+    if persistent.is_cancelled() || runner.turn_cancel.is_cancelled() {
+        let checkpoint = gremlin.turn_checkpoint();
+        runner.stop_before_stage(gremlin, checkpoint).await;
+        return;
+    }
 
     // Refresh the reused gremlin's definition so a `/model`
     // change takes effect on the next turn rather than only after the chat
@@ -351,28 +362,22 @@ async fn run_turn(
             return;
         }
     };
-    gremlin.definition.with_model(&chat_model);
+    gremlin.with_model(&chat_model);
     // Refresh per-turn fields: the chat gremlin is persistent and reused, so a
     // later turn's environment / project root must replace the earlier ones.
-    gremlin.project_root = project_root;
-    gremlin.env = env;
-    gremlin.session_access =
-        crate::clients::tools::runtime::SessionAccess::Session(Arc::clone(&all_skills));
+    gremlin.configure_chat_turn(
+        project_root.clone(),
+        env,
+        crate::clients::tools::SessionAccess::Session(Arc::clone(&all_skills)),
+        limits,
+        clear_scratchpad,
+    );
     // Checkpoint before set_pending consumes a prior interruption notice.
     // Restore it if cancellation wins before stage execution, including after
     // next_stage has advanced the conversation artifact slot.
-    let definition_checkpoint = gremlin.definition.clone_box();
-    // The request supplies the complete task map, including current global
-    // defaults. Do not merge defaults cached when this chat was created.
-    gremlin.runtime_config.default_task_models = None;
-    gremlin.runtime_config.limits = limits;
-    gremlin.runtime_config.clear_scratchpad = clear_scratchpad;
-    runner
-        .registry
-        .set_run_cancel(&runner.id, runner.turn_cancel.clone())
-        .await;
+    let definition_checkpoint = gremlin.turn_checkpoint();
     if !wake {
-        let command_context = gremlin.command_context(Some(gremlin.env.clone()));
+        let command_context = gremlin.chat_command_context();
         for requested in &requested_skills {
             let Some(loaded) = crate::skills::find_skill(&all_skills, &requested.name, false)
             else {
@@ -384,7 +389,7 @@ async fn run_turn(
                 _ = persistent.cancelled() => None,
                 _ = runner.turn_cancel.cancelled() => None,
                 result = crate::clients::tools::render_skill(
-                    &command_context, loaded, &requested.arguments, &gremlin.project_root, id,
+                    &command_context, loaded, &requested.arguments, &project_root, id,
                 ) => Some(result),
             };
             match rendered {
@@ -418,26 +423,22 @@ async fn run_turn(
             text = format!("{dynamic_preamble}\n---\n{text}");
         }
     }
-    // Queue this turn's prompt onto the ChatDefinition so `next_stage()` builds
-    // the agent stage on demand.
-    let definition = gremlin
-        .definition
-        .as_any_mut()
-        .and_then(|a| a.downcast_mut::<ChatDefinition>())
-        .expect("chat gremlin must carry a ChatDefinition");
-    definition.set_pending_with_hooks(
+    // Queue this turn's prompt so `next_stage()` builds the agent stage on demand.
+    if let Err(error) = gremlin.set_pending_with_hooks(
         &text,
         &chat_model,
         &system_prompt,
         task_models,
         tool_hooks,
         retained_content,
-    );
-    // Keep the state.json `model` field in sync.
-    let state_patch = serde_json::json!({ "model": chat_model.to_string() });
-    if let Some(fields) = state_patch.as_object() {
-        gremlin.state.patch(&[], fields);
+    ) {
+        runner
+            .abort(gremlin, &format!("definition error: {error}"))
+            .await;
+        return;
     }
+    // Keep the state.json `model` field in sync.
+    gremlin.save_model_label(chat_model.to_string());
     // ── Drive the event loop ───────────────────────────────────────────
 
     if persistent.is_cancelled() || runner.turn_cancel.is_cancelled() {
@@ -447,7 +448,7 @@ async fn run_turn(
         return;
     }
     // Build the stage (consumes the pending prompt).
-    let stage = match gremlin.definition.next_stage().await {
+    let stage = match gremlin.next_stage().await {
         Ok(stage) => stage,
         Err(e) => {
             let msg = format!("definition error: {e}");
@@ -463,45 +464,26 @@ async fn run_turn(
         return;
     }
     let client = if matches!(stage, crate::definition::ExecutorStage::Agent { .. }) {
-        Some(
-            gremlin
-                .resolve_agent_client(&stage, gremlin.enclosing_model.as_ref())
-                .await,
-        )
+        Some(gremlin.resolve_agent_client(&stage).await)
     } else {
         None
     };
     let model = crate::executor::model_resolution::stage_event_model(client.as_ref());
     let invocation = StageInvocation::new_with_model(
-        id,
+        &gremlin,
         &stage_path(&[], stage.name()),
         &stage,
         runner.turn.as_deref(),
-        gremlin.state.store_handle(),
         model,
     );
     runner.bind_corr(invocation.corr_id());
-    #[cfg(test)]
-    session_task
-        .set_current_turn(CurrentTurn {
-            id: id.to_owned(),
-            turn: runner.turn.clone(),
-            cancel: runner.turn_cancel.clone(),
-            done: done_rx,
-            hard,
-        })
-        .await;
     runner
         .write_event(EventKind::TurnStarted {
             stage_run_id: invocation.stage_run_id.clone(),
         })
         .await;
 
-    // Invalidate the per-turn artifact so a stale `conversation/NNNN.json`
-    // from an abandoned branch is not loaded by `run_agent`.
-    if let Some(turn_num) = chat_conversation::chat_turn_from_stage_name(stage.name()) {
-        chat_conversation::clear_chat_turn_artifact(gremlin.state.store_ref(), turn_num).await;
-    }
+    gremlin.invalidate_chat_turn(stage.name()).await;
 
     // Surface unresolved skill names as a non-fatal warning.
     if !unresolved_skills.is_empty() {
@@ -514,6 +496,13 @@ async fn run_turn(
             .await;
     }
 
+    if persistent.is_cancelled() || runner.turn_cancel.is_cancelled() {
+        drop(invocation);
+        runner
+            .stop_before_stage(gremlin, definition_checkpoint)
+            .await;
+        return;
+    }
     runner.run(stage, gremlin, invocation, client).await;
 }
 
@@ -521,12 +510,14 @@ async fn run_turn(
 ///
 /// The `mode` field selects the token to cancel. The soft/hard turn modes cancel
 /// the in-flight turn's per-turn child token; `"hard"` (double Esc) additionally
-/// marks the turn for discard, and a late hard cancel clears a lingering
-/// interrupted flag on the parked gremlin. `"permanent"` cancels both the
+/// marks the turn for discard and atomically clears its parked interruption
+/// notice. A supplied turn token must match that notice; an omitted token clears
+/// any notice. `"permanent"` cancels both the
 /// in-flight child token (aborting the current turn instead of letting it drain)
 /// and the persistent token (ending the task; later prompt sends fail).
 ///
-/// Acknowledges the request with an `ok` response.
+/// Acknowledges with `ok`, except when this permanent stop fails to publish
+/// terminal state: cancellation still completes, but the reply is an error.
 pub(crate) async fn handle_cancel_chat(
     request: &Value,
     writer: &SharedWriter,
@@ -546,59 +537,27 @@ pub(crate) async fn handle_cancel_chat(
     // (so the turn aborts now instead of draining to completion) and the
     // persistent token (so the task exits and later prompt sends fail).
     if mode == "permanent" {
+        let mut response = ok_response(serde_json::json!({}));
         if let Some(handle) = session_task.take_chat_handle().await {
-            let snapshot = session_task.get_current_turn().await;
-            if snapshot.as_ref().is_some_and(|cur| cur.id == handle.id) {
-                let _ = session_task.cancel_turn(Some(&handle.id)).await;
+            let stopped = registry.stop_run(&handle.id).await;
+            if let Some(
+                StoppedRun::PublicationFailed { message, .. }
+                | StoppedRun::ModelReadFailed { message },
+            ) = stopped
+            {
+                response = error_response(&message);
             }
-            handle.cancel.cancel();
-            let _ = registry.stop_run(&handle.id).await;
         }
-        let _ = writer
-            .write_json_line(&ok_response(serde_json::json!({})))
-            .await;
+        let _ = writer.write_json_line(&response).await;
         return;
     }
 
-    let snapshot = session_task.get_current_turn().await;
-    let matches = match &snapshot {
-        Some(cur) => turn
-            .as_deref()
-            .is_none_or(|t| Some(t) == cur.turn.as_deref()),
-        None => false,
+    let mode = if mode == "hard" {
+        CancelMode::Hard
+    } else {
+        CancelMode::Soft
     };
-    if !matches {
-        if mode == "hard" {
-            // Clear any lingering interrupted flag from a prior soft cancel on
-            // parked chat gremlins so the next "start typing" does not see a
-            // stale interruption.
-            let keys = session_task.get_chat_gremlin_keys().await;
-            for id in keys {
-                if let Some(mut gremlin) = session_task.take_gremlin(&id).await {
-                    if let Some(chat) = gremlin
-                        .definition
-                        .as_any_mut()
-                        .and_then(|a| a.downcast_mut::<ChatDefinition>())
-                    {
-                        chat.clear_interrupted();
-                    }
-                    let _ = session_task.reinsert_gremlin(&id, gremlin).await;
-                }
-            }
-        }
-        let _ = writer
-            .write_json_line(&ok_response(serde_json::json!({})))
-            .await;
-        return;
-    }
-    let cur = snapshot.expect("matched turn is present");
-
-    // Hard cancel: communicate the intent to the turn loop through the shared
-    // atomic flag before signalling the cancel token.
-    if mode == "hard" {
-        session_task.set_turn_hard().await;
-    }
-    let _ = session_task.cancel_turn(Some(&cur.id)).await;
+    session_task.cancel_chat_turn(turn, mode).await;
 
     let _ = writer
         .write_json_line(&ok_response(serde_json::json!({})))
@@ -632,15 +591,6 @@ mod tests {
         let _sandbox = crate::test_support::Sandbox::new();
         let tmp = tempfile::tempdir().unwrap();
         let model = crate::model_uri::ModelURI::parse("openai/echo").unwrap();
-        let gremlin = super::super::create_chat_gremlin(
-            "chat-permanent-cancel",
-            &model,
-            "",
-            tmp.path(),
-            &Default::default(),
-            std::sync::Arc::new(crate::config::Config::default()),
-        )
-        .unwrap();
         let (shutdown, _) = watch::channel(false);
         let registry = Arc::new(RunRegistry::new(shutdown));
         let session = crate::executor::supervisor::session_task::spawn_session_task(
@@ -649,7 +599,19 @@ mod tests {
             registry.clone(),
             None,
         );
-        let handle = spawn_chat_gremlin(gremlin, registry.clone(), session.clone())
+        let chat_id = registry.reserve_chat_id().await.unwrap();
+        assert!(session.reserve_chat_run_id(chat_id.clone()).await);
+        let lock = registry.lock_inactive(&chat_id).await.unwrap();
+        let gremlin = crate::executor::gremlin::Gremlin::init_chat(
+            &chat_id,
+            &model,
+            "",
+            tmp.path(),
+            &Default::default(),
+            std::sync::Arc::new(crate::config::Config::default()),
+        )
+        .unwrap();
+        let handle = spawn_chat_gremlin(gremlin, lock, registry.clone(), session.clone())
             .await
             .unwrap();
         let (_client, server) = tokio::net::UnixStream::pair().unwrap();
@@ -677,15 +639,6 @@ mod tests {
         let _sandbox = crate::test_support::Sandbox::new();
         let tmp = tempfile::TempDir::new().unwrap();
         let model = crate::model_uri::ModelURI::parse("openai/echo").unwrap();
-        let gremlin = super::super::create_chat_gremlin(
-            "chat-redrive",
-            &model,
-            "",
-            tmp.path(),
-            &Default::default(),
-            std::sync::Arc::new(crate::config::Config::default()),
-        )
-        .unwrap();
         let (shutdown, _) = watch::channel(false);
         let registry = Arc::new(RunRegistry::new(shutdown));
         let session = crate::executor::supervisor::session_task::spawn_session_task(
@@ -694,12 +647,28 @@ mod tests {
             registry.clone(),
             None,
         );
-        let first = spawn_chat_gremlin(gremlin, registry.clone(), session.clone())
+        let chat_id = registry.reserve_chat_id().await.unwrap();
+        assert!(session.reserve_chat_run_id(chat_id.clone()).await);
+        let lock = registry.lock_inactive(&chat_id).await.unwrap();
+        let gremlin = crate::executor::gremlin::Gremlin::init_chat(
+            &chat_id,
+            &model,
+            "",
+            tmp.path(),
+            &Default::default(),
+            std::sync::Arc::new(crate::config::Config::default()),
+        )
+        .unwrap();
+        let first = spawn_chat_gremlin(gremlin, lock, registry.clone(), session.clone())
             .await
             .unwrap();
         let mut parked = session.take_gremlin(&first.id).await.unwrap();
-        let store = parked.state.store_handle();
-        let collector = parked.ensure_accounting().unwrap();
+        let assert_prompt_tokens = parked.bind_prompt_tokens_assertion();
+        let view = registry
+            .get_run_view(&first.id)
+            .await
+            .expect("first chat run must be registered");
+        parked.ensure_accounting().unwrap();
         emit_request(&first.id, "before-redrive", 7);
         parked.flush_accounting().await.unwrap();
         assert!(session.reinsert_gremlin(&first.id, parked).await);
@@ -726,15 +695,10 @@ mod tests {
         );
         assert!(session.reinsert_gremlin(&second.id, parked).await);
         session.teardown(true).await;
-        // This must still succeed after stop closes the run log: all usage
-        // queued before teardown must already have been durably committed.
-        collector.flush().await.unwrap();
         assert!(second.cancel.is_cancelled());
         assert!(!registry.contains_run(&second.id).await);
-        let bytes = store
-            .read_stream(crate::executor::state::contracts::RUN_LOG_BLOB, 0..u64::MAX)
-            .unwrap()
-            .bytes;
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut view.open_log().unwrap().unwrap(), &mut bytes).unwrap();
         let records: Vec<crate::log_record::LogRecord> = bytes
             .split(|byte| *byte == b'\n')
             .filter(|line| !line.is_empty())
@@ -759,10 +723,7 @@ mod tests {
                 .count(),
             1
         );
-        let journal = crate::executor::state::usage_journal::NativeJournal::load(store.clone())
-            .await
-            .unwrap();
-        let ledger = crate::executor::accounting::UsageLedger::new(journal.into_records());
+        let ledger = view.usage_ledger().unwrap();
         assert_eq!(ledger.revision(), 2);
         assert_eq!(
             ledger
@@ -770,10 +731,7 @@ mod tests {
                 .prompt_tokens,
             Some(18)
         );
-        assert_eq!(
-            store.read_field("token_usage").unwrap()["prompt_tokens"],
-            18
-        );
+        assert_prompt_tokens(18);
     }
 
     #[tokio::test]
@@ -781,15 +739,6 @@ mod tests {
         let _sandbox = crate::test_support::Sandbox::new();
         let tmp = tempfile::tempdir().unwrap();
         let model = crate::model_uri::ModelURI::parse("openai/echo").unwrap();
-        let gremlin = super::super::create_chat_gremlin(
-            "chat-removed-redrive",
-            &model,
-            "",
-            tmp.path(),
-            &Default::default(),
-            std::sync::Arc::new(crate::config::Config::default()),
-        )
-        .unwrap();
         let (shutdown, _) = watch::channel(false);
         let registry = Arc::new(RunRegistry::new(shutdown));
         let session = crate::executor::supervisor::session_task::spawn_session_task(
@@ -798,7 +747,19 @@ mod tests {
             registry.clone(),
             None,
         );
-        let first = spawn_chat_gremlin(gremlin, registry.clone(), session.clone())
+        let chat_id = registry.reserve_chat_id().await.unwrap();
+        assert!(session.reserve_chat_run_id(chat_id.clone()).await);
+        let lock = registry.lock_inactive(&chat_id).await.unwrap();
+        let gremlin = crate::executor::gremlin::Gremlin::init_chat(
+            &chat_id,
+            &model,
+            "",
+            tmp.path(),
+            &Default::default(),
+            std::sync::Arc::new(crate::config::Config::default()),
+        )
+        .unwrap();
+        let first = spawn_chat_gremlin(gremlin, lock, registry.clone(), session.clone())
             .await
             .unwrap();
         registry.stop_run(&first.id).await.unwrap();
@@ -827,34 +788,6 @@ mod tests {
         let _sandbox = crate::test_support::Sandbox::new();
         let tmp = tempfile::TempDir::new().unwrap();
         let model = crate::model_uri::ModelURI::parse("openai/echo").unwrap();
-        let gremlin = super::super::create_chat_gremlin(
-            "chat-stale-invocations",
-            &model,
-            "",
-            tmp.path(),
-            &Default::default(),
-            std::sync::Arc::new(crate::config::Config::default()),
-        )
-        .unwrap();
-        let store = gremlin.state.store_handle();
-        store.patch_map_entry(
-            ACTIVE_INVOCATIONS,
-            "stale-execution",
-            Some(serde_json::json!({
-                "stage": "chat-0001",
-                "stage_type": "agent",
-            })),
-        );
-        assert_eq!(
-            store.read_field(ACTIVE_INVOCATIONS),
-            Some(serde_json::json!({
-                "stale-execution": {
-                    "stage": "chat-0001",
-                    "stage_type": "agent",
-                }
-            }))
-        );
-
         let (shutdown_tx, _shutdown_rx) = watch::channel(false);
         let registry = Arc::new(RunRegistry::new(shutdown_tx));
         let session = crate::executor::supervisor::session_task::spawn_session_task(
@@ -863,24 +796,43 @@ mod tests {
             registry.clone(),
             None,
         );
-        let handle = spawn_chat_gremlin(gremlin, registry.clone(), session.clone())
+        let chat_id = registry.reserve_chat_id().await.unwrap();
+        assert!(session.reserve_chat_run_id(chat_id.clone()).await);
+        let lock = registry.lock_inactive(&chat_id).await.unwrap();
+        let gremlin = crate::executor::gremlin::Gremlin::init_chat(
+            &chat_id,
+            &model,
+            "",
+            tmp.path(),
+            &Default::default(),
+            std::sync::Arc::new(crate::config::Config::default()),
+        )
+        .unwrap();
+        let registration = gremlin
+            .register_invocation("stale-execution", "chat-0001", "agent")
+            .expect("register stale invocation");
+        drop(registration);
+        gremlin.assert_active_invocations(
+            serde_json::json!({
+                "stale-execution": {
+                    "stage": "chat-0001",
+                    "stage_type": "agent",
+                }
+            })
+            .as_object()
+            .unwrap(),
+        );
+        let assert_invocations_absent = gremlin.bind_active_invocations_absence_assertion();
+
+        let handle = spawn_chat_gremlin(gremlin, lock, registry.clone(), session.clone())
             .await
             .unwrap();
 
-        assert!(store.read_field(ACTIVE_INVOCATIONS).is_none());
+        assert_invocations_absent();
         assert!(registry.contains_run(&handle.id).await);
         assert!(session.get_current_turn().await.is_none());
-        let mut parked = session.take_gremlin(&handle.id).await.unwrap();
-        assert_eq!(
-            parked
-                .definition
-                .as_any_mut()
-                .unwrap()
-                .downcast_mut::<ChatDefinition>()
-                .unwrap()
-                .turn_count(),
-            0
-        );
+        let parked = session.take_gremlin(&handle.id).await.unwrap();
+        assert_eq!(parked.turn_count(), Some(0));
         assert!(session.reinsert_gremlin(&handle.id, parked).await);
         session.teardown(true).await;
     }
@@ -896,7 +848,7 @@ mod tests {
         use serde_json::json;
         use tokio::io::{AsyncBufReadExt, BufReader};
 
-        let suffix = crate::executor::state::token_hex(8);
+        let suffix = crate::core::entropy::token_hex(8);
         let spec = format!("openai/skill-message-{suffix}");
         let sandbox =
             crate::test_support::Sandbox::with_config(Some(&format!("tui-model: {spec}\n")));
@@ -1033,50 +985,55 @@ mod tests {
         .await
         .expect("chat must recover after a failed skill");
         let gremlin = session.take_gremlin(&id).await.unwrap();
-        let (messages, _, retained) =
-            chat_conversation::read_chat_conversation_with_context(gremlin.state.store_ref(), None)
-                .await;
-        let operator_messages: Vec<_> = messages
-            .iter()
-            .filter_map(|message| {
-                let Message::User { content } = message else {
-                    return None;
-                };
-                let text = content
+        gremlin
+            .assert_chat_transcript(|messages, retained| {
+                let operator_messages: Vec<_> = messages
                     .iter()
-                    .filter_map(|part| match part {
-                        UserContent::Text(text) => Some(text.text.as_str()),
-                        _ => None,
+                    .filter_map(|message| {
+                        let Message::User { content } = message else {
+                            return None;
+                        };
+                        let text = content
+                            .iter()
+                            .filter_map(|part| match part {
+                                UserContent::Text(text) => Some(text.text.as_str()),
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        text.contains("Operator message").then_some(text)
                     })
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                text.contains("Operator message").then_some(text)
+                    .collect();
+                let saved_history = serde_json::to_string(&messages).unwrap();
+                assert!(!saved_history.contains("Failed operator message"));
+                assert!(!saved_history.contains("skill-command-failed"));
+                assert_eq!(operator_messages.len(), 4);
+                let (preamble, remainder) = operator_messages[0].split_once("\n---\n").unwrap();
+                let (body, operator) = remainder.rsplit_once("\n---\n").unwrap();
+                assert!(!preamble.contains(BODY));
+                assert!(preamble.contains("Available skills"));
+                assert!(body.contains(&BODY.replace("$ARGUMENTS", FIRST_ARGUMENTS)));
+                assert!(!body.contains("$ARGUMENTS"));
+                assert!(body.contains("skill-command-output"));
+                assert!(!body.contains("!`printf"));
+                assert_eq!(operator, "Operator message 0");
+                assert!(
+                    !operator_messages[1].contains(&BODY.replace("$ARGUMENTS", FIRST_ARGUMENTS))
+                );
+                assert!(!operator_messages[1].contains("skill-command-output"));
+                assert_eq!(retained.len(), 1);
+                assert_eq!(retained[0].key, "review");
+                let (_, remainder) = operator_messages[2].split_once("\n---\n").unwrap();
+                let (replacement_body, operator) = remainder.rsplit_once("\n---\n").unwrap();
+                assert_eq!(operator, "Operator message 2");
+                assert!(
+                    replacement_body.contains(&BODY.replace("$ARGUMENTS", REPLACEMENT_ARGUMENTS))
+                );
+                assert!(!replacement_body.contains(FIRST_ARGUMENTS));
+                assert!(replacement_body.contains("skill-command-output"));
+                assert_eq!(retained[0].text, replacement_body);
             })
-            .collect();
-        let saved_history = serde_json::to_string(&messages).unwrap();
-        assert!(!saved_history.contains("Failed operator message"));
-        assert!(!saved_history.contains("skill-command-failed"));
-        assert_eq!(operator_messages.len(), 4);
-        let (preamble, remainder) = operator_messages[0].split_once("\n---\n").unwrap();
-        let (body, operator) = remainder.rsplit_once("\n---\n").unwrap();
-        assert!(!preamble.contains(BODY));
-        assert!(preamble.contains("Available skills"));
-        assert!(body.contains(&BODY.replace("$ARGUMENTS", FIRST_ARGUMENTS)));
-        assert!(!body.contains("$ARGUMENTS"));
-        assert!(body.contains("skill-command-output"));
-        assert!(!body.contains("!`printf"));
-        assert_eq!(operator, "Operator message 0");
-        assert!(!operator_messages[1].contains(&BODY.replace("$ARGUMENTS", FIRST_ARGUMENTS)));
-        assert!(!operator_messages[1].contains("skill-command-output"));
-        assert_eq!(retained.len(), 1);
-        assert_eq!(retained[0].key, "review");
-        let (_, remainder) = operator_messages[2].split_once("\n---\n").unwrap();
-        let (replacement_body, operator) = remainder.rsplit_once("\n---\n").unwrap();
-        assert_eq!(operator, "Operator message 2");
-        assert!(replacement_body.contains(&BODY.replace("$ARGUMENTS", REPLACEMENT_ARGUMENTS)));
-        assert!(!replacement_body.contains(FIRST_ARGUMENTS));
-        assert!(replacement_body.contains("skill-command-output"));
-        assert_eq!(retained[0].text, replacement_body);
+            .await;
         session.reinsert_gremlin(&id, gremlin).await;
         session.teardown(true).await;
     }
@@ -1091,7 +1048,7 @@ mod tests {
         use serde_json::json;
         use tokio::io::{AsyncBufReadExt, BufReader};
 
-        let suffix = crate::executor::state::token_hex(8);
+        let suffix = crate::core::entropy::token_hex(8);
         let spec = format!("openai/skill-cancel-{suffix}");
         let sandbox =
             crate::test_support::Sandbox::with_config(Some(&format!("tui-model: {spec}\n")));
@@ -1192,13 +1149,14 @@ mod tests {
         assert!(script.requests().is_empty());
         assert!(session.is_idle_for_chat().await);
         let gremlin = session.take_gremlin(id).await.unwrap();
-        let (messages, _, retained) =
-            chat_conversation::read_chat_conversation_with_context(gremlin.state.store_ref(), None)
-                .await;
-        assert!(!serde_json::to_string(&messages)
-            .unwrap()
-            .contains("Cancelled operator message"));
-        assert!(retained.is_empty());
+        gremlin
+            .assert_chat_transcript(|messages, retained| {
+                assert!(!serde_json::to_string(&messages)
+                    .unwrap()
+                    .contains("Cancelled operator message"));
+                assert!(retained.is_empty());
+            })
+            .await;
         session.reinsert_gremlin(id, gremlin).await;
         session.teardown(true).await;
     }

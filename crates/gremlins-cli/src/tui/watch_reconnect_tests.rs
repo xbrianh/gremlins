@@ -10,7 +10,7 @@ const SUB: u64 = 7;
 const BASE: i64 = 1_767_268_800_000;
 
 fn definition() -> StaticDefinition {
-    StaticDefinition::deserialize_owned(
+    StaticDefinition::from_expanded_bytes(
         &serde_json::to_vec(&json!({"default_model":"openai/true", "stages":[
             {"name":"sequence", "type":"sequence", "body":[
                 {"name":"work", "type":"exec", "options":{"cmds":["true"]}}
@@ -30,7 +30,7 @@ fn boundary(path: &str, invocation: &str, seconds: i64, active: bool) -> Value {
 }
 
 fn fixture(loaded: bool) -> (App, LiveArea<TestBackend>) {
-    let mut app = App::new();
+    let mut app = App::new("test-project".to_owned());
     app.on_run_started(RUN.into(), "saved".into(), String::new());
     app.show_runs();
     app.watch_selection = Some(RUN.into());
@@ -235,7 +235,7 @@ async fn resumed_watch_keeps_selection_and_receives_new_attempts() {
                 .event(SessionEvent::SubscriptionCompleted { id: renewed })
                 .await;
             assert!(coordinator.app.watch_tree.is_some());
-            assert!(handle_esc_reset(
+            assert!(handle_ctrl_c_first_press_reset(
                 &mut coordinator.app,
                 &mut coordinator.live,
                 &coordinator.session,
@@ -345,7 +345,7 @@ fn assert_row(app: &App, key: &RowKey, status: Status, seconds: i64, duration: &
     let tree = app.watch_tree.as_ref().unwrap();
     let index = tree.rows.iter().position(|row| &row.key == key).unwrap();
     assert_eq!(tree.rows[index].status, status, "{key:?}");
-    let mut context = screen_app::render_context(app, "0");
+    let mut context = screen_app::render_context(app, "0", None, |_| false);
     context.watch_tree = Some(tree);
     context.now = chrono::DateTime::from_timestamp_millis(BASE + seconds * 1000).unwrap();
     let area = Rect::new(0, 0, 180, tree.rows.len() as u16 + 1);
@@ -415,11 +415,7 @@ async fn persisted_reconnect_boundaries_render_durations_without_duplicate_attem
         .collect::<Vec<_>>()
         .join("\n")
         + "\n";
-    std::fs::write(
-        gremlins::config::state_root().join(format!("{RUN}-0001/log")),
-        log,
-    )
-    .unwrap();
+    gremlins::store_test_support::capture_reconnect_log().write(log.as_bytes());
     let (mut app, mut live) = fixture(true);
     emit(&mut app, &mut live, &records[0]);
     emit(&mut app, &mut live, &records[1]);
@@ -611,7 +607,6 @@ impl Coordinator {
             &self.session,
             &mut self.follow,
             &self.store_tx,
-            &mut false,
             &mut self.status_reads,
             &mut self.seeds,
         );
@@ -647,7 +642,12 @@ impl Coordinator {
 
     fn assert_totals(&self, tokens: u64) {
         let tree = self.app.watch_tree.as_ref().unwrap();
-        let context = screen_app::render_context(&self.app, "0");
+        let context = screen_app::render_context(
+            &self.app,
+            "0",
+            self.live.target_chat_model(&self.app.selected_target),
+            |target| self.live.target_active_request(target),
+        );
         let area = Rect::new(0, 0, 180, tree.rows.len() as u16 + 1);
         let mut buffer = Buffer::empty(area);
         stage_tree::view::render(area, &mut buffer, &context);
@@ -680,11 +680,7 @@ fn persist_usage(request: &str, tokens: u64) {
         "usage":{"prompt_tokens":tokens,"completion_tokens":10,"turns":1}
     }}});
     writeln!(
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(gremlins::config::state_root().join(format!("{RUN}-0001/log")))
-            .unwrap(),
+        gremlins::store_test_support::capture_reconnect_log().append_create(),
         "{record}"
     )
     .unwrap();

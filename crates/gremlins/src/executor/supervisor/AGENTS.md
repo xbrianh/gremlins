@@ -5,11 +5,13 @@ the socket accept loop, and all op dispatch. It runs as `gremlins serve` and
 is spawned by the CLI for every command that needs a daemon (`launch`, `stop`,
 `resume`, etc.).
 
-The module was split from a monolithic `supervisor.rs` during the
-`break-executor` refactor. `mod.rs` remains the hub: it holds the accept loop,
-`dispatch_op`, shared helpers (`ok_response`/`error_response`),
-and re-exports. The `RunHandle`/`RunState` types live in `run_registry.rs`, and
-`CurrentTurn` in `chat/mod.rs`.
+`mod.rs` is the hub: it holds the accept loop, `dispatch_op`, shared helpers
+(`ok_response`/`error_response`) and re-exports. `RunHandle`/`RunState` live in
+`run_registry.rs`, and `CurrentTurn` in `chat/mod.rs`.
+
+Run-ID exclusion, stop, terminal publication and the finished-marker guarantee
+are described in `executor/AGENTS.md`; this file covers what is specific to the
+daemon.
 
 ## File map
 
@@ -20,17 +22,17 @@ and re-exports. The `RunHandle`/`RunState` types live in `run_registry.rs`, and
 | `connection.rs` | Supervisor-local `SharedWriter` socket writes and closure-based `ConnectionGuard` connection accounting. |
 | `rpc.rs` | `ReplyWriter`: request-local reply correlation over `connection.rs`'s `SharedWriter`. Only unidentified `ok`/`error` replies inherit the request id; events and explicit receipt ids are unchanged. |
 | `lifecycle.rs` | Child gremlin lifecycle: `setup_gremlin_channels`, `run_gremlin_task` and `reap_client_for`; setup installs the shared `executor/run_log.rs::RunLog`. |
-| `run_registry.rs` | `RunHandle`/`RunState`/`LaunchResult` types plus the lock-protected `RunRegistry` owning the run map, connection counter, and chat-id sequence. |
+| `run_registry.rs` | `RunHandle`/`RunState`/`LaunchResult` types plus `RunRegistry`: run map, per-run-ID locks, checked admission, connection counter and chat-id sequence. |
 | `attachment.rs` | Live-only passive `handle_watch`: filtered run/stage/invocation bus display and lifecycle. |
 | `input.rs` | Exact execution input IO: use the session/global binder, then deliver commands/receipts independently of display. |
 | `session.rs` | Client session IO layer: `run_session_listener`/`run_session_dispatcher`, `handle_session_main`/`handle_session_op`/`handle_session_aux`, and `verify_session_id`. Uses `SessionTaskHandle` for session state and `RunRegistry` for run operations. |
-| `session_task.rs` | Per-session state owner: `SessionState`, `SessionTaskMsg`, `SessionTaskHandle`, `spawn_session_task`/`run_session_task`, and teardown. Owns exact input resolution (`bind_global` / `SessionTaskHandle::bind_input`), `BoundInput`, session input claims, parked chat gremlins, current turn, reserved session chat run id (`chat_run_id`), listener and auxiliary tasks. |
+| `session_task.rs` | Per-session state owner: `SessionState`, `SessionTaskMsg`, `SessionTaskHandle`, `spawn_session_task`/`run_session_task`, and teardown. Owns exact input resolution (`bind_global` / `SessionTaskHandle::bind_input`), `BoundInput`, session input bindings, parked chat gremlins, current turn, the reserved chat run ID, atomic fresh/redrive parking and handles, listener and auxiliary tasks. |
 | `prompt_msg.rs` | `PromptMsg` shared by the session and chat turn loop. |
-| `store.rs` | Canonical live-first `resolve_store_for_id` for persisted readers and query handlers, plus committed `read_definition`; requires existing disk state and preserves wire errors. |
-| `state_view.rs` | `StateView` — a uniform JSON snapshot of a gremlin's state across live (run map) and persisted (disk) sources. Used by the read-only query ops. |
+| `store.rs` | Live-first `resolve_view_for_id` returns a fallible-status `GremlinView` or a wire error, preferring registered backing over persisted backing; `read_definition` reads committed definition bytes through that view in a blocking task. |
 | `chat/` | TUI chat turn lifecycle. See `chat/AGENTS.md`. |
 | `ops/` | Socket op handlers. See `ops/AGENTS.md`. |
-| `tests.rs` | Integration tests for supervisor internals: channel losslessness, chat gremlin reuse, model resolution, artifact reads, env fallback, compaction, etc. |
+| `tests.rs` | Integration tests for supervisor internals: chat gremlin reuse, model resolution, artifact reads, env fallback, compaction, etc. |
+
 
 ## Architecture
 
@@ -44,92 +46,122 @@ and re-exports. The `RunHandle`/`RunState` types live in `run_registry.rs`, and
    the session listener and dispatcher for sideline sockets (log, watch,
    input).
 
+The daemon is idle only with zero connections, an empty run map and zero
+in-flight stops, observed together under the map read lock. In-flight stops are
+counted as work, not membership; a guard decrements the count exactly once and
+rechecks idle.
+
 ### Run map
 
-The shared `RunRegistry` owns a lock-protected `HashMap<String, RunHandle>`
-and is the single source of truth for running gremlins. It also owns the
-connection counter, per-id locks, chat-id sequence, and pending-output scopes.
-`stop`, `resume`, and `rm` hold the per-ID lock for the whole operation.
+The shared `RunRegistry` owns the run map (`HashMap<String, RunHandle>`), the
+connection counter, in-flight stop count, per-run-ID locks, chat-ID sequence and
+pending-output scopes. It is the only authority on liveness: a run is live iff
+it is in the map.
+
 Each `RunHandle` carries:
 - A cancel token and abort flag
 - The tokio task handle
 - A `watch::Sender<RunState>` for status broadcasts
-- A cloneable `RunLog` handle for persisted log completion
+- One non-cloneable `TerminalOwner` retaining registered backing and terminal authority
 - An `InteractiveHandle` for observation and exact execution inbox lookup
-- The gremlin's `StateStore`
 - An optional shared `BackgroundCommands` table (session chat only)
 
-Stop cleanup first cancels/joins the active run task and chat producers, then
-stops table-owned commands. The table signals every process group before
-awaiting any pump; pumps reap, drain output, and close streams. Only then flush
-accounting, drain store writers, close the run log, and write terminal state and
-the finished marker. Session teardown and chat replacement use this same stop
-path, so old commands cannot survive into a replacement chat.
+Every operation that mutates a run goes through a registry method that holds the
+run's ID lock for the whole operation and calls one Gremlin operation:
 
-The `RunLog` worker owns the lossless bus subscription and lazily opens the sole
-run log append stream for a nonempty batch. It batches queued durable appends
-and nonusage display records; usage bus events are skipped. Display-only batches
-flush; batches containing `durable_append` bytes sync once before acknowledging
-all append callers with the batch result.
+| Operation | Registry | Gremlin |
+|---|---|---|
+| Launch | `launch_ready_with_outcome` → `launch_locked` | `prepare_daemon`, `PreparedPipeline::save_options` |
+| Resume | `resume_run` → `launch_locked` | `prepare_resume` |
+| Stop | `stop_for_control`, `stop_run`, `stop_for_retirement`, `ChildStop` | `stop_orphan` when not live |
+| Remove | `remove_run` | `remove(id, purge)` |
+| Artifact put | `put_artifact` | `put_finished_artifact` |
+| Parallel child | `lock_inactive` → `launch_child` | `fork_with_context`, `admit_fresh_child` |
 
-Batch errors are nonsticky: the writer is dropped and the next nonempty batch
-retries opening, without replaying the failed batch. The worker warns once per
-failure streak, resetting suppression after a successful nonempty batch. Close
-reports final stream close errors, not earlier batch errors.
+Artifact put and resume reject live runs. Handlers validate wire
+fields and format the result; they never receive a writable `Gremlin`, store or
+lock.
 
-`executor/accounting.rs::AccountingCollector` owns the lazily loaded
-`NativeJournal`. It validates and prepares usage, sends accepted bytes through
-`durable_append`, projects usage, and emits committed totals. Its flush barrier
-drains queued usage and checkpoints the journal. Only collector accounting
-failures remain sticky at later barriers; errors invalidate the cached journal
-so subsequent work reloads persisted state.
+`launch_locked` requires vacant membership, then under one map write guard and
+without awaiting it activates persisted policy, sets up channels and the run
+log, transfers the `TerminalOwner`, spawns the go-gated task, inserts membership
+and installs the optional first-launch receipt. It then unlocks, emits
+`RunStarted`, releases the ID lock and sends go.
 
-Close is clone-safe: the first caller stops admission and queues close after
-admitted appends; all callers await the same worker completion. The worker
-unsubscribes, drains queued display events, closes the stream, then completes.
-Join this completion during normal, stop, and kill cleanup; terminal and
-finished-marker ordering remain unchanged.
+Every normal task exit reaches `RunRegistry::handle_run_finished`, which removes
+the entry and keeps the map lock through owner finish and receipt resolution. A
+publication failure forces watch `stopped`, a `Failure` receipt and one
+`RunFailed` event. If a stop already removed the entry, completion is a no-op.
 
-Before appending to an unterminated log, `RunLog` preserves the tail and writes
-`!\n`. This invalidates the torn record instead of letting a bare newline commit
-valid but unterminated JSON. The seal shares the batch's flush or sync; it is
-not synced separately.
+Reads never take a lock. `get_run_view` captures a registered run's backing
+under the map lock and builds a `GremlinView` after releasing it;
+`store.rs::resolve_view_for_id` prefers registered backing and falls back to
+`GremlinView::persisted`. Status errors don't prevent artifact or definition
+reads. Listings use Gremlin's catalogue and open nothing.
 
-`RunRegistry::handle_run_finished` removes the entry, publishes the terminal
-`RunState`, emits the terminal bus event, and closes the shared run log.
-If a stop already removed the entry, completion is a no-op; stop paths own
-that terminal publication and cleanup.
+### Chat identity and parking
+
+`RunRegistry::reserve_chat_id` scans occupied `chat-` families once and draws
+`chat-{seq:04x}` candidates from a monotonic sequence, skipping live or
+on-disk IDs. It creates nothing. Pipeline IDs never use the `chat-` prefix.
+
+A session holds at most one reserved chat run ID. A fresh chat takes that ID
+with `lock_inactive`, creates the worker with `Gremlin::init_chat`, and submits
+it in one `CommitFreshChat` request. The session actor checks the reservation,
+session eligibility, handle ID and an empty parked slot, then calls
+`RunRegistry::register_chat` and parks the worker. Setup failure keeps the same
+reserved ID.
+
+Redrive reuses an existing live worker: `RunRegistry::redrive_chat_gremlin`
+clears stale invocations and swaps its cancel token. A rejected redrive stops
+the run. `ReinsertGremlin` returns a worker after a turn and checks membership,
+ownership, worker ID and vacancy.
+
+Chat turns hold an admitted lifetime from setup through cleanup. Stop cancels
+producers before waiting for that lifetime, so blocked setup can wake and
+release it.
+
+`replace_chat` retires the current chat (cancel, wait for the turn, stop and
+reap its runs) and reserves a new ID, keeping the session, its sockets and
+listener. It replies `{ "type": "ok", "chat_run_id": "chat-…" }`.
 
 ### Op dispatch
 
-`dispatch_op` routes by the JSON `"op"` field:
+The global socket routes by the JSON `"op"` field through `dispatch_op`,
+except the dedicated connection handoffs in `handle_connection`:
 
 | Op | Handler | Module |
 |---|---|---|
-| `launch` | `handle_launch` | `ops/control.rs` |
-| `stop` | `handle_stop` | `ops/control.rs` |
+| `version` | Inline version response | `mod.rs` |
+| `launch` | `handle_launch`; with `wait: true`, handoff to `serve_launch_wait` / `handle_launch_wait` | `mod.rs`, `ops/control.rs` |
+| `create_session` | `handle_create_session` | `ops/mod.rs` |
+| `stop` | `stop_session_chat_gremlin`, then `handle_stop` | `ops/control.rs` |
 | `resume` | `handle_resume` | `ops/control.rs` |
 | `rm` | `handle_rm` | `ops/control.rs` |
 | `status` | `handle_status` | `ops/query.rs` |
 | `artifact` | `handle_artifact` | `ops/query.rs` |
-| `snapshot` | `handle_snapshot` | `ops/query.rs` |
+| `snapshot` | `handle_snapshot` (read-only definition query, including live runs) | `ops/query.rs` |
 | `model` | `handle_model` | `ops/model.rs` |
-| `chat_model` | `handle_chat_model` | `ops/model.rs` |
-| `compact` | `handle_compact` | `ops/model.rs` |
-| `watch` | `handle_watch` | `attachment.rs` (connection handoff) |
-| `input` | `handle_input` | `input.rs` (connection handoff) |
-| `attach` | Rejected as retired on global and session sockets | `mod.rs`, `session.rs` |
-| `chat` | `handle_chat` | `chat/mod.rs` |
-| `create_session` | `handle_create_session` | `ops/mod.rs` |
-| `session_stop` | `handle_session_stop` | `ops/control.rs` |
-| `replace_chat` | `SessionTaskHandle::replace_chat` (session main socket only) | `session.rs`, `session_task.rs` |
-| `background` | `handle_session_background` (session main socket only) | `session.rs` |
+| `config` | `handle_config` | `ops/settings.rs` |
+| `log_level` | With `id`, `handle_log_level`; otherwise daemon `apply` | `ops/log_level.rs`, `executor/daemon_log_level.rs` |
+| `watch` | Handoff to `handle_watch` | `attachment.rs` |
+| `input` | Handoff to `handle_input` | `input.rs` |
 
-`replace_chat` replies `{ "type": "ok", "chat_run_id": "chat-…" }` after
-retiring the old chat. It preserves the session id, main socket, listener and
-auxiliary sockets. Retirement cancels the persistent chat task, waits for the
-turn's done signal, removes/stops/reaps old run ids, then reserves a new id
-without creating a run. Closed/torn-down sessions reject replacement.
+The session main socket routes through `session.rs::handle_session_op`:
+
+| Op | Handler | Module |
+|---|---|---|
+| `chat` | `handle_chat` | `chat/mod.rs` |
+| `chat_model` | `handle_chat_model` | `ops/model.rs` |
+| `cancel_chat` | `handle_cancel_chat` | `chat/mod.rs` |
+| `compact` | `handle_compact` | `ops/model.rs` |
+| `background` | `handle_session_background` | `session.rs` |
+| `stop` | `handle_session_stop` | `ops/control.rs` |
+| `read_definition` | `handle_read_definition` | `session.rs` |
+| `replace_chat` | `SessionTaskHandle::replace_chat` | `session_task.rs` |
+
+Other session-main ops return an unknown-session-op error. Session auxiliary
+connections accept only `watch` and `input`, using the same attachment handlers.
 
 ### Session background control
 
@@ -137,80 +169,60 @@ without creating a run. Closed/torn-down sessions reject replacement.
 empty list before chat starts. Each row has `id`, `command`, `state` (`running`,
 `exit N`, `killed`, or `stopped`), and numeric `duration_secs`: elapsed while
 running, fixed at completion. `action: "output"` or `"stop"` requires `id`, a
-full command ID or unique prefix, never a URI; replies contain `output` or
-`message`. Unknown/ambiguous IDs fail rather than choosing a command.
+full command ID or unique prefix; replies contain `output` or `message`.
+Unknown or ambiguous IDs fail rather than choosing a command.
 
-Only the owning session's current chat table is accessible. Ignore any
-request-supplied `run_id` as authority. Resolve the run via `get_chat_handle`;
-the driver owns the gremlin outside the parked map during a turn. Read the
-shared table from the registry without accessing or locking that gremlin.
-Without a handle, return the reserved chat ID with the empty startup list.
-Capture the chat identity before awaits
-and return that `run_id` even if replacement happens during the operation, so
-clients can reject stale results. This adds no global op or headless/Task
-background ownership.
+Only the owning session's current chat table is accessible; a request-supplied
+`run_id` is ignored. The reply carries the chat `run_id` captured before any
+await, so clients can reject results from a replaced chat.
 
-The table publishes run-level, turnless `BackgroundStarted` (ID, command, PGID)
-and `BackgroundExited` (ID, command, state, duration) events. These never wake
-the model or attach completion to an old turn. TUI `/bg`, `/bg <id>`, and
-`/bg stop <id>` use this op; authoritative list refreshes reconcile the running
-count after startup, lifecycle events, gaps/reconnect, and clear/replacement.
-Retired-run events and stale replies must be ignored.
+The table publishes turnless `BackgroundStarted` and `BackgroundExited` events.
+They never wake the model. TUI `/bg`, `/bg <id>` and `/bg stop <id>` use this op.
 
-### Live-only passive watch
+### Passive watch
 
 - `watch` uses a dedicated connection: `watched` comes before live frames.
   It does not load prior output or persisted tails.
 - Delivery is lag-tolerant: explicit `lagged` records report gaps without
   backpressuring producers.
-- History comes from the run's StateStore blobs, not watch. Operational log
-  follow reads through `Gremlin::open_log()`.
+- History comes from the run's stored log through `GremlinView::open_log()`,
+  not from watch.
 
 ## Key invariants
 
-- **`RunRegistry` is the only authority on liveness.** A gremlin is "live" iff
-  it has an entry in the map. `StateView` checks the map first, then falls
-  back to persisted state.
-- **Run completion must reach registry cleanup.** Every normal task exit
-  reaches `RunRegistry::handle_run_finished`; stop paths remove and reap
-  the run themselves. Both paths publish terminal state and release log
-  subscriptions.
 - **Session sockets are per-session.** Each TUI session gets a dedicated
   Unix socket (`<session_id>.sock`) for sideline channels (log, watch,
   input). The session id uses a `sess-` prefix to never collide with gremlin
   ids.
-- **Chat gremlins are session-scoped.** A session owns its chat
-  gremlins (in `session_task.rs::SessionState`); they are parked in
-  `chat_gremlins` between turns. A turn
-  removes its gremlin while running and re-inserts it when done.
+- **Chat gremlins are session-scoped.** `session_task.rs::SessionState` owns a
+  session's chat workers. Token restoration and turn clearing check token
+  identity, so stale cleanup can't overwrite a replacement.
 - **Display is not input authority.** Bus display/lifecycle frames carry identity
-  and descriptive `stage_type`, never a writable capability. Agent type does not
-  guarantee backend input support or continued liveness.
-- **Control is exclusive per exact execution.** `session_task::bind_global` and
-  `SessionTaskHandle::bind_input` resolve the live inbox and claim canonical `(run_id, stage_run_id)` in `RunRegistry`; competing
-  global/session input and targeted chat receive `controller_busy`. The claim's
-  release/drop only releases ownership; session closure also releases its claims.
-  A bound `detach` releases the claim immediately: `detached` acknowledges release,
-  and the socket remains open to deliver outstanding final receipts. Neither
-  detach nor disconnect sends resume or other controls.
+  and descriptive `stage_type`, never a writable capability.
+- **Input binds to an exact execution.** `RunRegistry::get_live_input`
+  returns only an interactive handle. `SessionState` owns the trusted chat IDs;
+  the binder checks chat ownership before binding input. Several sessions may
+  bind input to one execution; its inbox orders their inputs in arrival order.
+  `detach` closes the binding; neither detach nor disconnect sends controls.
 - **Input commands are explicit.** A bound connection accepts only `message`,
   `pause`, `step`, `resume`, and `bail`; it cannot retarget a successor execution.
-  Chat input requires the trusted owning session, not a request-supplied session id.
+- **Lock order.** Never await an ID lock or join stop work while holding the run
+  map, and never wait for another ID while holding a stop's ID lock.
 - **The domain event bus is global.** `gremlins::events::init_bus` constructs a
   single `Bus<EventKind>` on first access without starting background tasks.
-  Subscribers filter by run id via `subscribe_run`. Log lines carry an explicit
-  severity; the event layer does not forward them into the `log` crate.
-  The generic `gremlins-magic-bus` crate has no singleton policy.
+  Subscribers filter by run id via `subscribe_run`. The generic
+  `gremlins-magic-bus` crate has no singleton policy.
 
 ## Where to look for…
 
 | You want to … | Look at |
 |---|---|
 | Add a new op handler | Add a function in the appropriate `ops/` sub-module, wire it in `dispatch_op` (`mod.rs`). |
-| Change child launch/stop | `run_registry.rs::RunRegistry::launch_child` / `stop_and_reap` |
+| Change child preparation/launch/stop | `run_registry.rs::RunRegistry::lock_inactive` / `launch_child` / `ChildStop` |
+| Change resume | `run_registry.rs::RunRegistry::resume_run`, `../gremlin/resume.rs::Gremlin::prepare_resume` |
 | Change the event bus | `gremlins::events` (`events/concrete.rs`: `init_bus`, subscriptions, emitters); generic routing in `gremlins-magic-bus` |
 | Understand session lifecycle | `session.rs::run_session_listener` / `handle_session_main`; state in `session_task.rs::SessionState`, accessed through `SessionTaskHandle` |
 | Debug a chat turn | `chat/turn.rs::run_turn` + `chat_handle.rs::ChatGremlinHandle` / `prompt_msg.rs::PromptMsg` |
-| Understand passive watch / exact input | `attachment.rs::handle_watch`, `session_task.rs::bind_global` / `SessionTaskHandle::bind_input`, `input.rs::handle_input`, `run_registry.rs::ControllerClaim` |
-| Read gremlin state for a query | `state_view.rs::state_view_for_id` |
+| Understand passive watch / exact input | `attachment.rs::handle_watch`, `session_task.rs::bind_global` / `SessionTaskHandle::bind_input`, `input.rs::handle_input` |
+| Read gremlin state for a query | `ops/query.rs::state_view_for_id`, `store.rs::resolve_view_for_id`, `RunRegistry::get_run_view` |
 | Change socket/lock protocol | `supervisor` delegates to `crate::executor::socket` |

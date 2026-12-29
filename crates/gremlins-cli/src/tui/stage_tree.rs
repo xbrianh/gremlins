@@ -8,6 +8,7 @@ mod models;
 mod refresh;
 mod tasks;
 mod usage;
+use gremlins::executor::gremlin::ParallelTry;
 use tasks::{Task, Tasks};
 pub(crate) mod view;
 
@@ -64,7 +65,7 @@ pub(crate) enum RowKind {
 }
 
 impl RowKind {
-    fn accepts_children(&self) -> bool {
+    fn supports_children(&self) -> bool {
         matches!(
             self,
             Self::Stage(StageKind::Sequence(label) | StageKind::Parallel(label))
@@ -130,7 +131,17 @@ pub(crate) enum RowKey {
     },
 }
 
-pub(super) type RowScopes = Vec<(RowKey, Vec<CorrId>)>;
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum RowUsageQuery {
+    Scope(CorrId),
+    Stage {
+        run: String,
+        path: String,
+        descendants: Vec<CorrId>,
+    },
+}
+
+pub(super) type RowScopes = Vec<(RowKey, RowUsageQuery)>;
 
 impl RowKey {
     fn scope(&self, run_id: &str) -> CorrId {
@@ -261,6 +272,7 @@ pub(crate) struct StageTree {
     /// Child runs whose structural parent awaits fresher parallel metadata.
     unresolved: Vec<(String, Status)>,
     wants_tries: bool,
+    tries_failed: bool,
     pub(crate) usage: UsageRefresh,
     usage_cache: view::UsageCache,
     cached_row_scopes: RowScopes,
@@ -299,9 +311,13 @@ impl StageTree {
             live: HashSet::new(),
             unresolved: Vec::new(),
             wants_tries: false,
+            tries_failed: false,
             usage: UsageRefresh::default(),
             usage_cache: view::UsageCache::default(),
-            cached_row_scopes: vec![(RowKey::Root, vec![CorrId::new().with_run(run_id.as_str())])],
+            cached_row_scopes: vec![(
+                RowKey::Root,
+                RowUsageQuery::Scope(CorrId::new().with_run(run_id.as_str())),
+            )],
         }
     }
 
@@ -369,7 +385,7 @@ impl StageTree {
         self.loaded = true;
         let pending_tasks = self.tasks.drain_pending();
         for task in pending_tasks {
-            if self.accepts_task(&task.path) {
+            if self.contains_task_path(&task.path) {
                 self.tasks.record(task);
             }
         }
@@ -405,17 +421,21 @@ impl StageTree {
         });
     }
 
-    /// Correlation-prefix unions in display order, including structurally attached children.
-    pub(crate) fn row_scopes(&self) -> RowScopes {
+    /// Usage queries in display order, including structurally attached children.
+    pub(super) fn row_scopes(&self) -> RowScopes {
         self.rows
             .iter()
             .enumerate()
             .map(|(index, row)| {
-                let mut scopes = vec![row.key.scope(&self.run_id)];
-                if matches!(row.key, RowKey::Stage(_)) {
-                    scopes.extend(self.descendant_child_scopes(index));
-                }
-                (row.key.clone(), scopes)
+                let query = match &row.key {
+                    RowKey::Stage(path) => RowUsageQuery::Stage {
+                        run: self.run_id.clone(),
+                        path: path.clone(),
+                        descendants: self.descendant_child_scopes(index).collect(),
+                    },
+                    _ => RowUsageQuery::Scope(row.key.scope(&self.run_id)),
+                };
+                (row.key.clone(), query)
             })
             .collect()
     }
@@ -447,7 +467,7 @@ impl StageTree {
         self.usage.request();
     }
 
-    pub(crate) fn take_usage_request(&mut self) -> Option<RowScopes> {
+    pub(super) fn take_usage_request(&mut self) -> Option<RowScopes> {
         self.usage
             .take(self.loaded)
             .then(|| self.cached_row_scopes.clone())
@@ -458,23 +478,37 @@ impl StageTree {
     }
 
     /// Install persisted parallel-group metadata and retry unresolved children.
-    pub(crate) fn set_tries(&mut self, tries: Option<&Value>) {
+    pub(crate) fn set_tries(&mut self, tries: Option<&Vec<ParallelTry>>) {
         self.tries = tries
-            .and_then(Value::as_object)
             .into_iter()
             .flatten()
-            .filter_map(|(usage, entry)| {
-                Some((
-                    usage.replace('/', &HIERARCHY_SEPARATOR.to_string()),
-                    entry.get("group")?.as_str()?.to_owned(),
-                    entry.get("ordinal")?.as_u64()?,
-                ))
+            .map(|entry| {
+                (
+                    entry.path.join(&HIERARCHY_SEPARATOR.to_string()),
+                    entry.group.clone(),
+                    entry.ordinal,
+                )
             })
             .collect();
         self.wants_tries = false;
         for (run, status) in std::mem::take(&mut self.unresolved) {
             self.apply_status(RowKey::Child(run), status, true);
         }
+    }
+
+    pub(crate) fn refresh_tries(
+        &mut self,
+        result: Result<Option<Vec<ParallelTry>>, String>,
+    ) -> Result<(), String> {
+        match result {
+            Ok(tries) => self.set_tries(tries.as_ref()),
+            Err(error) => {
+                self.tries_failed = true;
+                self.wants_tries = false;
+                return Err(error);
+            }
+        }
+        Ok(())
     }
 
     /// True once per batch of children that could not be placed structurally.
@@ -524,7 +558,7 @@ impl StageTree {
         let tasks: Vec<_> = statuses
             .tasks
             .into_iter()
-            .filter(|task| !self.loaded || self.accepts_task(&task.path))
+            .filter(|task| !self.loaded || self.contains_task_path(&task.path))
             .collect();
         let mut reconcile: HashSet<_> = tasks
             .iter()
@@ -730,7 +764,7 @@ impl StageTree {
         }
     }
 
-    fn accepts_task(&self, path: &str) -> bool {
+    fn contains_task_path(&self, path: &str) -> bool {
         self.rows.iter().any(|row| {
             matches!(&row.key, RowKey::Stage(p) if p == path)
                 && row.kind == RowKind::Stage(StageKind::Agent)
@@ -782,7 +816,7 @@ impl StageTree {
             record.ts,
         );
         if self.loaded {
-            if self.accepts_task(path) && self.tasks.record(task) {
+            if self.contains_task_path(path) && self.tasks.record(task) {
                 self.executions_changed();
             }
         } else {
@@ -914,7 +948,7 @@ impl StageTree {
                         None => self.unresolved.push((run.clone(), status)),
                     }
                 }
-                self.wants_tries = true;
+                self.wants_tries = !self.tries_failed;
                 return true;
             };
             {
@@ -1191,7 +1225,7 @@ impl StageTree {
             .filter(|&index| {
                 let row = &self.rows[index];
                 matches!(row.key, RowKey::Stage(_))
-                    && row.kind.accepts_children()
+                    && row.kind.supports_children()
                     && row.name == group
             })
             .collect();
@@ -1721,7 +1755,7 @@ mod tests {
     }
 
     fn repeated_definition() -> StaticDefinition {
-        StaticDefinition::deserialize_owned(
+        StaticDefinition::from_expanded_bytes(
             &serde_json::to_vec(&json!({
                 "name": "repeat", "default_model": "openai/true",
                 "stages": [{"name": "loop", "type": "sequence", "max-iterations": 3, "body": [
@@ -1779,7 +1813,7 @@ mod tests {
     fn watch_enter_resolves_exact_tree_conversations() {
         use crate::tui::app::{ActiveRun, App, Target};
 
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         app.active_runs
             .insert("run".into(), ActiveRun::new("running"));
         app.watch_selection = Some("run".into());
@@ -1874,19 +1908,24 @@ mod tests {
                 .find(|(key, _)| *key == execution_key("loop.work", "b"))
                 .unwrap()
                 .1,
-            vec![CorrId::new()
-                .with_run("run")
-                .with_stage("loop.work")
-                .with_stage_run_id("b")]
+            RowUsageQuery::Scope(
+                CorrId::new()
+                    .with_run("run")
+                    .with_stage("loop.work")
+                    .with_stage_run_id("b")
+            )
         );
         assert_eq!(
             scopes
                 .iter()
                 .find(|(key, _)| *key == RowKey::Stage("loop".into()))
                 .unwrap()
-                .1
-                .len(),
-            1
+                .1,
+            RowUsageQuery::Stage {
+                run: "run".into(),
+                path: "loop".into(),
+                descendants: vec![]
+            }
         );
         tree.cursor = execution_key("loop.work", "a");
         tree.observe(&execution_boundary("loop.work", "c", true));
@@ -2135,25 +2174,43 @@ mod tests {
         let scopes: HashMap<_, _> = tree.row_scopes().into_iter().collect();
         let root = CorrId::new().with_run("root");
         let child = CorrId::new().with_run("root.fork.0.a");
-        assert_eq!(scopes[&RowKey::Root], vec![root.clone()]);
+        assert_eq!(scopes[&RowKey::Root], RowUsageQuery::Scope(root.clone()));
         assert_eq!(
             scopes[&RowKey::Stage("outer".into())],
-            vec![
-                root.clone().with_stage("outer"),
-                child.clone(),
-                CorrId::new().with_run("root.fork.0.b"),
-            ]
+            RowUsageQuery::Stage {
+                run: "root".into(),
+                path: "outer".into(),
+                descendants: vec![child.clone(), CorrId::new().with_run("root.fork.0.b")],
+            }
         );
-        assert_eq!(scopes[&RowKey::Stage("outer.fork".into())].len(), 3);
+        assert_eq!(
+            scopes[&RowKey::Stage("outer.fork".into())],
+            RowUsageQuery::Stage {
+                run: "root".into(),
+                path: "outer.fork".into(),
+                descendants: vec![child.clone(), CorrId::new().with_run("root.fork.0.b")],
+            }
+        );
         assert_eq!(
             scopes[&RowKey::Stage("outer.work".into())],
-            vec![root.clone().with_stage("outer.work")]
+            RowUsageQuery::Stage {
+                run: "root".into(),
+                path: "outer.work".into(),
+                descendants: vec![]
+            }
         );
         assert_eq!(
             scopes[&RowKey::Stage("last".into())],
-            vec![root.with_stage("last")]
+            RowUsageQuery::Stage {
+                run: "root".into(),
+                path: "last".into(),
+                descendants: vec![]
+            }
         );
-        assert_eq!(scopes[&RowKey::Child("root.fork.0.a".into())], vec![child]);
+        assert_eq!(
+            scopes[&RowKey::Child("root.fork.0.a".into())],
+            RowUsageQuery::Scope(child)
+        );
         let mut collision = tree.rows[1].clone();
         collision.key = RowKey::Stage("root.fork.0.a".into());
         collision.path = "root.fork.0.a".into();
@@ -2192,7 +2249,7 @@ mod tests {
     }
 
     fn definition() -> StaticDefinition {
-        StaticDefinition::deserialize_owned(
+        StaticDefinition::from_expanded_bytes(
             &serde_json::to_vec(&json!({
                 "name": "test", "default_model": "openai/true",
                 "stages": [{"name":"outer", "type":"sequence", "body":[
@@ -2236,7 +2293,7 @@ mod tests {
         tree.load(&definition());
         tree.observe_record(&record("outer.fork", "b", true, 15));
 
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         app.active_runs.insert(
             "run".into(),
             ActiveRun {
@@ -2245,7 +2302,7 @@ mod tests {
             },
         );
         let paint = |tree: &StageTree, seconds: i64| {
-            let mut ctx = render_context(&app, "0");
+            let mut ctx = render_context(&app, "0", None, |_| false);
             ctx.watch_tree = Some(tree);
             ctx.now = chrono::DateTime::from_timestamp(seconds, 0).unwrap();
             let area = Rect::new(0, 0, 120, tree.rows.len() as u16 + 1);
@@ -2293,7 +2350,7 @@ mod tests {
 
     #[test]
     fn inspect_plan_investigate_publish_flatten_and_lifecycle() {
-        let definition = StaticDefinition::deserialize_owned(
+        let definition = StaticDefinition::from_expanded_bytes(
             &serde_json::to_vec(&json!({
                 "name": "test", "default_model": "openai/true",
                 "stages": [
@@ -2588,7 +2645,7 @@ mod tests {
 
     #[test]
     fn executor_child_ids_resolve_repeated_groups_via_persisted_tries() {
-        let definition = StaticDefinition::deserialize_owned(
+        let definition = StaticDefinition::from_expanded_bytes(
             &serde_json::to_vec(&json!({
                 "name": "test", "default_model": "openai/true",
                 "stages": [
@@ -2609,10 +2666,18 @@ mod tests {
         tree.observe(&boundary("A.fork.2.x", "x", true));
         assert!(!tree.rows.iter().any(|row| row.kind == RowKind::Child));
         assert!(tree.take_tries_request());
-        tree.set_tries(Some(&json!({
-            "a/fork": {"scope":"s","attempt":"t","group":"fork","ordinal":1},
-            "b/fork": {"scope":"s","attempt":"t","group":"fork","ordinal":2},
-        })));
+        tree.set_tries(Some(&vec![
+            ParallelTry {
+                path: vec!["a".into(), "fork".into()],
+                group: "fork".into(),
+                ordinal: 1,
+            },
+            ParallelTry {
+                path: vec!["b".into(), "fork".into()],
+                group: "fork".into(),
+                ordinal: 2,
+            },
+        ]));
         let paths: Vec<_> = tree.rows.iter().map(|row| row.path.as_str()).collect();
         assert_eq!(paths, ["", "a", "a.fork", "b", "b.fork", "A.fork.2.x"]);
         tree.observe(&boundary("A.fork.1.y", "x", true));

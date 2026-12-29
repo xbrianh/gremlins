@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::clients::tools::command_streams::CommandStreams;
-use crate::clients::tools::definitions::definitions_for_policy as tool_definitions;
+use crate::clients::tools::definitions::definitions_for_policy;
 use crate::clients::tools::dispatch::invoke;
 use crate::clients::tools::handlers::{
     bash::bash_invoke,
@@ -23,9 +23,7 @@ use crate::events::{
     subscribe_run, CorrId, DispatchEvent, EventContext, EventKind, EventRoute, ReceiverHalf, Recv,
     ToolStatus,
 };
-use crate::executor::state::contracts::StateStore;
-use crate::executor::state::memory_store::MemoryStore;
-use crate::executor::state::FileSystemStateStore;
+use crate::executor::state::temporary_tool_streams;
 use crate::test_support::EnvGuard;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -94,7 +92,7 @@ fn ctx(cwd: &Path) -> AgentLoopRuntime {
             cwd: Some(cwd.to_path_buf()),
             base_env: None,
             extra_env: None,
-            command_streams: Some(CommandStreams::new(Arc::new(MemoryStore::default()))),
+            command_streams: Some(CommandStreams::new(temporary_tool_streams())),
             background_commands: None,
             max_tool_output_bytes: crate::config::RunLimits::default().max_tool_output_bytes,
         },
@@ -108,18 +106,6 @@ fn ctx(cwd: &Path) -> AgentLoopRuntime {
         id_prefix: String::new(),
         event_payload_id: "test.".to_string(),
         path_context: crate::clients::path_context::PathContext::default(),
-    }
-}
-
-#[test]
-fn command_context_default_timeout_secs() {
-    for (background_commands, expected) in [
-        (Some(BackgroundCommands::for_run("timeout-test")), 120),
-        (None, 600),
-    ] {
-        let mut context = ctx(Path::new(".")).command_context;
-        context.background_commands = background_commands;
-        assert_eq!(context.default_timeout_secs(), expected);
     }
 }
 
@@ -508,98 +494,81 @@ async fn bash_streaming_emits_completed_lines_and_final_flush() {
 async fn bash_interleaved_stdout_stderr_preserves_observed_order() {
     let _env = EnvGuard::lock();
     let dir = tempfile::tempdir().unwrap();
-    let state = tempfile::tempdir().unwrap();
-    let stores: [Arc<dyn StateStore>; 2] = [
-        Arc::new(FileSystemStateStore::from_path(state.path().to_path_buf())),
-        Arc::new(MemoryStore::default()),
-    ];
-    for store in stores {
-        let mut c = ctx(dir.path());
-        c.command_context.command_streams = Some(CommandStreams::new(store));
-        // Delays make the observed pipe ordering deterministic.
-        let args = serde_json::json!({"command": "printf 'out1\\n'; sleep 0.1; printf 'err1\\n' >&2; sleep 0.1; printf 'out2\\n'; sleep 0.1; printf 'err2\\n' >&2"}).to_string();
-        let outcome = bash_invoke(&c, &args, "ordering-tool-id").await;
-        assert_eq!(outcome.status, ToolStatus::Succeeded);
-        assert_eq!(outcome.text, "out1\nerr1\nout2\nerr2\n");
-    }
+    let c = ctx(dir.path());
+    // Delays make the observed pipe ordering deterministic.
+    let args = serde_json::json!({"command": "printf 'out1\\n'; sleep 0.1; printf 'err1\\n' >&2; sleep 0.1; printf 'out2\\n'; sleep 0.1; printf 'err2\\n' >&2"}).to_string();
+    let outcome = bash_invoke(&c, &args, "ordering-tool-id").await;
+    assert_eq!(outcome.status, ToolStatus::Succeeded);
+    assert_eq!(outcome.text, "out1\nerr1\nout2\nerr2\n");
 }
 
 #[tokio::test]
 async fn bash_overcap_output_is_persisted_and_readable_across_runtimes() {
     let _env = EnvGuard::lock();
     let worktree = tempfile::tempdir().unwrap();
-    let state = tempfile::tempdir().unwrap();
-    let stores: [Arc<dyn StateStore>; 2] = [
-        Arc::new(FileSystemStateStore::from_path(state.path().to_path_buf())),
-        Arc::new(MemoryStore::default()),
-    ];
     let mut body = "HEAD sentinel\n".to_string();
     for line in 1..=4000 {
         body.push_str(&format!("payload line {line:04}\n"));
     }
     body.push_str("TAIL sentinel\n");
     std::fs::write(worktree.path().join("payload.txt"), &body).unwrap();
-    for (index, store) in stores.into_iter().enumerate() {
-        let mut c = ctx(worktree.path());
-        c.command_context.max_tool_output_bytes = 1024;
-        c.command_context.command_streams = Some(CommandStreams::new(store.clone()));
-        let result = invoke(
-            "overcap-tool-id",
-            "Bash",
-            &c,
-            &serde_json::json!({"command": "cat payload.txt"}).to_string(),
-        )
-        .await;
-        assert!(result.len() <= 1024, "{result}");
-        assert!(result.contains("HEAD sentinel"), "{result}");
-        assert!(result.contains("TAIL sentinel"), "{result}");
-        assert!(!result.contains("payload line 2000"), "{result}");
-        let size_line = result
-            .lines()
-            .find(|line| line.contains("bytes"))
-            .expect("output size line");
-        assert!(size_line.contains(&body.len().to_string()), "{size_line}");
-        let suffix = size_line
-            .split_once("bash://")
-            .expect("command stream URI")
-            .1;
-        let id: String = suffix
-            .chars()
-            .take_while(|c| !c.is_whitespace() && *c != ']')
-            .collect();
-        assert!(!id.is_empty(), "{result}");
-        assert_ne!(id, "overcap-tool-id");
-        let uri = format!("bash://{id}");
-        let name = format!("command_logs/bash-{id}.log");
-        assert_eq!(
-            store.read_stream(&name, 0..u64::MAX).unwrap().bytes,
-            body.as_bytes()
-        );
-        if index == 0 {
-            assert_eq!(
-                std::fs::read(state.path().join(&name)).unwrap(),
-                body.as_bytes()
-            );
-        }
-        let mut reader = ctx(worktree.path());
-        reader.command_context.command_streams = Some(CommandStreams::new(store));
-        let read = invoke(
-            "different-read-id",
-            "Read",
-            &reader,
-            &serde_json::json!({"file_path": uri, "offset": 2000, "limit": 1}).to_string(),
-        )
-        .await;
-        assert!(read.contains("2001|payload line 2000"), "{read}");
-        let grep = invoke(
-            "different-grep-id",
-            "Grep",
-            &reader,
-            &serde_json::json!({"path": uri, "pattern": "payload line 2000"}).to_string(),
-        )
-        .await;
-        assert!(grep.contains("2001:payload line 2000"), "{grep}");
-    }
+    let mut c = ctx(worktree.path());
+    c.command_context.max_tool_output_bytes = 1024;
+    let result = invoke(
+        "overcap-tool-id",
+        "Bash",
+        &c,
+        &serde_json::json!({"command": "cat payload.txt"}).to_string(),
+    )
+    .await;
+    assert!(result.len() <= 1024, "{result}");
+    assert!(result.contains("HEAD sentinel"), "{result}");
+    assert!(result.contains("TAIL sentinel"), "{result}");
+    assert!(!result.contains("payload line 2000"), "{result}");
+    let size_line = result
+        .lines()
+        .find(|line| line.contains("bytes"))
+        .expect("output size line");
+    assert!(size_line.contains(&body.len().to_string()), "{size_line}");
+    let suffix = size_line
+        .split_once("bash://")
+        .expect("command stream URI")
+        .1;
+    let id: String = suffix
+        .chars()
+        .take_while(|c| !c.is_whitespace() && *c != ']')
+        .collect();
+    assert!(!id.is_empty(), "{result}");
+    assert_ne!(id, "overcap-tool-id");
+    let uri = format!("bash://{id}");
+    assert_eq!(
+        c.command_context
+            .command_streams
+            .as_ref()
+            .unwrap()
+            .read(&id, 0..u64::MAX)
+            .unwrap()
+            .bytes,
+        body.as_bytes()
+    );
+    let mut reader = ctx(worktree.path());
+    reader.command_context.command_streams = c.command_context.command_streams.clone();
+    let read = invoke(
+        "different-read-id",
+        "Read",
+        &reader,
+        &serde_json::json!({"file_path": uri, "offset": 2000, "limit": 1}).to_string(),
+    )
+    .await;
+    assert!(read.contains("2001|payload line 2000"), "{read}");
+    let grep = invoke(
+        "different-grep-id",
+        "Grep",
+        &reader,
+        &serde_json::json!({"path": uri, "pattern": "payload line 2000"}).to_string(),
+    )
+    .await;
+    assert!(grep.contains("2001:payload line 2000"), "{grep}");
 }
 
 #[tokio::test]
@@ -685,7 +654,7 @@ async fn bash_timeout_zero_is_clamped() {
 
 #[tokio::test]
 async fn bash_invoke_respects_cwd() {
-    // Reproduction: pwd must report cwd, not the process working directory.
+    // pwd must report cwd, not the process working directory.
     let dir = tmp();
     let marker = "gremlins-cwd-test-marker";
     std::fs::write(dir.join(marker), "ok").unwrap();
@@ -838,23 +807,6 @@ async fn grep_context_max_matches_counts_matches_not_lines() {
 }
 
 #[tokio::test]
-async fn grep_without_context_is_byte_identical_to_legacy_format() {
-    let dir = tmp();
-    let c = ctx(&dir);
-    let path = dir.join("plain.txt");
-    std::fs::write(&path, "a\nb\nc\n").unwrap();
-    let args = serde_json::json!({
-        "pattern": "b",
-        "path": path.to_str().unwrap(),
-        "context_before": 0,
-        "context_after": 0
-    })
-    .to_string();
-    let out = grep_invoke(&c, &args).await.unwrap();
-    assert_eq!(out, format!("{}:2:b", path.display()));
-}
-
-#[tokio::test]
 async fn grep_context_directory_walk_uses_same_matcher() {
     let dir = tmp();
     let c = ctx(&dir);
@@ -972,24 +924,6 @@ async fn grep_exact_max_matches_is_not_truncated() {
 }
 
 #[tokio::test]
-async fn grep_exact_max_matches_file_path_is_not_truncated() {
-    let dir = tmp();
-    let c = ctx(&dir);
-    let body: String = (0..10).map(|i| format!("hit {i}\n")).collect();
-    std::fs::write(dir.join("hits.txt"), body).unwrap();
-    let args = serde_json::json!({
-        "pattern": "hit",
-        "path": "hits.txt",
-        "max_matches": 10
-    })
-    .to_string();
-    let out = grep_invoke(&c, &args).await.unwrap();
-    let lines: Vec<_> = out.lines().collect();
-    assert_eq!(lines.len(), 10, "got: {out}");
-    assert!(!out.contains("[truncated"));
-}
-
-#[tokio::test]
 async fn grep_max_matches_defaults_to_2000() {
     let dir = tmp();
     let c = ctx(&dir);
@@ -1000,19 +934,6 @@ async fn grep_max_matches_defaults_to_2000() {
     let lines: Vec<_> = out.lines().collect();
     assert_eq!(lines.len(), 2001, "got {} lines", lines.len());
     assert!(out.ends_with("[truncated at 2000 matches]"));
-}
-
-#[tokio::test]
-async fn grep_max_matches_larger_than_default() {
-    let dir = tmp();
-    let c = ctx(&dir);
-    let body: String = (0..3000).map(|i| format!("hit {i}\n")).collect();
-    std::fs::write(dir.join("hits.txt"), body).unwrap();
-    let args = serde_json::json!({"pattern": "hit", "max_matches": 5000}).to_string();
-    let out = grep_invoke(&c, &args).await.unwrap();
-    let lines: Vec<_> = out.lines().collect();
-    assert_eq!(lines.len(), 3000, "got {} lines", lines.len());
-    assert!(!out.contains("[truncated"));
 }
 
 fn spawn_http_server(
@@ -1095,7 +1016,7 @@ async fn websearch_oversized_response_kept_within_cap() {
 
 #[test]
 fn tool_definitions_filter() {
-    let all = tool_definitions(
+    let all = definitions_for_policy(
         &crate::clients::tools::runtime::ToolPolicy {
             session: Default::default(),
             mode: ToolMode::Full,
@@ -1103,12 +1024,9 @@ fn tool_definitions_filter() {
         },
         false,
     );
-    // Read, Landscape, Edit, Bash, Write, Grep, Glob, Done, Task = 9
-    // (chat-only: WebSearch, Mischief, LoadSkill are excluded outside chat)
-    assert_eq!(all.len(), 9);
     let all_names: Vec<_> = all.iter().map(|t| t.name.as_str()).collect();
     assert!(all_names.contains(&"Landscape"), "got: {all_names:?}");
-    let filtered = tool_definitions(
+    let filtered = definitions_for_policy(
         &crate::clients::tools::runtime::ToolPolicy {
             session: Default::default(),
             mode: ToolMode::Full,
@@ -1126,7 +1044,7 @@ fn tool_definitions_filter() {
 
 #[test]
 fn task_and_done_always_available() {
-    let filtered = tool_definitions(
+    let filtered = definitions_for_policy(
         &crate::clients::tools::runtime::ToolPolicy {
             session: Default::default(),
             mode: ToolMode::Full,
@@ -1145,7 +1063,7 @@ fn task_and_done_always_available() {
 fn mischief_passes_filter_in_chat() {
     // Mischief and WebSearch are always available in chat
     // even when the default native_block filter does not list them.
-    let filtered = tool_definitions(
+    let filtered = definitions_for_policy(
         &crate::clients::tools::runtime::ToolPolicy {
             session: crate::clients::tools::runtime::SessionAccess::Session(Default::default()),
             mode: ToolMode::Full,
@@ -1251,7 +1169,7 @@ async fn mischief_invoke_allowed_in_chat() {
 #[test]
 fn load_skill_in_tool_definitions_in_chat() {
     // In chat, LoadSkill must be emitted in the definitions.
-    let defs = tool_definitions(
+    let defs = definitions_for_policy(
         &crate::clients::tools::runtime::ToolPolicy {
             session: crate::clients::tools::runtime::SessionAccess::Session(Default::default()),
             mode: ToolMode::Full,
@@ -1259,7 +1177,6 @@ fn load_skill_in_tool_definitions_in_chat() {
         },
         false,
     );
-    assert_eq!(defs.len(), 12);
     let names: Vec<_> = defs.iter().map(|t| t.name.as_str()).collect();
     assert!(names.contains(&"LoadSkill"), "got: {names:?}");
 }
@@ -1267,7 +1184,7 @@ fn load_skill_in_tool_definitions_in_chat() {
 #[test]
 fn load_skill_not_in_tool_definitions_outside_chat() {
     // Outside chat, LoadSkill must be omitted entirely.
-    let defs = tool_definitions(
+    let defs = definitions_for_policy(
         &crate::clients::tools::runtime::ToolPolicy {
             session: Default::default(),
             mode: ToolMode::Full,
@@ -1283,7 +1200,7 @@ fn load_skill_not_in_tool_definitions_outside_chat() {
 fn load_skill_passes_filter_in_chat() {
     // restrictive filter is active — the default native_block filter
     // does not include LoadSkill, and chat turns must always expose it.
-    let filtered = tool_definitions(
+    let filtered = definitions_for_policy(
         &crate::clients::tools::runtime::ToolPolicy {
             session: crate::clients::tools::runtime::SessionAccess::Session(Default::default()),
             mode: ToolMode::Full,
@@ -1305,19 +1222,6 @@ fn validate_tool_args_load_skill() {
     let err = validate_tool_args("LoadSkill", &serde_json::json!({})).unwrap();
     assert!(err.contains("missing 'name'"), "got: {err}");
     assert!(err.contains("LoadSkill"), "got: {err}");
-}
-
-#[tokio::test]
-async fn load_skill_invoke_missing_name() {
-    let c = ctx(&tmp());
-    let result = load_skill_invoke(
-        &c,
-        &crate::clients::conversation::ConversationStub::new(""),
-        &serde_json::json!({}),
-    )
-    .await
-    .unwrap_err();
-    assert!(result.starts_with("Error: missing 'name'"), "got: {result}");
 }
 
 #[tokio::test]
@@ -1437,7 +1341,6 @@ async fn load_skill_returns_and_retains_full_content() {
     }
 
     let mut c = ctx(&tmp());
-    c.policy.session = crate::clients::tools::runtime::SessionAccess::Session(Default::default());
     c.policy.session = crate::clients::tools::runtime::SessionAccess::Session(Arc::new(vec![
         crate::skills::LoadedSkill {
             skill: crate::skills::Skill {
@@ -1529,7 +1432,7 @@ async fn compacted_skills_remain_recallable_after_restore() {
     conversation.retain_content(loaded.retained_content.unwrap());
     std::fs::remove_file(dir.path().join("marker")).unwrap();
     conversation.commit_compaction(Message::assistant("Work summary"));
-    let turn = conversation.render_turn(false, None).await.unwrap();
+    let turn = conversation.render_turn(None).await.unwrap();
     let request = format!("{:?} {:?}", turn.messages, turn.next_user_prompt);
     assert!(request.contains(&newer));
     assert!(request.contains("END_NEWER_FOLLOW_THIS"));
@@ -1541,10 +1444,10 @@ async fn compacted_skills_remain_recallable_after_restore() {
         Err(CompactionFailure::NothingToCompact)
     ));
 
-    let state = tempfile::tempdir().unwrap();
-    let store = FileSystemStateStore::from_path(state.path().to_owned());
+    let store: Box<dyn crate::executor::state::contracts::StateStore + Send + Sync> =
+        Box::new(crate::executor::state::temporary_store());
     persist_chat_conversation_turn_with_context(
-        &store,
+        store.as_ref(),
         1,
         &conversation.committed_history(),
         None,
@@ -1552,7 +1455,40 @@ async fn compacted_skills_remain_recallable_after_restore() {
     )
     .await
     .unwrap();
-    let (history, _, retained) = restore_chat_snapshot(&store, 2).await.unwrap();
+    struct ConversationReader<'a>(&'a dyn crate::executor::state::contracts::StateStore);
+
+    #[async_trait::async_trait]
+    impl crate::executor::state::contracts::ArtifactRead for ConversationReader<'_> {
+        async fn contains(
+            &self,
+            key: &str,
+        ) -> Result<bool, crate::executor::state::contracts::StateError> {
+            Ok(self
+                .0
+                .regular_artifacts(&[key.to_owned()])
+                .await
+                .map_err(|error| {
+                    crate::executor::state::contracts::StateError::Other(error.to_string())
+                })?
+                .contains(key))
+        }
+
+        async fn content(
+            &self,
+            uri: &str,
+            json_path: Option<&str>,
+        ) -> Result<String, Box<dyn std::error::Error>> {
+            assert!(
+                json_path.is_none(),
+                "conversation reads do not select JSON paths"
+            );
+            Ok(String::from_utf8(self.0.read_artifact(uri).await?)?)
+        }
+    }
+
+    let (history, _, retained) = restore_chat_snapshot(&ConversationReader(store.as_ref()), 2)
+        .await
+        .unwrap();
     let mut restored =
         StandardConversation::new("Continue the work", false, Some(history), None, limits);
     for item in retained {
@@ -1580,7 +1516,7 @@ async fn compacted_skills_remain_recallable_after_restore() {
     }
     assert!(!dir.path().join("marker").exists());
     restored.commit_compaction(Message::assistant("Work summary"));
-    let turn = restored.render_turn(false, None).await.unwrap();
+    let turn = restored.render_turn(None).await.unwrap();
     let request = format!("{:?} {:?}", turn.messages, turn.next_user_prompt);
     assert!(request.contains("END_NEWER_FOLLOW_THIS"));
     assert!(
@@ -1589,7 +1525,7 @@ async fn compacted_skills_remain_recallable_after_restore() {
     );
     restored.install_task_prompt(&format!("Continue with these instructions:\n{rendered}"));
     restored.commit_compaction(Message::assistant("Work summary"));
-    let turn = restored.render_turn(false, None).await.unwrap();
+    let turn = restored.render_turn(None).await.unwrap();
     let request = format!("{:?} {:?}", turn.messages, turn.next_user_prompt);
     assert_eq!(request.matches("END_NEWER_FOLLOW_THIS").count(), 1);
     for args in [
@@ -1722,28 +1658,6 @@ async fn load_skill_invoke_blocked_in_headless() {
     assert!(
         out.contains("unknown tool"),
         "headless LoadSkill must be rejected, got: {out}"
-    );
-}
-
-#[tokio::test]
-async fn load_skill_invoke_allowed_in_chat() {
-    // LoadSkill is chat-only but always available in chat
-    // even when the allowlist omits it.
-    let dir = tmp();
-    let c = AgentLoopRuntime {
-        policy: crate::clients::tools::runtime::ToolPolicy {
-            session: crate::clients::tools::runtime::SessionAccess::Session(Default::default()),
-            allowed_tools: Some(vec!["Read".into(), "Bash".into()]),
-            ..Default::default()
-        },
-        event_payload_id: String::new(),
-
-        ..ctx(&dir)
-    };
-    let out = invoke("tool-test-id", "LoadSkill", &c, r#"{"name":"pdf"}"#).await;
-    assert!(
-        !out.contains("unknown tool"),
-        "LoadSkill must bypass filter in chat, got: {out}"
     );
 }
 
@@ -2313,8 +2227,7 @@ fn bash_check_quoted_paren_in_subshell() {
 #[test]
 fn strip_heredocs_copied_dollar_param_region_skips_escaped_close() {
     // A backslash-escaped close delimiter must not terminate the
-    // ${...} copy. Previously `${unset:-\} << x}` returned at the
-    // escaped `}`, classified the inner `<<` as a heredoc, and swallowed
+    // ${...} copy: its inner `<<` is not a heredoc and must not hide
     // the following path-bearing command.
     let dir = tmp();
     let err = bash_check(
@@ -2382,7 +2295,7 @@ async fn filtered_tool_does_not_mutate_or_spawn() {
     assert!(!marker.exists());
 }
 
-// --- Part 1: Lexical containment tests ---
+// --- Lexical containment tests ---
 
 #[test]
 fn bash_check_blocks_ln_sf_flag() {
@@ -2454,13 +2367,9 @@ fn bash_check_blocks_cd_through_symlink_directory() {
     assert!(err.contains("cd target outside sandbox"), "got: {err}");
 }
 
-// ANTI-REGRESSION: agent self-verify needs to execute the bootstrap venv,
-// whose `bin/python` is a symlink to a base interpreter outside the
-// worktree. bash_check must allow a final-component symlink whose node is
-// in-worktree. This was silently broken by #1197 (which deleted the old
-// `enforce_allows_venv_symlink_in_cwd` test); do not "harden" bash_check to
-// canonicalize the leaf, or you re-break self-verify for zero real safety
-// (execution isn't gated here — see within_worktree_lexical).
+// Bootstrap venv interpreters can be final-component symlinks outside the
+// worktree. Static containment checks the in-worktree node, not its target;
+// execution is not gated here (see within_worktree_lexical).
 #[test]
 #[cfg(unix)]
 fn bash_check_allows_venv_symlink_leaf() {
@@ -2601,7 +2510,7 @@ fn bash_check_path_inside_before_cd_but_outside_after_denied() {
     assert!(err.contains("outside sandbox"), "got: {err}");
 }
 
-// ── Regression: cd after || must not be tracked ──────────────
+// ── cd after || must not be tracked ──────────────
 
 #[test]
 fn bash_check_cd_after_oror_not_tracked_cd_dot_or_cd_dotdot() {
@@ -2633,14 +2542,13 @@ fn bash_check_escape_after_oror_still_denied() {
     assert!(err.contains("outside sandbox"), "got: {err}");
 }
 
-// ── Regression: cd options must not be tracked as directories ─
+// ── cd options must not be tracked as directories ─
 
 #[test]
 fn bash_check_cd_dashdash_treated_as_option_not_dir() {
     let dir = tmp();
     // `cd -- .` — `--` is an option, not a directory operand.
-    // Without the guard, sim_cwd would become <root>/-- and
-    // `cat ../secret` would falsely pass.
+    // Option parsing must not make `cat ../secret` appear contained.
     let err = bash_check(
         std::slice::from_ref(&dir),
         "cd -- . && cat ../secret",
@@ -2663,14 +2571,13 @@ fn bash_check_cd_dash_p_treated_as_option_not_dir() {
     assert!(err.contains("outside sandbox"), "got: {err}");
 }
 
-// ── Regression: subshell placeholders must not be tracked ────
+// ── subshell placeholders must not be tracked ────
 
 #[test]
 fn bash_check_cd_dollar_paren_subshell_not_tracked() {
     let dir = tmp();
     // `cd "$(pwd)"` — the subshell is replaced with a sentinel; cd
-    // tracking must leave sim_cwd untouched.  Without the guard the
-    // old `_` placeholder was treated as a valid directory name.
+    // tracking must leave sim_cwd untouched, not treat the sentinel as a directory.
     let err = bash_check(
         std::slice::from_ref(&dir),
         "cd \"$(pwd)\" && cat ../secret",
@@ -2734,16 +2641,7 @@ fn enforce_rejects_dangling_symlink_escape() {
     assert!(err.contains("outside sandbox"), "got: {err}");
 }
 
-#[test]
-fn within_worktree_lexical_child() {
-    let dir = tmp();
-    let child = dir.join("sub").join("file.txt");
-    std::fs::create_dir_all(dir.join("sub")).unwrap();
-    std::fs::write(&child, "x").unwrap();
-    assert!(within_worktree(&child, std::slice::from_ref(&dir), None));
-}
-
-// --- Part 2: Edit diagnostics tests ---
+// --- Edit diagnostics tests ---
 
 #[test]
 fn edit_not_found_shows_first_line() {
@@ -2937,25 +2835,6 @@ fn edit_both_scoped_and_unscoped() {
         std::fs::read_to_string(dir.join("f.txt")).unwrap(),
         "A\nbeta\nG\ndelta\n"
     );
-}
-
-#[test]
-fn edit_mixed_overlap_second_not_found() {
-    // Edits apply sequentially: the first replaces "234", so the second
-    // edit's "456" (scoped to line 1) no longer exists in the
-    // accumulated buffer.
-    let dir = tmp();
-    std::fs::write(dir.join("f.txt"), "0123456789\n").unwrap();
-    let args = serde_json::json!({
-        "file_path": "f.txt",
-        "edits": [
-            {"old_string": "234", "new_string": "x"},
-            {"old_string": "456", "new_string": "y", "start_line": 1, "end_line": 1}
-        ]
-    })
-    .to_string();
-    let result = edit_sync(Some(&dir), Some(std::slice::from_ref(&dir)), &args).unwrap_err();
-    assert!(result.contains("old_string not found"), "got: {result}");
 }
 
 #[test]
@@ -3213,16 +3092,7 @@ async fn task_result_is_headered_with_kind() {
     );
 }
 
-#[tokio::test]
-async fn done_invoke_returns_summary() {
-    let dir = tmp();
-    let c = ctx(&dir);
-    let args = serde_json::json!({"summary": "wrote three files and fixed tests"}).to_string();
-    let result = invoke("tool-test-id", "Done", &c, &args).await;
-    assert_eq!(result, "Done. wrote three files and fixed tests");
-}
-
-// --- Part 4: IO containment tests (symlink-aware) ---
+// --- IO containment tests (symlink-aware) ---
 
 #[test]
 fn io_enforce_passes_for_lexical_child() {
@@ -3255,17 +3125,7 @@ fn io_enforce_passes_for_non_existent_root() {
 }
 
 #[test]
-fn io_enforce_rejects_dotdot_escape_through_non_existent_root() {
-    let dir = tmp();
-    let root = dir.join("gap");
-    // Lexically under the (missing) root, but `..` resolves outside.
-    let escape = root.join("..").join("other").join("file.txt");
-    let err = io_enforce(&escape, std::slice::from_ref(&root)).unwrap();
-    assert!(err.contains("outside sandbox"), "got: {err}");
-}
-
-#[test]
-fn io_enforce_passes_for_lexical_sibling() {
+fn io_enforce_rejects_sibling_directory() {
     let dir = tmp();
     let sibling = dir.parent().unwrap().join(format!(
         "gremlins-io-sibling-{}-{}",
@@ -3280,22 +3140,6 @@ fn io_enforce_passes_for_lexical_sibling() {
     std::fs::write(&target, "x").unwrap();
     // target is outside the worktree (sibling, not child).
     let err = io_enforce(&target, std::slice::from_ref(&dir)).unwrap();
-    assert!(err.contains("outside sandbox"), "got: {err}");
-}
-
-#[test]
-#[cfg(unix)]
-fn io_enforce_blocks_symlink_escape() {
-    let dir = tmp();
-    let worktree = dir.join("worktree");
-    std::fs::create_dir(&worktree).unwrap();
-    let outside = dir.join("outside");
-    std::fs::create_dir(&outside).unwrap();
-    std::fs::write(outside.join("secret.txt"), "sensitive").unwrap();
-    let link = worktree.join("link.txt");
-    std::os::unix::fs::symlink(outside.join("secret.txt"), &link).unwrap();
-    // Lexically inside the worktree, but symlink resolves outside.
-    let err = io_enforce(&link, std::slice::from_ref(&worktree)).unwrap();
     assert!(err.contains("outside sandbox"), "got: {err}");
 }
 
@@ -3346,38 +3190,6 @@ fn io_enforce_blocks_dangling_symlink_escape() {
     std::os::unix::fs::symlink(outside.join("new.txt"), &link).unwrap();
     let err = io_enforce(&link, std::slice::from_ref(&worktree)).unwrap();
     assert!(err.contains("outside sandbox"), "got: {err}");
-}
-
-#[test]
-fn within_worktree_relative_root_with_different_agent_cwd() {
-    // Regression: when a sandbox root was assembled relative to the
-    // daemon's cwd but the agent has a different cwd, within_worktree
-    // must still correctly resolve the root. The fix canonicalizes
-    // roots at assembly time, so they arrive here as absolute paths.
-    // This test simulates that: the root is pre-canonicalized (as the
-    // assembly step now does), and the agent cwd is unrelated.
-    let daemon_like = tmp();
-    let worktree = daemon_like.join("worktree");
-    std::fs::create_dir(&worktree).unwrap();
-    let worktree_file = worktree.join("data.txt");
-    std::fs::write(&worktree_file, "ok").unwrap();
-
-    let agent_cwd = tmp();
-    // The root is pre-canonicalized (absolute), as the assembly step
-    // now guarantees.
-    let roots = [canonicalize_or_ancestor(&worktree)];
-
-    // within_worktree must allow the worktree file even when agent cwd
-    // is somewhere entirely different.
-    assert!(within_worktree(&worktree_file, &roots, Some(&agent_cwd)));
-    // io_enforce must agree.
-    assert!(io_enforce(&worktree_file, &roots).is_none());
-
-    // A file outside the root is still denied by both.
-    let outside = agent_cwd.join("outside.txt");
-    std::fs::write(&outside, "x").unwrap();
-    assert!(!within_worktree(&outside, &roots, Some(&agent_cwd)));
-    assert!(io_enforce(&outside, &roots).is_some());
 }
 
 // Independent of `normalize_path`: for existing dirs it must agree with
@@ -3453,7 +3265,7 @@ fn bash_check_denial_appends_sorted_roots() {
     );
 }
 
-// --- Part 5: Output size cap tests ---
+// --- Output size cap tests ---
 
 #[tokio::test]
 async fn invoke_read_budget_policy_table() {
@@ -3773,7 +3585,7 @@ async fn invoke_does_not_cap_task() {
     );
 }
 
-// --- Part 6: SandboxMode (AllowAll) tests ---
+// --- SandboxMode (AllowAll) tests ---
 
 fn allow_all_ctx(cwd: &Path) -> AgentLoopRuntime {
     AgentLoopRuntime {

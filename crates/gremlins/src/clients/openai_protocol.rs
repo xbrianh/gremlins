@@ -268,7 +268,7 @@ pub(crate) async fn run_with_agent_loop(
             provider: provider_name,
             extra,
             tool_filter,
-            tool_mode: crate::clients::tools::tool_specs::ToolMode::Full,
+            tool_mode: crate::clients::tools::ToolMode::Full,
             classify_error,
             temperature,
             max_tokens,

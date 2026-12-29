@@ -56,7 +56,6 @@ printf "%s" "$TARGET_SHA" > {target_sha}
 ```
 
 ```env
-export GREMLINS_OPENAI_AGENTS_MAX_TURNS='1000'
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${GREMLINS_PROJECT_ROOT}/.cargo-gremlin-target}"
 THE_ENV="${GREMLINS_PROJECT_ROOT}/.gremlins/env"
 if [ -f "$THE_ENV" ]; then

@@ -7,9 +7,8 @@
 //! turns the race into an ordering.
 //!
 //! [`EnvGuard`] owns that lock together with an undo log of the variables its
-//! holder touched, so the environment is put back when the guard drops rather
-//! than by a `clear_sandbox_env()` at the end of every test — a line that is
-//! easy to forget on a new test and to misplace when one panics. [`Sandbox`]
+//! holder touched, and puts the environment back when it drops, even when the
+//! test panics. [`Sandbox`]
 //! and [`with_sandbox`] are the common case: a throwaway sandbox root wired
 //! into `GREMLINS_SANDBOX_ROOT`.
 
@@ -23,11 +22,12 @@ use crate::clients::protocol::CompletedRun;
 use crate::clients::InteractiveSession;
 use crate::config;
 
-#[path = "test_support/event_tests.rs"]
+#[path = "test_support/events.rs"]
 mod events;
 pub(crate) use events::{drain_events, drain_log_lines, position, within, Subscription};
-
-pub(crate) use events::tool_process::ToolProcess;
+#[path = "test_support/tool_process.rs"]
+mod tool_process;
+pub(crate) use tool_process::ToolProcess;
 
 #[track_caller]
 pub(crate) fn assert_contains(actual: impl std::fmt::Display, expected: &str) {
@@ -208,7 +208,6 @@ impl Sandbox {
     }
 
     /// A path inside the sandbox, for asserting where a run put its files.
-    #[allow(dead_code)]
     pub(crate) fn join(&self, sub: impl AsRef<Path>) -> PathBuf {
         self.dir.path().join(sub)
     }
@@ -222,7 +221,7 @@ pub(crate) fn with_sandbox<T>(config_json: Option<&str>, body: impl FnOnce(&Sand
 }
 
 /// A throwaway git repository inside a throwaway sandbox root, wired together
-/// so that [`Gremlin::init`] and [`Gremlin::from`] see a real project with a
+/// so that [`Gremlin::init`] sees a real project with a
 /// `.gremlins/demo.json` fixture.
 ///
 /// The constructor checks for `git` on `PATH` and runs `git init` + commit;

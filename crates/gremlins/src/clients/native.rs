@@ -170,7 +170,7 @@ impl<C> NativeRunState<C> {
                     provider: self.provider,
                     extra: self.extra_params(),
                     tool_filter: self.tool_filter.as_deref(),
-                    tool_mode: crate::clients::tools::tool_specs::ToolMode::Full,
+                    tool_mode: crate::clients::tools::ToolMode::Full,
                     classify_error: Some(default_classify as ErrorClassifier),
                     temperature: self.resolved.temperature,
                     max_tokens: self.resolved.max_tokens,

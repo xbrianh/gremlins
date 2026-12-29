@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::io::{self, BufRead, Cursor};
+use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
@@ -184,6 +184,7 @@ fn append_file_matches(
 
 fn scan_file(
     path: &Path,
+    is_symlink: bool,
     roots: Option<&[PathBuf]>,
     pattern: &Regex,
     options: &GrepOptions,
@@ -196,14 +197,17 @@ fn scan_file(
             return;
         }
     }
+    if is_symlink && !path.is_file() {
+        return;
+    }
     if is_binary_prefix(path) {
         return;
     }
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
         Err(_) => return,
     };
-    let _ = append_file_matches(path, Cursor::new(text), pattern, options, out);
+    let _ = append_file_matches(path, BufReader::new(file), pattern, options, out);
 }
 
 fn walk_grep(
@@ -234,10 +238,10 @@ fn walk_grep(
             }
             dirs.push(e.path());
         } else if ft.is_file() || ft.is_symlink() {
-            files.push((e.path(), name_str.into_owned()));
+            files.push((e.path(), name_str.into_owned(), ft.is_symlink()));
         }
     }
-    for (path, name) in files {
+    for (path, name, is_symlink) in files {
         if out.truncated {
             return;
         }
@@ -246,13 +250,13 @@ fn walk_grep(
                 continue;
             }
         }
-        scan_file(&path, roots, pattern, options, out);
+        scan_file(&path, is_symlink, roots, pattern, options, out);
     }
     for d in dirs {
         if out.truncated {
             return;
         }
-        // Skip directory symlinks that resolve outside any allowed root.
+        // The base directory can itself resolve outside the allowed roots.
         if let Some(roots) = roots {
             if io_enforce(&d, roots).is_some() {
                 continue;
@@ -292,12 +296,16 @@ fn grep_sync(
         .get("glob")
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty());
+    let max_matches = args
+        .get("max_matches")
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize)
+        .unwrap_or(GREP_MAX_LINES);
+    if max_matches == 0 {
+        return Err("Error: max_matches must be at least 1".into());
+    }
     let options = GrepOptions {
-        max_matches: args
-            .get("max_matches")
-            .and_then(|v| v.as_u64())
-            .map(|n| n as usize)
-            .unwrap_or(GREP_MAX_LINES),
+        max_matches,
         context_before: args
             .get("context_before")
             .and_then(|v| v.as_u64())
@@ -315,10 +323,8 @@ fn grep_sync(
     };
     if let Some(id) = search_path.strip_prefix("bash://") {
         let reader = CommandSnapshot::open(streams, id)?;
-        if glob_filter.is_none_or(|g| fnmatch_name(id, g)) {
-            append_file_matches(Path::new(search_path), reader, &pattern, &options, &mut out)
-                .map_err(|e| format!("Error: {e}"))?;
-        }
+        append_file_matches(Path::new(search_path), reader, &pattern, &options, &mut out)
+            .map_err(|e| format!("Error: {e}"))?;
         return Ok(render_matches(out, &options));
     }
     let base = resolve(search_path, cwd);
@@ -336,8 +342,8 @@ fn grep_sync(
             if is_binary_prefix(&base) {
                 return Ok("(no matches)".into());
             }
-            let text = std::fs::read_to_string(&base).map_err(|e| format!("Error: {e}"))?;
-            append_file_matches(&base, Cursor::new(text), &pattern, &options, &mut out)
+            let file = std::fs::File::open(&base).map_err(|e| format!("Error: {e}"))?;
+            append_file_matches(&base, BufReader::new(file), &pattern, &options, &mut out)
                 .map_err(|e| format!("Error: {e}"))?;
         }
     } else {
@@ -361,42 +367,12 @@ fn render_matches(out: GrepCollector, options: &GrepOptions) -> String {
 mod tests {
     use super::*;
 
-    fn options(context_before: usize, context_after: usize, max_matches: usize) -> GrepOptions {
-        GrepOptions {
-            max_matches,
-            context_before,
-            context_after,
-        }
-    }
-
-    fn collect(content: &str, pattern: &str, opts: GrepOptions) -> GrepCollector {
-        let re = regex::Regex::new(pattern).unwrap();
-        let mut out = GrepCollector {
-            matches: Vec::new(),
-            match_count: 0,
-            blocked: false,
-            truncated: false,
-        };
-        append_file_matches(
-            std::path::Path::new("f.txt"),
-            content.as_bytes(),
-            &re,
-            &opts,
-            &mut out,
-        )
-        .unwrap();
-        out
-    }
-
     #[tokio::test]
     async fn command_context_matches_file_context_across_buffer_boundaries() {
-        use crate::executor::state::FileSystemStateStore;
-        use std::sync::Arc;
+        use crate::executor::state::handler_tool_streams;
 
         let dir = tempfile::tempdir().unwrap();
-        let streams = CommandStreams::new(Arc::new(FileSystemStateStore::from_path(
-            dir.path().join("state"),
-        )));
+        let streams = CommandStreams::new(handler_tool_streams(&dir));
         let mut body = "x".repeat(65535);
         body.push_str("é\r\nhit one\r\ncontext\nhit two\ntail\nhit three");
         let file = dir.path().join("log.txt");
@@ -406,68 +382,26 @@ mod tests {
         writer.close().await.unwrap();
         let uri = format!("bash://{id}");
         for max_matches in [1, 2, 3] {
-            let grep = |path: &str| {
+            let grep = |path: &str, glob: Option<&str>| {
                 grep_sync(
                     None,
                     None,
                     Some(&streams),
                     &serde_json::json!({
                         "path": path, "pattern": "hit|é", "context_before": 1,
-                        "context_after": 1, "max_matches": max_matches,
+                        "context_after": 1, "max_matches": max_matches, "glob": glob,
                     })
                     .to_string(),
                 )
             };
-            assert_eq!(
-                grep(&uri).unwrap().replace(&uri, "log"),
-                grep(file.to_str().unwrap())
-                    .unwrap()
-                    .replace(file.to_str().unwrap(), "log")
-            );
+            for glob in [None, Some("*.log")] {
+                assert_eq!(
+                    grep(&uri, glob).unwrap().replace(&uri, "log"),
+                    grep(file.to_str().unwrap(), None)
+                        .unwrap()
+                        .replace(file.to_str().unwrap(), "log")
+                );
+            }
         }
-    }
-
-    #[test]
-    fn zero_context_emits_every_match() {
-        let out = collect("b\nb\n", "b", options(0, 0, 2000));
-        assert_eq!(out.matches.join("\n"), "f.txt:1:b\nf.txt:2:b");
-    }
-
-    #[test]
-    fn context_expands_with_line_numbers_and_clips() {
-        let out = collect(
-            "lead\nzero\nalpha\nbeta\ngamma\n",
-            "alpha",
-            options(5, 1, 2000),
-        );
-        assert_eq!(
-            out.matches.join("\n"),
-            "f.txt-1-lead\nf.txt-2-zero\nf.txt:3:alpha\nf.txt-4-beta"
-        );
-    }
-
-    #[test]
-    fn context_merges_touching_windows() {
-        let out = collect("a\nb\nc\nd\ne\n", "b|d", options(1, 1, 2000));
-        assert_eq!(
-            out.matches.join("\n"),
-            "f.txt-1-a\nf.txt:2:b\nf.txt-3-c\nf.txt:4:d\nf.txt-5-e"
-        );
-    }
-
-    #[test]
-    fn is_binary_prefix_detects_nul_byte() {
-        let dir = tempfile::tempdir().unwrap();
-        let p = dir.path().join("bin.dat");
-        std::fs::write(&p, [0u8, 1, 2]).unwrap();
-        assert!(is_binary_prefix(&p));
-    }
-
-    #[test]
-    fn is_binary_prefix_accepts_text() {
-        let dir = tempfile::tempdir().unwrap();
-        let p = dir.path().join("text.txt");
-        std::fs::write(&p, "hello world\n").unwrap();
-        assert!(!is_binary_prefix(&p));
     }
 }

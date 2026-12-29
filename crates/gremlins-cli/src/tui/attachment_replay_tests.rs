@@ -41,14 +41,8 @@ async fn finished_attachment() {
     gremlins::config::init_global().unwrap();
     let root = gremlins::config::state_root();
     fs::create_dir_all(&root).unwrap();
-    let dir = root.join("gr-tui-replay-0001");
-    fs::create_dir_all(&dir).unwrap();
-    fs::write(
-        dir.join("state.json"),
-        json!({"id":"gr-tui-replay","exit_code":0}).to_string(),
-    )
-    .unwrap();
-    fs::write(dir.join("finished"), b"").unwrap();
+    let fixture = gremlins::store_test_support::seed_tui_replay();
+    fixture.finish();
     let events = [
         json!({"type":"stream_chunk","text":"finished replay answer"}),
         json!({"type":"turn_complete","turn":1,"text":"finished replay answer","tool_calls":[]}),
@@ -63,7 +57,7 @@ async fn finished_attachment() {
                 + "\n"
         })
         .collect::<String>();
-    fs::write(dir.join("log"), log).unwrap();
+    fixture.write(log.as_bytes());
 
     let control = UnixListener::bind(socket::socket_path(&root)).unwrap();
     let session_listener =
@@ -98,10 +92,10 @@ async fn finished_attachment() {
     let mut session = DaemonSession::connect(false).await.unwrap();
     let mut receiver = session.take_events();
     let session = Arc::new(session);
-    let mut app = App::new();
+    let mut app = App::new("test-project".to_owned());
     let mut live = LiveArea::with_backend(ratatui::backend::TestBackend::new(100, 40), 100, 40);
     let mut attachment = Attachment::default();
-    select_passive_watch(
+    select_watch(
         &mut app,
         &mut live,
         &session,
@@ -120,17 +114,13 @@ async fn finished_attachment() {
             }
             SessionEvent::Subscription { id, frames } => {
                 assert_eq!(id, owner);
-                for mut value in frames {
-                    value["_passive_watch"] = json!(true);
-                    let generation = attachment.generation;
+                for value in frames {
                     apply_attachment_frame(
                         &mut app,
                         &mut live,
                         &mut attachment,
                         AttachmentFrame {
-                            generation,
                             target: Target::from_run("gr-tui-replay"),
-                            execution: None,
                             value,
                         },
                     );

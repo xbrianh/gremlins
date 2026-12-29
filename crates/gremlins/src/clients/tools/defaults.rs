@@ -9,6 +9,14 @@ pub(super) fn global_registry() -> &'static ToolRegistry {
     GLOBAL_TOOL_REGISTRY.get_or_init(default_registry)
 }
 
+/// Ask the handler what this call observed without coupling the loop to tools.
+pub(crate) fn evidence_target(name: &str, args_json: &str) -> Option<String> {
+    global_registry()
+        .handlers
+        .get(name)?
+        .evidence_target(args_json)
+}
+
 /// Per-message concurrency budget for a fan-out tool, or `None` when uncapped.
 pub(crate) fn max_per_message(name: &str) -> Option<usize> {
     global_registry()

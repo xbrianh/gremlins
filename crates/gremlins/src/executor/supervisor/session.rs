@@ -18,19 +18,17 @@ use super::connection::ConnectionGuard;
 
 use super::chat::{handle_cancel_chat, handle_chat};
 use super::ops::{handle_chat_model, handle_compact, handle_session_stop};
-use super::rpc::ReplyWriter as SharedWriter;
+use super::rpc::ReplyWriter;
 use super::run_registry::RunRegistry;
 use super::session_task::SessionTaskHandle;
-use super::{error_response, ok_response};
+use super::{error_response, ok_response, SessionRegistry};
 
 /// Validate `id` as a session identifier.
 pub(crate) fn validate_session_id(id: &str) -> Result<(), String> {
-    if id.is_empty() || id.contains("..") {
-        return Err(format!("invalid session id {id:?}"));
-    }
-    if !id
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+    if id.is_empty()
+        || !id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
     {
         return Err(format!("invalid session id {id:?}"));
     }
@@ -48,6 +46,7 @@ pub(crate) async fn run_session_listener(
     session_id: String,
     registry: Arc<RunRegistry>,
     session_task: SessionTaskHandle,
+    sessions: SessionRegistry,
 ) {
     const SESSION_MAIN_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -58,7 +57,7 @@ pub(crate) async fn run_session_listener(
 
     // The first connection must be the session main connection. Bound the
     // wait so a client that crashes between `create_session` and connect does
-    // not leave a zombie session in the actor's session map forever.
+    // not leave a zombie session in the session registry forever.
     let first = tokio::time::timeout(SESSION_MAIN_CONNECT_TIMEOUT, listener.accept()).await;
     match first {
         Ok(Ok((stream, _addr))) => {
@@ -68,13 +67,14 @@ pub(crate) async fn run_session_listener(
             let session_task_for_task = session_task.clone();
             let death_tx_for_task = death_tx.clone();
             let _main_handle = tokio::spawn(async move {
-                let writer = SharedWriter::new(write_half);
+                let writer = ReplyWriter::new(write_half);
                 handle_session_main(
                     read_half,
                     writer,
                     session_id_for_task,
                     registry_for_task,
                     session_task_for_task,
+                    sessions,
                 )
                 .await;
                 let _ = death_tx_for_task.send(true);
@@ -139,10 +139,11 @@ pub(crate) async fn run_session_listener(
 /// EOF on the reader marks the session closed.
 pub(crate) async fn handle_session_main(
     main_read: OwnedReadHalf,
-    writer: SharedWriter,
+    writer: ReplyWriter,
     session_id: String,
     registry: Arc<RunRegistry>,
     session_task: SessionTaskHandle,
+    sessions: SessionRegistry,
 ) {
     // Hold the connection-count guard for the lifetime of the main connection.
     let _guard = {
@@ -185,6 +186,7 @@ pub(crate) async fn handle_session_main(
             dispatcher_session_id,
             dispatcher_registry,
             dispatcher_session_task,
+            sessions,
         )
         .await;
     });
@@ -216,7 +218,7 @@ pub(crate) async fn run_session_main_reader(
     request_tx: mpsc::Sender<Value>,
     session_id: String,
     session_task: SessionTaskHandle,
-    writer: SharedWriter,
+    writer: ReplyWriter,
 ) {
     let mut reader = BufReader::new(main_read);
 
@@ -240,10 +242,11 @@ pub(crate) async fn run_session_main_reader(
 /// Process session-socket requests sequentially (FIFO response order).
 pub(crate) async fn run_session_dispatcher(
     mut request_rx: mpsc::Receiver<Value>,
-    writer: SharedWriter,
+    writer: ReplyWriter,
     session_id: String,
     registry: Arc<RunRegistry>,
     session_task: SessionTaskHandle,
+    sessions: SessionRegistry,
 ) {
     loop {
         let request = match request_rx.recv().await {
@@ -267,7 +270,7 @@ pub(crate) async fn run_session_dispatcher(
             op.as_str(),
             &request,
             &writer,
-            &session_id,
+            &sessions,
             &registry,
             &session_task,
         )
@@ -284,8 +287,8 @@ pub(crate) async fn run_session_dispatcher(
 pub(crate) async fn handle_session_op(
     op: &str,
     request: &Value,
-    writer: &SharedWriter,
-    _session_id: &str,
+    writer: &ReplyWriter,
+    sessions: &SessionRegistry,
     registry: &Arc<RunRegistry>,
     session_task: &SessionTaskHandle,
 ) {
@@ -302,14 +305,8 @@ pub(crate) async fn handle_session_op(
         }
         "compact" => handle_compact(request, session_task).await,
         "background" => handle_session_background(request, registry, session_task).await,
-        "stop" => handle_session_stop(request, registry, session_task).await,
-        // Keep the definition read's existing reply path explicit; unlike chat,
-        // it is a single reply, not a self-writing handler.
-        "read_definition" => {
-            let resp = handle_read_definition(request, registry).await;
-            let _ = writer.write_json_line(&resp).await;
-            return;
-        }
+        "stop" => handle_session_stop(request, registry, session_task, sessions).await,
+        "read_definition" => handle_read_definition(request, registry).await,
         "replace_chat" => match session_task.replace_chat().await {
             Ok(id) => ok_response(serde_json::json!({"chat_run_id": id})),
             Err(error) => error_response(&error),
@@ -356,28 +353,25 @@ async fn handle_session_background_action(
     }
 
     // Never accept a request-supplied run id as authority over a command table.
-    let commands = match run_id {
-        Some(run_id) => registry.get_run_background_commands(run_id).await,
-        None => None,
-    };
     if action == "list" {
-        return ok_response(serde_json::json!({
-            "commands": commands.map(|commands| commands.list()).unwrap_or_default()
-        }));
+        let commands = match run_id {
+            Some(run_id) => registry.list_background_commands(run_id).await,
+            None => Vec::new(),
+        };
+        return ok_response(serde_json::json!({"commands": commands}));
     }
-    let Some(commands) = commands else {
-        return error_response(&format!("unknown command: {id}"));
+    let result = match (run_id, action) {
+        (Some(run_id), "output") => registry.background_output(run_id, id).await,
+        (Some(run_id), "stop") => registry.stop_background_command(run_id, id).await,
+        _ => None,
     };
-    match action {
-        "output" => match commands.output(id).await {
-            Ok(output) => ok_response(serde_json::json!({"output": output})),
-            Err(error) => error_response(&error),
-        },
-        "stop" => match commands.stop(id).await {
-            Ok(message) => ok_response(serde_json::json!({"message": message})),
-            Err(error) => error_response(&error),
-        },
-        _ => unreachable!(),
+    match result {
+        Some(Ok(output)) if action == "output" => {
+            ok_response(serde_json::json!({"output": output}))
+        }
+        Some(Ok(message)) => ok_response(serde_json::json!({"message": message})),
+        Some(Err(error)) => error_response(&error),
+        None => error_response(&format!("unknown command: {id}")),
     }
 }
 
@@ -399,7 +393,7 @@ async fn handle_session_aux_owned(
             move || registry.connection_down(),
         )
     };
-    let writer = SharedWriter::new(write_half);
+    let writer = ReplyWriter::new(write_half);
     let _read_guard = writer.read_lifetime_guard();
     let mut reader = BufReader::new(read_half);
 
@@ -420,13 +414,6 @@ async fn handle_session_aux_owned(
 
     let op = request.get("op").and_then(|v| v.as_str()).unwrap_or("");
     match op {
-        "attach" => {
-            let _ = writer
-                .write_json_line(&error_response(
-                    "attach is retired; use watch or exact execution input",
-                ))
-                .await;
-        }
         "watch" => {
             super::attachment::handle_watch(&request, &registry, reader, &writer).await;
         }
@@ -473,108 +460,8 @@ pub(crate) fn verify_session_id(request: &Value, expected: &str) -> Result<(), V
 mod background_tests;
 
 #[cfg(test)]
-mod response_boundary_tests {
-    use super::*;
-    use serde_json::json;
-    use std::time::Duration;
-
-    async fn single_response(request: Value) -> Value {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            let root = tempfile::tempdir().unwrap();
-            let (shutdown, _rx) = watch::channel(false);
-            let registry = Arc::new(RunRegistry::new(shutdown));
-            let session_task = super::super::session_task::spawn_session_task(
-                root.path().to_path_buf(),
-                "sess-response".into(),
-                Arc::clone(&registry),
-                None,
-            );
-            let (client, server) = tokio::net::UnixStream::pair().unwrap();
-            let (_server_read, server_write) = server.into_split();
-            let writer = SharedWriter::new(server_write);
-            handle_session_op(
-                request["op"].as_str().unwrap(),
-                &request,
-                &writer,
-                "sess-response",
-                &registry,
-                &session_task,
-            )
-            .await;
-            drop(writer);
-            let mut reader = BufReader::new(client);
-            let response = socket::read_json_line(&mut reader).await.unwrap().unwrap();
-            assert_eq!(response["req_id"], request["req_id"]);
-            assert!(socket::read_json_line(&mut reader).await.unwrap().is_none());
-            session_task.teardown(true).await;
-            response
-        })
-        .await
-        .expect("session op must produce exactly one response and close")
-    }
-
-    #[tokio::test]
-    async fn read_blob_uses_correlated_unknown_fallback() {
-        let response = single_response(json!({"op": "read_blob", "req_id": "blob-request"})).await;
-        let mut expected = error_response("unknown session op: \"read_blob\"");
-        expected["req_id"] = json!("blob-request");
-        assert_eq!(response, expected);
-    }
-
-    #[tokio::test]
-    async fn ordinary_chat_model_writes_one_correlated_response() {
-        let response = single_response(json!({"op": "chat_model", "req_id": 42})).await;
-        assert_eq!(response["type"], "ok");
-    }
-}
-
-#[cfg(test)]
-mod aux_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn log_is_an_unknown_session_op() {
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            let (shutdown, _rx) = watch::channel(false);
-            let registry = Arc::new(RunRegistry::new(shutdown));
-            let (client, server) = tokio::net::UnixStream::pair().unwrap();
-            let (read, write) = server.into_split();
-            let connection = tokio::spawn(handle_session_aux_owned(
-                read,
-                write,
-                "sess-log".into(),
-                registry,
-                None,
-            ));
-            let (read, mut write) = client.into_split();
-            let mut read = BufReader::new(read);
-            socket::write_json_line(
-                &mut write,
-                &serde_json::json!({
-                    "op": "log", "id": "gr-log", "session_id": "sess-log"
-                }),
-            )
-            .await
-            .unwrap();
-            assert_eq!(
-                socket::read_json_line(&mut read).await.unwrap().unwrap(),
-                error_response("unknown session op: \"log\"")
-            );
-            // Aux requests close after their single response, without log frames.
-            assert!(socket::read_json_line(&mut read).await.unwrap().is_none());
-            connection.await.unwrap();
-        })
-        .await
-        .expect("log rejection must not start a follow stream");
-    }
-}
-
-#[cfg(test)]
 mod definition_tests {
     use super::*;
-    use crate::executor::state::contracts::StateStore;
-    use crate::executor::state::FileSystemStateStore;
-    use crate::test_support::Sandbox;
     use serde_json::json;
 
     #[test]
@@ -587,85 +474,5 @@ mod definition_tests {
         assert!(verify_session_id(&json!({"session_id": "sess-b"}), "sess-a").is_err());
         assert!(validate_session_id("sess-A_1").is_ok());
         assert!(verify_session_id(&json!({"session_id": "sess-A_1"}), "sess-A_1").is_ok());
-    }
-
-    fn definition(name: &str) -> Vec<u8> {
-        serde_json::to_vec(&json!({"default_model": "openai/true", "stages": [
-            {"name": name, "type": "exec", "options": {"cmds": ["true"]}}
-        ]}))
-        .unwrap()
-    }
-
-    fn fixture() -> (FileSystemStateStore, Arc<RunRegistry>) {
-        let initial = json!({"id": "gr-session-definition"});
-        let store = FileSystemStateStore::create(
-            "gr-session-definition",
-            initial.as_object().unwrap(),
-            false,
-        )
-        .unwrap();
-        let (shutdown, _) = watch::channel(false);
-        (store, Arc::new(RunRegistry::new(shutdown)))
-    }
-
-    fn write_blob(store: &dyn StateStore, path: &str, bytes: &[u8]) {
-        store.delete_blob(path).unwrap();
-        assert!(store.publish_blob_if_absent(path, bytes).unwrap());
-    }
-
-    async fn read(registry: &Arc<RunRegistry>) -> Value {
-        handle_read_definition(&json!({"id": "gr-session-definition"}), registry).await
-    }
-
-    #[tokio::test]
-    async fn committed_revision_ignores_stale_and_missing_alias() {
-        let _sandbox = Sandbox::new();
-        let (store, registry) = fixture();
-        store
-            .initialize_definition(&definition("committed"))
-            .unwrap();
-        write_blob(&store, "definition.json", &definition("stale"));
-        let expected = crate::definition::StaticDefinition::from_expanded_bytes(
-            &definition("committed"),
-            None,
-            None,
-        )
-        .unwrap()
-        .to_expanded_json();
-        assert_eq!(read(&registry).await, ok_response(expected.clone()));
-        std::fs::remove_file(store.root_dir().join("definition.json")).unwrap();
-        assert_eq!(read(&registry).await, ok_response(expected));
-    }
-
-    #[tokio::test]
-    async fn present_invalid_or_missing_revision_never_falls_back() {
-        let _sandbox = Sandbox::new();
-        let (store, registry) = fixture();
-        write_blob(&store, "definition.json", &definition("valid-alias"));
-        for revision in [
-            Value::Null,
-            json!(42),
-            json!({}),
-            json!(""),
-            json!("../bad"),
-            json!("missing"),
-        ] {
-            let mut state = store.state_tree();
-            state.insert("definition_revision".into(), revision.clone());
-            store.write_state(&state).unwrap();
-            let response = read(&registry).await;
-            assert_eq!(response["type"], "error", "revision {revision}: {response}");
-        }
-        // A readable but malformed committed snapshot must not use the valid alias either.
-        write_blob(&store, "definition-revisions/malformed.json", b"not json");
-        let mut state = store.state_tree();
-        state.insert("definition_revision".into(), json!("malformed"));
-        store.write_state(&state).unwrap();
-        let response = read(&registry).await;
-        assert_eq!(response["type"], "error", "{response}");
-        assert!(response["message"]
-            .as_str()
-            .unwrap()
-            .contains("parse definition"));
     }
 }

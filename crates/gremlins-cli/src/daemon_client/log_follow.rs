@@ -1,16 +1,17 @@
 use super::LineFollower;
 use gremlins::events::CorrId;
-use gremlins::executor::{gremlin::Gremlin, state::contracts::StateError};
+use gremlins::executor::gremlin::GremlinView;
 use gremlins::{log_record::LogRecord, StreamReader};
 use std::{
     collections::VecDeque,
-    io,
     str::FromStr,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
 };
+
+const WATCH_RECORD_BUDGET: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
@@ -105,9 +106,9 @@ pub struct Tick {
     pub end: Option<End>,
 }
 
-/// Owns one attempt's log reader. Consumers render lines and terminal status.
+/// Follows a persisted run through a read-only view, rendering lines and terminal status.
 pub struct LogFollow {
-    gremlin: Gremlin,
+    gremlin: GremlinView,
     follower: Option<LineFollower<StreamReader>>,
     ended: bool,
     tail: Option<usize>,
@@ -116,16 +117,13 @@ pub struct LogFollow {
     record_admission: fn(&LogRecord) -> bool,
     watch: Option<fn(&[String], usize) -> bool>,
     cancelled: Arc<AtomicBool>,
-    #[cfg(test)]
-    retry_gate: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
 }
 
 /// A compact chronological seed. Adjacent agent deltas carry no independent
 /// display state: retain their text, not one JSON envelope per token. Retain at
 /// most the pane plus its oldest-fragment safety row within each text run.
 ///
-/// A logical line itself is deliberately not byte-truncated: Watch has always
-/// displayed unwrapped logical lines, and truncating one would change output.
+/// Logical lines are retained whole, without byte truncation.
 struct WatchHistory {
     records: VecDeque<HistoryRecord>,
     rows: usize,
@@ -269,6 +267,30 @@ fn admit_all(_: &LogRecord) -> bool {
     true
 }
 
+#[derive(Default)]
+struct HistoryProbe {
+    admitted_bytes: usize,
+    next_probe: usize,
+    previous_shape: (usize, usize),
+}
+
+impl HistoryProbe {
+    fn admit(&mut self, bytes: usize) {
+        self.admitted_bytes = self.admitted_bytes.saturating_add(bytes);
+    }
+
+    fn ready(&mut self, history: &WatchHistory) -> bool {
+        let shape = (history.visible_rows, history.formatter_states);
+        // Probe row/boundary progress immediately, and byte-only growth geometrically.
+        if shape == self.previous_shape && self.admitted_bytes < self.next_probe {
+            return false;
+        }
+        self.previous_shape = shape;
+        self.next_probe = self.admitted_bytes.saturating_mul(2);
+        true
+    }
+}
+
 impl LogFollow {
     pub fn start(
         id: &str,
@@ -277,8 +299,7 @@ impl LogFollow {
         filter: Option<&str>,
     ) -> Result<(Self, Vec<String>), String> {
         let filter = LogFilter::parse(id, filter)?;
-        let gremlin = Gremlin::from(id)
-            .map_err(|_| format!("unknown gremlin {id:?} — use `gremlins ls` to list gremlins"))?;
+        let gremlin = Self::open_run(id)?;
         let mut follow = Self {
             gremlin,
             follower: None,
@@ -289,8 +310,6 @@ impl LogFollow {
             record_admission: admit_all,
             watch: None,
             cancelled: Arc::default(),
-            #[cfg(test)]
-            retry_gate: None,
         };
         let lines = follow.open()?;
         Ok((follow, lines))
@@ -309,8 +328,7 @@ impl LogFollow {
         cancelled: Arc<AtomicBool>,
     ) -> Result<(Self, Vec<String>), String> {
         let filter = LogFilter::typed(id, filter, exact_run)?;
-        let gremlin = Gremlin::from(id)
-            .map_err(|_| format!("unknown gremlin {id:?} — use `gremlins ls` to list gremlins"))?;
+        let gremlin = Self::open_run(id)?;
         let mut follow = Self {
             gremlin,
             follower: None,
@@ -321,8 +339,6 @@ impl LogFollow {
             record_admission: predicate,
             watch: Some(enough),
             cancelled,
-            #[cfg(test)]
-            retry_gate: None,
         };
         let lines = follow.open()?;
         Ok((follow, lines))
@@ -339,97 +355,112 @@ impl LogFollow {
         );
     }
 
+    fn open_run(id: &str) -> Result<GremlinView, String> {
+        GremlinView::from(id).map_err(|error| error.to_string())
+    }
+
     fn open(&mut self) -> Result<Vec<String>, String> {
         match self.gremlin.open_log() {
-            Ok(blob) if self.watch.is_some() => {
-                let height = self.tail.unwrap_or_default();
-                let enough = self.watch.expect("Watch callback");
-                let mut history = WatchHistory::new(height);
-                let mut admitted_bytes = 0usize;
-                let mut next_probe = 0usize;
-                let mut previous_shape = (0, 0);
-                let follower = LineFollower::watch_tail(
-                    blob,
-                    1024 * 1024,
-                    || self.cancelled.load(Ordering::Relaxed),
-                    |records| {
-                        if height == 0 {
-                            return true;
-                        }
-                        let mut changed = false;
-                        for raw in records {
-                            if let Ok(record) = LogRecord::decode(raw) {
-                                if self.filter.admits(&record) && (self.record_admission)(&record) {
-                                    admitted_bytes = admitted_bytes.saturating_add(raw.len());
-                                    history.prepend(record);
-                                    changed = true;
-                                }
-                            }
-                        }
-                        let shape = (history.visible_rows, history.formatter_states);
-                        // Probe row/boundary progress immediately, but don't replay
-                        // a growing newline-free line after every source block.
-                        if !changed || (shape == previous_shape && admitted_bytes < next_probe) {
-                            return false;
-                        }
-                        previous_shape = shape;
-                        next_probe = admitted_bytes.saturating_mul(2);
-                        enough(&history.lines(), height)
-                    },
-                )
-                .map_err(|error| error.to_string())?;
-                let lines = history.lines();
-                self.follower = Some(follower);
-                Ok(lines)
-            }
-            Ok(blob) => {
-                // Rendered tails cannot use raw-record counts: one record can
-                // produce many lines or none. Scan once, retaining only the tail.
-                let tail = self.tail;
-                let mut lines = VecDeque::new();
-                let follower = LineFollower::scan(blob, |record| {
-                    // Still scan to EOF so subsequent ticks see only new records.
-                    if tail == Some(0) {
-                        return;
-                    }
-                    self.emit(&record, |line| {
-                        if tail == Some(lines.len()) {
-                            lines.pop_front();
-                        }
-                        lines.push_back(line);
-                    });
-                })
-                .map_err(|error| error.to_string())?;
-                self.follower = Some(follower);
-                Ok(lines.into_iter().collect())
-            }
-            Err(StateError::Io(error)) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+            Ok(Some(blob)) if self.watch.is_some() => self.open_watch(blob),
+            Ok(Some(blob)) => self.open_tail(blob),
+            Ok(None) => Ok(Vec::new()),
             Err(error) => Err(error.to_string()),
         }
     }
 
+    fn open_watch(&mut self, blob: StreamReader) -> Result<Vec<String>, String> {
+        let height = self.tail.unwrap_or_default();
+        let enough = self.watch.expect("Watch callback");
+        let mut history = WatchHistory::new(height);
+        let mut probe = HistoryProbe::default();
+        let follower = LineFollower::watch_tail(
+            blob,
+            WATCH_RECORD_BUDGET,
+            || self.cancelled.load(Ordering::Relaxed),
+            |records| {
+                if height == 0 {
+                    return true;
+                }
+                let mut changed = false;
+                for raw in records {
+                    if let Ok(record) = LogRecord::decode(raw) {
+                        if self.filter.admits(&record) && (self.record_admission)(&record) {
+                            probe.admit(raw.len());
+                            history.prepend(record);
+                            changed = true;
+                        }
+                    }
+                }
+                changed && probe.ready(&history) && enough(&history.lines(), height)
+            },
+        )
+        .map_err(|error| error.to_string())?;
+        let lines = history.lines();
+        self.follower = Some(follower);
+        Ok(lines)
+    }
+
+    fn open_tail(&mut self, blob: StreamReader) -> Result<Vec<String>, String> {
+        // Rendered tails cannot use raw-record counts: one record can
+        // produce many lines or none. Scan once, retaining only the tail.
+        let tail = self.tail;
+        let mut lines = VecDeque::new();
+        let follower = LineFollower::scan(blob, |record| {
+            // Still scan to EOF so subsequent ticks see only new records.
+            if tail == Some(0) {
+                return;
+            }
+            self.emit(&record, |line| {
+                if tail == Some(lines.len()) {
+                    lines.pop_front();
+                }
+                lines.push_back(line);
+            });
+        })
+        .map_err(|error| error.to_string())?;
+        self.follower = Some(follower);
+        Ok(lines.into_iter().collect())
+    }
+
+    fn open_new(&mut self) -> Result<Vec<String>, String> {
+        let Some(blob) = self.gremlin.open_log().map_err(|error| error.to_string())? else {
+            return Ok(Vec::new());
+        };
+        let mut lines = Vec::new();
+        let follower = if self.watch.is_some() {
+            LineFollower::watch_scan(
+                blob,
+                WATCH_RECORD_BUDGET,
+                || self.cancelled.load(Ordering::Relaxed),
+                |raw| self.emit(&raw, |line| lines.push(line)),
+            )
+            .map_err(|error| error.to_string())?
+        } else {
+            let mut follower = LineFollower::new(blob);
+            for raw in follower.read_new().map_err(|error| error.to_string())? {
+                self.emit(&raw, |line| lines.push(line));
+            }
+            follower
+        };
+        self.follower = Some(follower);
+        Ok(lines)
+    }
+
     /// Called only on Watch's blocking worker when its log was initially absent.
-    pub fn retry_watch(mut self) -> Result<(Self, Vec<String>), String> {
+    pub fn retry_watch(self) -> Result<(Self, Vec<String>), String> {
+        self.retry_watch_with(Self::open_new)
+    }
+
+    fn retry_watch_with(
+        mut self,
+        open: impl FnOnce(&mut Self) -> Result<Vec<String>, String>,
+    ) -> Result<(Self, Vec<String>), String> {
         let done = self.gremlin.is_finished();
-        let lines = self.open()?;
-        #[cfg(test)]
-        if let Some((entered, release)) = self.retry_gate.take() {
-            entered.send(()).unwrap();
-            release.recv().unwrap();
-        }
+        let lines = open(&mut self)?;
         if !self.has_reader() && done {
             self.ended = true;
         }
         Ok((self, lines))
-    }
-
-    #[cfg(test)]
-    pub fn gate_retry_for_test(
-        &mut self,
-        entered: std::sync::mpsc::Sender<()>,
-        release: std::sync::mpsc::Receiver<()>,
-    ) {
-        self.retry_gate = Some((entered, release));
     }
 
     pub fn is_ended(&self) -> bool {
@@ -441,7 +472,7 @@ impl LogFollow {
     }
 
     pub fn id(&self) -> &str {
-        self.gremlin.id.as_str()
+        self.gremlin.id().as_str()
     }
 
     pub fn tick(&mut self) -> Tick {
@@ -461,7 +492,7 @@ impl LogFollow {
                 })
                 .map_err(|error| error.to_string())
         } else {
-            self.open()
+            self.open_new()
         };
         let lines = match result {
             Ok(lines) => lines,
@@ -486,7 +517,12 @@ impl LogFollow {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gremlins::events::EventKind;
+    use gremlins::{
+        definition::StaticDefinition,
+        events::EventKind,
+        executor::gremlin::{Gremlin, GremlinConfig},
+        store_test_support::{capture_run_replay_log, seed_deleted_replay, seed_replay_log},
+    };
     use std::{fs, io::Write, process::Command};
 
     fn history_record(kind: &str, text: &str, invocation: &str) -> LogRecord {
@@ -764,14 +800,12 @@ mod tests {
     #[test]
     fn multiline_stream_invalid_and_rendered_tail() {
         in_sandbox("multiline_stream_invalid_and_rendered_tail", || {
-            let dir = gremlins::config::state_root().join("gr-render-test-0001");
-            fs::create_dir_all(&dir).unwrap();
-            fs::write(dir.join("state.json"), r#"{"id":"gr-render-test"}"#).unwrap();
+            let fixture = seed_replay_log("gr-render-test");
             let multiline = log("one\ntwo");
             let stream = record(EventKind::StreamChunk {
                 text: "hidden".into(),
             });
-            fs::write(dir.join("log"), format!("{multiline}\n{stream}\ninvalid\n")).unwrap();
+            fixture.write(format!("{multiline}\n{stream}\ninvalid\n").as_bytes());
             let (_, all) = LogFollow::start("gr-render-test", None, Format::Text, None).unwrap();
             assert_eq!(all, vec![text("one"), text("two")]);
             let (mut follow, initial) =
@@ -788,10 +822,7 @@ mod tests {
             let (mut zero_json, empty) =
                 LogFollow::start("gr-render-test", Some(0), Format::Json, None).unwrap();
             assert!(empty.is_empty());
-            let mut writer = fs::OpenOptions::new()
-                .append(true)
-                .open(dir.join("log"))
-                .unwrap();
+            let mut writer = fixture.append_existing();
             let next = log("three\nfour");
             writeln!(writer, "{next}").unwrap();
             assert_eq!(zero_json.tick().lines, vec![next]);
@@ -806,9 +837,7 @@ mod tests {
     #[test]
     fn large_multiline_record_keeps_only_rendered_tail() {
         in_sandbox("large_multiline_record_keeps_only_rendered_tail", || {
-            let dir = gremlins::config::state_root().join("gr-large-tail-0001");
-            fs::create_dir_all(&dir).unwrap();
-            fs::write(dir.join("state.json"), r#"{"id":"gr-large-tail"}"#).unwrap();
+            let fixture = seed_replay_log("gr-large-tail");
             let body = (0..10_000)
                 .map(|index| index.to_string())
                 .collect::<Vec<_>>()
@@ -816,11 +845,7 @@ mod tests {
             let hidden = record(EventKind::StreamChunk {
                 text: "hidden".into(),
             });
-            fs::write(
-                dir.join("log"),
-                format!("{}\n{hidden}\ninvalid\n", log(&body)),
-            )
-            .unwrap();
+            fixture.write(format!("{}\n{hidden}\ninvalid\n", log(&body)).as_bytes());
             let (mut follow, initial) =
                 LogFollow::start("gr-large-tail", Some(2), Format::Text, None).unwrap();
             assert_eq!(initial, vec![text("9998"), text("9999")]);
@@ -867,33 +892,38 @@ mod tests {
 
     fn follows_run() {
         assert!(LogFollow::start("gr-missing", None, Format::Text, None).is_err());
-        let root = gremlins::config::state_root();
-        let dir = root.join("gr-follow-test-0001");
-        fs::create_dir_all(&dir).unwrap();
+        let root = std::path::PathBuf::from(std::env::var_os("GREMLINS_SANDBOX_ROOT").unwrap());
+        fs::create_dir_all(root.join("config")).unwrap();
         fs::write(
-            dir.join("state.json"),
-            r#"{"id":"gr-follow-test","exit_code":null,"definition_path":"definition.json"}"#,
+            root.join("config/settings.yaml"),
+            "default-model: openai/gpt-4\n",
         )
         .unwrap();
-        gremlins::executor::state::contracts::StateStore::initialize_definition(
-            &gremlins::executor::state::FileSystemStateStore::from_path(dir.clone()),
-            br#"{"default_model":"openai/true","stages":[{"name":"fail","type":"exec","options":{"cmds":["exit 7"]}}]}"#,
+        gremlins::config::clear_global();
+        let definition = StaticDefinition::from_expanded_bytes(
+            br#"{"default_model":"openai/gpt-4","stages":[{"name":"fail","type":"exec","options":{"cmds":["exit 7"]}}]}"#,
         ).unwrap();
-        let (mut follow, initial) =
-            LogFollow::start("gr-follow-test", None, Format::Text, None).unwrap();
+        let gremlin = Gremlin::init(
+            "follow-test",
+            &root.join("follow-test.json"),
+            &definition,
+            &std::collections::HashMap::new(),
+            None,
+            &GremlinConfig::default(),
+            std::sync::Arc::new(gremlins::config::Config::default()),
+        )
+        .unwrap();
+        let id = gremlin.id().to_string();
+        let fixture = capture_run_replay_log(&gremlin);
+        let (mut follow, initial) = LogFollow::start(&id, Some(1), Format::Text, None).unwrap();
         assert!(initial.is_empty());
-        assert_eq!(follow.id(), "gr-follow-test");
+        assert_eq!(follow.id(), id);
         assert_eq!(
             follow.tick(),
             Tick::default(),
             "missing log retries without errors"
         );
-        let path = dir.join("log");
-        let mut writer = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .unwrap();
+        let mut writer = fixture.append_create();
         let first = format!("{}\n", log("one\ntwo"));
         write!(writer, "{first}").unwrap();
         assert_eq!(
@@ -907,13 +937,13 @@ mod tests {
         let last = log("last");
         writeln!(writer, "{last}").unwrap();
         drop(writer);
-        let mut gremlin = Gremlin::from("gr-follow-test").unwrap();
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        let result = runtime.block_on(gremlin.run(None));
+        let result = runtime.block_on(gremlin.run(None)).into_outcome();
         assert!(result.is_err());
-        assert!(gremlin.is_finished(), "run did not finish: {result:?}");
+        let view = GremlinView::from(&id).unwrap();
+        assert!(view.is_finished(), "run did not finish: {result:?}");
         // Exec failures finish the run with code 1 and may append diagnostics.
-        let log = fs::read_to_string(&path).unwrap();
+        let log = fixture.read_to_string();
         let remaining = log.strip_prefix(&first).unwrap();
         assert!(remaining.starts_with(&last));
         assert_eq!(
@@ -922,21 +952,20 @@ mod tests {
                 lines: render(
                     remaining.lines().map(str::to_owned).collect(),
                     Format::Text,
-                    "gr-follow-test",
+                    &id,
                     None
                 ),
                 end: Some(End::Finished(Some(1)))
             }
         );
         assert_eq!(follow.tick(), Tick::default(), "completed follow must stop");
-        let (mut finished, initial) =
-            LogFollow::start("gr-follow-test", None, Format::Text, None).unwrap();
+        let (mut finished, initial) = LogFollow::start(&id, None, Format::Text, None).unwrap();
         assert_eq!(
             initial,
             render(
                 log.lines().map(str::to_owned).collect(),
                 Format::Text,
-                "gr-follow-test",
+                &id,
                 None
             )
         );
@@ -1033,10 +1062,7 @@ mod tests {
     #[test]
     fn correlation_filters_initial_tail_and_ticks() {
         in_sandbox("correlation_filters_initial_tail_and_ticks", || {
-            let dir = gremlins::config::state_root().join("P-0001");
-            fs::create_dir_all(&dir).unwrap();
-            fs::write(dir.join("state.json"), r#"{"id":"P"}"#).unwrap();
-            let path = dir.join("log");
+            let fixture = seed_replay_log("P");
             let records = [
                 correlated_log("P", "a", "parent a"),
                 correlated_log("P", "b", "parent b"),
@@ -1045,7 +1071,7 @@ mod tests {
                 correlated_log("P.g.1.C", "b", "child b"),
             ];
             for format in [Format::Text, Format::Json] {
-                fs::write(&path, format!("{}\n", records.join("\n"))).unwrap();
+                fixture.write(format!("{}\n", records.join("\n")).as_bytes());
                 let expected = rendered_records(
                     &[records[0].clone(), records[2].clone(), records[3].clone()],
                     format,
@@ -1073,7 +1099,7 @@ mod tests {
                     assert!(error.contains("outside this gremlin's log"), "{error}");
                 }
 
-                let mut writer = fs::OpenOptions::new().append(true).open(&path).unwrap();
+                let mut writer = fixture.append_existing();
                 writeln!(writer, "{}", correlated_log("P", "another", "ignored")).unwrap();
                 assert_eq!(all.tick(), Tick::default());
                 assert_eq!(tail.tick(), Tick::default());
@@ -1113,13 +1139,11 @@ mod tests {
             ADMISSIONS.store(0, Ordering::SeqCst);
             REPLAYED.store(0, Ordering::SeqCst);
             PROBES.store(0, Ordering::SeqCst);
-            let dir = gremlins::config::state_root().join("P-0001");
-            fs::create_dir_all(&dir).unwrap();
-            fs::write(dir.join("state.json"), r#"{"id":"P"}"#).unwrap();
+            let fixture = seed_replay_log("P");
             let records: Vec<_> = (0..1500)
                 .map(|n| correlated_log("P", "a", &format!("row {n}")))
                 .collect();
-            fs::write(dir.join("log"), format!("{}\n", records.join("\n"))).unwrap();
+            fixture.write(format!("{}\n", records.join("\n")).as_bytes());
             let (mut follow, initial) = LogFollow::start_watch_cancellable(
                 "P",
                 1,
@@ -1149,16 +1173,14 @@ mod tests {
             false
         }
         in_sandbox("watch_blank_exec_history_probes_geometrically", || {
-            let dir = gremlins::config::state_root().join("P-0001");
-            fs::create_dir_all(&dir).unwrap();
-            fs::write(dir.join("state.json"), r#"{"id":"P"}"#).unwrap();
+            let fixture = seed_replay_log("P");
             let record = serde_json::json!({
                 "ts": 1, "seq": 1, "corr_id": "r:P:s:a:x:one",
                 "event": {"type": "exec_output", "text": " \t\n".repeat(100), "is_stderr": false, "ts": "now"}
             })
             .to_string();
             let count = 20_000;
-            fs::write(dir.join("log"), format!("{}\n", record).repeat(count)).unwrap();
+            fixture.write(format!("{}\n", record).repeat(count).as_bytes());
             let (_, initial) = LogFollow::start_watch_cancellable(
                 "P",
                 1,
@@ -1177,10 +1199,8 @@ mod tests {
     #[test]
     fn watch_retry_completion_race_reads_final_output() {
         in_sandbox("watch_retry_completion_race_reads_final_output", || {
-            let dir = gremlins::config::state_root().join("P-0001");
-            fs::create_dir_all(&dir).unwrap();
-            fs::write(dir.join("state.json"), r#"{"id":"P"}"#).unwrap();
-            let (mut follow, _) = LogFollow::start_watch_cancellable(
+            let fixture = seed_replay_log("P");
+            let (follow, _) = LogFollow::start_watch_cancellable(
                 "P",
                 1,
                 None,
@@ -1190,34 +1210,33 @@ mod tests {
                 Arc::default(),
             )
             .unwrap();
-            let (entered, opening) = std::sync::mpsc::channel();
-            let (release, wait) = std::sync::mpsc::channel();
-            follow.gate_retry_for_test(entered, wait);
-            let worker = std::thread::spawn(move || follow.retry_watch().unwrap());
-            opening.recv().unwrap();
             let record = correlated_log("P", "a", "final output");
-            fs::write(dir.join("log"), format!("{record}\n")).unwrap();
-            fs::write(dir.join("finished"), "").unwrap();
-            release.send(()).unwrap();
-            let (follow, lines) = worker.join().unwrap();
+            let (follow, lines) = follow
+                .retry_watch_with(|follow| {
+                    let opened = follow.open_new();
+                    fixture.write(format!("{record}\n").as_bytes());
+                    fixture.finish();
+                    opened
+                })
+                .unwrap();
             assert!(lines.is_empty());
-            assert!(!follow.is_ended() && !follow.has_reader());
+            assert!(!follow.has_reader());
+            assert!(!follow.is_ended());
             let (mut follow, lines) = follow.retry_watch().unwrap();
             assert_eq!(lines, vec![record]);
             assert!(follow.has_reader());
-            assert!(matches!(follow.tick().end, Some(End::Finished(_))));
+            let tick = follow.tick();
+            assert!(tick.lines.is_empty());
+            assert!(matches!(tick.end, Some(End::Finished(_))));
         });
     }
 
     #[test]
     fn watch_zero_height_retains_long_partial() {
         in_sandbox("watch_zero_height_retains_long_partial", || {
-            let dir = gremlins::config::state_root().join("P-0001");
-            fs::create_dir_all(&dir).unwrap();
-            fs::write(dir.join("state.json"), r#"{"id":"P"}"#).unwrap();
+            let fixture = seed_replay_log("P");
             let record = correlated_log("P", "a", &"x".repeat(20_000));
-            let path = dir.join("log");
-            fs::write(&path, &record).unwrap();
+            fixture.write(record.as_bytes());
             let (mut follow, initial) = LogFollow::start_watch_cancellable(
                 "P",
                 0,
@@ -1229,7 +1248,7 @@ mod tests {
             )
             .unwrap();
             assert!(initial.is_empty());
-            let mut writer = fs::OpenOptions::new().append(true).open(path).unwrap();
+            let mut writer = fixture.append_existing();
             writeln!(writer).unwrap();
             assert_eq!(
                 follow.tick().lines,
@@ -1242,12 +1261,10 @@ mod tests {
     #[test]
     fn deletion_before_first_record_ends_follow_once() {
         in_sandbox("deletion_before_first_record_ends_follow_once", || {
-            let dir = gremlins::config::state_root().join("gr-deleted-0001");
-            fs::create_dir_all(&dir).unwrap();
-            fs::write(dir.join("state.json"), r#"{"id":"gr-deleted"}"#).unwrap();
+            let (_fixture, cleanup) = seed_deleted_replay();
             let (mut follow, _) = LogFollow::start("gr-deleted", None, Format::Text, None).unwrap();
             assert_eq!(follow.tick(), Tick::default());
-            fs::remove_dir_all(dir).unwrap();
+            cleanup.remove();
             assert!(matches!(follow.tick().end, Some(End::Error(_))));
             assert_eq!(follow.tick(), Tick::default());
         });
@@ -1256,12 +1273,10 @@ mod tests {
     #[test]
     fn read_error_ends_follow_once() {
         in_sandbox("read_error_ends_follow_once", || {
-            let error_dir = gremlins::config::state_root().join("gr-follow-error-0001");
-            fs::create_dir_all(&error_dir).unwrap();
-            fs::write(error_dir.join("state.json"), r#"{"id":"gr-follow-error"}"#).unwrap();
+            let fixture = seed_replay_log("gr-follow-error");
             let (mut failed, _) =
                 LogFollow::start("gr-follow-error", Some(200), Format::Text, None).unwrap();
-            fs::create_dir(error_dir.join("log")).unwrap();
+            fixture.obstruct();
             let errors = failed.tick();
             assert!(errors.lines.is_empty());
             assert!(matches!(errors.end, Some(End::Error(_))));

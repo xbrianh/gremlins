@@ -7,13 +7,10 @@ pub(crate) mod model;
 pub(crate) mod query;
 mod settings;
 
-#[cfg(test)]
-pub(crate) use control::parallel_runtime_keys;
-
 // Control ops
 pub(crate) use control::{
     handle_launch, handle_resume, handle_rm, handle_session_stop, handle_stop,
-    resolve_filepath_source_values, stop_session_chat_gremlin,
+    stop_session_chat_gremlin,
 };
 
 use serde_json::Value;
@@ -22,7 +19,6 @@ use std::sync::Arc;
 use crate::config;
 
 use crate::executor::socket;
-use crate::executor::state;
 
 use super::run_registry::RunRegistry;
 use super::session::run_session_listener;
@@ -45,7 +41,7 @@ pub(crate) async fn handle_create_session(
     let (session_id, session_handle) = {
         let mut registry = sessions.lock().unwrap();
         loop {
-            let candidate = format!("sess-{}", state::token_hex(8));
+            let candidate = format!("sess-{}", crate::core::entropy::token_hex(8));
             if !registry.contains_key(&candidate) {
                 let handle: SessionTaskHandle = spawn_session_task(
                     state_root.clone(),
@@ -76,7 +72,10 @@ pub(crate) async fn handle_create_session(
             return error_response(&error);
         }
     };
-    if !session_handle.reserve_chat_run_id(&chat_run_id).await {
+    if !session_handle
+        .reserve_chat_run_id(chat_run_id.clone())
+        .await
+    {
         session_handle.teardown(false).await;
         return error_response("session closed");
     }
@@ -84,12 +83,14 @@ pub(crate) async fn handle_create_session(
     let listener_registry = Arc::clone(registry);
     let listener_session_id = session_id.clone();
     let listener_session_task = session_handle.clone();
+    let listener_sessions = Arc::clone(sessions);
     let listener_task = tokio::spawn(async move {
         run_session_listener(
             listener,
             listener_session_id,
             listener_registry,
             listener_session_task,
+            listener_sessions,
         )
         .await;
     });

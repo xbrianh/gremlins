@@ -188,7 +188,7 @@
     #[test]
     fn execution_reasoning_totals_stay_in_band_after_completion() {
         for terminal in ["done", "ended"] {
-            let (mut app, mut live, _, _) = passive_fixture();
+            let (mut app, mut live, mut attachment, _) = passive_fixture();
             let target = Target::invocation("run", "review", "execution");
             screen_app::select_conversation(&mut live, &mut app, target.clone());
             for (index, value) in [
@@ -209,7 +209,7 @@
             {
                 let mut frame = record("execution", value);
                 frame["ts"] = serde_json::json!(index as u64 * 1000);
-                render_execution_frame(&mut live, &target, &frame);
+                { let target = target.clone(); apply_attachment_frame(&mut app, &mut live, &mut attachment, AttachmentFrame { target, value: frame.clone() }); };
                 if frame["event"]["type"] == "stream_reset" {
                     let reset = rendered_attachment(&mut live, &app);
                     assert!(reset.contains("waiting for model"), "{reset}");
@@ -227,7 +227,7 @@
                 serde_json::json!({"type":terminal, "text":"answer", "summary":"", "reason":"interrupted"}),
             );
             terminal_frame["ts"] = serde_json::json!(6000);
-            render_execution_frame(&mut live, &target, &terminal_frame);
+            { let target = target.clone(); apply_attachment_frame(&mut app, &mut live, &mut attachment, AttachmentFrame { target, value: terminal_frame }); };
             let finished = rendered_attachment(&mut live, &app);
             assert_eq!(finished.matches("clawnked").count(), 1, "{finished}");
             assert!(
@@ -265,7 +265,7 @@
             serde_json::json!({"type":"turn_complete", "text":"answer body", "tool_calls":["Bash(echo hello)"], "turn":1}),
             serde_json::json!({"type":"done", "text":"answer body", "summary":"distinct summary"}),
         ] {
-            render_execution_frame(&mut live, &target, &record("execution", value));
+            { let target = target.clone(); apply_attachment_frame(&mut app, &mut live, &mut attachment, AttachmentFrame { target, value: record("execution", value) }); };
         }
         for text in [
             "answer body",

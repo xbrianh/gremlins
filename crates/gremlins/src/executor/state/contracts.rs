@@ -1,6 +1,13 @@
 //! Storage contracts shared by executor state backends.
 
-use std::collections::HashMap;
+mod writers;
+pub(in crate::executor::ownership::state) use writers::check_writer;
+#[cfg(test)]
+pub(in crate::executor::ownership::state) use writers::live_test_lease;
+pub(in crate::executor) use writers::storage_work_scope;
+pub(in crate::executor::ownership::state) use writers::{BlockingWriters, WriterLease};
+
+use std::collections::HashSet;
 use std::fmt::Debug;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -13,10 +20,68 @@ use crate::artifacts::uri::Uri;
 /// Shared execution cancellation used by transactional publication.
 pub type CancellationToken = Arc<crate::clients::CancelToken>;
 
-/// **Finished-marker guarantee.** If `FINISHED_MARKER` exists, the attempt is done: every state store blob the run opened is written, flushed and closed, and its terminal fields are set. This holds for success, failure, stop and kill. It is guaranteed by ownership: a run owns every writer it starts, joins them before finishing, and `write_terminal_state` writes the marker after the terminal fields. Stop and kill wait for the run task and its log writer before writing the marker. A run must never detach a task that writes to its store. Writes made out of band by tasks the run didn't start are not covered. Clients check the marker, read once, and trust it; never add sleeps, retries or length checks. If a reader sees the marker with incomplete data, that is a daemon ordering bug: fix the writer side and add a case to `finished_marker_is_last_write`.
-pub(crate) const FINISHED_MARKER: &str = "finished";
-pub(crate) const RUN_LOG_BLOB: &str = "log";
-pub(crate) const ACTIVE_INVOCATIONS: &str = "active_invocations";
+/// Physical completion entry shared by live and durable storage operations.
+pub(in crate::executor::ownership::state) const FINISHED_MARKER: &str = "finished";
+pub(in crate::executor::ownership::state) const RUN_LOG_BLOB: &str = "log";
+/// The run's definition, written once when the run is created.
+pub(in crate::executor) const DEFINITION_BLOB: &str = "definition.json";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MarkerAddress {
+    Finished,
+    Closed,
+}
+
+/// An opaque address for a fixed marker entry on a supplied backing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::executor) struct MarkerSlot(MarkerAddress);
+
+impl MarkerSlot {
+    pub(in crate::executor) const FINISHED: Self = Self(MarkerAddress::Finished);
+    pub(in crate::executor) const CLOSED: Self = Self(MarkerAddress::Closed);
+
+    pub(in crate::executor::ownership::state) fn blob_name(self) -> &'static str {
+        match self.0 {
+            MarkerAddress::Finished => FINISHED_MARKER,
+            MarkerAddress::Closed => "closed",
+        }
+    }
+
+    pub(in crate::executor) fn try_exists(
+        self,
+        store: &dyn StateStore,
+    ) -> Result<bool, StateError> {
+        store.try_exists(self.blob_name())
+    }
+
+    pub(in crate::executor) fn exists(self, store: &dyn StateStore) -> bool {
+        store.exists(self.blob_name())
+    }
+
+    pub(in crate::executor) fn read(self, store: &dyn StateStore) -> Result<Vec<u8>, StateError> {
+        store.read_blob(self.blob_name())
+    }
+
+    pub(in crate::executor) fn publish_if_absent(
+        self,
+        store: &dyn StateStore,
+        bytes: &[u8],
+    ) -> Result<bool, StateError> {
+        store.publish_blob_if_absent(self.blob_name(), bytes)
+    }
+
+    pub(in crate::executor) fn delete(self, store: &dyn StateStore) -> Result<(), StateError> {
+        store.delete_blob(self.blob_name())
+    }
+
+    pub(in crate::executor) async fn stage_binding_namespace(
+        self,
+        store: &dyn StateStore,
+        name: &str,
+    ) -> Result<Box<dyn StateStore>, Box<dyn std::error::Error>> {
+        store.stage_binding_namespace(name, self.blob_name()).await
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Error types
@@ -30,20 +95,8 @@ pub enum StateError {
     Json(#[from] serde_json::Error),
     #[error("{0}")]
     Other(String),
-    #[error("conflicting duplicate native usage request: {request_id}")]
-    AccountingConflict { request_id: String },
     #[error(transparent)]
     Shared(std::sync::Arc<StateError>),
-}
-
-impl StateError {
-    pub(crate) fn accounting_conflict_request_id(&self) -> Option<&str> {
-        match self {
-            Self::AccountingConflict { request_id } => Some(request_id),
-            Self::Shared(error) => error.accounting_conflict_request_id(),
-            _ => None,
-        }
-    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -53,32 +106,289 @@ pub struct MissingArtifact {
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("duplicate artifact: {key:?} already bound to {existing:?}, cannot rebind to {incoming:?}")]
+#[error("duplicate artifact: {key:?}")]
 pub struct DuplicateArtifact {
     pub key: String,
-    pub existing: String,
-    pub incoming: String,
 }
 
-/// Read an optional artifact without hiding storage or decoding failures.
-pub(crate) async fn optional_content(
-    store: &dyn StateStore,
-    uri: &str,
-) -> Result<Option<String>, Box<dyn std::error::Error>> {
-    match store.content(uri, None).await {
-        Ok(content) => Ok(Some(content)),
-        Err(error) if error.is::<MissingArtifact>() => Ok(None),
-        Err(error) => Err(error),
+/// An immutable read of the exact checkpoint bytes, without history replay.
+#[derive(Debug, Clone)]
+pub struct CheckpointSnapshot {
+    version: CheckpointVersion,
+}
+
+impl CheckpointSnapshot {
+    /// Build a coherent snapshot from bytes observed by a backend.
+    /// The matching precondition is derived internally from the same immutable bytes.
+    pub(in crate::executor::ownership::state) fn from_bytes(bytes: impl Into<Arc<[u8]>>) -> Self {
+        Self {
+            version: CheckpointVersion(bytes.into()),
+        }
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.version.0
+    }
+
+    pub fn version(&self) -> &CheckpointVersion {
+        &self.version
+    }
+
+    pub(in crate::executor) fn decode_object(&self) -> Result<Map<String, Value>, StateError> {
+        Ok(serde_json::from_slice(self.bytes())?)
     }
 }
 
-/// Controls behaviour when a key being merged is already registered.
+/// Opaque exact-content precondition, not authority or a backing locator.
+/// Equal bytes compare equal even after an intervening change and change back.
+/// Backends compare the bytes they yield, not caller formatting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckpointVersion(Arc<[u8]>);
+
+impl CheckpointVersion {
+    pub fn matches(&self, bytes: &[u8]) -> bool {
+        self.0.as_ref() == bytes
+    }
+}
+
+/// Opaque copy-source identity, not append or replacement authority.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Collision {
-    /// Return a [`DuplicateArtifact`] error.
-    Error,
-    /// Skip the key silently.
-    Ignore,
+pub struct NamespaceCopySlot(u8);
+
+impl NamespaceCopySlot {
+    pub(in crate::executor) const RUN_LOG: Self = Self(0);
+    pub(in crate::executor) const USAGE_ROWS: Self = Self(1);
+    pub(in crate::executor) const DEFINITION: Self = Self(2);
+
+    pub(super) fn blob_name(self) -> &'static str {
+        match self {
+            Self::RUN_LOG => RUN_LOG_BLOB,
+            Self::USAGE_ROWS => TOKEN_USAGE_JSONL,
+            Self::DEFINITION => DEFINITION_BLOB,
+            _ => unreachable!("closed namespace copy slot"),
+        }
+    }
+}
+
+/// Executor-only append selection; names and representation stay inside state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::executor) struct AppendSlot(u8);
+
+impl AppendSlot {
+    pub(in crate::executor) const RUN_LOG: Self = Self(0);
+
+    fn blob_name(self) -> &'static str {
+        match self {
+            Self::RUN_LOG => RUN_LOG_BLOB,
+            _ => unreachable!("closed append slot"),
+        }
+    }
+
+    pub(in crate::executor) async fn append(
+        self,
+        store: &dyn StateStore,
+    ) -> Result<Box<dyn StreamWriter>, StateError> {
+        store.append_stream(self.blob_name()).await
+    }
+
+    pub(in crate::executor) fn read(
+        self,
+        store: &dyn StateStore,
+        range: Range<u64>,
+    ) -> Result<StreamChunk, StateError> {
+        store.read_stream(self.blob_name(), range)
+    }
+
+    pub(in crate::executor) fn reader(
+        self,
+        store: Arc<dyn StateStore>,
+    ) -> Result<StreamReader, StateError> {
+        StreamReader::new(store, self.blob_name())
+    }
+
+    pub(in crate::executor) fn display(self, store: &dyn StateStore) -> String {
+        store.blob_uri_display(self.blob_name())
+    }
+}
+
+/// Opaque identity for an executor-reserved append stream, not a path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReservedStream(u8);
+
+impl ReservedStream {
+    pub const JOURNAL: Self = Self(0);
+
+    /// Read at most `[0, end)`; a committed prefix is stable under the append protocol.
+    pub(in crate::executor) fn read_prefix(
+        self,
+        store: &dyn StateStore,
+        end: u64,
+    ) -> Result<Vec<u8>, StateError> {
+        let name = super::history::journal_name(self)?;
+        if end == 0 {
+            return Ok(Vec::new());
+        }
+        Ok(store.read_stream(name, 0..end)?.bytes)
+    }
+}
+
+/// Opaque identity for an executor-reserved replacement blob, not a path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReservedBlob(u8);
+
+impl ReservedBlob {
+    pub const USAGE_CHECKPOINT: Self = Self(0);
+    pub const USAGE_ROWS: Self = Self(1);
+
+    pub(in crate::executor) fn read(self, store: &dyn StateStore) -> Result<Vec<u8>, StateError> {
+        store.read_blob(super::blob_names::replacement_blob_name(self)?)
+    }
+}
+
+/// Test-only whole-object edits through ordinary blob operations, for damage and
+/// loss scenarios. Callers see only the slot, never its name or representation.
+#[cfg(test)]
+impl ReservedBlob {
+    pub(in crate::executor) fn overwrite(
+        self,
+        store: &dyn StateStore,
+        bytes: &[u8],
+    ) -> Result<(), StateError> {
+        self.delete(store)?;
+        let name = super::blob_names::replacement_blob_name(self)?;
+        super::blob_names::damaging(|| store.publish_blob_if_absent(name, bytes)).map(drop)
+    }
+
+    pub(in crate::executor) fn delete(self, store: &dyn StateStore) -> Result<(), StateError> {
+        let name = super::blob_names::replacement_blob_name(self)?;
+        super::blob_names::damaging(|| store.delete_blob(name))
+    }
+}
+
+#[cfg(test)]
+impl AppendSlot {
+    pub(in crate::executor) fn overwrite(
+        self,
+        store: &dyn StateStore,
+        bytes: &[u8],
+    ) -> Result<(), StateError> {
+        self.delete(store)?;
+        store
+            .publish_blob_if_absent(self.blob_name(), bytes)
+            .map(drop)
+    }
+
+    pub(in crate::executor) fn delete(self, store: &dyn StateStore) -> Result<(), StateError> {
+        store.delete_blob(self.blob_name())
+    }
+}
+
+/// Executor-prepared complete bytes for one reserved companion blob.
+#[derive(Debug, Clone)]
+pub struct CheckpointReplacement {
+    blob: ReservedBlob,
+    bytes: Arc<Vec<u8>>,
+}
+
+impl CheckpointReplacement {
+    pub(in crate::executor) fn new(blob: ReservedBlob, bytes: Vec<u8>) -> Self {
+        Self {
+            blob,
+            bytes: Arc::new(bytes),
+        }
+    }
+
+    pub fn blob(&self) -> ReservedBlob {
+        self.blob
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+pub(super) fn validate_replacements(
+    replacements: &[CheckpointReplacement],
+) -> Result<(), StateError> {
+    for (index, replacement) in replacements.iter().enumerate() {
+        if replacement.blob() != ReservedBlob::USAGE_CHECKPOINT
+            && replacement.blob() != ReservedBlob::USAGE_ROWS
+        {
+            return Err(StateError::Other(
+                "unknown reserved replacement blob".into(),
+            ));
+        }
+        if replacements[..index]
+            .iter()
+            .any(|prior| prior.blob() == replacement.blob())
+        {
+            return Err(StateError::Other(
+                "duplicate reserved replacement blob".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Prepared nonempty stream suffix published atomically with a checkpoint boundary.
+/// Construction is executor-owned; backends consume the accessors without decoding
+/// history entries or deriving storage paths from the opaque slot identity.
+#[derive(Debug, Clone)]
+pub struct CheckpointAppend {
+    stream: ReservedStream,
+    committed_bytes: u64,
+    suffix: Vec<u8>,
+}
+
+impl CheckpointAppend {
+    pub(in crate::executor) fn new(
+        stream: ReservedStream,
+        committed_bytes: u64,
+        suffix: Vec<u8>,
+    ) -> Self {
+        assert!(
+            !suffix.is_empty(),
+            "checkpoint append suffix must be nonempty"
+        );
+        Self {
+            stream,
+            committed_bytes,
+            suffix,
+        }
+    }
+
+    pub fn stream(&self) -> ReservedStream {
+        self.stream
+    }
+    pub fn committed_bytes(&self) -> u64 {
+        self.committed_bytes
+    }
+    /// Nonempty bytes to append after the committed prefix.
+    pub fn suffix(&self) -> &[u8] {
+        &self.suffix
+    }
+
+    pub fn checked_end(&self) -> Result<u64, StateError> {
+        let length = u64::try_from(self.suffix.len())
+            .map_err(|_| StateError::Other("checkpoint append length overflow".into()))?;
+        self.committed_bytes
+            .checked_add(length)
+            .ok_or_else(|| StateError::Other("checkpoint append boundary overflow".into()))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckpointWrite {
+    Applied,
+    Conflict,
+}
+
+/// The outcome of publishing a successor attempt.
+#[derive(Debug)]
+pub enum SuccessorWrite {
+    Published(Box<dyn StateStore + Send + Sync>),
+    /// The source checkpoint changed since the caller's read; nothing was published.
+    Conflict,
 }
 
 // ---------------------------------------------------------------------------
@@ -146,8 +456,8 @@ pub const STREAM_PART_SIZE: usize = 1024 * 1024;
 /// before it returns, as `flush` would. Flushing early only makes bytes visible
 /// sooner. `flush` returns once all bytes written so far are visible to readers. `close`
 /// flushes, then gives up the stream. `sync` flushes and makes all prior bytes
-/// durable across power failure (including the directory entry on first sync).
-/// Memory stores treat `sync` as `flush`. Neither `flush` nor `close` promises
+/// durable across power failure.
+/// Neither `flush` nor `close` promises
 /// durability. Dropping keeps flushed bytes and gives up the stream when any
 /// in-progress flush or sync ends. After a write, flush, or sync fails, every
 /// later call on that writer fails.
@@ -167,64 +477,67 @@ pub struct StreamChunk {
     pub len: u64,
 }
 
-/// Name of the append-only JSONL file that records per-stage token usage.
-pub(crate) const TOKEN_USAGE_JSONL: &str = "token_usage.jsonl";
+/// Name of the replaced JSONL companion that records per-stage token usage.
+pub(in crate::executor::ownership::state) const TOKEN_USAGE_JSONL: &str = "token_usage.jsonl";
 
 // ---------------------------------------------------------------------------
-// Checkout
+// Artifact reads
 // ---------------------------------------------------------------------------
+
+/// Payload supplied for a key-addressed write.
+#[derive(Debug, Clone)]
+pub enum ArtifactSource {
+    File(PathBuf),
+    Bytes(Vec<u8>),
+}
 
 /// Read-only artifact access for interpolation and other lookup consumers.
 #[async_trait::async_trait]
 pub trait ArtifactRead: Send + Sync {
-    async fn data_uri(&self, key: &str) -> Result<String, MissingArtifact>;
+    /// Whether the key is published, independently of payload availability.
+    /// Checkpoint lookup and decoding failures are returned to the caller.
+    async fn contains(&self, key: &str) -> Result<bool, StateError>;
     async fn content(
         &self,
         uri: &str,
         json_path: Option<&str>,
     ) -> Result<String, Box<dyn std::error::Error>>;
-    async fn is_registered(&self, key: &str) -> bool;
-}
-
-#[async_trait::async_trait]
-impl<T: StateStore + ?Sized> ArtifactRead for T {
-    async fn data_uri(&self, key: &str) -> Result<String, MissingArtifact> {
-        StateStore::data_uri(self, key).await
-    }
-    async fn content(
-        &self,
-        uri: &str,
-        json_path: Option<&str>,
-    ) -> Result<String, Box<dyn std::error::Error>> {
-        StateStore::content(self, uri, json_path).await
-    }
-    async fn is_registered(&self, key: &str) -> bool {
-        StateStore::is_registered(self, key).await
-    }
-}
-
-/// The result of localizing a registry subset via [`StateStore::checkout_registry`].
-///
-/// The `store` field is the scoped store that only allows access to the
-/// checked-out keys, and `artifact_dir` is where that scoped store writes its
-/// artifacts on disk.
-#[derive(Debug)]
-pub struct Checkout {
-    pub store: Box<dyn StateStore>,
-    pub artifact_dir: PathBuf,
 }
 
 // ---------------------------------------------------------------------------
 // StateStore trait — the unified storage backend seam
 // ---------------------------------------------------------------------------
 
-/// The set of operations that the executor runtime requires from a storage
-/// backend: state.json reads/writes, blob I/O, and artifact registry
-/// operations.
+/// One observed attempt and its checkpoint; removal deletes it, dropping has no effect.
+pub trait DeletionCandidate: Send {
+    fn checkpoint(&self) -> &CheckpointSnapshot;
+    fn remove(self: Box<Self>) -> Result<(), StateError>;
+}
+
+/// Physical operations on a selected backing: a versioned object checkpoint,
+/// a reserved stream, blobs and key-addressed artifact payloads. Reads stay on that exact
+/// backing without reselection, journal replay or checkpoint field interpretation.
+///
+/// Generic mutations (`publish_blob_if_absent`, `delete_blob`, `append_stream`)
+/// reject the reserved stream, the checkpoint and its companions
+/// before any side effects, even when absent. Generic reads and the dedicated
+/// operations for those entries remain available.
+///
+/// This is the whole storage seam. Every operation must stay implementable by an
+/// object store such as S3: keyed blobs, conditional whole-object replacement,
+/// append streams and prefix listing. Callers must not assume paths, directories,
+/// renames, links, locks or file modes behind it; a caller that needs more gets a
+/// new operation here, never a workaround (see "Storage seam" in executor/AGENTS.md).
 #[async_trait::async_trait]
 pub trait StateStore: Send + Sync + Debug {
-    /// Wait for blocking writes whose calling tasks may already have been aborted.
-    async fn drain_writers(&self) {}
+    /// Wait for registered backing jobs, including queued writes whose calling
+    /// futures were dropped or tasks aborted. Every backend registers before
+    /// spawning; clones and stream writers share the backing's jobs.
+    /// Dropping the calling future cancels a mutation not yet admitted, not an
+    /// already admitted publication. Jobs release everything they hold before
+    /// drain can complete.
+    /// Wrappers must forward to the same backing; this is not a permanent close.
+    async fn drain_writers(&self);
 
     /// Open at the end, creating the stream if missing. Reopening is normal.
     /// Opening a stream with a live writer is an error.
@@ -235,446 +548,190 @@ pub trait StateStore: Send + Sync + Debug {
     /// NotFound. Ranges past EOF and empty ranges return empty bytes.
     fn read_stream(&self, name: &str, range: Range<u64>) -> Result<StreamChunk, StateError>;
 
-    // --- state.json ---
+    // --- versioned object checkpoint ---
 
-    /// Lock-free snapshot of the full state tree.
-    fn state_tree(&self) -> Map<String, Value>;
+    /// Read owned, unprojected checkpoint bytes and their version in one observation.
+    /// Reads this exact backing without reselection, journal replay or field interpretation.
+    /// Missing or unreadable checkpoints are errors.
+    fn read_checkpoint(&self) -> Result<CheckpointSnapshot, StateError>;
 
-    /// Snapshot for current-state reads, without replaying journaled provenance.
-    fn checkpoint_tree(&self) -> Map<String, Value> {
-        self.state_tree()
-    }
-
-    /// Write `data` as `state.json` into the store's directory.
-    fn write_state(&self, data: &Map<String, Value>) -> Result<(), StateError>;
-
-    /// Replace one cursor frame without overwriting independent branches.
-    fn cursor_enter(&self, path: &[String], frame: Value) -> Result<(), StateError>;
-
-    /// Complete a frame and advance its enclosing sequence position.
-    fn cursor_complete(&self, path: &[String]) -> Result<(), StateError>;
-
-    /// Publish a primitive's produced bindings and progress in one durable snapshot.
-    async fn publish_stage_outputs(
+    /// Validate and atomically replace the object checkpoint.
+    /// A stale version returns Conflict without writing; errors are not conflicts.
+    /// Never creates a missing checkpoint or merges fields. A successful replacement
+    /// is durable; an error after replacement may leave the complete new value visible.
+    /// Callers must use the version from their read, not from proposed bytes.
+    fn replace_checkpoint(
         &self,
-        local: &dyn StateStore,
-        produced_keys: &[String],
-        cursor_path: &[String],
-    ) -> Result<(), StateError>;
+        expected: &CheckpointVersion,
+        replacement: &[u8],
+    ) -> Result<CheckpointWrite, StateError>;
 
-    /// Publish a branch's namespaced outputs and completion in one durable snapshot.
-    /// Existing bindings are preserved, including unprefixed join aliases.
-    async fn publish_branch_outputs(
+    /// Compare the version before touching the reserved stream.
+    /// On a match, reject a short committed prefix, discard any uncommitted suffix,
+    /// append durably, then durably replace the checkpoint.
+    /// Conflict changes neither value. Errors may leave a suffix or a visible new
+    /// checkpoint; they are never conflicts and do not promise rollback.
+    /// Generic blob/stream reads expose raw bytes, including uncommitted suffixes;
+    /// callers using checkpoint-bounded reads restrict visibility to their supplied boundary.
+    /// Generic mutation of reserved streams must be rejected. Backends map known
+    /// [`ReservedStream`] constants by equality, not by inspecting opaque values.
+    fn replace_checkpoint_with_append(
         &self,
-        local: &dyn StateStore,
-        branch_path: &[String],
-        namespace: &str,
-    ) -> Result<(), StateError>;
+        expected: &CheckpointVersion,
+        replacement: &[u8],
+        append: &CheckpointAppend,
+    ) -> Result<CheckpointWrite, StateError>;
 
-    /// Cancellable publication, compatible with existing backend implementations.
-    async fn publish_stage_outputs_cancellable(
-        &self,
-        local: &dyn StateStore,
-        produced_keys: &[String],
-        cursor_path: &[String],
-        cancellation: Option<CancellationToken>,
-    ) -> Result<(), StateError> {
-        if cancellation
-            .as_ref()
-            .is_some_and(|token| token.is_cancelled())
-        {
-            return Err(StateError::Other("stage publication cancelled".into()));
-        }
-        self.publish_stage_outputs(local, produced_keys, cursor_path)
-            .await
-    }
-
-    /// Merge resume fields under the state lock, optionally replacing the definition.
-    /// Backends must explicitly opt in to transactional resume publication.
-    fn publish_resume(
-        &self,
-        _fields: &Map<String, Value>,
-        _definition: Option<&[u8]>,
-    ) -> Result<(), String> {
-        Err("resume publication is unsupported by this state store".into())
-    }
-
-    /// Compare the entire planned state under the publication lock before writing.
-    /// Backends must not implement this as a separate read followed by a write.
-    /// Success includes durable terminal-marker invalidation before dispatch.
-    /// Errors after commit must identify that publication committed and requires recovery.
-    fn publish_resume_conditional(
-        &self,
-        _expected: &Map<String, Value>,
-        _fields: &Map<String, Value>,
-        _definition: Option<&[u8]>,
-        _metadata: &Map<String, Value>,
-    ) -> Result<(), String> {
-        Err("conditional resume publication is unsupported by this state store".into())
-    }
-
-    /// Replace a terminal run's active definition conditionally, preserving terminal markers.
-    fn publish_snapshot_conditional(
-        &self,
-        _expected: &Map<String, Value>,
-        _definition: &[u8],
-    ) -> Result<(), String> {
-        Err("conditional snapshot publication is unsupported by this state store".into())
-    }
-
-    /// Publish the launch snapshot and its initial immutable revision.
-    fn initialize_definition(&self, _definition: &[u8]) -> Result<(), String> {
-        Err("definition initialization is unsupported by this state store".into())
-    }
-
-    /// Read an immutable definition snapshot without consulting source files.
-    fn read_definition_revision(&self, id: &str) -> Result<Vec<u8>, String> {
-        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
-            return Err("invalid definition revision ID".into());
-        }
-        self.read_blob(&format!("definition-revisions/{id}.json"))
-            .map_err(|e| e.to_string())
-    }
-
-    /// Remove the terminal marker through the selected backend.
-    fn clear_finished(&self) -> Result<(), String> {
-        Err("terminal marker cleanup is unsupported by this state store".into())
-    }
-
-    /// Restore an interrupted resume. Returns whether a recovery journal existed.
-    fn recover_resume(&self) -> Result<bool, String> {
-        Err("resume recovery is unsupported by this state store".into())
-    }
+    /// Create the checkpoint if this backing has none; `Conflict` if one exists.
+    /// The bytes must encode a JSON object. Success is durable.
+    fn create_checkpoint(&self, bytes: &[u8]) -> Result<CheckpointWrite, StateError>;
 
     /// Block and read a whole blob without mutating the store.
     /// A missing blob is an `Io` error of kind `NotFound`.
     fn read_blob(&self, name: &str) -> Result<Vec<u8>, StateError>;
 
     /// List store-relative blob names starting with `prefix`, sorted lexicographically.
-    /// Includes nested blobs, excludes publication temporary files, and returns an
-    /// empty list when nothing matches. An empty prefix lists all blobs.
+    /// Includes nested blobs but not unpublished entries, and returns an empty list
+    /// when nothing matches. An empty prefix lists all blobs.
     fn list_blobs(&self, prefix: &str) -> Result<Vec<String>, StateError>;
 
-    /// Check whether a named blob exists without creating it.
-    fn exists(&self, name: &str) -> bool;
+    /// Check presence of a named entry without opening or reading it.
+    /// `Ok(false)` confirms absence; lookup and name-validation errors remain errors.
+    fn try_exists(&self, name: &str) -> Result<bool, StateError>;
 
-    /// Publish a complete blob without replacing an existing winner.
-    /// Returns true if created, false if the name already exists.
+    /// Lossy presence check: lookup errors are treated as absence.
+    fn exists(&self, name: &str) -> bool {
+        self.try_exists(name).unwrap_or(false)
+    }
+
+    /// Validate the name and atomically publish a complete blob without replacing a winner.
+    /// On a persistent backing, `Ok(true)` means the complete bytes are durably
+    /// published under the name.
+    /// `Ok(false)` means only that another entry occupied the destination at the
+    /// atomic create-if-absent decision; it neither replaces that entry nor
+    /// certifies its durability. Failures return `StateError`, not a collision or
+    /// retry signal. A durability error after publication can leave it visible with
+    /// durability uncertain; no rollback or absence is promised.
+    /// No isolation from concurrent deletion or replacement is promised.
     fn publish_blob_if_absent(&self, name: &str, bytes: &[u8]) -> Result<bool, StateError>;
 
-    /// Delete a blob. A missing blob is already deleted.
+    /// Validate the name and delete a blob; a missing blob is already deleted.
+    /// On a persistent backing, success means durable removal or confirmed absence.
+    /// Failures return `StateError`, not a retry signal. A durability error after
+    /// removal can leave it visible
+    /// with durability uncertain; no rollback or continued presence is promised.
+    /// Concurrent writers are not isolated;
+    /// success does not prevent later recreation.
     fn delete_blob(&self, name: &str) -> Result<(), StateError>;
-
-    // --- reads ---
-
-    /// Lock-free snapshot read. Falsy values read as `""`.
-    fn read_str(&self, field: &str) -> String;
-
-    /// Present, non-null value — `None` when absent or null.
-    fn read_field(&self, field: &str) -> Option<Value>;
-
-    /// Value with fallback to its default.
-    fn get_field(&self, field: &str) -> Option<Value>;
 
     // --- writes ---
 
-    fn patch(&self, delete: &[String], fields: &Map<String, Value>);
-
-    /// Merge fields under the state lock, reporting read and write failures.
-    fn try_patch(
+    /// Conditionally publish complete companion blobs, then the complete checkpoint.
+    /// Exclusive of other checkpoint writers, validate replacement/current object checkpoints
+    /// and reject duplicate or unknown blob identities before any cleanup or writes.
+    /// Compare the current exact bytes with the version from the caller's read;
+    /// never create a missing checkpoint, merge fields or interpret their meaning.
+    /// A stale version returns `Conflict` without cleanup or publication. Missing,
+    /// unreadable or malformed checkpoints and invalid requests are errors, not conflicts.
+    /// On a match, replace companions durably in vector order, then durably replace
+    /// the checkpoint. Omitted companions remain unchanged; empty vectors and empty
+    /// companion bytes are valid. Known slots are mapped by equality, not opaque values.
+    /// On a persistent backing, success means each value is durable.
+    /// This is ordered publication, not a multi-file atomic transaction: readers can
+    /// observe intermediate values. Errors may leave any completed companions or a
+    /// complete new checkpoint visible with uncertain durability; no rollback is
+    /// promised, and errors must never be converted into conflicts or retried here.
+    /// Every backend obeys the shared registration, admission
+    /// and drain rule in [`StateStore::drain_writers`], checking cancellation once
+    /// it has exclusion and before mutation.
+    /// Once admitted, do not check cancellation between companion writes or between
+    /// the final companion and checkpoint: finish the ordered publication or return
+    /// its storage error even if the calling future is dropped.
+    async fn replace_checkpoint_with_replacements(
         &self,
-        _delete: &[String],
-        _fields: &Map<String, Value>,
-    ) -> Result<(), StateError> {
-        Err(StateError::Other(
-            "fallible patch unsupported by this store".into(),
-        ))
-    }
+        expected: CheckpointVersion,
+        replacement: Vec<u8>,
+        replacements: Vec<CheckpointReplacement>,
+    ) -> Result<CheckpointWrite, StateError>;
 
-    /// Atomically update one map entry, preserving sibling entries and empty objects.
-    /// Inserts replace missing or malformed maps; removals leave them untouched.
-    /// Backends must serialize the entire update with other state mutations.
-    fn patch_map_entry(&self, key: &str, entry_id: &str, value: Option<Value>);
+    // --- artifact payloads ---
 
-    /// Record a child attempt without replacing sibling attempts.
-    fn patch_parallel_attempt(&self, child_key: &str, attempt: &str) {
-        if !attempt.is_empty() {
-            self.patch_map_entry("parallel_attempts", child_key, Some(Value::from(attempt)));
-        }
-    }
-
-    fn accumulate_token_usage(&self, usage: &HashMap<String, i64>);
-
-    /// Read the usage checkpoint, returning None only when it is absent.
-    fn read_usage_checkpoint(&self) -> Result<Option<Vec<u8>>, StateError>;
-
-    /// Serialize projection writes with state mutations, checkpoint first when supplied.
-    async fn write_usage_projections(
-        &self,
-        checkpoint: Option<Vec<u8>>,
-        jsonl: Vec<u8>,
-        token_usage: Value,
-        revision: u64,
-    ) -> Result<crate::usage::RunUsage, StateError>;
-
-    /// Create the `finished` marker and patch terminal fields.
-    fn write_terminal_state(&self, exit_code: i32);
-
-    // --- artifact registry ---
-
-    /// Return the data URI (storage path or external URI) bound to `key`.
-    async fn data_uri(&self, key: &str) -> Result<String, MissingArtifact>;
-
-    /// Read the content of the artifact identified by `uri_str`,
-    /// optionally extracting a JSON path segment.
-    async fn content(
-        &self,
-        uri_str: &str,
-        json_path: Option<&str>,
-    ) -> Result<String, Box<dyn std::error::Error>>;
-
-    /// Whether `key` is currently registered.
-    async fn is_registered(&self, key: &str) -> bool;
-
-    /// Compute the canonical filesystem path for `uri` without touching the registry.
-    async fn path_for_uri(&self, uri: &Uri) -> Result<String, Box<dyn std::error::Error>>;
-
-    /// Bind `key` to `path` and persist.
-    async fn commit(&self, key: &str, path: &str) -> Result<(), Box<dyn std::error::Error>>;
-
-    /// Write `content` to the path for `uri`, then commit.
-    async fn write_into_registry(
+    /// Write a payload at the key's location, without publishing the key or reading
+    /// the checkpoint. Both byte and file sources are fully durable before success,
+    /// including the key's containing namespace, so callers may then commit a
+    /// checkpoint publishing the key. Open or durability failures are errors.
+    /// Success returns no payload reference.
+    async fn write_artifact(
         &self,
         uri: &Uri,
-        content: &str,
-    ) -> Result<String, Box<dyn std::error::Error>>;
+        source: ArtifactSource,
+    ) -> Result<(), Box<dyn std::error::Error>>;
 
-    /// Copy a filesystem file into the registry under `uri`.
-    async fn copy_into_registry(
+    /// Parse the full URI key and read its payload without interpreting publication state.
+    /// A missing payload is a `MissingArtifact`.
+    async fn read_artifact(&self, key: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>>;
+
+    /// Parse the full URI key and copy its payload into a caller-owned local workspace.
+    /// Publication state is not interpreted; a missing payload is a `MissingArtifact`.
+    async fn copy_artifact_to(
         &self,
-        uri: &Uri,
-        source: &Path,
-    ) -> Result<String, Box<dyn std::error::Error>> {
-        let content = tokio::fs::read_to_string(source).await?;
-        self.write_into_registry(uri, &content).await
-    }
+        key: &str,
+        destination: &Path,
+    ) -> Result<(), Box<dyn std::error::Error>>;
 
-    /// All artifact URIs currently registered.
-    async fn keys(&self) -> Vec<String>;
-
-    /// The subset of `uris` with no registered regular file behind them, in
-    /// request order. Read-only; I/O and registry errors are reported, never
-    /// folded into "missing".
-    async fn missing_artifacts(
-        &self,
-        _uris: &[String],
-    ) -> Result<Vec<String>, Box<dyn std::error::Error>> {
-        Err("artifact existence queries are unsupported by this store".into())
-    }
-
-    /// Merge every artifact from `other` into `self`.
-    ///
-    /// When `key_prefix` is set, each key from `other` is registered under
-    /// both `artifact://{prefix}/{bare}` and its original key (if different).
-    /// `collision` controls what happens when a destination key is already
-    /// registered. Returns the number of keys merged.
-    async fn join(
-        &self,
-        other: &(dyn StateStore + Sync),
-        collision: Collision,
-        key_prefix: Option<&str>,
-    ) -> Result<usize, Box<dyn std::error::Error>> {
-        join_state_via_content(self, other, collision, key_prefix).await
-    }
-
-    /// Fork this store for a child gremlin.
-    ///
-    /// Creates the child's state directory, copies parent artifacts,
-    /// copies parent registry bindings, writes initial `state.json`
-    /// (with `id` stamped), and returns a `StateStore` pointed at the child.
-    async fn fork(
-        &self,
-        child_gremlin_id: &str,
-    ) -> Result<Box<dyn StateStore + Send + Sync>, Box<dyn std::error::Error>>;
-
-    /// Fork this store into a new attempt directory under the same gremlin id.
-    ///
-    /// `keys` are the artifact keys to preserve (stage outputs before the
-    /// resume point plus bootstrap artifacts). `rewind_state` is the rewound
-    /// `state.json` for the new attempt. Backends that do not support resuming
-    /// into a new attempt return [`std::io::ErrorKind::Unsupported`].
-    async fn fork_to_stage(
+    /// Return supplied keys whose payloads are regular files, without reading
+    /// the checkpoint or making any publication decision.
+    async fn regular_artifacts(
         &self,
         keys: &[String],
-        rewind_state: &Map<String, Value>,
-    ) -> Result<Box<dyn StateStore + Send + Sync>, Box<dyn std::error::Error>> {
-        let _ = (keys, rewind_state);
-        Err(Box::new(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "fork_to_stage not supported for this store type",
-        )))
-    }
+    ) -> Result<HashSet<String>, Box<dyn std::error::Error>>;
 
-    /// Fork into a new attempt, optionally replacing its definition snapshot.
-    /// Existing backends retain their flagless behavior; replacement requires
-    /// explicit backend support.
-    async fn fork_to_stage_with_definition(
+    /// Copy this backing's artifact payloads to an independent child namespace.
+    /// Validate the literal physical destination key and removable blob name before
+    /// effects. The child has no checkpoint; callers own inherited publication keys.
+    async fn stage_binding_namespace(
         &self,
+        name: &str,
+        remove_blob: &str,
+    ) -> Result<Box<dyn StateStore>, Box<dyn std::error::Error>>;
+
+    /// Publish an independent successor, copying exactly the requested keys.
+    /// A missing payload is an error. Each copy slot is carried unchanged if present.
+    /// Return Conflict without publication if the source checkpoint no longer
+    /// matches `expected` when the successor is ready. Checkpoint fields are opaque.
+    async fn publish_successor(
+        &self,
+        expected: &CheckpointVersion,
         keys: &[String],
-        rewind_state: &Map<String, Value>,
-        definition: Option<&[u8]>,
-    ) -> Result<Box<dyn StateStore + Send + Sync>, Box<dyn std::error::Error>> {
-        if definition.is_some() {
-            return Err(Box::new(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "definition replacement not supported for this store type",
-            )));
-        }
-        self.fork_to_stage(keys, rewind_state).await
-    }
+        checkpoint: &[u8],
+        copies: &[NamespaceCopySlot],
+    ) -> Result<SuccessorWrite, Box<dyn std::error::Error>>;
 
-    /// Atomically reject stale source state before publishing a new attempt.
-    async fn fork_to_stage_conditional(
+    /// Observe removable physical namespaces retained by this backing.
+    /// Each entry is independent; observing or dropping it never mutates storage.
+    fn deletion_candidates(
         &self,
-        _expected: &Map<String, Value>,
-        _keys: &[String],
-        _rewind_state: &Map<String, Value>,
-        _definition: Option<&[u8]>,
-    ) -> Result<Box<dyn StateStore + Send + Sync>, Box<dyn std::error::Error>> {
-        Err("conditional stage fork is unsupported by this state store".into())
-    }
-
-    /// Produce a localized (filesystem-scoped) store containing only the
-    /// given subset of keys. The returned store lives in a separate
-    /// directory so that unscoped artifacts cannot be discovered by
-    /// sniffing the filesystem.
-    async fn checkout_registry(
-        &self,
-        keys: &[String],
-    ) -> Result<Checkout, Box<dyn std::error::Error>> {
-        let _ = keys;
-        Err(Box::new(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "checkout not supported for this store type",
-        )))
-    }
-
-    /// Enable downcast to concrete store types (for optimisation paths).
-    /// Default returns `None` — backends that support downcasting override this.
-    fn as_any(&self) -> Option<&dyn std::any::Any> {
-        None
-    }
-
-    /// Remove the store's private state directory. Best-effort: a failed
-    /// removal logs a warning and never aborts teardown.
-    ///
-    /// Defaults to a no-op so backends without a removable directory (or
-    /// whose directory is owned elsewhere) are unaffected.
-    fn clean(&self) {
-        // Default no-op.
-    }
+    ) -> Box<dyn Iterator<Item = Result<Box<dyn DeletionCandidate>, StateError>> + '_>;
 
     // --- locality ---
 
-    /// Opaque, human-readable description of the store's state location.
-    /// Not a path — callers must not parse this into a path and perform I/O.
-    fn state_uri_display(&self) -> String {
-        String::new()
-    }
+    /// Independent, nonblank, opaque human-readable label for this backing's state location.
+    /// Rendering creates no entries and is not a presence query. Not a path for I/O;
+    /// no global uniqueness, canonical spelling or persistence is promised.
+    fn state_uri_display(&self) -> String;
 
-    /// Opaque, human-readable description of the store's artifact location.
-    /// Not a path — callers must not parse this into a path and perform I/O.
-    fn artifact_uri_display(&self) -> String {
-        String::new()
-    }
-}
+    /// Independent, nonblank, opaque human-readable label for this backing's artifact location.
+    /// The label differs from the state label and from labels for ordinary blobs at other locations.
+    /// It is not derived from those labels.
+    /// Rendering creates no entries and is not a presence query. Not a path for I/O;
+    /// no global uniqueness, canonical spelling or persistence is promised.
+    fn artifact_uri_display(&self) -> String;
 
-// ---------------------------------------------------------------------------
-// join_state_via_content — content-based merge fallback
-// ---------------------------------------------------------------------------
-
-/// Content-based merge implementation used by the default
-/// [`StateStore::join`] and as a fallback by backends that
-/// cannot do a direct file-copy optimisation.
-pub(super) async fn join_state_via_content<D: StateStore + Sync + ?Sized>(
-    dest: &D,
-    src: &(dyn StateStore + Sync),
-    collision: Collision,
-    key_prefix: Option<&str>,
-) -> Result<usize, Box<dyn std::error::Error>> {
-    let mut merged = 0usize;
-    for key in src.keys().await {
-        let data_uri = src.data_uri(&key).await.unwrap_or_default();
-        if data_uri.is_empty() {
-            continue;
-        }
-
-        // Snapshot content from the source before we compute destination
-        // keys or check collisions.
-        let content = src.content(&key, None).await.unwrap_or_default();
-
-        let bare = key.strip_prefix("artifact://").unwrap_or(&key);
-        let dest_key = if let Some(prefix) = key_prefix {
-            format!("artifact://{}/{}", prefix, bare)
-        } else {
-            key.clone()
-        };
-
-        // Check for collisions on the primary destination key.
-        if dest.is_registered(&dest_key).await {
-            match collision {
-                Collision::Error => {
-                    let existing = dest.data_uri(&dest_key).await.unwrap_or_default();
-                    return Err(Box::new(DuplicateArtifact {
-                        key: dest_key,
-                        existing,
-                        incoming: data_uri,
-                    }));
-                }
-                Collision::Ignore => continue,
-            }
-        }
-
-        // When a prefix is in use, also check collisions on the
-        // original (un-prefixed) key before committing anything.
-        if key_prefix.is_some() && key != dest_key && dest.is_registered(&key).await {
-            match collision {
-                Collision::Error => {
-                    let existing = dest.data_uri(&key).await.unwrap_or_default();
-                    return Err(Box::new(DuplicateArtifact {
-                        key,
-                        existing,
-                        incoming: data_uri,
-                    }));
-                }
-                Collision::Ignore => {
-                    // Fall through — skip the alias below.
-                }
-            }
-        }
-
-        let dest_uri = Uri::parse(&dest_key).map_err(|e| {
-            Box::new(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("invalid destination URI {dest_key:?}: {e}"),
-            ))
-        })?;
-        let _new_path = dest.write_into_registry(&dest_uri, &content).await?;
-        merged += 1;
-
-        // Also register under the original (un-prefixed) key so
-        // downstream stages can reference child artifacts by their
-        // bound URI.
-        if key_prefix.is_some() && key != dest_key && !dest.is_registered(&key).await {
-            let alias_uri = Uri::parse(&key).map_err(|e| {
-                Box::new(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("invalid alias URI {key:?}: {e}"),
-                ))
-            })?;
-            dest.write_into_registry(&alias_uri, &content).await?;
-            merged += 1;
-        }
-    }
-    Ok(merged)
+    /// Independent, nonblank, opaque human-readable label for a named blob on this backing.
+    /// Even before publication, distinct ordinary blob locations have distinguishable labels.
+    /// A blob label differs from the state or artifact label when the locations differ.
+    /// Publishing there does not change the label.
+    /// Rendering creates no entries or presence probes. Not a path for I/O;
+    /// no global uniqueness, canonical spelling or persistence is promised.
+    fn blob_uri_display(&self, name: &str) -> String;
 }

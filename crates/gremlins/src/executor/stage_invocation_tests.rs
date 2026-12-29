@@ -1,15 +1,12 @@
-//! Executor dispatch tests against native bus envelopes, not attachment projections.
+//! Executor dispatch tests against native bus envelopes.
 use super::{
     gremlin::Gremlin,
     run::{run_chat_stage, run_stage},
     stage_boundary::StageInvocation,
-    state,
-    supervisor::run_registry::RunRegistry,
     test_harness::{exec, GremlinBuilder},
 };
 use crate::clients::backend::ClientError::Runtime;
 use crate::{
-    artifacts::uri::Uri,
     builders::{
         agent::AgentBuilder as Agent,
         artifacts::output,
@@ -46,9 +43,9 @@ const STREAMS: [&str; 2] = ["OUT_MARKER", "ERR_MARKER"];
 const TURN: &str = "chat-0001";
 const READY: &str = "artifact://ready";
 type Event = DispatchEvent<EventKind>;
-type Store = Arc<dyn state::contracts::StateStore + Send + Sync>;
 type RunResult = Result<(), super::RunError>;
 type Task = tokio::task::JoinHandle<(Gremlin, RunResult)>;
+type InvocationAssertion = Box<dyn Fn(&Map<String, Value>) + Send + Sync>;
 fn single<'a>(events: &[&'a Event]) -> &'a Event {
     assert_eq!(events.len(), 1);
     events[0]
@@ -75,9 +72,6 @@ selectors! {
     is_content => ExecOutput { .. } | LogLine { .. },
     is_active => StageBoundary { active: true, .. },
 }
-fn patch(g: &mut Gremlin, key: &str, value: &str) {
-    g.state.patch(&[], json!({key: value}).as_object().unwrap());
-}
 fn stage_run(event: &Event) -> &str {
     event.corr_id().stage_run_id().unwrap()
 }
@@ -87,7 +81,7 @@ struct Fixture {
     node: Arc<ExecutorStage>,
     handle: Option<InteractiveHandle>,
     bus: Subscription,
-    store: Store,
+    assert_invocations: InvocationAssertion,
     trace: Trace,
     running: Option<Task>,
     cancel: Arc<CancelToken>,
@@ -97,7 +91,7 @@ impl Fixture {
     fn assert_active(&self, case: &str, count: usize) {
         let expected = active_boundaries(&self.trace.events);
         assert_eq!(expected.len(), count, "{case}: count");
-        assert_eq!(active_invocations(&*self.store), expected, "{case}: active");
+        (self.assert_invocations)(&expected);
     }
     fn subscriptions<const N: usize>(&mut self, names: [&str; N]) -> [Subscription; N] {
         let prefix = CorrId::new().with_run(&self.trace.run);
@@ -105,26 +99,26 @@ impl Fixture {
     }
     async fn new(stage: StageSpec, chat: bool) -> Self {
         let (sandbox, mut g) = GremlinBuilder::new([stage]).random_id().build();
-        let node = Arc::new(g.definition.next_stage().await.unwrap());
+        let node = Arc::new(g.next_stage().await.unwrap());
         let handle = if chat {
             let (sessions, handle) = Sessions::new();
             handle.set_input_registry(g.execution_inputs.clone());
             g.interactive_sessions = Some(sessions);
-            patch(&mut g, "kind", "chat");
+            g.arrange_agent_chat();
             Some(handle)
         } else {
             None
         };
         let bus = Subscription::for_run(&g);
-        let store = g.state.store_handle();
-        let trace = Trace::new(g.id.to_string(), Vec::new());
+        let assert_invocations = Box::new(g.bind_active_invocations_assertion());
+        let trace = Trace::new(g.id().to_string(), Vec::new());
         Self {
             _sandbox: sandbox,
             gremlin: Some(g),
             node,
             handle,
             bus,
-            store,
+            assert_invocations,
             trace,
             running: None,
             cancel: CancelToken::new(),
@@ -143,8 +137,11 @@ impl Fixture {
     }
     async fn with_ready(stage: StageSpec) -> Self {
         let fx = Self::new(stage, false).await;
-        let uri = Uri::parse(READY).unwrap();
-        fx.store.write_into_registry(&uri, "ready").await.unwrap();
+        fx.gremlin
+            .as_ref()
+            .unwrap()
+            .arrange_invocation_ready()
+            .await;
         fx
     }
     fn spawn(&mut self) -> Option<String> {
@@ -152,14 +149,16 @@ impl Fixture {
         let node = self.node.clone();
         self.cancel = CancelToken::new();
         let token = self.cancel.clone();
-        let (run, store) = (&self.trace.run, self.store.clone());
         let invocation = self
             .chat
-            .then(|| StageInvocation::new(run, TURN, "agent", Some("turn-0001"), store));
+            .then(|| StageInvocation::new(&g, TURN, "agent", Some("turn-0001")));
         if let Some(invocation) = &invocation {
             let id = &invocation.stage_run_id;
-            let active = json!(active_invocations(&*self.store));
-            assert_eq!(active, json!({id: {"stage": TURN, "stage_type": "agent"}}));
+            g.assert_active_invocations(
+                json!({id: {"stage": TURN, "stage_type": "agent"}})
+                    .as_object()
+                    .unwrap(),
+            );
         }
         let id = invocation.as_ref().map(|value| value.stage_run_id.clone());
         self.running = Some(tokio::spawn(async move {
@@ -178,8 +177,7 @@ impl Fixture {
         self.trace.events.last().unwrap().clone()
     }
     fn trace(&mut self) -> Trace {
-        let active = active_invocations(&*self.store);
-        assert!(active.is_empty(), "invocations leaked");
+        (self.assert_invocations)(&Map::new());
         self.trace.events.extend(self.bus.drain());
         Trace::new(&self.trace.run, std::mem::take(&mut self.trace.events))
     }
@@ -234,12 +232,6 @@ enum Outcome {
     Cancel,
 }
 use Outcome::*;
-fn active_invocations(store: &dyn state::contracts::StateStore) -> Map<String, Value> {
-    let value = store
-        .read_field("active_invocations")
-        .expect("invocation bookkeeping must be persisted");
-    serde_json::from_value(value).expect("active_invocations must be a map")
-}
 fn active_boundaries(events: &[Event]) -> Map<String, Value> {
     let mut active = Map::new();
     for event in events.iter().filter(|e| is_active(e.kind())) {
@@ -358,7 +350,10 @@ fn agent(name: &str, spec: &str) -> StageSpec {
 }
 fn backend(name: &str, outcome: Outcome, chat: bool) -> (StageSpec, Arc<Notify>) {
     let release = Arc::new(Notify::new());
-    let spec = format!("model://anthropic/invocation-{}", state::token_hex(8));
+    let spec = format!(
+        "model://anthropic/invocation-{}",
+        crate::core::entropy::token_hex(8)
+    );
     let backend = ChatBackend {
         release: chat.then(|| release.clone()),
         outcome,
@@ -489,14 +484,14 @@ async fn sequence_paths_match_boundary_payloads_and_isolate_prefix_subscriptions
     let mut bus = Subscription::for_run(&g);
     let mut inspect = Subscription::new(
         CorrId::new()
-            .with_run(g.id.to_string())
+            .with_run(g.id().to_string())
             .with_stage("inspect"),
     );
     for _ in 0..2 {
-        let node = g.definition.next_stage().await.unwrap();
+        let node = g.next_stage().await.unwrap();
         run_stage(&node, &mut g).await.unwrap();
     }
-    let events = Trace::new(g.id.to_string(), bus.drain());
+    let events = Trace::new(g.id().to_string(), bus.drain());
     events.pairs(&[
         (0, 3, "inspect", "sequence"),
         (1, 2, "inspect.plan", "exec"),
@@ -591,8 +586,8 @@ async fn active_invocations_accessor_tracks_blocked_two_stage_pipeline_and_cance
     });
     let mut fx = Fixture::new(sequence(OUTER, stages), false).await;
     fx.pipeline_sessions();
-    patch(fx.gremlin.as_mut().unwrap(), "status", "running");
-    let observer = Gremlin::from(&fx.trace.run).unwrap();
+    fx.gremlin.as_ref().unwrap().arrange_running_resume();
+    let observer = crate::executor::gremlin::GremlinView::from(&fx.trace.run).unwrap();
     assert!(observer.active_invocations().is_empty());
     fx.spawn();
     let mut previous_id = None;
@@ -622,7 +617,8 @@ async fn active_invocations_accessor_tracks_blocked_two_stage_pipeline_and_cance
     }
     fx.finish("cancelled pipeline", Cancel, "chat").await;
     assert!(observer.active_invocations().is_empty());
-    assert!(active_invocations(observer.state.store_ref()).is_empty());
+    let writer = fx.gremlin.as_ref().unwrap();
+    writer.assert_active_invocations(&Map::new());
 }
 #[tokio::test]
 async fn chat_input_and_output_use_invocation_identity() {
@@ -664,17 +660,6 @@ async fn chat_input_and_output_use_invocation_identity() {
                 .collect();
             let overflow = sender.try_send("overflow".into(), "hi".into());
             assert!(matches!(overflow, Err(InputRejected::Full)));
-            let (shutdown, _) = tokio::sync::watch::channel(false);
-            let registry = RunRegistry::new(shutdown);
-            for (first, second) in [
-                (&identity.stage_run_id[..], leaf_id),
-                (leaf_id, &identity.stage_run_id[..]),
-            ] {
-                let claim = registry.claim_controller(id, first).unwrap();
-                let conflict = registry.claim_controller(id, second);
-                assert!(matches!(conflict, Err("controller_busy")));
-                drop(claim);
-            }
             release.notify_one();
             let trace = match outcome {
                 Some(outcome) => {

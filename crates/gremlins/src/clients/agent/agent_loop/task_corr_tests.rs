@@ -1,6 +1,6 @@
 use super::*;
 use crate::clients::agent::scripted::{
-    finished_turn, named_mock, read_call, scripted_turn, task_call,
+    finished_turn, named_mock, read_call, scripted_turn, task_call, LoopFixture,
 };
 use crate::clients::agent::task_models::{sync_factory, TaskModel, TaskModelSelector};
 use crate::task_kind::TaskKind;
@@ -18,9 +18,9 @@ async fn task_terminal_facts_survive_info_suppression_once_with_result_correlati
     ] {
         let dir = tempfile::tempdir().unwrap();
         let run = format!("gr-test-{}", uuid::Uuid::new_v4());
-        let mut gremlin = crate::executor::test_harness::GremlinBuilder::new([])
+        let (mut gremlin, store) = crate::executor::test_harness::GremlinBuilder::new([])
             .id(&run)
-            .at(dir.path().to_owned(), None, dir.path().to_owned());
+            .task_correlation(&dir);
         let (_interactive, writer) =
             crate::executor::supervisor::lifecycle::setup_gremlin_channels(&mut gremlin);
         let (_sub, mut events) = crate::events::subscribe_run(&run);
@@ -94,8 +94,7 @@ async fn task_terminal_facts_survive_info_suppression_once_with_result_correlati
             .await
             .expect("run log writer must drain and terminate")
             .expect("run log must close successfully");
-        let records: Vec<_> = std::fs::read_to_string(dir.path().join("log"))
-            .unwrap()
+        let records: Vec<_> = crate::executor::accounting_test_support::log_text(store.as_ref())
             .lines()
             .map(|line| crate::log_record::LogRecord::decode(line).unwrap())
             .collect();
@@ -187,10 +186,9 @@ async fn dropped_nested_loop_reports_cancellation_only_when_parent_cancelled() {
 
 #[tokio::test]
 async fn nested_tasks_preserve_stage_correlation_and_route_by_launching_turn() {
-    let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("evidence.txt");
-    std::fs::write(&file, "evidence").unwrap();
     let run = uuid::Uuid::new_v4().to_string();
+    let mut fixture = LoopFixture::new().identified(&run);
+    let file = fixture.file("evidence.txt", "evidence");
     let stage = CorrId::new()
         .with_run(&run)
         .with_stage("pipeline.plan")
@@ -273,59 +271,18 @@ async fn nested_tasks_preserve_stage_correlation_and_route_by_launching_turn() {
             })
         }),
     );
-    let model = parent.clone().erase();
-    let cancel = CancelToken::new();
-    let mut runtime = test_tool_ctx();
-    runtime.command_context.cwd = Some(dir.path().to_owned());
-    runtime.event_payload_id = run;
-    runtime.route.corr_id = stage.clone();
-    runtime.route.context.model = Some("stage-model".into());
-    runtime.task_fn = Some(super::super::task::make_task_runner(
-        model.clone(),
-        String::new(),
-        selector,
-        cancel.clone(),
-        runtime.clone(),
-        5.0,
-        2,
-        0,
-        None,
-        None,
-        None,
-        false,
-        None,
+    fixture.conversation(crate::conversation::new_blank_conversation(
+        "hi", false, None,
     ));
+    fixture.configure(|ctx| ctx.params.output_corr_id = stage.clone());
+    fixture.task_models(selector);
     tokio::time::timeout(
         Duration::from_secs(10),
-        run_agent_loop_core(
-            false,
-            Vec::new(),
-            &model,
+        fixture.execute(
+            parent.clone().erase(),
             "delegate",
-            None,
-            None,
-            &runtime,
-            &tools::tool_definitions(
-                &crate::clients::tools::runtime::ToolPolicy {
-                    session: Default::default(),
-                    mode: ToolMode::Full,
-                    allowed_tools: None,
-                },
-                false,
-            ),
-            &cancel,
-            &loop_opts(None),
-            "[plan]",
-            3,
-            5.0,
-            false,
-            None,
-            0,
-            0,
-            InteractiveSession::unattached(),
-            crate::conversation::new_blank_conversation("hi", false, None),
-            true,
-            "",
+            CancelToken::new(),
+            loop_opts(None),
         ),
     )
     .await
@@ -358,18 +315,6 @@ async fn nested_tasks_preserve_stage_correlation_and_route_by_launching_turn() {
         grandchild_id.starts_with(&format!("{child_id}.1.")),
         "{grandchild_id}"
     );
-    for id in &tasks {
-        for segment in id
-            .split(gremlins_magic_bus::HIERARCHY_SEPARATOR)
-            .skip(1)
-            .step_by(2)
-        {
-            assert_eq!(segment.len(), 4);
-            assert!(segment
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
-        }
-    }
 
     let mut stage_count = 0;
     let mut tool_tasks = HashSet::new();

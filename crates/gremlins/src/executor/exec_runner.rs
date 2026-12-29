@@ -1,15 +1,20 @@
+//! Exec leaf preparation, shell execution and checkout output verification.
+//!
+//! Gremlin owns backing access and checkout selection in `gremlin::primitives`.
+//! `run_exec` supplies invocation context and orchestrates worker publication;
+//! these helpers use narrow artifact readers, local checkout paths and log writers.
+
 use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;
 
-use crate::artifacts::loop_refs::replace_loop_references;
 use crate::artifacts::resolve::{resolve_interpolation_map, ResolveError};
-use crate::artifacts::uri::Uri;
 use crate::core::proc::{run_logged_commands, LineEvent, ProcError, ShellResult};
 use crate::definition::Exec;
 use crate::events::{emit_corr_event, CorrId};
-use crate::executor::state::contracts::StateStore;
-use crate::executor::state::{self, StateData};
+use crate::executor::checkout::Checkout;
+use crate::executor::outputs::{resolve_outputs, PreparedOutput};
+use crate::executor::state::contracts::{ArtifactRead, StreamWriter};
 use crate::executor::vars;
 use crate::executor::RunError;
 use tokio::sync::mpsc;
@@ -42,6 +47,7 @@ pub(crate) fn exec_prepare_err(error: ExecError, name: &str) -> RunError {
             source: ResolveError::MissingArtifact(key),
             ..
         } => RunError::Bail {
+            class: super::BailClass::Other,
             reason: format!("artifact not bound: {key:?}"),
         },
         other => RunError::stage_failed(name, other),
@@ -51,6 +57,7 @@ pub(crate) fn exec_prepare_err(error: ExecError, name: &str) -> RunError {
 pub(crate) fn exec_commit_err(error: ExecError, name: &str) -> RunError {
     match error {
         ExecError::MissingArtifact { .. } => RunError::Bail {
+            class: super::BailClass::Other,
             reason: error.to_string(),
         },
         other => RunError::stage_failed(name, other),
@@ -108,14 +115,9 @@ impl std::error::Error for ExecError {
 #[derive(Clone)]
 pub struct ExecPrepared {
     pub name: String,
-    pub interpolation_map: HashMap<String, String>,
-    /// bind key (trimmed, no `?`) → registered filesystem path, for command substitution.
-    pub(crate) output_paths: HashMap<String, String>,
-    /// (bind key, substituted URI, optional) for post-run verification.
-    pub(crate) output_uris: Vec<(String, String, bool)>,
+    pub(super) outputs: Vec<PreparedOutput>,
     pub cmds: Vec<String>,
     pub cwd: PathBuf,
-    pub artifact_dir: PathBuf,
     pub timeout: Option<f64>,
     /// The environment the commands run under.
     ///
@@ -145,82 +147,42 @@ pub struct ExecPrepared {
 /// Returns a prepared struct requiring no further registry mutation.
 /// Before calling `run_shell`, the caller must replace `output_corr_id`'s
 /// placeholder with the active invocation's correlation ID.
-pub async fn prepare_exec(
+pub(in crate::executor) async fn prepare_exec(
     exec: &Exec,
-    main_state: &dyn StateStore,
-    local_state: &dyn StateStore,
+    main_state: &(impl ArtifactRead + ?Sized),
+    local_state: &Checkout,
     loop_iter: &str,
     framework_subs: &HashMap<String, String>,
 ) -> Result<ExecPrepared, ExecError> {
     let name = &exec.name;
     let str_opts = vars::string_options(&exec.options);
 
-    // Split interpolation: content() entries resolved against main_state,
-    // bare-URI (filepath) entries resolved against local_state.
-    let (content_map, filepath_map) =
-        crate::artifacts::resolve::split_interpolation_map(&exec.interpolation_map);
+    let interpolation_map = resolve_interpolation_map(
+        main_state,
+        &exec.interpolation_map,
+        loop_iter,
+        local_state.local_paths(),
+    )
+    .await
+    .map_err(|e| ExecError::Resolve {
+        name: name.clone(),
+        source: e,
+    })?;
 
-    let content_interpolated = resolve_interpolation_map(main_state, &content_map, loop_iter)
-        .await
-        .map_err(|e| ExecError::Resolve {
-            name: name.clone(),
-            source: e,
-        })?;
-
-    let filepath_interpolated = resolve_interpolation_map(local_state, &filepath_map, loop_iter)
-        .await
-        .map_err(|e| ExecError::Resolve {
-            name: name.clone(),
-            source: e,
-        })?;
-
-    // Merge: filepath shadows content on key collision.
-    let mut interpolation_map: HashMap<String, String> = content_interpolated;
-    interpolation_map.extend(filepath_interpolated);
-
-    let mut output_paths: HashMap<String, String> = HashMap::new();
-    let mut output_uris: Vec<(String, String, bool)> = Vec::new();
-    for (raw_key, raw_uri_str) in &exec.outputs_map {
-        let k = vars::substitute_vars(raw_key, &str_opts, &interpolation_map, framework_subs);
-        let optional = k.ends_with('?');
-        let key = k.trim_end_matches('?').to_string();
-        let uri_str =
-            vars::substitute_vars(raw_uri_str, &str_opts, &interpolation_map, framework_subs);
-        let uri_str = replace_loop_references(&uri_str, loop_iter).ok_or_else(|| {
-            ExecError::Generic {
-                name: name.clone(),
-                detail: format!("output {key:?}: loop reference in {uri_str:?} has no pass in scope {loop_iter:?}"),
-            }
-        })?;
-        let uri = Uri::parse(&uri_str).map_err(|e| ExecError::Generic {
-            name: name.clone(),
-            detail: e.to_string(),
-        })?;
-        // Optional binds are skipped when a sibling already committed the URI.
-        // Check against the main state (the authority for what exists).
-        if !optional && main_state.is_registered(&uri_str).await {
-            return Err(ExecError::Generic {
-                name: name.clone(),
-                detail: format!("artifact {uri_str:?} is already produced — duplicate producer"),
-            });
-        }
-        let path = local_state
-            .path_for_uri(&uri)
-            .await
-            .map_err(|e| ExecError::Generic {
-                name: name.clone(),
-                detail: e.to_string(),
-            })?;
-        output_paths.insert(key.clone(), path);
-        output_uris.push((key, uri_str, optional));
-    }
-
-    // Merge interpolation_map and output_paths (bind shadows interpolation)
-    let subst_vars: HashMap<String, String> = interpolation_map
-        .iter()
-        .chain(output_paths.iter())
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
+    let (outputs, subst_vars) = resolve_outputs(
+        &exec.outputs_map,
+        main_state,
+        local_state,
+        loop_iter,
+        &str_opts,
+        &interpolation_map,
+        framework_subs,
+    )
+    .await
+    .map_err(|detail| ExecError::Generic {
+        name: name.clone(),
+        detail,
+    })?;
 
     let raw_cmds: Vec<String> = exec
         .options
@@ -257,12 +219,9 @@ pub async fn prepare_exec(
 
     Ok(ExecPrepared {
         name: name.clone(),
-        interpolation_map,
-        output_paths,
-        output_uris,
+        outputs,
         cmds,
         cwd: PathBuf::new(),
-        artifact_dir: PathBuf::new(),
         timeout,
         env: HashMap::new(),
         base_env: HashMap::new(),
@@ -272,12 +231,15 @@ pub async fn prepare_exec(
     })
 }
 
-/// Phase 2: run the shell commands. Uses only the prepared data; no registry access.
+/// Phase 2: run prepared shell commands with an optional owned log writer.
 pub async fn run_shell(
     prepared: &ExecPrepared,
-    state: &StateData,
+    log_writer: Option<Box<dyn StreamWriter>>,
 ) -> Result<ShellResult, ExecError> {
     if prepared.cmds.is_empty() {
+        if let Some(writer) = log_writer {
+            let _ = writer.close().await;
+        }
         return Ok(ShellResult {
             output: String::new(),
             stderr: String::new(),
@@ -299,9 +261,6 @@ pub async fn run_shell(
     }
 
     let log_name = format!("exec-{}", prepared.name);
-    let safe_name = crate::core::proc::sanitize_log_filename(&prepared.name);
-    let blob_name = format!("command_logs/exec-{safe_name}.log");
-    let log_writer = state.store_ref().append_stream(&blob_name).await.ok();
 
     log::info!(
         "exec {}: running {} command(s) via instrumented script (timeout={:?})",
@@ -319,7 +278,7 @@ pub async fn run_shell(
         let (tx, mut rx) = mpsc::unbounded_channel::<LineEvent>();
         let task = tokio::spawn(async move {
             while let Some(ev) = rx.recv().await {
-                let ts = state::now_stamp_millis();
+                let ts = crate::core::clock::now_stamp_millis();
                 let event = crate::events::EventKind::ExecOutput {
                     is_stderr: ev.is_stderr,
                     text: ev.text,
@@ -369,29 +328,28 @@ pub async fn run_shell(
     }
 }
 
-/// Phase 3: commit produced artifacts into the localized state store.
-/// Non-optional artifacts that are absent abort the stage, except bail URIs.
-pub async fn commit_exec(
+/// Phase 3: register produced artifacts in the private workspace.
+/// All missing non-optional outputs fail the stage.
+pub(in crate::executor) async fn commit_exec(
     prepared: &ExecPrepared,
-    local_state: &dyn StateStore,
+    local_state: &mut Checkout,
 ) -> Result<Vec<String>, ExecError> {
     let mut produced_keys = Vec::new();
-    for (key, uri_str, optional) in &prepared.output_uris {
-        let path = &prepared.output_paths[key];
-        let produced = tokio::fs::metadata(path).await.is_ok();
+    for output in &prepared.outputs {
+        let produced = tokio::fs::metadata(&output.path).await.is_ok();
         if produced {
             local_state
-                .commit(uri_str, path)
+                .commit(&output.uri, &output.path)
                 .await
                 .map_err(|e| ExecError::Generic {
                     name: prepared.name.clone(),
                     detail: e.to_string(),
                 })?;
-            produced_keys.push(uri_str.clone());
-        } else if !*optional {
+            produced_keys.push(output.uri.clone());
+        } else if !output.optional {
             return Err(ExecError::MissingArtifact {
                 name: prepared.name.clone(),
-                uri: uri_str.clone(),
+                uri: output.uri.clone(),
             });
         }
     }
@@ -401,22 +359,37 @@ pub async fn commit_exec(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::executor::state::{FileSystemStateStore, StateData};
+    use crate::artifacts::uri::Uri;
+    use crate::executor::gremlin::ArtifactReader;
+    use crate::executor::state::contracts::StateStore;
+    use crate::executor::state::temporary_store;
     use std::fs;
     use std::path::Path;
 
-    fn make_state_store(artifact_dir: &Path) -> FileSystemStateStore {
-        let state_file = artifact_dir.parent().unwrap().join("state.json");
-        std::fs::write(&state_file, "{}").unwrap();
-        FileSystemStateStore::from_path(state_file.parent().unwrap().to_path_buf())
+    async fn checkout_for_exec(
+        exec: &Exec,
+        store: &dyn StateStore,
+        loop_iter: &str,
+        framework_subs: &HashMap<String, String>,
+    ) -> Checkout {
+        let keys = crate::artifacts::resolve::collect_checkout_keys(
+            &ArtifactReader::new(store),
+            &exec.interpolation_map,
+            &exec.outputs_map,
+            &exec.options,
+            loop_iter,
+            framework_subs,
+        )
+        .await
+        .unwrap();
+        Checkout::new(&ArtifactReader::new(store), &keys)
+            .await
+            .unwrap()
     }
 
     #[tokio::test]
     async fn test_prepare_shared_loop_references_in_bind_uri() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let artifact_dir = tmp.path().join("artifacts");
-        fs::create_dir_all(&artifact_dir).unwrap();
-        let store = make_state_store(&artifact_dir);
+        let store: Box<dyn StateStore + Send + Sync> = Box::new(temporary_store());
         let mut exec = Exec {
             name: "loop-output".to_string(),
             options: HashMap::from([("cmds".to_string(), serde_json::json!(["cat {out}"]))]),
@@ -429,27 +402,34 @@ mod tests {
         ] {
             exec.outputs_map =
                 HashMap::from([("out".to_string(), format!("artifact://{reference}/out.txt"))]);
-            let prepared =
-                prepare_exec(&exec, &store, &store, "1~outer~3~inner~2", &HashMap::new())
-                    .await
-                    .unwrap();
+            let checkout =
+                checkout_for_exec(&exec, store.as_ref(), "1~outer~3~inner~2", &HashMap::new())
+                    .await;
+            let prepared = prepare_exec(
+                &exec,
+                &ArtifactReader::new(store.as_ref()),
+                &checkout,
+                "1~outer~3~inner~2",
+                &HashMap::new(),
+            )
+            .await
+            .unwrap();
             assert_eq!(
-                prepared.output_uris[0].1,
+                prepared.outputs[0].uri,
                 format!("artifact://{expected}/out.txt")
             );
         }
     }
 
     #[tokio::test]
-    async fn test_commit_exec_optional_bind_ignores_duplicate_registration() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let artifact_dir = tmp.path().join("artifacts");
-        fs::create_dir_all(&artifact_dir).unwrap();
-        let store = make_state_store(&artifact_dir);
+    async fn test_prepare_exec_optional_bind_allows_existing_producer() {
+        let store: Box<dyn StateStore + Send + Sync> = Box::new(temporary_store());
 
         // A sibling already committed this URI.
         let uri = Uri::parse("artifact://out.txt").unwrap();
-        store.write_into_registry(&uri, "existing").await.unwrap();
+        crate::executor::gremlin::publish_bytes(store.as_ref(), &uri, b"existing")
+            .await
+            .unwrap();
 
         let fw = HashMap::new();
 
@@ -460,11 +440,18 @@ mod tests {
             interpolation_map: HashMap::new(),
             outputs_map: HashMap::from([("out?".to_string(), "artifact://out.txt".to_string())]),
         };
-        let prepared = prepare_exec(&optional_exec, &store, &store, "", &fw)
-            .await
-            .unwrap();
-        assert_eq!(prepared.output_uris[0].0, "out");
-        assert!(prepared.output_uris[0].2);
+        let checkout = checkout_for_exec(&optional_exec, store.as_ref(), "", &fw).await;
+        let prepared = prepare_exec(
+            &optional_exec,
+            &ArtifactReader::new(store.as_ref()),
+            &checkout,
+            "",
+            &fw,
+        )
+        .await
+        .unwrap();
+        assert_eq!(prepared.outputs[0].key, "out");
+        assert!(prepared.outputs[0].optional);
 
         // Non-optional bind: still a duplicate-producer error.
         let non_optional_exec = Exec {
@@ -473,19 +460,65 @@ mod tests {
             interpolation_map: HashMap::new(),
             outputs_map: HashMap::from([("out".to_string(), "artifact://out.txt".to_string())]),
         };
-        let err = prepare_exec(&non_optional_exec, &store, &store, "", &fw)
-            .await
-            .err()
-            .expect("expected duplicate-producer error");
+        let checkout = checkout_for_exec(&non_optional_exec, store.as_ref(), "", &fw).await;
+        let err = prepare_exec(
+            &non_optional_exec,
+            &ArtifactReader::new(store.as_ref()),
+            &checkout,
+            "",
+            &fw,
+        )
+        .await
+        .err()
+        .expect("expected duplicate-producer error");
         assert!(matches!(err, ExecError::Generic { .. }));
     }
 
     #[tokio::test]
+    async fn test_prepare_exec_rejects_duplicate_resolved_output_keys() {
+        let store: Box<dyn StateStore + Send + Sync> = Box::new(temporary_store());
+        let exec = Exec {
+            name: "duplicate-output".to_string(),
+            options: HashMap::from([(
+                "cmds".to_string(),
+                serde_json::json!(["printf 'report' > {report}"]),
+            )]),
+            interpolation_map: HashMap::new(),
+            outputs_map: HashMap::from([
+                ("report".to_string(), "artifact://report.txt".to_string()),
+                (
+                    "{alias}?".to_string(),
+                    "artifact://optional-report.txt".to_string(),
+                ),
+            ]),
+        };
+        let fw = HashMap::from([("alias".to_string(), "report".to_string())]);
+        let checkout = checkout_for_exec(&exec, store.as_ref(), "", &fw).await;
+        let err = prepare_exec(
+            &exec,
+            &ArtifactReader::new(store.as_ref()),
+            &checkout,
+            "",
+            &fw,
+        )
+        .await
+        .err()
+        .expect("expected duplicate resolved output key error");
+        match err {
+            ExecError::Generic { name, detail } => {
+                assert_eq!(name, "duplicate-output");
+                assert_eq!(
+                    detail,
+                    "multiple outputs resolve to the same key \"report\""
+                );
+            }
+            other => panic!("expected generic output resolution error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
     async fn test_commit_exec_missing_non_optional_errors() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let artifact_dir = tmp.path().join("artifacts");
-        fs::create_dir_all(&artifact_dir).unwrap();
-        let store = make_state_store(&artifact_dir);
+        let store: Box<dyn StateStore + Send + Sync> = Box::new(temporary_store());
 
         let exec = Exec {
             name: "test".to_string(),
@@ -494,18 +527,24 @@ mod tests {
             outputs_map: HashMap::from([("out".to_string(), "artifact://out.txt".to_string())]),
         };
         let fw = HashMap::new();
-        let prepared = prepare_exec(&exec, &store, &store, "", &fw).await.unwrap();
-        let err = commit_exec(&prepared, &store).await.unwrap_err();
+        let mut checkout = checkout_for_exec(&exec, store.as_ref(), "", &fw).await;
+        let prepared = prepare_exec(
+            &exec,
+            &ArtifactReader::new(store.as_ref()),
+            &checkout,
+            "",
+            &fw,
+        )
+        .await
+        .unwrap();
+        let err = commit_exec(&prepared, &mut checkout).await.unwrap_err();
         assert!(matches!(err, ExecError::MissingArtifact { .. }));
-        assert!(!store.is_registered("artifact://out.txt").await);
+        assert!(!checkout.contains("artifact://out.txt").await.unwrap());
     }
 
     #[tokio::test]
     async fn test_commit_exec_allows_missing_optional() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let artifact_dir = tmp.path().join("artifacts");
-        fs::create_dir_all(&artifact_dir).unwrap();
-        let store = make_state_store(&artifact_dir);
+        let store: Box<dyn StateStore + Send + Sync> = Box::new(temporary_store());
 
         let exec = Exec {
             name: "test".to_string(),
@@ -514,17 +553,23 @@ mod tests {
             outputs_map: HashMap::from([("out?".to_string(), "artifact://out.txt".to_string())]),
         };
         let fw = HashMap::new();
-        let prepared = prepare_exec(&exec, &store, &store, "", &fw).await.unwrap();
-        commit_exec(&prepared, &store).await.unwrap();
-        assert!(!store.is_registered("artifact://out.txt").await);
+        let mut checkout = checkout_for_exec(&exec, store.as_ref(), "", &fw).await;
+        let prepared = prepare_exec(
+            &exec,
+            &ArtifactReader::new(store.as_ref()),
+            &checkout,
+            "",
+            &fw,
+        )
+        .await
+        .unwrap();
+        commit_exec(&prepared, &mut checkout).await.unwrap();
+        assert!(!checkout.contains("artifact://out.txt").await.unwrap());
     }
 
     #[tokio::test]
     async fn test_commit_exec_registers_produced_file() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let artifact_dir = tmp.path().join("artifacts");
-        fs::create_dir_all(&artifact_dir).unwrap();
-        let store = make_state_store(&artifact_dir);
+        let store: Box<dyn StateStore + Send + Sync> = Box::new(temporary_store());
 
         let exec = Exec {
             name: "test".to_string(),
@@ -533,11 +578,20 @@ mod tests {
             outputs_map: HashMap::from([("out".to_string(), "artifact://out.txt".to_string())]),
         };
         let fw = HashMap::new();
-        let prepared = prepare_exec(&exec, &store, &store, "", &fw).await.unwrap();
-        fs::write(&prepared.output_paths["out"], "data").unwrap();
-        let produced = commit_exec(&prepared, &store).await.unwrap();
+        let mut checkout = checkout_for_exec(&exec, store.as_ref(), "", &fw).await;
+        let prepared = prepare_exec(
+            &exec,
+            &ArtifactReader::new(store.as_ref()),
+            &checkout,
+            "",
+            &fw,
+        )
+        .await
+        .unwrap();
+        fs::write(&prepared.outputs[0].path, "data").unwrap();
+        let produced = commit_exec(&prepared, &mut checkout).await.unwrap();
         assert_eq!(produced, ["artifact://out.txt"]);
-        assert!(store.is_registered("artifact://out.txt").await);
+        assert!(checkout.contains("artifact://out.txt").await.unwrap());
     }
 
     // --- run_shell integration: injection payloads are not executed ---
@@ -545,10 +599,6 @@ mod tests {
     #[tokio::test]
     async fn test_run_shell_injection_payload_not_executed() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let state_dir = tmp.path().join("state");
-        fs::create_dir_all(&state_dir).unwrap();
-        let artifact_dir = tmp.path().join("artifacts");
-        fs::create_dir_all(&artifact_dir).unwrap();
 
         // A payload with backticks and $() that would execute if the value
         // were interpolated literally into the shell command.
@@ -558,12 +608,9 @@ mod tests {
 
         let prepared = ExecPrepared {
             name: "injection-test".to_string(),
-            interpolation_map: HashMap::new(),
-            output_paths: HashMap::new(),
-            output_uris: Vec::new(),
+            outputs: Vec::new(),
             cmds: vec!["printf '%s' \"${GREMLINS_PR_TITLE}\"".to_string()],
             cwd: tmp.path().to_path_buf(),
-            artifact_dir: artifact_dir.clone(),
             timeout: Some(5.0),
             env: HashMap::new(),
             base_env: HashMap::new(),
@@ -572,302 +619,13 @@ mod tests {
             output_corr_id: CorrId::new(),
         };
 
-        let state = StateData::with_state_dir(&state_dir);
-
-        let result = run_shell(&prepared, &state).await.unwrap();
+        let result = run_shell(&prepared, None).await.unwrap();
         // The output must contain the literal payload — not execute it.
         // (Per-command markers are now part of the combined output.)
         assert!(result.output.contains(injection));
         // Neither marker file must exist.
         assert!(!Path::new("/tmp/gremlins_injection_test_marker").exists());
         assert!(!Path::new("/tmp/gremlins_injection_test_marker2").exists());
-    }
-
-    // --- run_shell header/footer framing ---
-
-    fn make_prepared(name: &str, cmds: Vec<&str>, state_dir: &Path) -> ExecPrepared {
-        ExecPrepared {
-            name: name.to_string(),
-            interpolation_map: HashMap::new(),
-            output_paths: HashMap::new(),
-            output_uris: Vec::new(),
-            cmds: cmds.into_iter().map(|s| s.to_string()).collect(),
-            cwd: std::env::current_dir().unwrap(),
-            artifact_dir: state_dir.join("artifacts"),
-            timeout: Some(5.0),
-            env: HashMap::new(),
-            base_env: HashMap::new(),
-            substitution_env: HashMap::new(),
-            gremlin_id: None,
-            output_corr_id: CorrId::new(),
-        }
-    }
-
-    #[tokio::test]
-    async fn run_shell_drains_output_before_success_return() {
-        assert_output_drained(0).await;
-    }
-
-    #[tokio::test]
-    async fn run_shell_drains_output_before_nonzero_return() {
-        assert_output_drained(42).await;
-    }
-
-    async fn assert_output_drained(rc: i32) {
-        use crate::events::{subscribe_run, EventKind};
-
-        let tmp = tempfile::tempdir().unwrap();
-        let id = format!("exec-drain-{}", tmp.path().display());
-        let (_subscription, mut rx) = subscribe_run(&id);
-        let command = format!(
-            "for ((i=0; i<4096; i++)); do printf 'out-%s\\n' \"$i\"; done; \
-             printf 'stderr-tail' >&2; exit {rc}"
-        );
-        let mut prepared = make_prepared("drain", vec![&command], tmp.path());
-        prepared.gremlin_id = Some(id.clone());
-        let route = CorrId::new()
-            .with_run(&id)
-            .with_stage("drain")
-            .with_stage_run_id("drain-execution");
-        prepared.output_corr_id = route.clone();
-        let state = StateData::with_state_dir(tmp.path());
-        let result = run_shell(&prepared, &state).await;
-        if rc == 0 {
-            assert_eq!(result.unwrap().rc, 0);
-        } else {
-            assert!(matches!(result, Err(ExecError::NonZeroExit { rc: 42, .. })));
-        }
-
-        // Model the caller's immediate stage-close/terminal emissions without
-        // yielding to the bridge: all real process output must already be queued.
-        let run_corr_id = CorrId::new().with_run(&id);
-        emit_corr_event(
-            &run_corr_id,
-            EventKind::StageBoundary {
-                stage_run_id: "drain-execution".into(),
-                stage: prepared.name.clone(),
-                stage_type: "exec".into(),
-                active: false,
-            },
-        );
-        emit_corr_event(&run_corr_id, EventKind::RunCompleted { exit_code: rc });
-
-        assert!(!tmp
-            .path()
-            .join("command_logs/exec-drain.log.events")
-            .exists());
-        let raw = read_log(tmp.path(), "drain");
-        assert!(raw.contains("out-4095"));
-        assert!(raw.contains("stderr-tail"));
-        let mut stdout_lines = Vec::new();
-        let mut stderr_tail = false;
-        let mut closed = false;
-        let mut terminal = false;
-        while let Ok(event) = rx.try_recv() {
-            if matches!(event.kind(), EventKind::ExecOutput { .. }) {
-                assert_eq!(event.corr_id(), &route);
-            }
-            match event.into_kind() {
-                EventKind::ExecOutput {
-                    text, is_stderr, ..
-                } => {
-                    assert!(!closed && !terminal, "output arrived after stage close");
-                    if is_stderr {
-                        stderr_tail |= text == "stderr-tail";
-                    } else if text.starts_with("out-") {
-                        stdout_lines.push(text);
-                    }
-                }
-                EventKind::StageBoundary { active: false, .. } => {
-                    assert_eq!(stdout_lines.len(), 4096, "stdout not drained at close");
-                    assert!(stderr_tail, "unterminated stderr not drained at close");
-                    closed = true;
-                }
-                EventKind::RunCompleted { .. } => {
-                    assert!(closed);
-                    terminal = true;
-                }
-                _ => {}
-            }
-        }
-        assert!(terminal);
-        for (i, line) in stdout_lines.iter().enumerate() {
-            assert_eq!(line, &format!("out-{i}"));
-        }
-    }
-
-    fn read_log(state_dir: &Path, name: &str) -> String {
-        let safe = crate::core::proc::sanitize_log_filename(name);
-        let path = state_dir
-            .join("command_logs")
-            .join(format!("exec-{safe}.log"));
-        fs::read_to_string(&path).unwrap_or_default()
-    }
-
-    #[tokio::test]
-    async fn test_run_shell_resolves_env_vars_in_command_line() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let state_dir = tmp.path().join("state");
-        fs::create_dir_all(&state_dir).unwrap();
-
-        let mut substitution_env = HashMap::new();
-        substitution_env.insert("GREMLINS_INPUT".to_string(), "/tmp/input.md".to_string());
-        let prepared = ExecPrepared {
-            name: "resolved".to_string(),
-            cmds: vec!["echo \"${GREMLINS_INPUT}\"".to_string()],
-            substitution_env,
-            ..make_prepared("resolved", vec!["echo ok"], &state_dir)
-        };
-        let state = StateData::with_state_dir(&state_dir);
-        let result = run_shell(&prepared, &state).await.unwrap();
-        assert!(result.output.contains("/tmp/input.md"));
-
-        let log = read_log(&state_dir, "resolved");
-        assert!(
-            log.contains("resolved: echo \"/tmp/input.md\""),
-            "log should contain resolved command, got: {log}"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_run_shell_writes_header_and_footer() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let state_dir = tmp.path().join("state");
-        fs::create_dir_all(&state_dir).unwrap();
-
-        let prepared = make_prepared("hello", vec!["echo UNIQUE_OUTPUT_MARKER"], &state_dir);
-        let state = StateData::with_state_dir(&state_dir);
-        let result = run_shell(&prepared, &state).await.unwrap();
-        assert!(result.output.contains("UNIQUE_OUTPUT_MARKER"));
-        assert_eq!(result.rc, 0);
-
-        let log = read_log(&state_dir, "hello");
-        assert!(log.contains("=== exec-hello ==="), "missing header: {log}");
-        assert!(log.contains("cwd:"), "missing cwd: {log}");
-        assert!(log.contains("cmds: 1"), "missing cmds count: {log}");
-        assert!(
-            log.contains("--- cmd 1/1: echo UNIQUE_OUTPUT_MARKER ---"),
-            "missing cmd header: {log}"
-        );
-        assert!(
-            log.contains("UNIQUE_OUTPUT_MARKER"),
-            "missing command output: {log}"
-        );
-        assert!(
-            log.contains("--- cmd 1/1 exit: 0"),
-            "missing cmd footer: {log}"
-        );
-        assert!(log.contains("--- exit: 0"), "missing stage footer: {log}");
-        assert!(log.contains("duration:"), "missing duration: {log}");
-
-        // Verify ordering: header → cmd header → output → cmd footer → stage footer.
-        let header_pos = log.find("=== exec-hello ===").unwrap();
-        let cmd_header_pos = log
-            .find("--- cmd 1/1: echo UNIQUE_OUTPUT_MARKER ---")
-            .unwrap();
-        // The output marker also appears in the header's commands listing, so
-        // search from after the cmd header to find the actual run output.
-        let output_pos = log[cmd_header_pos..]
-            .find("UNIQUE_OUTPUT_MARKER\n")
-            .map(|off| cmd_header_pos + off)
-            .unwrap();
-        let cmd_footer_pos = log.find("--- cmd 1/1 exit: 0").unwrap();
-        let footer_pos = log.find("--- exit: 0").unwrap();
-        assert!(header_pos < cmd_header_pos);
-        assert!(cmd_header_pos < output_pos);
-        assert!(output_pos < cmd_footer_pos);
-        assert!(cmd_footer_pos < footer_pos);
-    }
-
-    #[tokio::test]
-    async fn test_run_shell_footer_shows_nonzero_exit_code() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let state_dir = tmp.path().join("state");
-        fs::create_dir_all(&state_dir).unwrap();
-
-        let prepared = make_prepared("failing", vec!["exit 42"], &state_dir);
-        let state = StateData::with_state_dir(&state_dir);
-
-        let err = run_shell(&prepared, &state).await.unwrap_err();
-        assert!(matches!(err, ExecError::NonZeroExit { rc: 42, .. }));
-
-        let log = read_log(&state_dir, "failing");
-        assert!(
-            log.contains("--- exit: 42"),
-            "footer missing exit 42: {log}"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_run_shell_repeated_invocations_append() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let state_dir = tmp.path().join("state");
-        fs::create_dir_all(&state_dir).unwrap();
-
-        let prepared1 = make_prepared("repeat", vec!["echo RUN_ONE"], &state_dir);
-        let prepared2 = make_prepared("repeat", vec!["echo RUN_TWO"], &state_dir);
-        let state = StateData::with_state_dir(&state_dir);
-        run_shell(&prepared1, &state).await.unwrap();
-        run_shell(&prepared2, &state).await.unwrap();
-
-        let log = read_log(&state_dir, "repeat");
-        // Both runs appear.
-        let first_header = log.find("=== exec-repeat ===");
-        let second_header = log.rfind("=== exec-repeat ===");
-        assert!(first_header.is_some());
-        assert!(second_header.is_some());
-        assert!(first_header.unwrap() < second_header.unwrap());
-
-        let first_exit = log.find("--- exit: 0");
-        let second_exit = log.rfind("--- exit: 0");
-        assert!(first_exit.is_some());
-        assert!(second_exit.is_some());
-        assert!(first_exit.unwrap() < second_exit.unwrap());
-
-        assert!(log.contains("RUN_ONE"));
-        assert!(log.contains("RUN_TWO"));
-    }
-
-    #[tokio::test]
-    async fn test_run_shell_succeeds_when_log_dir_cannot_be_created() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        // Create a file where the log directory would be, so create_dir_all fails.
-        let state_dir = tmp.path().join("state");
-        fs::create_dir_all(&state_dir).unwrap();
-        let log_dir = state_dir.join("command_logs");
-        fs::write(&log_dir, "block").unwrap(); // file, not dir — create_dir_all will fail
-
-        let prepared = make_prepared("resilient", vec!["echo still-works"], &state_dir);
-        let state = StateData::with_state_dir(&state_dir);
-        let result = run_shell(&prepared, &state).await.unwrap();
-        assert!(result.output.contains("still-works"));
-        assert_eq!(result.rc, 0);
-        // The log file was never created.
-        let safe = crate::core::proc::sanitize_log_filename("resilient");
-        let log_path = log_dir.join(format!("exec-{safe}.log"));
-        assert!(!log_path.exists());
-    }
-
-    #[tokio::test]
-    async fn test_run_shell_sanitizes_dangerous_stage_name() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let state_dir = tmp.path().join("state");
-        fs::create_dir_all(&state_dir).unwrap();
-
-        let prepared = make_prepared("../../../etc/passwd", vec!["echo ok"], &state_dir);
-        let state = StateData::with_state_dir(&state_dir);
-        let result = run_shell(&prepared, &state).await.unwrap();
-        assert!(result.output.contains("ok"));
-
-        // The log file must be inside command_logs, not escaped.
-        let log_dir = state_dir.join("command_logs");
-        let safe = crate::core::proc::sanitize_log_filename("../../../etc/passwd");
-        let log_path = log_dir.join(format!("exec-{safe}.log"));
-        assert!(log_path.exists());
-        // The path must not escape the log dir.
-        let canon_log_dir = log_dir.canonicalize().unwrap();
-        let canon_log = log_path.canonicalize().unwrap();
-        assert!(canon_log.starts_with(&canon_log_dir));
     }
 
     #[test]

@@ -84,7 +84,7 @@ fn sanitize_key(key: &str) -> String {
     format!("GREMLINS_{}", sanitized)
 }
 
-/// Substitute `{var}` tokens in `text` with `$GREMLINS_<KEY>` environment
+/// Substitute `{var}` tokens in `text` with `${GREMLINS_<KEY>}` environment
 /// variable references instead of literal values. Populates `env_map` with
 /// `GREMLINS_<KEY> → value` entries and tracks name assignments in
 /// `key_to_env` so that repeated calls with the same
@@ -93,7 +93,7 @@ fn sanitize_key(key: &str) -> String {
 /// Uses the same resolution order as [`substitute_vars`]: string options →
 /// extra → framework_subs (framework wins for exact keys). Hyphens and
 /// underscores are interchangeable after exact lookup. `${key}` is left verbatim,
-/// `{{key}}` collapses to `{$GREMLINS_KEY}`, unknown tokens left verbatim.
+/// `{{key}}` becomes `{${GREMLINS_KEY}}`, unknown tokens left verbatim.
 pub fn substitute_vars_to_env(
     text: &str,
     string_options: &HashMap<String, String>,
@@ -108,14 +108,10 @@ pub fn substitute_vars_to_env(
         extra,
         framework_subs,
         |resolved_key, value| {
-            // Normalize to underscores so that hyphen and underscore
-            // aliases (e.g. {child-plan} and {child_plan}) share the
-            // same env-var name.
-            let canonical_key = resolved_key.replace('-', "_");
-            if let Some(env_name) = key_to_env.get(&canonical_key) {
+            if let Some(env_name) = key_to_env.get(resolved_key) {
                 return format!("${{{}}}", env_name);
             }
-            let base = sanitize_key(&canonical_key);
+            let base = sanitize_key(resolved_key);
             // Allocate a unique env-var name, checking env_map so that
             // keys whose sanitized names collide with an already-assigned
             // suffixed name (e.g. a_1 vs a-1 vs a_1_1) never overwrite.
@@ -131,7 +127,7 @@ pub fn substitute_vars_to_env(
                 }
                 suffix += 1;
             };
-            key_to_env.insert(canonical_key, env_name.clone());
+            key_to_env.insert(resolved_key.to_string(), env_name.clone());
             env_map.insert(env_name.clone(), value.to_string());
             format!("${{{}}}", env_name)
         },
@@ -244,39 +240,33 @@ mod tests {
 
     #[test]
     fn test_substitute_vars_to_env_env_map_collision_avoided() {
-        // A key whose sanitized name collides with an already-assigned
-        // suffixed name must not overwrite it.
-        //
-        // a_1      → canonical a_1  → sanitize GREMLINS_A_1
-        // a-1      → canonical a_1  → same env var (alias)
-        // a_1_1    → canonical a_1_1 → sanitize GREMLINS_A_1_1 (no collision)
-        //
-        // The real danger is a_1 vs a-1 vs a_1_1 where the old counter-
-        // based allocator could assign GREMLINS_A_1_1 to both a-1 (as
-        // suffix _1 on base GREMLINS_A_1) and a_1_1 (as unsuffixed base).
         let opts = HashMap::new();
         let extra = HashMap::from([
             ("a_1".to_string(), "v1".to_string()),
-            ("a-1".to_string(), "v1-alias".to_string()),
-            ("a_1_1".to_string(), "v2".to_string()),
+            ("a-1".to_string(), "v2".to_string()),
+            ("a_1_1".to_string(), "v3".to_string()),
         ]);
         let fw = HashMap::new();
-        let mut env_map = HashMap::new();
-        let mut key_to_env = HashMap::new();
-        let result = substitute_vars_to_env(
-            "{a_1} {a-1} {a_1_1}",
-            &opts,
-            &extra,
-            &fw,
-            &mut env_map,
-            &mut key_to_env,
-        );
-        // a_1 and a-1 share GREMLINS_A_1; a_1_1 gets GREMLINS_A_1_1.
-        assert_eq!(result, "${GREMLINS_A_1} ${GREMLINS_A_1} ${GREMLINS_A_1_1}");
-        assert_eq!(env_map.len(), 2);
-        // a_1 is encountered first, so its value wins for the shared env var.
-        assert_eq!(env_map.get("GREMLINS_A_1").unwrap(), "v1");
-        assert_eq!(env_map.get("GREMLINS_A_1_1").unwrap(), "v2");
+        for (text, expected) in [
+            ("{a-1} {a_1} {a_1_1}", ["v2", "v1", "v3"]),
+            ("{a_1_1} {a_1} {a-1}", ["v3", "v1", "v2"]),
+        ] {
+            let mut env_map = HashMap::new();
+            let mut key_to_env = HashMap::new();
+            let result =
+                substitute_vars_to_env(text, &opts, &extra, &fw, &mut env_map, &mut key_to_env);
+            let names: Vec<_> = result
+                .split_whitespace()
+                .map(|token| token.strip_prefix("${").unwrap().strip_suffix('}').unwrap())
+                .collect();
+            assert_eq!(names.len(), 3);
+            assert_ne!(names[0], names[1]);
+            assert_ne!(names[0], names[2]);
+            assert_ne!(names[1], names[2]);
+            for (name, value) in names.into_iter().zip(expected) {
+                assert_eq!(env_map[name], value);
+            }
+        }
     }
 
     #[test]

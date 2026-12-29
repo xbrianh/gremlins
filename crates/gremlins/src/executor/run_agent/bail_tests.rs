@@ -10,7 +10,8 @@ use crate::clients::protocol::{CompletedRun, UsageStats};
 use crate::clients::InteractiveSession;
 use crate::events::Recv;
 use crate::executor::stage_boundary::StageInvocation;
-use crate::executor::test_harness::{usage_rows, GremlinBuilder};
+
+use crate::executor::test_harness::{state_store, usage_rows, GremlinBuilder};
 use crate::test_support::drain_events;
 use std::sync::Arc;
 use tokio::sync::Notify;
@@ -18,7 +19,8 @@ use tokio::sync::Notify;
 struct BailBackend {
     handle: InteractiveHandle,
     registry: Option<InputRegistry>,
-    fail_accounting: bool,
+    fail_accounting: Option<String>,
+    blocked: std::sync::Mutex<Option<crate::executor::state::Obstruction>>,
     bailed: Notify,
     release: Notify,
 }
@@ -35,13 +37,12 @@ impl Backend for BailBackend {
 
         assert!(params.defer_done);
         let corr = &params.output_corr_id;
-        if self.fail_accounting {
+        if let Some(id) = &self.fail_accounting {
             // Start succeeded; make the subsequent durable write fail, not setup.
-            let journal = config::state_root().join("gr-test-0001/usage_checkpoint.json");
-            if journal.exists() {
-                std::fs::remove_file(&journal).unwrap();
-            }
-            std::fs::create_dir(journal).unwrap();
+            *self.blocked.lock().unwrap() = Some(crate::executor::gremlin::obstruct(
+                id,
+                crate::executor::state::StoredObject::UsageCheckpoint,
+            ));
         }
         emit_corr_event(
             corr,
@@ -133,10 +134,7 @@ async fn assert_bail_boundary(fail_accounting: bool, chat: bool) {
         .model("openai/run-agent-old-default")
         .build();
     if chat {
-        gremlin.state.patch(
-            &[],
-            serde_json::json!({"kind": "chat"}).as_object().unwrap(),
-        );
+        gremlin.arrange_agent_chat();
     }
     let (sessions, handle) = InteractiveSessionFactory::new();
     handle.set_input_registry(gremlin.execution_inputs.clone());
@@ -148,20 +146,21 @@ async fn assert_bail_boundary(fail_accounting: bool, chat: bool) {
     let backend = Arc::new(BailBackend {
         handle,
         registry: (chat && !fail_accounting).then(|| gremlin.execution_inputs.clone()),
-        fail_accounting,
+        fail_accounting: fail_accounting.then(|| gremlin.id().to_string()),
+        blocked: Default::default(),
         bailed: Notify::new(),
         release: Notify::new(),
     });
     let spec = "anthropic/operator-bail-boundary-regression";
     install_test_backend(&ModelURI::parse(spec).unwrap().to_string(), backend.clone());
-    gremlin.model_override = Some(spec.into());
     let mut node = chat_node(1, "bail regression").await;
     let ExecutorStage::Agent { model, .. } = &mut node else {
         unreachable!()
     };
     *model = Some(ModelURI::parse(spec).unwrap());
-    let invocation = StageInvocation::enter(gremlin.id.as_str(), node.name(), "agent");
-    let (_guard, mut rx) = crate::events::subscribe_run(gremlin.id.as_str());
+    let invocation = StageInvocation::enter(gremlin.id().as_str(), node.name(), "agent");
+    let (_guard, mut rx) = crate::events::subscribe_run(gremlin.id().as_str());
+    let state = state_store(&gremlin);
     let observe = async {
         backend.bailed.notified().await;
         // The real interactive function has returned Bail, but the executor
@@ -184,12 +183,9 @@ async fn assert_bail_boundary(fail_accounting: bool, chat: bool) {
                 if let EventKind::Ended { reason } = event.kind() {
                     assert_eq!(reason, "bailed");
                     assert_eq!(event.corr_id(), &invocation.corr_id());
-                    let rows = std::fs::read_to_string(
-                        config::state_root().join("gr-test-0001/token_usage.jsonl"),
-                    )
-                    .expect("charge must be durable when terminal is received");
-                    let row: serde_json::Value =
-                        serde_json::from_str(rows.lines().next().unwrap()).unwrap();
+                    // The charge must be durable when the terminal is received.
+                    let row = crate::executor::accounting_test_support::usage_rows(state.as_ref())
+                        .remove(0);
                     assert_eq!(row["prompt_tokens"], 17);
                     assert_eq!(row["completion_tokens"], 3);
                     break;
@@ -199,10 +195,7 @@ async fn assert_bail_boundary(fail_accounting: bool, chat: bool) {
         }
     };
     let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        tokio::join!(
-            run_agent(&node, &mut gremlin, &invocation, None, None),
-            observe
-        )
+        tokio::join!(run_agent(&node, &mut gremlin, &invocation), observe)
     })
     .await
     .expect("bail boundary stalled");
@@ -219,9 +212,7 @@ async fn assert_bail_boundary(fail_accounting: bool, chat: bool) {
             error.contains("operator bailed: wrong deployment target"),
             "{error}"
         );
-        let usage = gremlin.state.read_field("token_usage").unwrap();
-        assert_eq!(usage["prompt_tokens"], 17);
-        assert_eq!(usage["completion_tokens"], 3);
+        gremlin.assert_persisted_tokens(17, 3);
         let rows = usage_rows(&gremlin);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["stage_run_id"], invocation.stage_run_id);
@@ -239,6 +230,74 @@ async fn assert_bail_boundary(fail_accounting: bool, chat: bool) {
     assert_eq!(ended, 0, "no duplicate or persistence-failure terminal");
     // Execution teardown is not terminal classification. Chat's supervisor
     // owns that classification; without it, no terminal may be published.
+}
+
+#[tokio::test]
+async fn pipeline_final_answer_bail_records_class_and_detail() {
+    use crate::clients::agent::scripted::{scripted_turn, ScriptedBackend, ScriptedModel};
+    use crate::executor::gremlin::GremlinView;
+    use rig_core::test_utils::MockStreamEvent;
+
+    for (answer, expected) in [
+        (
+            "BAIL: security: leaked key",
+            Some(("security", "leaked key")),
+        ),
+        ("BAIL: nonsense: x", Some(("other", "nonsense"))),
+        ("The assignment is complete.", None),
+    ] {
+        let spec = "openai/pipeline-final-answer-bail";
+        let stage = AgentBuilder::new("review")
+            .prompt("Review the result and finish.")
+            .build()
+            .unwrap();
+        let (_sandbox, mut gremlin) = GremlinBuilder::new([stage]).model(spec).build();
+        gremlin.cancel_token = Some(crate::clients::CancelToken::new());
+        let id = gremlin.id().to_string();
+        let script = ScriptedModel::from_turns(
+            "pipeline-final-answer-bail",
+            [scripted_turn([MockStreamEvent::tool_call(
+                "done",
+                "Done",
+                serde_json::json!({"answer": answer, "summary": "Review complete"}),
+            )])],
+        );
+        install_test_backend(
+            &ModelURI::parse(spec).unwrap().to_string(),
+            Arc::new(ScriptedBackend(script)),
+        );
+        let (_guard, mut rx) = crate::events::subscribe_run(&id);
+
+        let result = tokio::time::timeout(std::time::Duration::from_secs(15), gremlin.run(None))
+            .await
+            .expect("scripted pipeline must finish");
+        assert_eq!(
+            result.into_outcome().unwrap(),
+            i32::from(expected.is_some()),
+            "{answer}"
+        );
+        let bailed = drain_events(&mut rx)
+            .iter()
+            .any(|event| matches!(event.kind(), EventKind::Bail { .. }));
+        assert_eq!(bailed, expected.is_some(), "{answer}");
+        let recorded = GremlinView::from(&id).unwrap().status_view().bail_info;
+        match expected {
+            Some((class, detail)) => {
+                let record = recorded.expect("agent bail must be recorded");
+                assert_eq!(record["class"], class, "{answer}");
+                let actual_detail = record["detail"].as_str().unwrap();
+                if class == "security" {
+                    assert_eq!(actual_detail, detail);
+                } else {
+                    assert!(actual_detail.contains(detail), "{actual_detail}");
+                }
+            }
+            None => assert!(
+                recorded.is_none(),
+                "ordinary completion must not record a bail"
+            ),
+        }
+    }
 }
 
 #[tokio::test]

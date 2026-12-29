@@ -2,28 +2,28 @@
 
 mod idle_shutdown;
 mod markdown_launch;
+mod orphan_stop_contract_tests;
 mod resume_context;
-mod resume_dispatch;
 mod resume_history;
-mod resume_model;
-mod resume_runtime_default;
+mod resume_snapshot;
 mod run_log_level;
 
-use super::{
-    create_chat_gremlin, handle_artifact, handle_chat_model, handle_compact, handle_launch,
-    handle_model, parallel_runtime_keys, resolve_chat_env, resolve_filepath_source_values,
+use super::chat::{resolve_chat_env, reusable_chat_gremlin_id, spawn_chat_gremlin, CurrentTurn};
+use super::ops::control::resolve_filepath_source_values;
+use super::ops::{
+    handle_artifact, handle_chat_model, handle_compact, handle_launch, handle_model, handle_status,
 };
-use crate::clients::client::Client;
+use crate::clients::cancel::CancelToken;
 use crate::model_uri::ModelURI;
 use crate::schemas::bootstrap::{InputSource, InputSources};
 use crate::test_support::Sandbox;
 use serde_json::Value;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 
+use super::run_registry::StoppedRun;
 use super::session_task::SessionTaskHandle;
 
 fn model(spec: &str) -> ModelURI {
@@ -32,10 +32,7 @@ fn model(spec: &str) -> ModelURI {
 
 type TestRegistry = Arc<super::run_registry::RunRegistry>;
 
-/// Spawn a run registry backed by a throwaway state root. Call sites bind the
-/// result to `actor_tx` out of history; it is the shared registry the old
-/// actor used to own.
-async fn spawn_test_actor() -> (TestRegistry, tokio::sync::watch::Sender<bool>) {
+async fn test_registry() -> (TestRegistry, tokio::sync::watch::Sender<bool>) {
     let (shutdown_tx, _shutdown_rx) = watch::channel(false);
     let registry = Arc::new(super::run_registry::RunRegistry::new(shutdown_tx.clone()));
     (registry, shutdown_tx)
@@ -57,7 +54,7 @@ fn spawn_session_for(
 
 /// Create a session task and return its id and mailbox handle.
 async fn create_session(registry: &TestRegistry) -> (String, SessionTaskHandle) {
-    let session_id = format!("sess-{}", crate::executor::state::token_hex(8));
+    let session_id = format!("sess-{}", crate::core::entropy::token_hex(8));
     let state_root = std::env::temp_dir().join(format!("gremlins-session-{session_id}"));
     let task = spawn_session_for(Arc::clone(registry), &state_root, &session_id);
     (session_id, task)
@@ -75,23 +72,40 @@ async fn teardown_session(session_task: &SessionTaskHandle) {
 /// turn that already completed.
 #[tokio::test]
 async fn reusable_chat_gremlin_id_returns_none_when_done_turn_has_no_gremlin() {
-    let (actor_tx, _shutdown) = spawn_test_actor().await;
-    let (_session_id, session_task) = create_session(&actor_tx).await;
+    let sandbox = Sandbox::new();
+    let (registry, _shutdown) = test_registry().await;
+    let (_session_id, session_task) = create_session(&registry).await;
+    let id = registry.reserve_chat_id().await.unwrap();
+    assert!(session_task.reserve_chat_run_id(id.clone()).await);
+    let lock = registry.lock_inactive(&id).await.unwrap();
+    let gremlin = crate::executor::gremlin::Gremlin::init_chat(
+        &id,
+        &model("openai/echo"),
+        "",
+        sandbox.path(),
+        &HashMap::new(),
+        Arc::new(crate::config::Config::default()),
+    )
+    .unwrap();
+    spawn_chat_gremlin(gremlin, lock, registry.clone(), session_task.clone())
+        .await
+        .unwrap();
 
     let (_tx, rx) = watch::channel(true); // already completed
-    let turn = super::CurrentTurn {
-        id: "grem-1".to_string(),
+    let turn = CurrentTurn {
+        id: id.clone(),
         turn: Some("1".to_string()),
-        cancel: super::CancelToken::new(),
+        cancel: crate::executor::supervisor::session_task::TurnCancellation::new(CancelToken::new()),
         done: rx,
-        hard: Arc::new(AtomicBool::new(false)),
     };
-    session_task.set_current_turn(turn).await;
-    // gremlin was stopped externally — chat_gremlins is empty
+    assert!(session_task.set_current_turn(turn).await);
+    drop(session_task.take_gremlin(&id).await.unwrap());
+    assert!(session_task.remove_chat_id(&id).await);
+    registry.stop_run(&id).await;
 
     let result = tokio::time::timeout(
         Duration::from_secs(2),
-        super::reusable_chat_gremlin_id(&session_task),
+        reusable_chat_gremlin_id(&session_task),
     )
     .await;
 
@@ -102,49 +116,7 @@ async fn reusable_chat_gremlin_id_returns_none_when_done_turn_has_no_gremlin() {
             "reusable_chat_gremlin_id hung waiting on a completed turn with no parked gremlin"
         ),
     }
-}
-
-#[test]
-fn parallel_runtime_keys_classifies_markers_relative_to_target() {
-    let stages = vec![
-        crate::builders::exec::ExecBuilder::new("first")
-            .cmds(vec!["true".to_string()])
-            .build()
-            .unwrap(),
-        crate::builders::composite::ParallelBuilder::new("group")
-            .stage(
-                crate::builders::exec::ExecBuilder::new("child-a")
-                    .cmds(vec!["true".to_string()])
-                    .build()
-                    .unwrap(),
-            )
-            .stage(
-                crate::builders::exec::ExecBuilder::new("child-b")
-                    .cmds(vec!["true".to_string()])
-                    .build()
-                    .unwrap(),
-            )
-            .build()
-            .unwrap(),
-        crate::builders::exec::ExecBuilder::new("last")
-            .cmds(vec!["true".to_string()])
-            .build()
-            .unwrap(),
-    ];
-
-    // Resuming at the group re-runs it: its completion markers (with the
-    // loop-iteration scope prefix) and child-prefixed bindings are dropped.
-    let at_group = parallel_runtime_keys(&stages, "group");
-    assert!(at_group.is_rerun("artifact://1/group/done/child-a"));
-    assert!(at_group.is_rerun("artifact://1/group/done/child-b"));
-    assert!(at_group.is_rerun("artifact://child-a/report.md"));
-    assert!(!at_group.is_rerun("artifact://project/README.md"));
-
-    // Resuming at a later stage keeps the already-complete group's keys.
-    let at_last = parallel_runtime_keys(&stages, "last");
-    assert!(!at_last.is_rerun("artifact://1/group/done/child-a"));
-    assert!(!at_last.is_rerun("artifact://child-a/report.md"));
-    assert!(!at_last.is_rerun("artifact://project/README.md"));
+    teardown_session(&session_task).await;
 }
 
 #[test]
@@ -184,43 +156,6 @@ fn resolve_chat_env_falls_back_to_base_snapshot() {
 
     assert_eq!(resolved.get("PATH").map(String::as_str), Some("/usr/bin"));
     assert!(!resolved.contains_key("GREMLINS_BIN"));
-}
-
-#[test]
-fn resolve_filepath_source_values_resolves_relative_against_project_root() {
-    let tmp = tempfile::TempDir::new().unwrap();
-    let project_root = tmp.path().join("project");
-    std::fs::create_dir_all(&project_root).unwrap();
-    std::fs::write(project_root.join("plan.md"), "plan").unwrap();
-
-    let source = InputSources::new(HashMap::from([
-        (
-            "plan".to_string(),
-            InputSource::new("plan".to_string(), vec!["filepath".to_string()], true, None).unwrap(),
-        ),
-        (
-            "message".to_string(),
-            InputSource::new(
-                "message".to_string(),
-                vec!["string".to_string()],
-                true,
-                None,
-            )
-            .unwrap(),
-        ),
-    ]));
-    let inputs = HashMap::from([
-        ("plan".to_string(), "plan.md".to_string()),
-        ("message".to_string(), "keep me".to_string()),
-    ]);
-
-    let resolved = resolve_filepath_source_values(&source, &inputs, &project_root);
-
-    assert_eq!(
-        resolved.get("plan").map(String::as_str),
-        Some(project_root.join("plan.md").to_string_lossy().as_ref())
-    );
-    assert_eq!(resolved.get("message").map(String::as_str), Some("keep me"));
 }
 
 #[test]
@@ -272,35 +207,6 @@ fn resolve_filepath_source_values_preserves_mixed_inline_text() {
     );
 }
 
-#[test]
-fn resolve_filepath_source_values_preserves_missing_relative() {
-    let tmp = tempfile::TempDir::new().unwrap();
-    let project_root = tmp.path().join("project");
-    std::fs::create_dir_all(&project_root).unwrap();
-
-    let source = InputSources::new(HashMap::from([(
-        "plan".to_string(),
-        InputSource::new("plan".to_string(), vec!["filepath".to_string()], true, None).unwrap(),
-    )]));
-
-    let with_missing = HashMap::from([("plan".to_string(), "missing.md".to_string())]);
-    let resolved = resolve_filepath_source_values(&source, &with_missing, &project_root);
-
-    // The original value is preserved for the diagnostic...
-    assert_eq!(resolved.get("plan").map(String::as_str), Some("missing.md"));
-    // ...but validation checks existence only under `project_root`, so a
-    // same-named file in the daemon cwd can never satisfy it.
-    let error =
-        crate::schemas::bootstrap::validate_source_values_under(&source, &resolved, &project_root)
-            .unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("expected an existing file, got \"missing.md\""),
-        "unexpected error: {error}"
-    );
-}
-
 #[tokio::test]
 async fn handle_launch_resolves_relative_filepath_against_project_root() {
     let sandbox = Sandbox::with_config(Some(r#"{"default-model": "openai/echo"}"#));
@@ -325,7 +231,7 @@ async fn handle_launch_resolves_relative_filepath_against_project_root() {
     )
     .unwrap();
 
-    let (actor_tx, _shutdown) = spawn_test_actor().await;
+    let (registry, _shutdown) = test_registry().await;
     let request = |plan: &str| {
         serde_json::json!({
             "op": "launch",
@@ -337,20 +243,23 @@ async fn handle_launch_resolves_relative_filepath_against_project_root() {
 
     // A relative `filepath` value that exists under `project_root` (but not
     // the daemon cwd) must validate and launch successfully.
-    let resp = handle_launch(&request("plan.md"), &actor_tx).await;
+    let resp = handle_launch(&request("plan.md"), &registry).await;
     assert_eq!(
         resp.get("type").and_then(Value::as_str),
         Some("ok"),
         "relative filepath under project_root must launch: {resp}"
     );
     let id = resp["id"].as_str().unwrap().to_string();
-    let _ = actor_tx.stop_run(&id).await;
-    super::lifecycle::reap_client_for(&id);
+    if let Some(StoppedRun::Published { model } | StoppedRun::PublicationFailed { model, .. }) =
+        registry.stop_run(&id).await
+    {
+        super::lifecycle::reap_client_for(&id, &model);
+    }
 
     // A relative `filepath` value that exists nowhere under `project_root`
     // must fail validation with the existing error; the daemon cwd is not
     // allowed to satisfy it.
-    let resp = handle_launch(&request("missing.md"), &actor_tx).await;
+    let resp = handle_launch(&request("missing.md"), &registry).await;
     assert_eq!(resp.get("type").and_then(Value::as_str), Some("error"));
     let message = resp
         .get("message")
@@ -360,32 +269,6 @@ async fn handle_launch_resolves_relative_filepath_against_project_root() {
         message.contains("expected an existing file, got \"missing.md\""),
         "missing file diagnostic must preserve the caller's value: {message}"
     );
-}
-
-#[tokio::test]
-async fn handle_artifact_returns_error_for_missing_id() {
-    let (actor_tx, _shutdown) = spawn_test_actor().await;
-    let resp = handle_artifact(&serde_json::json!({"op": "artifact"}), &actor_tx).await;
-    assert_eq!(resp.get("type").and_then(Value::as_str), Some("error"));
-    assert!(resp
-        .get("message")
-        .and_then(Value::as_str)
-        .is_some_and(|e| e.contains("missing 'id' field")));
-}
-
-#[tokio::test]
-async fn handle_artifact_returns_error_for_invalid_id() {
-    let (actor_tx, _shutdown) = spawn_test_actor().await;
-    let resp = handle_artifact(
-        &serde_json::json!({"op": "artifact", "id": "../etc"}),
-        &actor_tx,
-    )
-    .await;
-    assert_eq!(resp.get("type").and_then(Value::as_str), Some("error"));
-    assert!(resp
-        .get("message")
-        .and_then(Value::as_str)
-        .is_some_and(|e| e.contains("invalid gremlin id")));
 }
 
 #[tokio::test]
@@ -449,16 +332,18 @@ default-task-models:
     assert_eq!(show_after_set, set);
     assert_eq!(std::fs::read(&override_path).unwrap(), saved);
 
-    let missing = handle_model(&serde_json::json!({
-        "op": "model", "project_root": project_root, "model": "profile/missing"
-    }))
-    .await;
-    assert_eq!(missing["type"], "error");
-    assert_eq!(std::fs::read(&override_path).unwrap(), saved);
-    assert_eq!(
-        handle_model(&serde_json::json!({"op": "model", "project_root": project_root})).await,
-        set
-    );
+    for spec in ["profile/missing", "not-a-model", "fake/m"] {
+        let missing = handle_model(&serde_json::json!({
+            "op": "model", "project_root": project_root, "model": spec
+        }))
+        .await;
+        assert_eq!(missing["type"], "error");
+        assert_eq!(std::fs::read(&override_path).unwrap(), saved);
+        assert_eq!(
+            handle_model(&serde_json::json!({"op": "model", "project_root": project_root})).await,
+            set
+        );
+    }
 
     let broken = handle_model(&serde_json::json!({
         "op": "model", "project_root": project_root, "model": "profile/broken"
@@ -571,62 +456,12 @@ async fn model_op_unconfigured_reports_null_fields() {
 }
 
 #[tokio::test]
-async fn model_op_invalid_spec_does_not_create_override() {
-    let sandbox = Sandbox::with_config(Some(r#"default-model: "openai/default""#));
-    let override_path = crate::config::resolve_user_config_root(None).join("tui.json");
-
-    let resp = handle_model(
-        &serde_json::json!({"op": "model", "project_root": sandbox.path(), "model": "not-a-model"}),
-    )
-    .await;
-    assert_eq!(resp.get("type").and_then(Value::as_str), Some("error"));
-    assert!(!override_path.exists());
-}
-
-#[tokio::test]
-async fn model_op_unknown_provider_does_not_create_override() {
-    let sandbox = Sandbox::with_config(Some(r#"default-model: "openai/default""#));
-    let override_path = crate::config::resolve_user_config_root(None).join("tui.json");
-
-    let resp = handle_model(
-        &serde_json::json!({"op": "model", "project_root": sandbox.path(), "model": "fake/m"}),
-    )
-    .await;
-    assert_eq!(resp.get("type").and_then(Value::as_str), Some("error"));
-    assert!(!override_path.exists());
-}
-
-#[tokio::test]
-async fn model_op_unknown_profile_does_not_create_override() {
-    let sandbox = Sandbox::with_config(Some(r#"default-model: "openai/default""#));
-    let override_path = crate::config::resolve_user_config_root(None).join("tui.json");
-
-    let resp = handle_model(&serde_json::json!({"op": "model", "project_root": sandbox.path(), "model": "profile/nope"})).await;
-    assert_eq!(resp.get("type").and_then(Value::as_str), Some("error"));
-    assert!(!override_path.exists());
-}
-
-#[test]
-fn model_parser_reserves_profile_provider() {
-    for spec in ["profile/foo", "model://profile/foo"] {
-        let err = Client::parse(spec).unwrap_err();
-        assert!(
-            err.contains("reserved profile-reference prefix"),
-            "{spec:?} -> {err:?}"
-        );
-    }
-
-    let err = Client::parse("profile:foo").unwrap_err();
-    assert!(err.contains("expected 'provider/model'"), "{err:?}");
-}
-
-#[tokio::test]
 async fn handle_artifact_returns_unknown_gremlin_for_missing_state() {
     let _sandbox = Sandbox::new();
-    let (actor_tx, _shutdown) = spawn_test_actor().await;
+    let (registry, _shutdown) = test_registry().await;
     let resp = handle_artifact(
         &serde_json::json!({"op": "artifact", "id": "gr-missing", "list": true}),
-        &actor_tx,
+        &registry,
     )
     .await;
     assert_eq!(resp.get("type").and_then(Value::as_str), Some("error"));
@@ -637,24 +472,30 @@ async fn handle_artifact_returns_unknown_gremlin_for_missing_state() {
 }
 
 #[tokio::test]
-async fn handle_artifact_lists_keys_and_reads_content_from_persisted_state() {
+async fn handle_artifact_put_waits_for_id_lock_and_round_trips_content() {
     let _sandbox = Sandbox::new();
-    let (actor_tx, _shutdown) = spawn_test_actor().await;
+    let (registry, _shutdown) = test_registry().await;
     let mut initial = serde_json::Map::new();
     initial.insert("id".into(), Value::String("gr-1".into()));
-    let store =
-        crate::executor::state::FileSystemStateStore::create("gr-1", &initial, false).unwrap();
-    store
-        .write_into_registry(
-            &crate::artifacts::uri::Uri::parse("artifact://out").unwrap(),
-            "hello from artifact",
-        )
-        .await
-        .unwrap();
+    initial.insert("status".into(), Value::String("done".into()));
+    crate::executor::state::persistent_fixture("gr-1", &initial);
+    let lock = registry.acquire_id_lock("gr-1").await;
+    let request = serde_json::json!({
+        "op": "artifact", "id": "gr-1", "artifact": "artifact://out",
+        "put": "hello from artifact"
+    });
+    let put = handle_artifact(&request, &registry);
+    tokio::pin!(put);
+    assert!(futures::poll!(&mut put).is_pending());
+    drop(lock);
+    let response = put.await;
+    assert_eq!(response["type"], "ok");
+    assert_eq!(response["id"], "gr-1");
+    assert_eq!(response["artifact"], "artifact://out");
 
     let list_resp = handle_artifact(
         &serde_json::json!({"op": "artifact", "id": "gr-1", "list": true}),
-        &actor_tx,
+        &registry,
     )
     .await;
     assert_eq!(list_resp.get("type").and_then(Value::as_str), Some("ok"));
@@ -668,7 +509,7 @@ async fn handle_artifact_lists_keys_and_reads_content_from_persisted_state() {
 
     let content_resp = handle_artifact(
         &serde_json::json!({"op": "artifact", "id": "gr-1", "artifact": "artifact://out"}),
-        &actor_tx,
+        &registry,
     )
     .await;
     assert_eq!(content_resp.get("type").and_then(Value::as_str), Some("ok"));
@@ -679,48 +520,113 @@ async fn handle_artifact_lists_keys_and_reads_content_from_persisted_state() {
 }
 
 #[tokio::test]
+async fn removal_waits_for_id_lock_runs_cleanup_and_publishes_once() {
+    let sandbox = Sandbox::new();
+    let (registry, _shutdown) = test_registry().await;
+    let registered = crate::executor::gremlin::Gremlin::init_chat(
+        &registry.reserve_chat_id().await.unwrap(),
+        &model("openai/echo"),
+        "helpful",
+        sandbox.path(),
+        &HashMap::new(),
+        Arc::new(crate::config::Config::default()),
+    )
+    .unwrap();
+    let registered_id = registered.id().to_string();
+    let registered = registry
+        .register_chat_for_test(registered, CancelToken::new())
+        .await;
+    let rejected = super::handle_rm(
+        &serde_json::json!({"id": registered_id, "purge": true}),
+        &registry,
+    )
+    .await;
+    assert_eq!(rejected["type"], "error");
+    assert_eq!(
+        rejected["message"],
+        format!("gremlin {registered_id} is running — use `gremlins stop {registered_id}` first")
+    );
+    let _ = registry.stop_run(&registered_id).await;
+    drop(registered);
+
+    let reservation = registry.reserve_chat_id().await.unwrap();
+    let id = reservation.as_str();
+    let workspace = sandbox.join("remove-workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let marker = sandbox.join("cleanup-observed-workspace");
+    let observation = crate::executor::gremlin::Gremlin::arrange_serialized_removal(
+        id,
+        sandbox.path(),
+        &workspace,
+        &marker,
+    );
+    let (subscription, mut events) = crate::events::subscribe_run(id);
+    let lock = registry.acquire_id_lock(id).await;
+    let request = serde_json::json!({"id": id, "purge": false});
+    let removal = super::handle_rm(&request, &registry);
+    tokio::pin!(removal);
+    assert!(futures::poll!(&mut removal).is_pending());
+    assert!(workspace.exists());
+    assert!(!marker.exists());
+    drop(lock);
+    let response = removal.await;
+    assert_eq!(response["type"], "ok");
+    assert_eq!(response["removed"], true);
+    assert!(
+        marker.exists(),
+        "clean commands observe assets before teardown"
+    );
+    assert!(!workspace.exists());
+    observation.assert_closed_checkpoint();
+
+    drop(subscription);
+    let mut removed = 0;
+    while let crate::events::Recv::Event(event) = events.recv().await {
+        if matches!(event.kind(), crate::events::EventKind::RunRemoved {}) {
+            removed += 1;
+        }
+    }
+    assert_eq!(removed, 1);
+
+    let purged = super::handle_rm(&serde_json::json!({"id": id, "purge": true}), &registry).await;
+    assert_eq!(purged["removed"], true);
+    observation.assert_removed();
+}
+
+#[tokio::test]
 async fn handle_artifact_reads_live_run_map_store() {
     let _sandbox = Sandbox::new();
-    let (actor_tx, _shutdown) = spawn_test_actor().await;
+    let (registry, _shutdown) = test_registry().await;
 
-    // Ephemeral store — its state lives in a TempDir, unreachable via
-    // config::state_root(), so this exercises the run-map branch that makes
-    // the op work for live/ephemeral chat gremlins.
+    // Keep distinct disk and registered backings for the same run id.
     let tmp = tempfile::TempDir::new().unwrap();
     let project_root = tmp.path().join("proj");
     std::fs::create_dir_all(&project_root).unwrap();
 
-    let gremlin = create_chat_gremlin(
-        "chat-test",
-        &model("openai/echo"),
-        "helpful",
+    let reserved = registry.reserve_chat_id().await.unwrap();
+    let (_session_id, session_task) = create_session(&registry).await;
+    assert!(session_task.reserve_chat_run_id(reserved.clone()).await);
+    let lock = registry.lock_inactive(&reserved).await.unwrap();
+    let (gremlin, disk) = crate::executor::gremlin::Gremlin::arrange_registered_artifact_chat(
+        &reserved,
         &project_root,
-        &HashMap::new(),
-        std::sync::Arc::new(crate::config::Config::default()),
     )
-    .unwrap();
-    let id = gremlin.id.to_string();
-    let store = gremlin.state.store_handle();
-    store
-        .write_into_registry(
-            &crate::artifacts::uri::Uri::parse("artifact://live").unwrap(),
-            "live artifact",
-        )
+    .await;
+    drop(disk);
+    let id = gremlin.id().to_string();
+    let live_display = gremlin.status_view().state_dir.display().to_string();
+
+    spawn_chat_gremlin(gremlin, lock, registry.clone(), session_task.clone())
         .await
         .unwrap();
 
-    // Register the gremlin so the actor installs a live run-map entry, then
-    // park it in the session (the actor hands it back for that purpose).
-    let (_session_id, session_task) = create_session(&actor_tx).await;
-    let gremlin = actor_tx
-        .register_chat_gremlin(id.clone(), gremlin, super::CancelToken::new())
-        .await;
-    session_task.add_chat_id(&id).await;
-    session_task.reinsert_gremlin(&id, gremlin).await;
+    let status = handle_status(&serde_json::json!({"id": id}), &registry).await;
+    assert_eq!(status["status"], "running");
+    assert_eq!(status["state_dir"], live_display);
 
     let list_resp = handle_artifact(
         &serde_json::json!({"op": "artifact", "id": id, "list": true}),
-        &actor_tx,
+        &registry,
     )
     .await;
     assert_eq!(list_resp.get("type").and_then(Value::as_str), Some("ok"));
@@ -732,8 +638,8 @@ async fn handle_artifact_reads_live_run_map_store() {
         Some(vec!["artifact://live"])
     );
     let content_resp = handle_artifact(
-        &serde_json::json!({"op": "artifact", "id": id, "artifact": "artifact://live"}),
-        &actor_tx,
+        &serde_json::json!({"op": "artifact", "id": id, "artifact": "artifact://live", "json_path": "message"}),
+        &registry,
     )
     .await;
     assert_eq!(content_resp.get("type").and_then(Value::as_str), Some("ok"));
@@ -742,23 +648,41 @@ async fn handle_artifact_reads_live_run_map_store() {
         Some("live artifact")
     );
 
+    let exists = handle_artifact(
+        &serde_json::json!({"id": id, "exists": ["artifact://live", "artifact://disk"]}),
+        &registry,
+    )
+    .await;
+    assert_eq!(exists["missing"], serde_json::json!(["artifact://disk"]));
+    let resolved = super::store::read_definition(&id, &registry).await.unwrap();
+    assert_eq!(
+        resolved.to_expanded_json()["stages"][0]["name"],
+        "registered-only"
+    );
+
     // Clean up the run-map entry and session so they do not leak.
-    let _ = actor_tx.stop_run(&id).await;
+    let _ = registry.stop_run(&id).await;
     teardown_session(&session_task).await;
+    let disk = handle_artifact(&serde_json::json!({"id": id, "list": true}), &registry).await;
+    assert_eq!(disk["keys"], serde_json::json!(["artifact://disk"]));
+    let resolved = super::store::read_definition(&id, &registry).await.unwrap();
+    assert_eq!(
+        resolved.to_expanded_json()["stages"][0]["name"],
+        "persisted-only"
+    );
 }
 
 #[tokio::test]
-async fn handle_artifact_returns_error_for_unbound_artifact() {
+async fn handle_artifact_returns_error_for_unpublished_artifact() {
     let _sandbox = Sandbox::new();
-    let (actor_tx, _shutdown) = spawn_test_actor().await;
+    let (registry, _shutdown) = test_registry().await;
     let mut initial = serde_json::Map::new();
     initial.insert("id".into(), Value::String("gr-2".into()));
-    let _store =
-        crate::executor::state::FileSystemStateStore::create("gr-2", &initial, false).unwrap();
+    let _store = crate::executor::state::persistent_fixture("gr-2", &initial);
 
     let resp = handle_artifact(
         &serde_json::json!({"op": "artifact", "id": "gr-2", "artifact": "artifact://missing"}),
-        &actor_tx,
+        &registry,
     )
     .await;
     assert_eq!(resp.get("type").and_then(Value::as_str), Some("error"));
@@ -770,8 +694,8 @@ async fn handle_artifact_returns_error_for_unbound_artifact() {
 
 #[tokio::test]
 async fn chat_model_reports_null_when_no_gremlin_exists() {
-    let (actor_tx, _shutdown) = spawn_test_actor().await;
-    let (_session_id, session_task) = create_session(&actor_tx).await;
+    let (registry, _shutdown) = test_registry().await;
+    let (_session_id, session_task) = create_session(&registry).await;
 
     let resp = handle_chat_model(&serde_json::json!({}), &session_task).await;
 
@@ -781,80 +705,64 @@ async fn chat_model_reports_null_when_no_gremlin_exists() {
 
 #[tokio::test]
 async fn stop_session_chat_gremlin_removes_ownership_and_cancels_turn() {
-    let (actor_tx, _shutdown) = spawn_test_actor().await;
-    let (session_id, session_task) = create_session(&actor_tx).await;
+    let sandbox = Sandbox::new();
+    let (registry, _shutdown) = test_registry().await;
+    let (session_id, session_task) = create_session(&registry).await;
 
-    let cancel = super::CancelToken::new();
-    let (done_tx, done_rx) = watch::channel(false);
+    let id = registry.reserve_chat_id().await.unwrap();
+    assert!(session_task.reserve_chat_run_id(id.clone()).await);
+    let lock = registry.lock_inactive(&id).await.unwrap();
+    let gremlin = crate::executor::gremlin::Gremlin::init_chat(
+        &id,
+        &model("openai/echo"),
+        "",
+        sandbox.path(),
+        &HashMap::new(),
+        Arc::new(crate::config::Config::default()),
+    )
+    .unwrap();
+    spawn_chat_gremlin(gremlin, lock, registry.clone(), session_task.clone())
+        .await
+        .unwrap();
+    let cancel = CancelToken::new();
+    let (done_tx, done_rx) = watch::channel(true);
     let _done_tx = Arc::new(done_tx);
-    let turn = super::CurrentTurn {
-        id: "chat-stop".to_string(),
+    let turn = CurrentTurn {
+        id: id.clone(),
         turn: Some("1".to_string()),
-        cancel: cancel.clone(),
+        cancel: crate::executor::supervisor::session_task::TurnCancellation::new(cancel.clone()),
         done: done_rx,
-        hard: Arc::new(AtomicBool::new(false)),
     };
-    session_task.set_current_turn(turn).await;
-    session_task.add_chat_id("chat-stop").await;
+    assert!(session_task.set_current_turn(turn).await);
 
     let sessions: super::SessionRegistry = Arc::new(Mutex::new(HashMap::from([(
         session_id,
         session_task.clone(),
     )])));
-    super::stop_session_chat_gremlin("chat-stop", &actor_tx, &sessions).await;
+    super::stop_session_chat_gremlin(&id, &registry, &sessions).await;
 
     assert!(cancel.is_cancelled());
     let ids = session_task.get_chat_ids().await;
-    assert!(!ids.iter().any(|id| id == "chat-stop"));
-}
-
-/// The handle's `finished` flag is authoritative for task liveness: the sender
-/// clone held by the session keeps `is_closed()` false in the steady state, but
-/// when the task exits it first sets `finished` and *then* drops the receiver.
-/// This test verifies the flag is independent of the channel state.
-#[tokio::test]
-async fn chat_handle_finished_flag_tracks_task_exit_independently_of_sender() {
-    let (prompt_tx, prompt_rx) = mpsc::channel::<super::prompt_msg::PromptMsg>(1);
-    let finished = Arc::new(AtomicBool::new(false));
-    let handle = super::chat::ChatGremlinHandle {
-        id: "chat-finished".to_string(),
-        prompt_tx,
-        cancel: super::CancelToken::new(),
-        finished: finished.clone(),
-    };
-
-    // In the steady state the sender clone on the handle is open.
-    assert!(!handle.prompt_tx.is_closed());
-    assert!(!handle.is_finished());
-
-    // The task sets finished before dropping its receiver.
-    finished.store(true, Ordering::Relaxed);
-    assert!(handle.is_finished());
-    // The sender may still appear open because the receiver hasn't been
-    // dropped yet — finished is the authoritative signal.
-    assert!(!handle.prompt_tx.is_closed());
-
-    drop(prompt_rx);
-    // Now the sender sees closure too, but callers should still consult
-    // finished, not is_closed().
-    assert!(handle.prompt_tx.is_closed());
-    assert!(handle.is_finished());
+    assert!(!ids.contains(&id));
+    registry.stop_run(&id).await;
+    teardown_session(&session_task).await;
 }
 
 /// The chat gremlin must anchor against the caller-supplied project root:
 /// it is recorded in `state.json` and `gremlin.cwd()` resolves to it even
 /// though the gremlin has no worktree.
-#[test]
-fn create_chat_gremlin_seeds_project_root() {
+#[tokio::test]
+async fn chat_launch_seeds_project_root() {
     let _sandbox = Sandbox::new();
+    let (registry, _) = test_registry().await;
     let tmp = tempfile::TempDir::new().unwrap();
     let project_root = tmp.path().join("operator-project");
     std::fs::create_dir_all(&project_root).unwrap();
     let state_root = tmp.path().join("state");
     std::fs::create_dir_all(&state_root).unwrap();
 
-    let gremlin = create_chat_gremlin(
-        "chat-pr",
+    let gremlin = crate::executor::gremlin::Gremlin::init_chat(
+        &registry.reserve_chat_id().await.unwrap(),
         &model("openai/echo"),
         "you are helpful",
         &project_root,
@@ -863,61 +771,26 @@ fn create_chat_gremlin_seeds_project_root() {
     )
     .unwrap();
 
-    assert_eq!(
-        gremlin.state.read_str("project_root"),
-        project_root.to_string_lossy().into_owned(),
-        "state.json must record the operator's project root"
-    );
+    gremlin.assert_chat_project_root(&project_root.to_string_lossy());
     assert_eq!(
         gremlin.cwd(),
         project_root,
         "gremlin.cwd() must resolve to the project root"
     );
     assert!(
-        gremlin.workdir.is_none(),
+        gremlin.workdir().is_none(),
         "chat gremlins must not have a worktree"
     );
 }
 
-/// The chat gremlin's `env` must be seeded from the resolved environment
-/// map (the TUI's environment, or the daemon's base env when absent).
-#[test]
-fn create_chat_gremlin_seeds_environment() {
-    let _sandbox = Sandbox::new();
-    let tmp = tempfile::TempDir::new().unwrap();
-    let project_root = tmp.path().join("operator-project");
-    std::fs::create_dir_all(&project_root).unwrap();
-    let state_root = tmp.path().join("state");
-    std::fs::create_dir_all(&state_root).unwrap();
-
-    let env = HashMap::from([
-        ("PATH".to_string(), "/custom/bin".to_string()),
-        ("HOME".to_string(), "/home/operator".to_string()),
-    ]);
-
-    let gremlin = create_chat_gremlin(
-        "chat-env",
-        &model("openai/echo"),
-        "you are helpful",
-        &project_root,
-        &env,
-        std::sync::Arc::new(crate::config::Config::default()),
-    )
-    .unwrap();
-
-    assert_eq!(
-        gremlin.env, env,
-        "gremlin.env must be seeded from the resolved environment map"
-    );
-}
-
 #[tokio::test]
-async fn create_chat_gremlin_persists_state_log_and_artifacts_after_drop() {
-    use crate::executor::gremlin::Gremlin;
+async fn chat_launch_persists_state_log_and_artifacts_after_drop() {
+    use crate::executor::gremlin::GremlinView;
 
     let sandbox = Sandbox::new();
-    let gremlin = create_chat_gremlin(
-        "chat-persist",
+    let (registry, _) = test_registry().await;
+    let gremlin = crate::executor::gremlin::Gremlin::init_chat(
+        &registry.reserve_chat_id().await.unwrap(),
         &model("openai/echo"),
         "helpful",
         sandbox.path(),
@@ -925,71 +798,54 @@ async fn create_chat_gremlin_persists_state_log_and_artifacts_after_drop() {
         std::sync::Arc::new(crate::config::Config::default()),
     )
     .unwrap();
-    let dir = gremlin.state.state_dir();
-    assert_eq!(
-        dir,
-        crate::executor::state::attempt_dir_path("chat-persist", 1)
-    );
-    {
-        let mut log = gremlin
-            .state
-            .store_ref()
-            .append_stream("log")
-            .await
-            .unwrap();
-        log.write(b"persisted log\n").await.unwrap();
-        log.close().await.unwrap();
-    }
-    std::fs::write(dir.join("artifacts/turn.json"), b"conversation").unwrap();
+    let id = gremlin.id().to_owned();
+    let assert_persisted = gremlin.arrange_chat_launch_persistence().await;
     drop(gremlin);
 
-    let reopened = Gremlin::from("chat-persist").unwrap();
-    assert_eq!(reopened.state.read_str("kind"), "chat");
-    assert_eq!(std::fs::read(dir.join("log")).unwrap(), b"persisted log\n");
-    assert_eq!(
-        std::fs::read(dir.join("artifacts/turn.json")).unwrap(),
-        b"conversation"
-    );
+    let reopened = GremlinView::from(&id).unwrap();
+    assert_eq!(reopened.status_view().kind, "chat");
+    assert_persisted();
 }
 
 #[tokio::test]
 async fn reserve_chat_id_skips_disk_state_after_registry_restart() {
     let _sandbox = Sandbox::new();
-    let (registry, _) = spawn_test_actor().await;
+    let (registry, _) = test_registry().await;
     let first = registry.reserve_chat_id().await.unwrap();
     assert_eq!(first, "chat-0001");
-    let initial = serde_json::json!({"id": first, "kind": "chat"})
-        .as_object()
-        .unwrap()
-        .clone();
-    let state = crate::executor::state::StateData::new(&first, &initial, false).unwrap();
-    let bytes = std::fs::read(state.state_dir().join("state.json")).unwrap();
+    let prepared = crate::executor::gremlin::Gremlin::init_chat(
+        &first,
+        &model("openai/echo"),
+        "helpful",
+        _sandbox.path(),
+        &HashMap::new(),
+        Arc::new(crate::config::Config::default()),
+    )
+    .unwrap();
+    let pin = crate::executor::gremlin::Attempt::select(prepared.id());
+    prepared.assert_attempt(&pin);
+    let bytes = pin.record_snapshot();
+    drop(prepared);
     drop(registry);
-    let (registry, _) = spawn_test_actor().await;
+    let (registry, _) = test_registry().await;
     assert_eq!(registry.reserve_chat_id().await.unwrap(), "chat-0002");
-    assert_eq!(
-        std::fs::read(state.state_dir().join("state.json")).unwrap(),
-        bytes
-    );
+    assert_eq!(pin.record_snapshot(), bytes);
     // An incomplete first attempt must not be overwritten either.
-    std::fs::create_dir_all(crate::executor::state::attempt_dir_path("chat-0003", 1)).unwrap();
+    crate::executor::state::seed_empty_attempt("chat-0003", 1);
     assert_eq!(registry.reserve_chat_id().await.unwrap(), "chat-0004");
-    let later = crate::executor::state::attempt_dir_path("chat-0005", 2);
-    std::fs::create_dir_all(&later).unwrap();
-    std::fs::write(later.join("state.json"), br#"{"id":"chat-0005"}"#).unwrap();
+    crate::executor::state::seed_checkpoint_attempt("chat-0005", 2, br#"{"id":"chat-0005"}"#);
     assert_eq!(registry.reserve_chat_id().await.unwrap(), "chat-0006");
-    let empty = crate::executor::state::attempt_dir_path("chat-0007", 7);
-    std::fs::create_dir_all(&empty).unwrap();
+    let empty = crate::executor::state::seed_empty_attempt("chat-0007", 7);
     assert_eq!(registry.reserve_chat_id().await.unwrap(), "chat-0008");
-    assert_eq!(std::fs::read_dir(&empty).unwrap().count(), 0);
+    empty.assert_empty();
 }
 
 // ── handle_compact ──────────────────────────────────────────
 
 #[tokio::test]
 async fn handle_compact_empty_session_errors() {
-    let (actor_tx, _shutdown) = spawn_test_actor().await;
-    let (_session_id, session_task) = create_session(&actor_tx).await;
+    let (registry, _shutdown) = test_registry().await;
+    let (_session_id, session_task) = create_session(&registry).await;
     let resp = handle_compact(&serde_json::Value::Null, &session_task).await;
     assert_eq!(resp["type"], "error");
     assert!(resp["message"]
@@ -1005,8 +861,8 @@ async fn handle_compact_parked_gremlin_no_history_returns_nothing_to_compact() {
     let project_root = tmp.path().join("proj");
     std::fs::create_dir_all(&project_root).unwrap();
 
-    let (actor_tx, _shutdown) = spawn_test_actor().await;
-    let (_session_id, session_task) = create_session(&actor_tx).await;
+    let (registry, _shutdown) = test_registry().await;
+    let (_session_id, session_task) = create_session(&registry).await;
 
     let spec = "openai/compact-empty-chat";
     crate::clients::client::install_test_backend(
@@ -1016,8 +872,11 @@ async fn handle_compact_parked_gremlin_no_history_returns_nothing_to_compact() {
             |_| panic!("empty history must not run a model"),
         )),
     );
-    let gremlin = create_chat_gremlin(
-        "chat-cmp",
+    let id = registry.reserve_chat_id().await.unwrap();
+    assert!(session_task.reserve_chat_run_id(id.clone()).await);
+    let lock = registry.lock_inactive(&id).await.unwrap();
+    let gremlin = crate::executor::gremlin::Gremlin::init_chat(
+        &id,
         &model(spec),
         "helpful",
         &project_root,
@@ -1025,12 +884,9 @@ async fn handle_compact_parked_gremlin_no_history_returns_nothing_to_compact() {
         std::sync::Arc::new(crate::config::Config::default()),
     )
     .unwrap();
-    let id = gremlin.id.to_string();
-    let gremlin = actor_tx
-        .register_chat_gremlin(id.clone(), gremlin, super::CancelToken::new())
-        .await;
-    session_task.add_chat_id(&id).await;
-    session_task.reinsert_gremlin(&id, gremlin).await;
+    spawn_chat_gremlin(gremlin, lock, registry.clone(), session_task.clone())
+        .await
+        .unwrap();
 
     let resp = handle_compact(&serde_json::Value::Null, &session_task).await;
     // Fresh chat gremlin has no conversation history, so there is nothing
@@ -1079,9 +935,6 @@ impl crate::clients::backend::Backend for CompactTestBackend {
 async fn compact_short_chat(summary: &str, succeeds: bool) {
     use crate::clients::agent::scripted::{named_mock, scripted_turn, ScriptedBackend};
     use crate::clients::client::install_test_backend;
-    use crate::executor::chat_conversation::{
-        persist_chat_conversation_turn, read_chat_conversation,
-    };
     use rig_core::completion::Message;
     use rig_core::test_utils::MockStreamEvent;
 
@@ -1100,10 +953,13 @@ async fn compact_short_chat(summary: &str, succeeds: bool) {
             scripted: ScriptedBackend(scripted),
         }),
     );
-    let (registry, _shutdown) = spawn_test_actor().await;
+    let (registry, _shutdown) = test_registry().await;
     let (_, session) = create_session(&registry).await;
-    let gremlin = create_chat_gremlin(
-        "chat-compact-short",
+    let id = registry.reserve_chat_id().await.unwrap();
+    assert!(session.reserve_chat_run_id(id.clone()).await);
+    let lock = registry.lock_inactive(&id).await.unwrap();
+    let gremlin = crate::executor::gremlin::Gremlin::init_chat(
+        &id,
         &uri,
         "helpful",
         sandbox.path(),
@@ -1111,23 +967,14 @@ async fn compact_short_chat(summary: &str, succeeds: bool) {
         Arc::new(crate::config::Config::default()),
     )
     .unwrap();
-    let original = vec![
+    let original = [
         Message::user("short question"),
         Message::assistant("short answer"),
     ];
-    let store = gremlin.state.store_handle();
-    persist_chat_conversation_turn(store.as_ref(), 1, &original[..1])
+    let assert_history = gremlin.arrange_short_chat(&original).await;
+    spawn_chat_gremlin(gremlin, lock, registry.clone(), session.clone())
         .await
         .unwrap();
-    persist_chat_conversation_turn(store.as_ref(), 2, &original[1..])
-        .await
-        .unwrap();
-    let id = gremlin.id.to_string();
-    let gremlin = registry
-        .register_chat_gremlin(id.clone(), gremlin, super::CancelToken::new())
-        .await;
-    session.add_chat_id(&id).await;
-    session.reinsert_gremlin(&id, gremlin).await;
 
     let response = handle_compact(&Value::Null, &session).await;
     if succeeds {
@@ -1139,14 +986,11 @@ async fn compact_short_chat(summary: &str, succeeds: bool) {
             "backend provider=anthropic does not support compaction"
         );
         assert_eq!(response["messages_compacted"], 2);
-        assert_eq!(
-            read_chat_conversation(store.as_ref(), None).await,
-            vec![Message::assistant(summary)]
-        );
+        assert_history(vec![Message::assistant(summary)]).await;
     } else {
         assert_eq!(response["type"], "error", "{response}");
         assert_eq!(response["message"], "compaction failed: empty summary; server skipped: backend provider=anthropic does not support compaction");
-        assert_eq!(read_chat_conversation(store.as_ref(), None).await, original);
+        assert_history(original.to_vec()).await;
     }
     assert_eq!(transport.requests().len(), 1);
     teardown_session(&session).await;
@@ -1188,7 +1032,7 @@ async fn handle_compact_after_chat_model_switch_uses_new_backend() {
             }),
         );
     }
-    let (registry, _shutdown) = spawn_test_actor().await;
+    let (registry, _shutdown) = test_registry().await;
     let (_, session) = create_session(&registry).await;
     let (server, client) = tokio::net::UnixStream::pair().unwrap();
     let (_, output) = server.into_split();
@@ -1256,24 +1100,8 @@ async fn handle_compact_short_chat_local_failure_reports_both_reasons() {
     compact_short_chat("   ", false).await;
 }
 
-#[tokio::test]
-async fn handle_compact_id_in_ids_but_not_gremlins_errors() {
-    let (actor_tx, _shutdown) = spawn_test_actor().await;
-    let (_session_id, session_task) = create_session(&actor_tx).await;
-
-    session_task.add_chat_id("ghost-id").await;
-    // chat_gremlins intentionally left empty
-
-    let resp = handle_compact(&serde_json::Value::Null, &session_task).await;
-    assert_eq!(resp["type"], "error");
-    assert!(resp["message"]
-        .as_str()
-        .unwrap()
-        .contains("chat gremlin not found"));
-}
-
 // ---------------------------------------------------------------------------
-// Registry invariant tests (replacing actor-guaranteed serialization)
+// Registry invariant tests
 // ---------------------------------------------------------------------------
 
 /// Idle shutdown fires even when the runs lock is write-contended at the
@@ -1316,16 +1144,17 @@ async fn registry_idle_shutdown_with_contended_write_lock() {
 #[tokio::test]
 async fn exists_scopes_are_per_invocation_and_revocable() {
     let _sandbox = Sandbox::new();
-    let (registry, _shutdown) = spawn_test_actor().await;
+    let (registry, _shutdown) = test_registry().await;
     let mut initial = serde_json::Map::new();
     initial.insert("id".into(), Value::String("gr-1".into()));
-    crate::executor::state::FileSystemStateStore::create("gr-1", &initial, false).unwrap();
+    crate::executor::state::persistent_fixture("gr-1", &initial);
 
     let uri = "artifact://out.txt";
     let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let open = |dir: &tempfile::TempDir| {
         registry
-            .open_pending_scope(
+            .pending_scopes()
+            .open(
                 "gr-1",
                 dir.path().to_path_buf(),
                 [(uri.to_string(), dir.path().join("out.txt"))],
@@ -1376,10 +1205,17 @@ async fn exists_scopes_are_per_invocation_and_revocable() {
 #[tokio::test]
 async fn artifact_exists_handler_validates_the_entire_request() {
     let _sandbox = Sandbox::new();
-    let (registry, _shutdown) = spawn_test_actor().await;
+    let (registry, _shutdown) = test_registry().await;
     let initial = serde_json::Map::from_iter([("id".into(), "gr-1".into())]);
-    crate::executor::state::FileSystemStateStore::create("gr-1", &initial, false).unwrap();
-    let req = serde_json::json!({"id": "gr-1", "exists": ["artifact://b", "artifact://a", "artifact://b"]});
+    let store = crate::executor::state::persistent_fixture("gr-1", &initial);
+    crate::executor::gremlin::publish_bytes(
+        store.as_ref(),
+        &crate::artifacts::uri::Uri::parse("artifact://present").unwrap(),
+        b"present",
+    )
+    .await
+    .unwrap();
+    let req = serde_json::json!({"id": "gr-1", "exists": ["artifact://b", "artifact://present", "artifact://a", "artifact://b"]});
     let result = handle_artifact(&req, &registry).await;
     assert_eq!(
         result["missing"],
@@ -1425,7 +1261,7 @@ fn log_level_dispatch_wraps_query_and_rejection() {
         .build()
         .unwrap()
         .block_on(async {
-            let (registry, _shutdown) = spawn_test_actor().await;
+            let (registry, _shutdown) = test_registry().await;
             let sessions = Arc::new(Mutex::new(HashMap::new()));
             let (client, server) = tokio::net::UnixStream::pair().unwrap();
             let (_read, write) = server.into_split();
@@ -1465,7 +1301,7 @@ async fn global_socket_rejects_log_and_keeps_connection_open() {
     use tokio::io::BufReader;
 
     tokio::time::timeout(Duration::from_secs(5), async {
-        let (registry, _shutdown) = spawn_test_actor().await;
+        let (registry, _shutdown) = test_registry().await;
         let (client, server) = tokio::net::UnixStream::pair().unwrap();
         let sessions = Arc::new(Mutex::new(HashMap::new()));
         let connection = tokio::spawn(super::handle_connection(server, registry, sessions));
@@ -1478,7 +1314,7 @@ async fn global_socket_rejects_log_and_keeps_connection_open() {
             socket::read_json_line(&mut read).await.unwrap().unwrap(),
             super::error_response("unknown op: \"log\"")
         );
-        let barrier_id = format!("gr-log-barrier-{}", crate::executor::state::token_hex(8));
+        let barrier_id = format!("gr-log-barrier-{}", crate::core::entropy::token_hex(8));
         crate::events::emit_corr_event(
             &crate::events::CorrId::new().with_run(&barrier_id),
             crate::events::EventKind::LogLine {
@@ -1525,7 +1361,7 @@ async fn session_socket_forwards_lifecycle_but_not_log_lines() {
     use crate::executor::socket;
     use tokio::io::BufReader;
 
-    let (registry, _shutdown) = spawn_test_actor().await;
+    let (registry, _shutdown) = test_registry().await;
     let (client, server) = tokio::net::UnixStream::pair().unwrap();
     let sessions = Arc::new(Mutex::new(HashMap::new()));
     let connection = tokio::spawn(super::handle_connection(server, registry, sessions));

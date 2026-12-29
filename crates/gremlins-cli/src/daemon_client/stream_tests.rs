@@ -6,18 +6,11 @@ use std::sync::{
 };
 use tokio::time::timeout;
 
-fn spawn<F, Fut>(run: String, initial: Opened, opener: F) -> (WatchStream, mpsc::Receiver<Value>)
-where
-    F: FnMut() -> Fut + Send + 'static,
-    Fut: Future<Output = Result<Opened, String>> + Send + 'static,
-{
-    let request = json!({"op":"watch", "corr":CorrId::new().with_run(&run).to_string()});
-    spawn_with_terminal(run, initial, opener, move |frame| {
-        subscription_terminal(&request, frame)
-    })
-}
-
-fn connection() -> (mpsc::Sender<Value>, Opened, tokio::task::AbortHandle) {
+fn connection() -> (
+    mpsc::Sender<Result<Value, String>>,
+    Opened,
+    tokio::task::AbortHandle,
+) {
     let (tx, rx) = mpsc::channel(1024);
     let task = tokio::spawn(std::future::pending());
     let abort = task.abort_handle();
@@ -89,10 +82,8 @@ async fn outbox_held_notices_prevent_overtaking_even_with_channel_capacity() {
     let (tx, mut rx) = mpsc::channel(4);
     let mut outbox = Outbox::new(tx, "run".into());
     outbox.push_notice("reconnected", "ready");
-    outbox.enqueue_or_hold(frame(1), false).unwrap();
-    outbox.enqueue_or_hold(frame(2), false).unwrap();
-    let terminal = record("r:run", json!({"type":"ended", "reason":"done"}));
-    outbox.enqueue_or_hold(terminal.clone(), true).unwrap();
+    outbox.enqueue_or_hold(frame(1)).unwrap();
+    outbox.enqueue_or_hold(frame(2)).unwrap();
 
     assert!(rx.try_recv().is_err());
     assert_eq!(
@@ -104,7 +95,6 @@ async fn outbox_held_notices_prevent_overtaking_even_with_channel_capacity() {
         Some(json!({"type":"lagged", "id":"run",
             "message":"display fell behind; some live events were not shown (the run is not affected)"}))
     );
-    assert_eq!(outbox.pop_for_send(), Some(terminal));
     assert!(outbox.is_empty());
     assert_eq!(outbox.pop_for_send(), None);
 }
@@ -114,17 +104,17 @@ async fn repeated_frames_across_reconnect_without_dedup() {
     let (tx, initial, _) = connection();
     let (reconnect_tx, reopened, _) = connection();
     let (mut watch, mut rx, calls) = reconnecting(initial, reopened, "unexpected extra reconnect");
-    tx.send(frame(1)).await.unwrap();
-    tx.send(frame(2)).await.unwrap();
+    tx.send(Ok(frame(1))).await.unwrap();
+    tx.send(Ok(frame(2))).await.unwrap();
     assert_eq!(next(&mut rx).await, frame(1));
     assert_eq!(next(&mut rx).await, frame(2));
     drop(tx);
     for value in [1, 2, 3, 3, 100] {
-        reconnect_tx.send(frame(value)).await.unwrap();
+        reconnect_tx.send(Ok(frame(value))).await.unwrap();
     }
     let idless_log = json!({"type":"log", "text":"same"});
-    reconnect_tx.send(idless_log.clone()).await.unwrap();
-    reconnect_tx.send(idless_log.clone()).await.unwrap();
+    reconnect_tx.send(Ok(idless_log.clone())).await.unwrap();
+    reconnect_tx.send(Ok(idless_log.clone())).await.unwrap();
     notices(&mut rx, "run").await;
     for value in [1, 2, 3, 3, 100] {
         assert_eq!(next(&mut rx).await, frame(value));
@@ -142,12 +132,12 @@ async fn overflow_is_nonblocking_and_reports_lag_without_another_frame() {
     let (tx, initial, _) = connection();
     let (mut watch, mut rx) = spawn("run".into(), initial, || async { Err("offline".into()) });
     for value in 1..=CAPACITY as u64 + 1 {
-        tx.send(frame(value)).await.unwrap();
+        tx.send(Ok(frame(value))).await.unwrap();
     }
     settle().await;
     // Keep lag pending across a second burst; input must not accumulate.
     for value in 1000..2000 {
-        tx.send(frame(value)).await.unwrap();
+        tx.send(Ok(frame(value))).await.unwrap();
     }
     settle().await;
     // All input was consumed despite a completely full outgoing queue.
@@ -163,7 +153,7 @@ async fn overflow_is_nonblocking_and_reports_lag_without_another_frame() {
     );
     settle().await;
     assert!(rx.try_recv().is_err());
-    tx.send(frame(257)).await.unwrap();
+    tx.send(Ok(frame(257))).await.unwrap();
     assert_eq!(next(&mut rx).await, frame(257));
     watch.cancel().await;
 }
@@ -185,10 +175,10 @@ async fn empty_reopens_do_not_repeat_outage_warning_before_fresh_frames() {
         let opened = connections.pop_front();
         async move { opened.ok_or_else(|| "unexpected reconnect".into()) }
     });
-    tx.send(frame(1)).await.unwrap();
+    tx.send(Ok(frame(1))).await.unwrap();
     assert_eq!(next(&mut rx).await, frame(1));
     drop(tx);
-    live_tx.send(frame(2)).await.unwrap();
+    live_tx.send(Ok(frame(2))).await.unwrap();
     notices(&mut rx, "run").await;
     for _ in 0..2 {
         assert_eq!(
@@ -207,7 +197,7 @@ async fn empty_reopens_do_not_repeat_outage_warning_before_fresh_frames() {
         Err(mpsc::error::TryRecvError::Empty)
     ));
     drop(live_tx);
-    fresh_tx.send(frame(3)).await.unwrap();
+    fresh_tx.send(Ok(frame(3))).await.unwrap();
     notices(&mut rx, "run").await;
     assert_eq!(next(&mut rx).await, frame(3));
     assert_eq!(calls.load(Ordering::SeqCst), 4);
@@ -230,10 +220,10 @@ async fn failed_opener_then_success_reports_one_outage_before_reconnected() {
         };
         async move { result }
     });
-    tx.send(frame(1)).await.unwrap();
+    tx.send(Ok(frame(1))).await.unwrap();
     assert_eq!(next(&mut rx).await, frame(1));
     drop(tx);
-    live_tx.send(frame(2)).await.unwrap();
+    live_tx.send(Ok(frame(2))).await.unwrap();
     assert_eq!(next(&mut rx).await["type"], "reconnecting");
     assert_eq!(next(&mut rx).await["type"], "reconnected");
     assert_eq!(next(&mut rx).await, frame(2));
@@ -257,7 +247,7 @@ async fn initial_connection_has_no_reconnected_notice() {
         rx.try_recv(),
         Err(mpsc::error::TryRecvError::Empty)
     ));
-    tx.send(frame(1)).await.unwrap();
+    tx.send(Ok(frame(1))).await.unwrap();
     assert_eq!(next(&mut rx).await, frame(1));
     settle().await;
     assert!(matches!(
@@ -273,13 +263,17 @@ async fn reopening_preserves_notice_order_after_queued_output() {
     let (live_tx, live, _) = connection();
     let (mut watch, mut rx, _) = reconnecting(initial, live, "unexpected reconnect");
     for value in 0..=CAPACITY as u64 {
-        tx.send(frame(value)).await.unwrap();
+        tx.send(Ok(frame(value))).await.unwrap();
     }
     settle().await;
     drop(tx);
     settle().await;
-    let terminal = record("r:run", json!({"type":"ended", "reason":"done"}));
-    live_tx.send(terminal.clone()).await.unwrap();
+    let terminal = frame(999);
+    live_tx.send(Ok(terminal.clone())).await.unwrap();
+    live_tx
+        .send(Ok(json!({"type":"watch_ended"})))
+        .await
+        .unwrap();
     for value in 0..CAPACITY as u64 {
         assert_eq!(next(&mut rx).await, frame(value));
     }
@@ -302,7 +296,7 @@ async fn blocked_receiver_pauses_flapping_reopens_and_remains_cancellable() {
         async move { Ok(opened) }
     });
     for value in 0..CAPACITY as u64 {
-        tx.send(frame(value)).await.unwrap();
+        tx.send(Ok(frame(value))).await.unwrap();
     }
     settle().await;
     drop(tx);
@@ -319,7 +313,7 @@ async fn losses_after_reopen_have_a_new_lag_notice() {
     let (live_tx, live, _) = connection();
     let (mut watch, mut rx, _) = reconnecting(initial, live, "unexpected reconnect");
     for value in 0..=CAPACITY as u64 {
-        tx.send(frame(value)).await.unwrap();
+        tx.send(Ok(frame(value))).await.unwrap();
     }
     settle().await;
     drop(tx);
@@ -331,7 +325,7 @@ async fn losses_after_reopen_have_a_new_lag_notice() {
     // A new overflow must be reported after the reconnect, independently
     // of the pre-outage loss notice.
     for value in 0..=CAPACITY as u64 {
-        live_tx.send(frame(value)).await.unwrap();
+        live_tx.send(Ok(frame(value))).await.unwrap();
     }
     settle().await;
     let mut delivered = 0;
@@ -356,15 +350,17 @@ async fn terminal_retained_on_overflow_follows_lag_and_stops() {
         count.fetch_add(1, Ordering::SeqCst);
         async { Err("unexpected reconnect".into()) }
     });
-    tx.send(frame(1)).await.unwrap();
+    tx.send(Ok(frame(1))).await.unwrap();
     assert_eq!(next(&mut rx).await, frame(1));
-    tx.send(frame(2)).await.unwrap();
+    tx.send(Ok(frame(2))).await.unwrap();
     assert_eq!(next(&mut rx).await, frame(2));
     for value in 3..=CAPACITY as u64 + 2 {
-        tx.send(frame(value)).await.unwrap();
+        tx.send(Ok(frame(value))).await.unwrap();
     }
-    let terminal = record("r:run", json!({"type":"ended", "reason":"done"}));
-    tx.send(terminal.clone()).await.unwrap();
+    tx.send(Ok(frame(999))).await.unwrap();
+    let terminal = record("r:run", json!({"type":"run_completed", "exit_code":0}));
+    tx.send(Ok(terminal.clone())).await.unwrap();
+    tx.send(Ok(json!({"type":"watch_ended"}))).await.unwrap();
     settle().await;
     for value in 3..=CAPACITY as u64 + 2 {
         assert_eq!(next(&mut rx).await, frame(value));
@@ -376,45 +372,6 @@ async fn terminal_retained_on_overflow_follows_lag_and_stops() {
     assert!(abort.is_finished());
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     watch.cancel().await;
-}
-
-#[tokio::test]
-async fn general_opener_honors_terminal_predicate_and_closes_without_extra_open() {
-    let scope = "custom";
-    let (tx, initial, initial_abort) = connection();
-    let (reconnect_tx, reopened, reconnect_abort) = connection();
-    let calls = Arc::new(AtomicUsize::new(0));
-    let count = calls.clone();
-    let mut reopened = Some(reopened);
-    let (mut watch, mut rx) = spawn_with_terminal(
-        scope.into(),
-        initial,
-        move || {
-            count.fetch_add(1, Ordering::SeqCst);
-            let opened = reopened.take();
-            async move { opened.ok_or_else(|| "unexpected reopen".into()) }
-        },
-        move |frame| frame["type"] == "complete" && frame["scope"] == scope,
-    );
-    tx.send(frame(1)).await.unwrap();
-    assert_eq!(next(&mut rx).await, frame(1));
-    drop(tx);
-    reconnect_tx.send(frame(1)).await.unwrap();
-    reconnect_tx.send(frame(2)).await.unwrap();
-    let foreign = json!({"type":"complete", "scope":"other"});
-    reconnect_tx.send(foreign.clone()).await.unwrap();
-    let terminal = json!({"type":"complete", "scope":scope});
-    reconnect_tx.send(terminal.clone()).await.unwrap();
-    notices(&mut rx, "custom").await;
-    assert_eq!(next(&mut rx).await, frame(1));
-    assert_eq!(next(&mut rx).await, frame(2));
-    assert_eq!(next(&mut rx).await, foreign);
-    assert_eq!(next(&mut rx).await, terminal);
-    assert_closed(&mut rx).await;
-    watch.cancel().await;
-    assert!(initial_abort.is_finished());
-    assert!(reconnect_abort.is_finished());
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
 #[test]
@@ -445,33 +402,6 @@ fn watch_selector_constructs_only_run_stage_and_invocation() {
     assert!(parsed.tool().is_none());
     assert!(parsed.turn_token().is_none());
     assert!(parsed.stage_type().is_none());
-}
-
-#[test]
-fn stage_only_watch_selects_nonterminal_subtree_records() {
-    let request = watch_request(watch_selector("RUN", Some("inspect"), None)).unwrap();
-    assert_eq!(request, json!({"op":"watch", "corr":"r:RUN:s:inspect"}));
-    let selector = request_corr(&request).unwrap();
-    assert!(selector.stage_run_id().is_none());
-    let mut forwarded = Vec::new();
-    for stage in ["inspect", "inspect.plan", "inspector"] {
-        let frame = record(
-            &CorrId::new().with_run("RUN").with_stage(stage).to_string(),
-            json!({"type":"stream_chunk", "text":stage}),
-        );
-        assert!(!subscription_terminal(&request, &frame));
-        let record = gremlins::log_record::LogRecord::from_value(&frame).unwrap();
-        if record.corr_id.matches_prefix(&selector) {
-            forwarded.push(frame);
-        }
-    }
-    assert_eq!(
-        forwarded
-            .iter()
-            .map(|frame| frame["event"]["text"].as_str().unwrap())
-            .collect::<Vec<_>>(),
-        ["inspect", "inspect.plan"]
-    );
 }
 
 #[test]
@@ -544,182 +474,71 @@ fn record(corr: &str, event: Value) -> Value {
     frame
 }
 
-#[test]
-fn subscription_terminal_matches_run_and_scope() {
-    let run = watch_request(CorrId::new().with_run("A")).unwrap();
-    let stage = watch_request(CorrId::new().with_run("A").with_stage("s")).unwrap();
-    let exact = watch_request(
-        CorrId::new()
-            .with_run("A")
-            .with_stage("s")
-            .with_stage_run_id("inv"),
-    )
-    .unwrap();
-    let invocation = watch_request(CorrId::new().with_run("A").with_stage_run_id("inv")).unwrap();
-    let boundary = record(
-        "r:A:s:s:x:inv:y:agent",
-        json!({"type":"stage_boundary",
-        "stage":"s", "stage_run_id":"inv", "stage_type":"agent", "active":false}),
-    );
-    assert!(!subscription_terminal(&run, &boundary));
-    assert!(!subscription_terminal(&stage, &boundary));
-    assert!(subscription_terminal(&exact, &boundary));
-    assert!(subscription_terminal(&invocation, &boundary));
-    for (key, value) in [
-        ("stage", json!("other")),
-        ("stage_run_id", json!("other")),
-        ("active", json!(true)),
-    ] {
-        let mut foreign = boundary.clone();
-        foreign["event"][key] = value;
-        assert!(!subscription_terminal(&exact, &foreign));
-    }
-    for corr in [
-        "r:B:s:s:x:inv:y:agent",
-        "r:A:s:other:x:inv:y:agent",
-        "r:A:s:s:x:sibling:y:agent",
-    ] {
-        let mut foreign = boundary.clone();
-        foreign["corr_id"] = json!(corr);
-        assert!(!subscription_terminal(&exact, &foreign));
-    }
-    for kind in ["run_completed", "run_failed", "run_stopped", "run_removed"] {
-        for request in [&run, &stage, &exact, &invocation] {
-            let event = json!({"type":kind, "exit_code":0});
-            assert!(subscription_terminal(
-                request,
-                &record("r:A", event.clone())
-            ));
-            assert!(!subscription_terminal(request, &record("r:B", event)));
-            assert!(!subscription_terminal(
-                request,
-                &json!({"type":kind, "run_id":"A"})
-            ));
-        }
-    }
-    let ended = json!({"type":"ended", "reason":"done"});
-    assert!(subscription_terminal(&exact, &record("r:A", ended.clone())));
-    assert!(!subscription_terminal(
-        &exact,
-        &record("r:B", ended.clone())
-    ));
-    assert!(!subscription_terminal(&run, &record("r:A:q:t1", ended)));
-}
-
-#[test]
-fn invocation_terminal_matches_stage_subtrees_and_exact_invocations() {
-    for (selector, identity, stage, invocation, expected) in [
-        (
-            "r:RUN:s:inspect:x:inv",
-            "r:RUN:s:inspect:x:inv",
-            "inspect",
-            "inv",
-            true,
-        ),
-        (
-            "r:RUN:s:inspect:x:inv",
-            "r:RUN:s:inspect.plan:x:inv",
-            "inspect.plan",
-            "inv",
-            true,
-        ),
-        (
-            "r:RUN:s:inspect:x:inv",
-            "r:RUN:s:inspector:x:inv",
-            "inspector",
-            "inv",
-            false,
-        ),
-        (
-            "r:RUN:s:inspect.plan:x:inv",
-            "r:RUN:s:inspect.plan:x:inv",
-            "inspect.plan",
-            "inv",
-            true,
-        ),
-        (
-            "r:RUN:s:inspect.plan:x:inv",
-            "r:RUN:s:inspect:x:inv",
-            "inspect",
-            "inv",
-            false,
-        ),
-        (
-            "r:RUN:s:inspect.plan:x:inv",
-            "r:RUN:s:inspect.planner:x:inv",
-            "inspect.planner",
-            "inv",
-            false,
-        ),
-        (
-            "r:RUN:s:inspect:x:inv",
-            "r:RUN:s:inspect.plan:x:inv.child",
-            "inspect.plan",
-            "inv.child",
-            false,
-        ),
-        (
-            "r:RUN:s:inspect:x:inv",
-            "r:RUN:s:inspect.plan:x:inv",
-            "inspector",
-            "inv",
-            false,
-        ),
-    ] {
-        let request = watch_request(CorrId::from_str(selector).unwrap()).unwrap();
-        let boundary = record(
-            identity,
-            json!({"type":"stage_boundary", "stage":stage,
-            "stage_run_id":invocation, "stage_type":"agent", "active":false}),
-        );
-        assert_eq!(
-            subscription_terminal(&request, &boundary),
-            expected,
-            "{selector} {identity}"
-        );
-    }
-}
-
-#[test]
-fn malformed_request_corr_never_terminates() {
-    let terminal = record("r:A", json!({"type":"run_completed", "exit_code":0}));
-    let boundary = record(
-        "r:A:s:s:x:inv",
-        json!({"type":"stage_boundary", "stage":"s", "stage_run_id":"inv",
-            "stage_type":"agent", "active":false}),
-    );
-    for request in [
-        json!({"op":"watch"}),
-        json!({"op":"watch", "scope":"run", "id":"A", "stage_run_id":"inv"}),
-        json!({"op":"watch", "corr":null}),
-        json!({"op":"watch", "corr":42}),
-        json!({"op":"watch", "corr":"r:"}),
-        json!({"op":"watch", "corr":"not-a-corr"}),
-        json!({"op":"watch", "corr":"r:A:x:"}),
-        json!({"op":"watch", "corr":""}),
-        json!({"op":"watch", "corr":"x:inv"}),
-    ] {
-        assert!(!subscription_terminal(&request, &terminal), "{request}");
-        assert!(!subscription_terminal(&request, &boundary), "{request}");
-    }
-}
-
 #[tokio::test]
-async fn invocation_stream_ends_only_on_its_runs_completion() {
-    let request = watch_request(CorrId::new().with_run("A").with_stage_run_id("inv")).unwrap();
-    let (tx, initial, _) = connection();
-    let (mut watch, mut rx) = spawn_with_terminal(
-        "A".into(),
-        initial,
-        || async { Err("unexpected reconnect".into()) },
-        move |frame| subscription_terminal(&request, frame),
-    );
-    let foreign = record("r:B", json!({"type":"run_completed", "exit_code":0}));
-    tx.send(foreign.clone()).await.unwrap();
-    assert_eq!(next(&mut rx).await, foreign);
-    let terminal = record("r:A", json!({"type":"run_completed", "exit_code":0}));
-    tx.send(terminal.clone()).await.unwrap();
-    assert_eq!(next(&mut rx).await, terminal);
-    assert_closed(&mut rx).await;
-    watch.cancel().await;
+async fn daemon_announcements_control_watch_recovery() {
+    for case in ["announced", "closed", "not_running"] {
+        let (tx, initial, abort) = connection();
+        let (live_tx, mut live) = if case == "closed" {
+            let (tx, opened, _) = connection();
+            (Some(tx), Some(opened))
+        } else {
+            (None, None)
+        };
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let (mut watch, mut rx) = spawn("A".into(), initial, move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            let opened = if case == "not_running" {
+                Err(OpenError::NotRunning("run unavailable".into()))
+            } else {
+                live.take().ok_or_else(|| "unexpected reopen".into())
+            };
+            async move { opened }
+        });
+        // A scoped watch need not receive a run-end record.
+        let scoped = record("r:A:s:x", json!({"type":"stream_chunk", "text":"live"}));
+        tx.send(Ok(scoped.clone())).await.unwrap();
+        assert_eq!(next(&mut rx).await, scoped);
+        if case == "announced" {
+            tx.send(Ok(json!({"type":"watch_ended"}))).await.unwrap();
+        }
+        drop(tx);
+        match case {
+            "announced" => {
+                assert_closed(&mut rx).await;
+                assert_eq!(calls.load(Ordering::SeqCst), 0);
+            }
+            "closed" => {
+                notices(&mut rx, "A").await;
+                live_tx
+                    .as_ref()
+                    .unwrap()
+                    .send(Ok(scoped.clone()))
+                    .await
+                    .unwrap();
+                assert_eq!(next(&mut rx).await, scoped);
+                assert_eq!(calls.load(Ordering::SeqCst), 1);
+            }
+            _ => {
+                assert_eq!(
+                    next(&mut rx).await,
+                    json!({
+                        "type":"reconnecting", "id":"A",
+                        "message":"watch transport disconnected; retrying: reader closed before recovery"
+                    })
+                );
+                assert_eq!(
+                    next(&mut rx).await,
+                    json!({
+                        "type":"watch_ended", "id":"A",
+                        "message":"run ended while disconnected; live events during the outage were not shown"
+                    })
+                );
+                assert_closed(&mut rx).await;
+                assert_eq!(calls.load(Ordering::SeqCst), 1);
+            }
+        }
+        watch.cancel().await;
+        assert!(abort.is_finished());
+    }
 }

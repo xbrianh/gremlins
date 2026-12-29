@@ -1,0 +1,111 @@
+use super::Gremlin;
+use crate::artifacts::uri::Uri;
+
+impl Gremlin {
+    pub(in crate::executor) async fn arrange_nonhistorical_binary_rewind(&self) {
+        let source = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(source.path(), [0x00, 0xff, 0x80, 0x41, 0x0a]).unwrap();
+        crate::executor::gremlin::publish_file(
+            self.state.as_ref(),
+            &Uri::parse("artifact://keep.bin").unwrap(),
+            source.path(),
+        )
+        .await
+        .unwrap();
+        crate::executor::gremlin::publish_bytes(
+            self.state.as_ref(),
+            &Uri::parse("artifact://drop.txt").unwrap(),
+            b"unselected",
+        )
+        .await
+        .unwrap();
+    }
+
+    pub(in crate::executor) async fn arrange_selected_rewind_source(&self) {
+        crate::executor::gremlin::publish_bytes(
+            self.state.as_ref(),
+            &Uri::parse("artifact://keep.txt").unwrap(),
+            b"source",
+        )
+        .await
+        .unwrap();
+        crate::executor::gremlin::publish_bytes(
+            self.state.as_ref(),
+            &Uri::parse("artifact://drop.txt").unwrap(),
+            b"source",
+        )
+        .await
+        .unwrap();
+        crate::executor::gremlin::publish_bytes(
+            self.state.as_ref(),
+            &Uri::parse("artifact://inline.bin").unwrap(),
+            &[0, 255, 128, 65, 10],
+        )
+        .await
+        .unwrap();
+    }
+
+    pub(in crate::executor) fn assert_rewind_admission_checkpoint(
+        &self,
+    ) -> (impl FnOnce(&Self) + 'static, impl FnOnce(&Self) + 'static) {
+        let baseline = self.state.read_checkpoint().unwrap();
+        let unchanged = baseline.clone();
+        (
+            move |worker| {
+                assert_eq!(
+                    worker.state.read_checkpoint().unwrap().bytes(),
+                    unchanged.bytes()
+                );
+            },
+            move |worker| {
+                let mut expected = baseline.decode_object().unwrap();
+                expected.insert("parallel_admitted".into(), serde_json::json!(false));
+                expected.insert(
+                    "model_stage_prefix".into(),
+                    serde_json::json!("outer/group"),
+                );
+                assert_eq!(
+                    worker
+                        .state
+                        .read_checkpoint()
+                        .unwrap()
+                        .decode_object()
+                        .unwrap(),
+                    expected
+                );
+            },
+        )
+    }
+
+    pub(in crate::executor) async fn assert_rewind_binary_checkout_retained(&self) {
+        assert_eq!(
+            crate::executor::gremlin::ArtifactReader::new(self.state.as_ref())
+                .read_bound_bytes("artifact://keep.bin")
+                .await
+                .unwrap(),
+            [0x00, 0xff, 0x80, 0x41, 0x0a]
+        );
+    }
+
+    pub(in crate::executor) async fn assert_rewind_inline_successor_retained(&self, id: &str) {
+        assert_eq!(
+            crate::executor::gremlin::ArtifactReader::new(self.state.as_ref())
+                .read_bound_bytes("artifact://inline.bin")
+                .await
+                .unwrap(),
+            [0x00, 0xff, 0x80, 0x41, 0x0a]
+        );
+        let checkpoint = super::super::status_checkpoint(self.state.as_ref());
+        assert_eq!(super::super::scalar_string(checkpoint.get("id")), id);
+    }
+
+    pub(in crate::executor) async fn mutate_selected_rewind_child(&self) {
+        crate::executor::gremlin::publish_bytes(
+            self.state.as_ref(),
+            &Uri::parse("artifact://keep.txt").unwrap(),
+            b"changed",
+        )
+        .await
+        .unwrap();
+    }
+}

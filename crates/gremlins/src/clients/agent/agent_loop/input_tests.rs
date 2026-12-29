@@ -134,7 +134,14 @@ impl Fixture {
     }
 
     fn sender(&self) -> InputSender {
-        self.handle.input_sender(&self.id).unwrap()
+        self.handle
+            .resolve_input(
+                &self.id.run_id,
+                &self.id.stage_run_id,
+                Some(&self.id.stage_name),
+            )
+            .map(|(_, sender)| sender)
+            .unwrap()
     }
 
     fn file(&self, name: &str) -> std::path::PathBuf {
@@ -275,7 +282,11 @@ async fn held_tool_cancellation_and_retirement_wake_with_queued_correction() {
         assert_eq!(f.cancel.is_cancelled(), termination == "cancel");
         assert_eq!(transport.requests().len(), 1);
         assert!(!f.dir.path().join("release").exists());
-        assert!(f.handle.input_sender(&f.id).is_none());
+        assert!(f
+            .handle
+            .resolve_input(&f.id.run_id, &f.id.stage_run_id, Some(&f.id.stage_name))
+            .map(|(_, sender)| sender)
+            .is_none());
     }
 }
 
@@ -286,7 +297,12 @@ async fn explicit_pause_survives_sender_drop_step_is_one_turn_and_resume_progres
     let mut agent = tokio::spawn(f.run(&transport));
     timeout(WAIT, transport.stalled.notified()).await.unwrap();
     let first = f.sender();
-    let second = f.handle.clone().input_sender(&f.id).unwrap();
+    let second = f
+        .handle
+        .clone()
+        .resolve_input(&f.id.run_id, &f.id.stage_run_id, Some(&f.id.stage_name))
+        .map(|(_, sender)| sender)
+        .unwrap();
     drop(first);
     assert_stalled(&mut agent, &transport, 1).await;
     let pause = control(&second, "pause", InputControl::Pause);
@@ -294,7 +310,12 @@ async fn explicit_pause_survives_sender_drop_step_is_one_turn_and_resume_progres
     assert_delivered(pause).await;
     assert_stalled(&mut agent, &transport, 1).await;
     assert!(!f.file("stepped.txt").exists());
-    let sender = f.handle.clone().input_sender(&f.id).unwrap();
+    let sender = f
+        .handle
+        .clone()
+        .resolve_input(&f.id.run_id, &f.id.stage_run_id, Some(&f.id.stage_name))
+        .map(|(_, sender)| sender)
+        .unwrap();
     assert_delivered(control(&sender, "step", InputControl::Step)).await;
     wait_until(|| f.file("stepped.txt").exists()).await;
     assert_stalled(&mut agent, &transport, 2).await;
@@ -322,7 +343,11 @@ async fn held_partial_correction_receipt_is_separate_and_unread_progress_does_no
     // Leave the receipt unread until after execution has ended.
     timeout(WAIT, agent).await.unwrap().unwrap().unwrap();
     assert_eq!(receipt.try_recv(), Ok(Delivery::Delivered));
-    assert!(f.handle.input_sender(&f.id).is_none());
+    assert!(f
+        .handle
+        .resolve_input(&f.id.run_id, &f.id.stage_run_id, Some(&f.id.stage_name))
+        .map(|(_, sender)| sender)
+        .is_none());
     let requests = transport.requests();
     assert_eq!(requests.len(), 2);
     let history = history(&requests[1]);
@@ -383,7 +408,11 @@ async fn inbox_bail_is_control_but_correction_bail_is_literal_text() {
                 .iter()
                 .any(|message| message.as_ref() == &Message::user("[operator]: bail")));
         }
-        assert!(f.handle.input_sender(&f.id).is_none());
+        assert!(f
+            .handle
+            .resolve_input(&f.id.run_id, &f.id.stage_run_id, Some(&f.id.stage_name))
+            .map(|(_, sender)| sender)
+            .is_none());
     }
 }
 

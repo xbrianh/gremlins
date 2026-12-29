@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use crate::clients::backend::RunParams;
 use crate::clients::cancel::ErrorClassifier;
 use crate::clients::conversation::Conversation;
-use crate::clients::tools::tool_specs::ToolMode;
+use crate::clients::tools::ToolMode;
 #[derive(Clone)]
 pub(crate) struct RunContext {
     pub(crate) params: RunParams,

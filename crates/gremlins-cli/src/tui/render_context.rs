@@ -148,7 +148,7 @@ impl ActiveRun {
     }
 
     pub fn merge_usage(&mut self, usage: &gremlins::executor::gremlin::RunUsage) {
-        if !self.accepts_revision(usage.revision, false) {
+        if !self.revision_is_current(usage.revision, false) {
             return;
         }
         self.apply_totals(usage, false);
@@ -179,13 +179,13 @@ impl ActiveRun {
 
     /// Replace cumulative totals without changing live last-turn context.
     pub fn replace_usage(&mut self, usage: &gremlins::executor::gremlin::RunUsage) {
-        if !self.accepts_revision(usage.revision, false) {
+        if !self.revision_is_current(usage.revision, false) {
             return;
         }
         self.apply_totals(usage, true);
     }
 
-    fn accepts_revision(&self, revision: u64, strict: bool) -> bool {
+    fn revision_is_current(&self, revision: u64, strict: bool) -> bool {
         match self.usage_revision {
             Some(current) => revision > current || (!strict && revision == current),
             None => true,
@@ -197,7 +197,7 @@ impl ActiveRun {
         revision: u64,
         mut usage: gremlins::executor::gremlin::RunUsage,
     ) {
-        if !self.accepts_revision(revision, true) {
+        if !self.revision_is_current(revision, true) {
             return;
         }
         usage.revision = revision;

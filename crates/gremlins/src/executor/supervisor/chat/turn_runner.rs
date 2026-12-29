@@ -1,26 +1,25 @@
 //! Bus observation and terminal cleanup for one chat turn.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 use tokio::task::JoinError;
 
 use crate::clients::cancel::CancelToken;
-use crate::clients::tools::background_commands::NoticeReceipt;
-use crate::definition::{ExecutorStage, GremlinDefinition};
+use crate::clients::tools::NoticeReceipt;
+use crate::definition::ExecutorStage;
 use crate::events::{emit_corr_event, subscribe_run, CorrId, EventKind, ReceiverHalf, Recv};
-use crate::executor::chat_conversation;
-use crate::executor::gremlin::Gremlin;
+use crate::executor::gremlin::{Gremlin, TurnCheckpoint};
 use crate::executor::run::run_chat_stage_with_client;
 use crate::executor::stage_boundary::StageInvocation;
 use crate::executor::RunError;
 
 use super::super::run_registry::RunRegistry;
-use super::super::session_task::SessionTaskHandle;
+use super::super::session_task::{CancelMode, SessionTaskHandle, TurnOutcome};
 
 enum TurnEnd {
     Complete,
+    PendingInterruption,
     Cancelled {
         reason: &'static str,
         discard_artifact: bool,
@@ -34,6 +33,12 @@ mod tests;
 
 type RunTaskOutput = (Result<(), RunError>, Gremlin);
 
+// Field order also protects a spawned future that is dropped before its first poll.
+struct StageProducer {
+    invocation: Option<StageInvocation>,
+    _lifetime: Arc<oneshot::Sender<()>>,
+}
+
 /// Owns re-parking, cancel-token restoration, and completion notification.
 pub(super) struct TurnRunner {
     pub(super) id: String,
@@ -44,8 +49,10 @@ pub(super) struct TurnRunner {
     persistent: Arc<CancelToken>,
     corr_id: CorrId,
     done: Arc<watch::Sender<bool>>,
-    hard: Arc<AtomicBool>,
     notice_receipt: Option<NoticeReceipt>,
+    producer: Option<Arc<oneshot::Sender<()>>>,
+    #[cfg(test)]
+    before_accounting_flush: Option<Box<dyn FnOnce() + Send + Sync>>,
 }
 
 pub(super) struct TurnRunnerCfg {
@@ -57,8 +64,8 @@ pub(super) struct TurnRunnerCfg {
     pub session_task: SessionTaskHandle,
     pub corr_id: CorrId,
     pub done: Arc<watch::Sender<bool>>,
-    pub hard: Arc<AtomicBool>,
     pub notice_receipt: Option<NoticeReceipt>,
+    pub producer: Arc<oneshot::Sender<()>>,
 }
 
 impl TurnRunner {
@@ -72,8 +79,10 @@ impl TurnRunner {
             session_task: cfg.session_task,
             corr_id: cfg.corr_id,
             done: cfg.done,
-            hard: cfg.hard,
             notice_receipt: cfg.notice_receipt,
+            producer: Some(cfg.producer),
+            #[cfg(test)]
+            before_accounting_flush: None,
         }
     }
 
@@ -84,22 +93,17 @@ impl TurnRunner {
     pub(super) async fn stop_before_stage(
         &mut self,
         mut gremlin: Gremlin,
-        checkpoint: Box<dyn GremlinDefinition>,
+        checkpoint: TurnCheckpoint,
     ) {
         self.restore_notices();
         // Restore both the consumed slot and any prior interruption notice.
-        gremlin.definition = checkpoint;
-        let hard = self.hard.load(Ordering::Relaxed);
-        if hard {
-            if let Some(chat) = gremlin
-                .definition
-                .as_any_mut()
-                .and_then(|a| a.downcast_mut::<crate::definition::ChatDefinition>())
-            {
-                chat.clear_interrupted();
-            }
-        }
+        gremlin.restore_turn_checkpoint(checkpoint);
         self.reinsert(gremlin).await;
+        let hard = self
+            .session_task
+            .finalize_turn(self.turn_cancel.clone(), TurnOutcome::RestoredCheckpoint)
+            .await
+            == Some(CancelMode::Hard);
         let reason = if hard || self.persistent.is_cancelled() {
             "cancelled before stage started"
         } else {
@@ -122,29 +126,17 @@ impl TurnRunner {
         // Lossless/unbounded bookkeeping, independent of lossy display readers.
         // Subscribe before spawning so neither skills nor Done can be lost.
         let (subscriber, mut rx) = subscribe_run(&self.id);
-        let turn_num = chat_conversation::chat_turn_from_stage_name(stage.name());
-        // Retain these outside the stage task: panic/abort drops its Gremlin.
-        let accounting = Arc::clone(&gremlin.accounting);
-        let store = gremlin.state.store_handle();
-        let (producer_done, producer_rx) = tokio::sync::oneshot::channel();
-        if !self.registry.bind_run_producer(&self.id, producer_rx).await {
-            self.persistent.cancel();
-            self.abort(gremlin, "run stopped before stage started")
-                .await;
-            return;
-        }
-        if let Some(chat) = gremlin
-            .definition
-            .as_any_mut()
-            .and_then(|definition| definition.downcast_mut::<crate::definition::ChatDefinition>())
-        {
-            chat.save_compaction_prompt_tokens();
-        }
+        let cleanup = gremlin.bind_chat_turn_cleanup(stage.name());
+        let production = StageProducer {
+            invocation: Some(invocation),
+            _lifetime: self.producer.as_ref().expect("admitted turn").clone(),
+        };
+        gremlin.save_compaction_prompt_tokens();
         let mut task = tokio::spawn(async move {
+            let mut production = production;
+            let invocation = production.invocation.take().expect("stage invocation");
             let result = run_chat_stage_with_client(&stage, &mut gremlin, invocation, client).await;
-            // Stop waits for this sender, not TurnRunner cleanup (which can
-            // itself call stop_run when the task loses its Gremlin).
-            drop(producer_done);
+            drop(production);
             (result, gremlin)
         });
         let mut saw_done = false;
@@ -174,63 +166,74 @@ impl TurnRunner {
 
         // Joining stops every producer before the collector's final cut, even
         // when the stage panicked and cannot return its Gremlin.
-        let accounting_error = if let Some(collector) = accounting.get() {
-            collector.flush().await.err()
-        } else {
-            None
-        };
+        #[cfg(test)]
+        if let Some(before_flush) = self.before_accounting_flush.take() {
+            before_flush();
+        }
+        let accounting_error = cleanup.flush_accounting().await.err();
         let (gremlin, mut end) = self.classify_task_result(result, saw_done);
+        let lost_worker = gremlin.is_none();
+        if lost_worker {
+            self.persistent.cancel();
+        }
         if let Some(error) = accounting_error {
             let message = format!("accounting flush failed: {error}");
-            super::super::lifecycle::record_run_error(&self.id, &store, &message);
-            end = TurnEnd::Failed(message);
+            if matches!(end, TurnEnd::Complete) {
+                self.write_event(EventKind::SystemWarning {
+                    message,
+                    turn: self.turn.clone(),
+                })
+                .await;
+            } else {
+                cleanup.report_run_error(&message);
+                end = TurnEnd::Failed(message);
+            }
         }
         if matches!(end, TurnEnd::Complete) {
-            if let Some(turn_num) = turn_num {
-                if let Err(error) =
-                    chat_conversation::finalize_chat_conversation_turn(store.as_ref(), turn_num)
-                        .await
-                {
-                    log::warn!("chat: failed to reclaim superseded conversation payloads: {error}");
-                }
-            }
+            cleanup.finalize_replacement().await;
         }
-        let discard = match &end {
-            TurnEnd::Complete => false,
-            TurnEnd::Cancelled {
-                discard_artifact, ..
-            } => *discard_artifact,
-            TurnEnd::Failed(_) => true,
-        };
+        let interrupted_stage = matches!(end, TurnEnd::PendingInterruption);
+        let discard = matches!(
+            end,
+            TurnEnd::Failed(_)
+                | TurnEnd::Cancelled {
+                    discard_artifact: true,
+                    ..
+                }
+        );
         if discard {
             self.restore_notices();
+            cleanup.discard_artifact().await;
         }
-        if let Some(mut gremlin) = gremlin {
+        if let Some(gremlin) = gremlin {
             if !matches!(end, TurnEnd::Complete) {
-                if let Some(chat) = gremlin.definition.as_any_mut().and_then(|definition| {
-                    definition.downcast_mut::<crate::definition::ChatDefinition>()
-                }) {
-                    chat.restore_compaction_prompt_tokens();
-                }
-            }
-            if discard {
-                if let Some(turn_num) = turn_num {
-                    chat_conversation::clear_chat_turn_artifact(
-                        gremlin.state.store_ref(),
-                        turn_num,
-                    )
-                    .await;
-                }
+                gremlin.restore_compaction_prompt_tokens();
             }
             self.reinsert(gremlin).await;
+        }
+        let outcome = if interrupted_stage {
+            TurnOutcome::InterruptedStage
         } else {
-            // The stage task lost its gremlin. Retire the prompt task rather
-            // than accepting further turns that can never execute.
-            self.persistent.cancel();
-            let _ = self.registry.stop_run(&self.id).await;
+            TurnOutcome::Complete
+        };
+        let disposition = self
+            .session_task
+            .finalize_turn(self.turn_cancel.clone(), outcome)
+            .await;
+        if interrupted_stage {
+            let hard = disposition == Some(CancelMode::Hard);
+            if hard {
+                self.restore_notices();
+                cleanup.discard_artifact().await;
+            }
+            end = TurnEnd::Cancelled {
+                reason: if hard { "cancelled" } else { "interrupted" },
+                discard_artifact: hard,
+            };
         }
         match end {
             TurnEnd::Complete => {}
+            TurnEnd::PendingInterruption => unreachable!("interruption finalized"),
             TurnEnd::Cancelled { reason, .. } => {
                 self.write_event(EventKind::Ended {
                     reason: reason.into(),
@@ -238,6 +241,12 @@ impl TurnRunner {
                 .await;
             }
             TurnEnd::Failed(message) => self.publish_failure(&self.corr_id, message),
+        }
+        // All stage and cleanup writes precede release. Self-stop must not
+        // await the receiver while retaining its own sender.
+        self.producer.take();
+        if lost_worker {
+            let _ = self.registry.stop_run(&self.id).await;
         }
         self.clear_turn_and_signal().await;
     }
@@ -254,26 +263,8 @@ impl TurnRunner {
         saw_done: bool,
     ) -> (Option<Gremlin>, TurnEnd) {
         match result {
-            Ok((Err(RunError::Cancelled), mut gremlin)) if self.turn_cancel.is_cancelled() => {
-                let hard = self.hard.load(Ordering::Relaxed);
-                if let Some(chat) = gremlin
-                    .definition
-                    .as_any_mut()
-                    .and_then(|a| a.downcast_mut::<crate::definition::ChatDefinition>())
-                {
-                    if hard {
-                        chat.clear_interrupted();
-                    } else {
-                        chat.mark_interrupted();
-                    }
-                }
-                (
-                    Some(gremlin),
-                    TurnEnd::Cancelled {
-                        reason: if hard { "cancelled" } else { "interrupted" },
-                        discard_artifact: hard,
-                    },
-                )
+            Ok((Err(RunError::Cancelled), gremlin)) if self.turn_cancel.is_cancelled() => {
+                (Some(gremlin), TurnEnd::PendingInterruption)
             }
             Ok((Err(error), gremlin)) => (
                 Some(gremlin),
@@ -306,15 +297,14 @@ impl TurnRunner {
             Ok(()) => message.to_string(),
             Err(error) => {
                 let detail = format!("{message}; accounting flush failed: {error}");
-                super::super::lifecycle::record_run_error(
-                    &self.id,
-                    &gremlin.state.store_handle(),
-                    &detail,
-                );
+                gremlin.report_run_error(&detail);
                 detail
             }
         };
         self.reinsert(gremlin).await;
+        self.session_task
+            .finalize_turn(self.turn_cancel.clone(), TurnOutcome::Complete)
+            .await;
         let mut corr = CorrId::new().with_run(&self.id);
         if let Some(turn) = self.turn.as_deref().filter(|turn| !turn.is_empty()) {
             corr = corr.with_turn_token(turn);
@@ -340,7 +330,8 @@ impl TurnRunner {
         emit_corr_event(corr, EventKind::Ended { reason: message });
     }
 
-    async fn clear_turn_and_signal(&self) {
+    async fn clear_turn_and_signal(&mut self) {
+        self.producer.take();
         self.session_task
             .clear_current_turn(self.turn_cancel.clone())
             .await;
@@ -355,15 +346,20 @@ impl TurnRunner {
         }
     }
 
-    async fn restore_run_cancel(&self) {
+    async fn restore_run_cancel(&self) -> bool {
         self.registry
-            .set_run_cancel(&self.id, self.persistent.clone())
-            .await;
+            .restore_chat_turn_cancel(&self.id, &self.turn_cancel, self.persistent.clone())
+            .await
     }
 
     async fn reinsert(&self, mut gremlin: Gremlin) {
-        gremlin.cancel_token = None;
-        self.restore_run_cancel().await;
-        self.session_task.reinsert_gremlin(&self.id, gremlin).await;
+        gremlin.detach_cancel_token();
+        if !self.restore_run_cancel().await {
+            self.persistent.cancel();
+            return;
+        }
+        if !self.session_task.reinsert_gremlin(&self.id, gremlin).await {
+            self.persistent.cancel();
+        }
     }
 }

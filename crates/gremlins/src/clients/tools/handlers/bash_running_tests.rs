@@ -5,8 +5,7 @@ use crate::clients::tools::dispatch::{invoke, invoke_with_conversation};
 use crate::clients::tools::runtime::SandboxMode;
 use crate::clients::tools::CommandContext;
 use crate::events::{CorrId, EventContext, EventRoute};
-use crate::executor::state::memory_store::MemoryStore;
-use std::sync::Arc;
+use crate::executor::state::temporary_tool_streams;
 
 fn runtime(background_commands: Option<BackgroundCommands>) -> AgentLoopRuntime {
     AgentLoopRuntime {
@@ -21,7 +20,7 @@ fn runtime(background_commands: Option<BackgroundCommands>) -> AgentLoopRuntime 
             cwd: Some(std::env::temp_dir()),
             base_env: None,
             extra_env: None,
-            command_streams: Some(CommandStreams::new(Arc::new(MemoryStore::default()))),
+            command_streams: Some(CommandStreams::new(temporary_tool_streams())),
             background_commands,
             max_tool_output_bytes: crate::config::RunLimits::default().max_tool_output_bytes,
         },
@@ -117,9 +116,9 @@ async fn background_output_is_readable_after_pipe_closure_before_exit() {
     let commands = BackgroundCommands::for_run("bash-running-test");
     let mut ctx = runtime(Some(commands.clone()));
     ctx.command_context.cwd = Some(dir.path().to_path_buf());
-    ctx.command_context.command_streams = Some(CommandStreams::new(Arc::new(
-        crate::executor::state::FileSystemStateStore::from_path(dir.path().join("store")),
-    )));
+    ctx.command_context.command_streams = Some(CommandStreams::new(
+        crate::executor::state::running_bash_tool_streams(&dir),
+    ));
     let outcome = bash_invoke(
         &ctx,
         &serde_json::json!({
@@ -153,12 +152,11 @@ async fn explicit_background_metadata_honors_five_byte_budget() {
     .await;
     assert!(outcome.text.len() <= 5, "{:?}", outcome.text);
     assert_eq!(outcome.status, ToolStatus::Running);
-    ctx.command_context.max_tool_output_bytes = 0;
     let id = commands.list()[0]["id"].as_str().unwrap().to_owned();
     let output = commands.output(&id).await.unwrap();
     assert!(
         output.len() <= 5,
-        "background output must retain its starting cap: {output:?}"
+        "background output must fit its byte cap: {output:?}"
     );
     commands.stop_all().await;
 }

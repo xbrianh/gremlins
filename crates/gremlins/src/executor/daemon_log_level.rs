@@ -45,9 +45,6 @@ fn name(level: LevelFilter) -> String {
 }
 
 pub(crate) fn apply(request: &Value) -> Result<Value, String> {
-    if request.get("id").is_some() {
-        return Err("per-gremlin log levels are not supported".into());
-    }
     let Some(value) = request.get("level") else {
         return Ok(json!({"level": name(current())}));
     };
@@ -88,10 +85,6 @@ mod tests {
             );
             assert_eq!(current(), LevelFilter::Warn);
         }
-        assert_eq!(
-            apply(&json!({"id":"x", "level":"debug"})),
-            Err("per-gremlin log levels are not supported".into())
-        );
         assert_eq!(apply(&json!({})).unwrap()["level"], "warn");
         for level in ["off", "error", "info", "debug", "warn"] {
             assert_eq!(apply(&json!({"level":level})).unwrap()["level"], level);

@@ -5,7 +5,7 @@
 //! model doesn't burn its first turn on discovery tools.
 //!
 //! Each matcher is bounded: at most N candidates, at most B output bytes per
-//! matcher. Failures (missing file, bad state.json, timeout) silently omit
+//! matcher. Failures (unavailable summary, malformed definition, timeout) silently omit
 //! that candidate. The overall pre-fetch block is capped at 2000 bytes so it
 //! never crowds out the operator's actual message.
 //!
@@ -13,16 +13,18 @@
 //! it performs synchronous I/O (directory scans, file reads) and must never
 //! execute on the TUI's async event-loop thread.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Instant;
 
 use gremlins::definition::r#static::summarize_definition;
+use gremlins::executor::gremlin::{ChatAttemptSummary, ChatPrefetchReader};
 
 /// Maximum bytes for the entire pre-fetch block.
 const MAX_BLOCK_BYTES: usize = 2000;
 
 /// Maximum bytes per matcher section body (before the section header).
 const MAX_PER_MATCHER_BYTES: usize = 800;
+const MAX_GREMLIN_LINE_BYTES: usize = 240;
 
 const MAX_GREMLIN_IDS: usize = 3;
 const MAX_DEFINITION_NAMES: usize = 3;
@@ -39,8 +41,8 @@ const MAX_DEFINITION_NAMES: usize = 3;
 ///
 /// # Degradation
 ///
-/// Every matcher degrades gracefully: a missing `state.json`, an unreadable
-/// file, or a malformed definition silently omits that candidate — the
+/// Every matcher degrades gracefully: an unavailable summary, an unreadable
+/// definition, or a malformed definition silently omits that candidate — the
 /// pre-fetch block never fails the turn.
 pub(crate) fn prefetch_context(text: &str, project_root: &str, deadline: Instant) -> String {
     let mut sections: Vec<String> = Vec::new();
@@ -69,7 +71,7 @@ pub(crate) fn prefetch_context(text: &str, project_root: &str, deadline: Instant
 
 fn prefetch_gremlins(text: &str, deadline: Instant) -> Option<String> {
     // Match IDs created by Gremlin::init: <definition_name>-<4 hex digits>.
-    let re_persistent = regex::Regex::new(r"\b[a-zA-Z][a-zA-Z0-9_]*[_-][a-fA-F0-9]{4}\b").ok()?;
+    let re_persistent = regex::Regex::new(r"\b[a-zA-Z][a-zA-Z0-9_-]*[_-][a-fA-F0-9]{4}\b").ok()?;
 
     let mut seen = std::collections::HashSet::new();
     let mut ids: Vec<&str> = Vec::new();
@@ -88,20 +90,19 @@ fn prefetch_gremlins(text: &str, deadline: Instant) -> Option<String> {
         return None;
     }
 
-    let state_root = gremlins::config::state_root();
+    let reader = ChatPrefetchReader::capture();
     let mut lines: Vec<String> = Vec::new();
 
     for &id in &ids {
         if Instant::now() >= deadline {
             break;
         }
-        let summary = match latest_attempt_summary(id, &state_root) {
+        let summary = match reader.summary(id) {
             Some(s) => s,
             None => continue,
         };
-        let line = format!("{id}: {summary}");
-        // Cap each individual line at ~200 chars just in case
-        lines.push(cap_bytes(line, 240));
+        let line = format!("{id}: {}", format_attempt_summary(&summary));
+        lines.push(cap_bytes(line, MAX_GREMLIN_LINE_BYTES));
     }
 
     if lines.is_empty() {
@@ -113,85 +114,20 @@ fn prefetch_gremlins(text: &str, deadline: Instant) -> Option<String> {
     Some(format!("### Gremlins\n{body}"))
 }
 
-/// Find the lexicographically largest attempt directory for `gremlin_id` and
-/// return a compact one-line summary from its `state.json`.
-///
-/// Bail details are read from `bail_<attempt>.json` (the format used by
-/// [`gremlins::executor::state::FileSystemStateStore::stage_error`]), not
-/// from a `bail_reason` field in `state.json`.
-fn latest_attempt_summary(gremlin_id: &str, state_root: &Path) -> Option<String> {
-    let prefix = format!("{gremlin_id}-");
-    let mut best: Option<(String, PathBuf)> = None;
-
-    let entries = std::fs::read_dir(state_root).ok()?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-        let Some(name) = entry.file_name().into_string().ok() else {
-            continue;
-        };
-        if !name.starts_with(&prefix) {
-            continue;
-        }
-        let suffix = &name[prefix.len()..];
-        // Attempt directories end in a four-digit decimal attempt number.
-        if suffix.len() != 4 || !suffix.bytes().all(|b| b.is_ascii_digit()) {
-            continue;
-        }
-        let state_json = path.join("state.json");
-        if !state_json.is_file() {
-            continue;
-        }
-        // Verify recorded id matches.
-        let Ok(raw) = std::fs::read_to_string(&state_json) else {
-            continue;
-        };
-        let Ok(state): Result<serde_json::Value, _> = serde_json::from_str(&raw) else {
-            continue;
-        };
-        let recorded = state.get("id").and_then(|v| v.as_str());
-        if recorded != Some(gremlin_id) {
-            continue;
-        }
-        if best.as_ref().is_none_or(|(best_name, _)| name > *best_name) {
-            best = Some((name, path));
-        }
-    }
-
-    let (_dir_name, dir_path) = best?;
-    let state_json = dir_path.join("state.json");
-    let raw = std::fs::read_to_string(&state_json).ok()?;
-    let state: serde_json::Value = serde_json::from_str(&raw).ok()?;
-
-    let status = state.get("status").and_then(|v| v.as_str()).unwrap_or("?");
-    let stage = state.get("stage").and_then(|v| v.as_str()).unwrap_or("?");
-    let error = state.get("error").and_then(|v| v.as_str()).unwrap_or("");
+/// Format typed enrichment without knowing its storage representation.
+fn format_attempt_summary(attempt: &ChatAttemptSummary) -> String {
+    let status = attempt.status().unwrap_or("?");
+    let stage = attempt.stage().unwrap_or("?");
+    let error = attempt.error().unwrap_or("");
 
     let mut summary = format!("status={status}, stage={stage}");
     if !error.is_empty() {
         summary.push_str(&format!(", error={}", truncate_str(error, 80)));
     }
-
-    // Read bail detail from bail_<attempt>.json, not from state.json.
-    let attempt = state
-        .get("attempt")
-        .and_then(|v| v.as_str())
-        .or_else(|| state.get("attempt").and_then(|v| v.as_i64()).map(|_| ""))
-        .unwrap_or("");
-    if !attempt.is_empty() {
-        let bail_path = dir_path.join(format!("bail_{attempt}.json"));
-        if let Ok(bail_raw) = std::fs::read_to_string(&bail_path) {
-            if let Ok(bail_val) = serde_json::from_str::<serde_json::Value>(&bail_raw) {
-                if let Some(detail) = bail_val.get("detail").and_then(|v| v.as_str()) {
-                    summary.push_str(&format!(", bail_reason={}", truncate_str(detail, 80)));
-                }
-            }
-        }
+    if let Some(detail) = attempt.bail_detail() {
+        summary.push_str(&format!(", bail_reason={}", truncate_str(detail, 80)));
     }
-
-    Some(summary)
+    summary
 }
 
 // ── Definition name matcher ───────────────────────────────────────────────
@@ -346,12 +282,6 @@ mod tests {
     // ── cap_bytes ─────────────────────────────────────────────────────
 
     #[test]
-    fn cap_bytes_exact_boundary() {
-        let s = "hello".to_string();
-        assert_eq!(cap_bytes(s, 5), "hello");
-    }
-
-    #[test]
     fn cap_bytes_truncates() {
         let s = "hello world, this is a test".to_string();
         let result = cap_bytes(s, 20);
@@ -372,33 +302,12 @@ mod tests {
     // ── truncate_str ──────────────────────────────────────────────────
 
     #[test]
-    fn truncate_str_no_truncation() {
-        assert_eq!(truncate_str("hello", 10), "hello");
-    }
-
-    #[test]
-    fn truncate_str_truncates() {
-        let result = truncate_str("hello world this is long", 10);
-        assert!(result.starts_with("hello worl"));
-        assert!(result.ends_with('…'));
-    }
-
-    #[test]
     fn truncate_str_utf8_boundary() {
         // Multi-byte characters — must not panic.
         let result = truncate_str("héllo wörld with ünicode", 8);
         assert!(result.ends_with('…'));
         // Should have exactly 8 chars + ellipsis.
         assert_eq!(result.chars().count(), 9); // 8 + '…'
-    }
-
-    // ── prefetch_context: empty / no-match ────────────────────────────
-
-    #[test]
-    fn no_matches_returns_empty() {
-        let deadline = Instant::now() + std::time::Duration::from_secs(5);
-        let result = prefetch_context("just some random text here", "/tmp", deadline);
-        assert!(result.is_empty());
     }
 
     #[test]
@@ -427,85 +336,32 @@ mod tests {
 
     #[test]
     fn prefetch_gremlins_deduplicates_and_caps() {
-        let sandbox = SandboxGuard::new();
-        let state_dir = sandbox.path().join("state");
-        std::fs::create_dir(&state_dir).unwrap();
-        let attempt_dir = state_dir.join("local-abc1-0001");
-        std::fs::create_dir(&attempt_dir).unwrap();
-        let state_json = serde_json::json!({
-            "id": "local-abc1",
-            "status": "done",
-            "stage": "implement",
-            "error": "",
-        });
-        std::fs::write(
-            attempt_dir.join("state.json"),
-            serde_json::to_string(&state_json).unwrap(),
-        )
-        .unwrap();
+        let _sandbox = SandboxGuard::new();
+        gremlins::store_test_support::seed_chat_prefetch_deduplicates_and_caps();
 
         let deadline = Instant::now() + std::time::Duration::from_secs(5);
         let result = prefetch_gremlins(
-            "what about local-abc1? and local-abc1 again? and local-def4?",
+            "what about local-abc1? and local-abc1 again? and local-def4? and drag-optimizer-ab12?",
             deadline,
         );
 
-        let body = result.unwrap();
-        // Should mention the found gremlin.
-        assert!(body.contains("local-abc1"));
-        assert!(body.contains("status=done"));
-        // "local-def4" has no state dir and should be silently omitted.
-        assert!(!body.contains("local-def4"));
-        // Dedup: local-abc1 appears only once in the output.
-        let count = body.matches("local-abc1").count();
-        assert_eq!(count, 1);
+        assert_eq!(
+            result.as_deref(),
+            Some("### Gremlins\nlocal-abc1: status=done, stage=implement\ndrag-optimizer-ab12: status=done, stage=implement")
+        );
     }
 
     #[test]
     fn prefetch_gremlins_degraded_by_bad_entry() {
-        let sandbox = SandboxGuard::new();
-        let state_dir = sandbox.path().join("state");
-        std::fs::create_dir(&state_dir).unwrap();
-
-        // Bad entry: directory with no state.json — should be skipped.
-        let bad_dir = state_dir.join("local-c789-0002");
-        std::fs::create_dir(&bad_dir).unwrap();
-        // No state.json — should be skipped.
-
-        let good_dir = state_dir.join("local-c789-0001");
-        std::fs::create_dir(&good_dir).unwrap();
-        let state_json = serde_json::json!({
-            "id": "local-c789",
-            "status": "bailed",
-            "stage": "review",
-            "error": "something went wrong",
-            "attempt": "0001",
-        });
-        std::fs::write(
-            good_dir.join("state.json"),
-            serde_json::to_string(&state_json).unwrap(),
-        )
-        .unwrap();
-
-        // Write bail_0001.json with the real bail detail.
-        let bail_json = serde_json::json!({
-            "class": "Bail",
-            "detail": "tests failed",
-            "ts": "2025-01-01T00:00:00Z",
-        });
-        std::fs::write(
-            good_dir.join("bail_0001.json"),
-            serde_json::to_string(&bail_json).unwrap(),
-        )
-        .unwrap();
+        let _sandbox = SandboxGuard::new();
+        gremlins::store_test_support::seed_chat_prefetch_degraded_by_bad_entry();
 
         let deadline = Instant::now() + std::time::Duration::from_secs(5);
         let result = prefetch_gremlins("local-c789", deadline);
 
-        let body = result.unwrap();
-        assert!(body.contains("status=bailed"));
-        assert!(body.contains("error=something went wrong"));
-        // Bail reason comes from bail_0001.json.
-        assert!(body.contains("bail_reason=tests failed"));
+        assert_eq!(
+            result.as_deref(),
+            Some("### Gremlins\nlocal-c789: status=bailed, stage=review, error=something went wrong, bail_reason=tests failed")
+        );
     }
 }

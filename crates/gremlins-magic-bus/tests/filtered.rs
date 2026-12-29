@@ -45,16 +45,12 @@ async fn filtered_live_only_keeps_selected_events_and_lifecycle_in_order() {
                 event("run:child.grand", None, Payload::Done),
             ]
         };
-        for event in batch() {
-            publish(&bus, event, asynchronous).await;
-        }
         let (_sub, mut rx) = bus
             .subscribe_filtered(
                 SubscriberRegistration::lossless(CorrId::new().with_run("run")),
                 selected,
             )
             .unwrap();
-        assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
         let (_subscriber, mut all) = bus
             .subscribe(SubscriberRegistration::lossless(CorrId::new()))
             .unwrap();

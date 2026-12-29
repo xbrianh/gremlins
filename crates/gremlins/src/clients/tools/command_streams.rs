@@ -1,32 +1,38 @@
 use std::io::{self, BufRead, Read};
 use std::ops::Range;
-use std::sync::Arc;
 
-use crate::executor::state::contracts::{StateError, StateStore, StreamChunk, StreamWriter};
+use crate::executor::state::contracts::{StateError, StreamChunk, StreamWriter};
+use crate::executor::state::ToolStreams;
 
 /// Command output belongs to the run store, never to the tool sandbox.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) struct CommandStreams {
-    store: Arc<dyn StateStore>,
+    streams: ToolStreams,
+}
+
+impl std::fmt::Debug for CommandStreams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CommandStreams").finish_non_exhaustive()
+    }
 }
 
 impl CommandStreams {
-    pub(crate) fn new(store: Arc<dyn StateStore>) -> Self {
-        Self { store }
+    pub(crate) fn new(streams: ToolStreams) -> Self {
+        Self { streams }
     }
 
     pub(crate) async fn open(&self) -> Result<(String, Box<dyn StreamWriter>), StateError> {
-        let id = uuid::Uuid::new_v4().simple().to_string();
-        let writer = self.store.append_stream(&stream_name(&id)?).await?;
-        Ok((id, writer))
+        let id = uuid::Uuid::new_v4();
+        let writer = self.streams.append(id.as_bytes()).await?;
+        Ok((id.simple().to_string(), writer))
     }
 
     pub(crate) fn read(&self, id: &str, range: Range<u64>) -> Result<StreamChunk, StateError> {
-        self.store.read_stream(&stream_name(id)?, range)
+        self.streams.read(&stream_id(id)?, range)
     }
 }
 
-fn stream_name(id: &str) -> Result<String, StateError> {
+fn stream_id(id: &str) -> Result<[u8; 16], StateError> {
     if id.len() != 32
         || !id
             .bytes()
@@ -34,7 +40,9 @@ fn stream_name(id: &str) -> Result<String, StateError> {
     {
         return Err(StateError::Other("invalid command stream ID".into()));
     }
-    Ok(format!("command_logs/bash-{id}.log"))
+    uuid::Uuid::parse_str(id)
+        .map(|id| *id.as_bytes())
+        .map_err(|_| StateError::Other("invalid command stream ID".into()))
 }
 
 /// A bounded reader of the output visible when the handle is opened.

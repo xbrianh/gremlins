@@ -4,7 +4,7 @@ mod bootstrap;
 
 use super::{
     pending::{PendingReplies, ReplyMode},
-    stream::Opened,
+    stream::{OpenResult, Opened},
     Execution, SessionEvent,
 };
 use gremlins::executor::socket;
@@ -19,7 +19,7 @@ use std::{
     },
 };
 use tokio::{
-    io::{AsyncWriteExt, BufReader},
+    io::{AsyncBufRead, AsyncWriteExt, BufReader},
     net::{unix::OwnedWriteHalf, UnixStream},
     sync::{mpsc, Mutex as AsyncMutex},
     task::JoinHandle,
@@ -32,7 +32,7 @@ pub(super) struct DedicatedReader {
 
 impl DedicatedReader {
     pub(super) async fn next_frame(&mut self) -> Result<Option<Value>, String> {
-        socket::read_json_line(&mut self.reader).await
+        read_frame(&mut self.reader).await
     }
 }
 
@@ -51,20 +51,10 @@ pub(crate) struct ReplyEnvelope {
     pub(crate) value: Value,
     pub(crate) order: u64,
 }
-#[derive(Clone, Debug)]
-pub(crate) struct TransportState {
-    pub(crate) session_id: String,
-    pub(crate) retired: bool,
-}
 pub(crate) trait SessionTransport: Send + Sync {
-    fn state(&self) -> BoxFuture<'_, TransportState>;
-    fn send(&self, request: Value, epoch: u64) -> BoxFuture<'_, Result<ReplyEnvelope, String>>;
-    fn request(&self, control: bool, request: Value) -> BoxFuture<'_, Result<Value, String>>;
-    fn open_subscription(
-        &self,
-        session: String,
-        request: Value,
-    ) -> BoxFuture<'_, Result<Opened, String>>;
+    fn send(&self, request: Value) -> BoxFuture<'_, Result<ReplyEnvelope, String>>;
+    fn request(&self, request: Value) -> BoxFuture<'_, Result<Value, String>>;
+    fn open_subscription(&self, request: Value) -> BoxFuture<'_, OpenResult>;
     fn enqueue_input(
         self: Arc<Self>,
         execution: Execution,
@@ -107,7 +97,7 @@ impl SocketConnection {
             loop {
                 // read_json_line uses read_line and is not cancellation-safe.
                 // Keep this future alive when a lag notification wins the select.
-                let frame = socket::read_json_line(&mut reader);
+                let frame = read_frame(&mut reader);
                 tokio::pin!(frame);
                 let frame = loop {
                     tokio::select! {
@@ -285,31 +275,56 @@ pub(crate) async fn open_stream(session: String, mut request: Value) -> Result<O
         socket::connect_session_socket(&gremlins::config::state_root(), &session).await?;
     socket::write_json_line(&mut stream, &request).await?;
     let mut reader = BufReader::new(stream);
-    let first = socket::read_json_line(&mut reader)
+    let first = read_frame(&mut reader)
         .await?
         .ok_or("executor closed connection before stream acknowledgment")?;
-    if first["type"] == "error" {
-        return Err(first["message"]
-            .as_str()
-            .unwrap_or("stream request failed")
-            .to_owned());
-    }
+    Ok(read_stream(reader, first))
+}
+
+fn read_stream(mut reader: BufReader<UnixStream>, first: Value) -> Opened {
     let (tx, rx) = mpsc::channel(CAPACITY);
     let task = tokio::spawn(async move {
-        if tx.send(first).await.is_err() {
+        let first = validate_frame(first);
+        let invalid = first.is_err();
+        if tx.send(first).await.is_err() || invalid {
             return;
         }
         loop {
             tokio::select! {
                 _ = tx.closed() => break,
-                frame = socket::read_json_line(&mut reader) => match frame {
-                    Ok(Some(frame)) => if tx.send(frame).await.is_err() { break; },
-                    _ => break,
+                frame = read_frame(&mut reader) => match frame {
+                    Ok(Some(frame)) => if tx.send(Ok(frame)).await.is_err() { break; },
+                    Ok(None) => break,
+                    Err(error) => {
+                        let _ = tx.send(Err(error)).await;
+                        break;
+                    }
                 }
             }
         }
     });
-    Ok((rx, task))
+    (rx, task)
+}
+
+async fn read_frame(reader: &mut (impl AsyncBufRead + Unpin)) -> Result<Option<Value>, String> {
+    socket::read_json_line(reader)
+        .await?
+        .map(validate_frame)
+        .transpose()
+}
+
+fn validate_frame(frame: Value) -> Result<Value, String> {
+    if frame
+        .get("ts")
+        .and_then(Value::as_u64)
+        .is_some_and(|ts| super::types::record_timestamp(ts).is_none())
+        && LogRecord::from_value(&frame).is_ok()
+    {
+        return Err(
+            "invalid frame: record timestamp is outside the supported datetime range".into(),
+        );
+    }
+    Ok(frame)
 }
 
 #[cfg(test)]
@@ -327,6 +342,63 @@ mod tests {
         let (client, server) = UnixStream::pair().unwrap();
         let (tx, rx) = mpsc::channel(1);
         (SocketConnection::new(client, None, tx), server, rx)
+    }
+
+    #[tokio::test]
+    async fn stream_read_failure_reaches_session_reconnect_notice() {
+        let (client, server) = UnixStream::pair().unwrap();
+        let (reopened_client, mut reopened_server) = UnixStream::pair().unwrap();
+        let first = json!({"type":"watched", "corr":"r:run"});
+        let (mut initial_frames, initial_reader) =
+            read_stream(BufReader::new(client), first.clone());
+        assert_eq!(
+            bounded(initial_frames.recv()).await.unwrap().unwrap(),
+            first
+        );
+        let (mut reopened_frames, reopened_reader) =
+            read_stream(BufReader::new(reopened_client), first.clone());
+        assert_eq!(
+            bounded(reopened_frames.recv()).await.unwrap().unwrap(),
+            first
+        );
+        let mut reopened = Some((reopened_frames, reopened_reader));
+        let (mut watch, mut frames) = super::super::stream::spawn(
+            "run".into(),
+            (initial_frames, initial_reader),
+            move || {
+                let opened = reopened.take();
+                async move { opened.ok_or_else(|| "offline".into()) }
+            },
+        );
+        drop(server);
+        assert_eq!(
+            bounded(frames.recv()).await.unwrap()["type"],
+            "reconnecting"
+        );
+        assert_eq!(bounded(frames.recv()).await.unwrap()["type"], "reconnected");
+        reopened_server.write_all(b"invalid json\n").await.unwrap();
+        let notice = bounded(frames.recv()).await.unwrap();
+        assert_eq!(notice["type"], "reconnecting");
+        let message = notice["message"].as_str().unwrap();
+        assert!(message.contains("invalid JSON"), "{message}");
+        watch.cancel().await;
+    }
+
+    #[tokio::test]
+    async fn out_of_range_record_timestamp_is_an_invalid_frame() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let first = json!({"type":"watched", "corr":"r:run"});
+        let (mut frames, reader) = read_stream(BufReader::new(client), first.clone());
+        assert_eq!(bounded(frames.recv()).await.unwrap().unwrap(), first);
+        let invalid = json!({"ts":u64::MAX, "seq":1, "corr_id":"r:run",
+            "event":{"type":"stream_chunk", "text":"invalid time"}});
+        socket::write_json_line(&mut server, &invalid)
+            .await
+            .unwrap();
+        let error = bounded(frames.recv()).await.unwrap().unwrap_err();
+        assert!(error.starts_with("invalid frame:"), "{error}");
+        assert!(bounded(frames.recv()).await.is_none());
+        bounded(reader).await.unwrap();
     }
 
     #[tokio::test]

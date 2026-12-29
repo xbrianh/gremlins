@@ -82,6 +82,23 @@ impl InspectedRuns {
     }
 }
 
+fn inspected_stage_models(
+    exact: &std::collections::HashMap<String, String>,
+    prefix: &std::collections::HashMap<String, String>,
+) -> IndexMap<String, String> {
+    let mut models: IndexMap<String, String> = exact
+        .iter()
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .chain(
+            prefix
+                .iter()
+                .map(|(key, value)| (format!("{key}*"), value.clone())),
+        )
+        .collect();
+    models.sort_keys();
+    models
+}
+
 impl Config {
     /// Inspect resolved models and effective settings from one merged snapshot.
     pub(crate) fn inspect_for_overlay(
@@ -91,8 +108,8 @@ impl Config {
         let config = Self::load_for_overlay(overlay)?;
         let overrides = Some(config.path_overrides());
         let paths = EffectivePaths {
-            state_root: super::resolve_state_root(overrides),
-            work_root: super::resolve_work_root(overrides),
+            state_root: super::resolve_state_root_path(overrides),
+            work_root: super::resolve_work_root_path(overrides),
             config_root: super::resolve_user_config_root(overrides),
             project_root: project_root.into(),
             overlay_dir: overlay.into(),
@@ -122,18 +139,14 @@ impl Config {
             )
             .map_err(ConfigError::Profile)?
             .unwrap_or_default(),
-            model_by_stage: selected
-                .and_then(|profile| profile.model_by_stage.as_ref())
-                .into_iter()
-                .flatten()
-                .filter(|(key, _)| key.as_str() != "*")
-                .map(|(key, value)| (key.clone(), value.clone()))
-                .collect(),
-            default_model_by_stage: {
-                let mut stage_models = config.stage_models;
-                stage_models.shift_remove("*");
-                stage_models
-            },
+            model_by_stage: inspected_stage_models(
+                &config.profile_exact_stage_models,
+                &config.profile_prefix_stage_models,
+            ),
+            default_model_by_stage: inspected_stage_models(
+                &config.exact_stage_models,
+                &config.prefix_stage_models,
+            ),
         };
         let unselected_profiles = config
             .model_profiles
@@ -155,8 +168,8 @@ impl Config {
             max_tool_output_bytes: limits.max_tool_output_bytes,
             compaction: CompactionSection {
                 threshold_tokens: Some(
-                    config
-                        .pipeline_compaction_setting
+                    limits
+                        .compaction_threshold_tokens
                         .map_or(0, |value| value.get()),
                 ),
                 chat_threshold_tokens: Some(
@@ -182,11 +195,6 @@ impl Config {
                 .max_landscape_tool_tokens
                 .map(|max_tool_tokens| LandscapeSection {
                     max_tool_tokens: Some(max_tool_tokens),
-                    _max_tokens: None,
-                    _signals: None,
-                    _tool_ledger_pruning: None,
-                    _stage_profiles: None,
-                    _diff_stat: None,
                 }),
         };
         serde_yaml::to_string(&settings).map_err(ConfigError::Yaml)

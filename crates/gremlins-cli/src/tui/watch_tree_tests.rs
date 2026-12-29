@@ -1,5 +1,5 @@
 use super::*;
-use gremlins::{definition::StaticDefinition, executor::gremlin::Gremlin};
+use gremlins::{definition::StaticDefinition, executor::gremlin::GremlinView};
 use ratatui::backend::TestBackend;
 use serde_json::{json, Value};
 use std::{fs, process::Command, time::Duration};
@@ -22,7 +22,7 @@ fn definition_bytes() -> Vec<u8> {
 }
 
 fn fixture() -> (App, TestArea) {
-    let mut app = App::new();
+    let mut app = App::new("test-project".to_owned());
     app.on_run_started("run".into(), "saved".into(), String::new());
     app.on_run_started("other".into(), "saved".into(), String::new());
     app.show_runs();
@@ -54,8 +54,8 @@ fn down_moves_stage_cursor_only_while_following_and_live_records_do_not_feed_str
     app.watch_tree
         .as_mut()
         .unwrap()
-        .load(&StaticDefinition::deserialize_owned(&definition_bytes()).unwrap());
-    move_watch_cursor(&mut app, 1); // Down dispatches to the stage cursor.
+        .load(&StaticDefinition::from_expanded_bytes(&definition_bytes()).unwrap());
+    app.watch_cursor_move(1); // Down dispatches to the stage cursor.
     assert_eq!(app.watch_selection.as_deref(), Some("run"));
     assert_eq!(
         app.watch_tree.as_ref().unwrap().cursor,
@@ -92,7 +92,7 @@ fn down_moves_stage_cursor_only_while_following_and_live_records_do_not_feed_str
         &Some(7),
     );
     assert!(rendered(&app, &mut live).contains("[lagged: display fell behind]"));
-    move_watch_cursor(&mut app, 1);
+    app.watch_cursor_move(1);
     let after = rendered(&app, &mut live);
     assert!(!after.contains("publish output outside cursor"), "{after}");
     assert_eq!(app.watch_selection.as_deref(), Some("run"));
@@ -100,12 +100,12 @@ fn down_moves_stage_cursor_only_while_following_and_live_records_do_not_feed_str
     app.watch_tree = None;
     let ids = app.watch_ids();
     app.watch_selection = Some(ids[0].clone());
-    move_watch_cursor(&mut app, 1);
+    app.watch_cursor_move(1);
     assert_eq!(app.watch_selection.as_ref(), Some(&ids[1]));
 }
 
 fn sequence_definition() -> StaticDefinition {
-    StaticDefinition::deserialize_owned(
+    StaticDefinition::from_expanded_bytes(
         &serde_json::to_vec(&json!({
             "name":"saved", "default_model":"openai/true", "stages":[
                 {"name":"verify-chunk", "type":"sequence", "body":[
@@ -375,17 +375,9 @@ async fn session() -> (Arc<DaemonSession>, tokio::task::JoinHandle<()>) {
 
 async fn store_results() {
     gremlins::config::init_global().unwrap();
-    let root = gremlins::config::state_root();
-    let dir = root.join("gr-tree-0001");
-    fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join("state.json"), json!({"id":"gr-tree"}).to_string()).unwrap();
-    gremlins::executor::state::contracts::StateStore::initialize_definition(
-        &gremlins::executor::state::FileSystemStateStore::from_path(dir.clone()),
-        &definition_bytes(),
-    )
-    .unwrap();
-    // Verify the persisted fixture before following its real run ID.
-    Gremlin::from("gr-tree")
+    let definition = StaticDefinition::from_expanded_bytes(&definition_bytes()).unwrap();
+    gremlins::store_test_support::persist_saved_watch_tree(&definition);
+    GremlinView::from("gr-tree")
         .unwrap()
         .definition_snapshot()
         .unwrap();
@@ -393,7 +385,6 @@ async fn store_results() {
     let (mut app, mut live) = fixture();
     app.on_run_started("gr-tree".into(), "saved".into(), String::new());
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let mut pending = false;
     let mut seeds = watch_seed::WatchSeeds::default();
     let mut follow = WatchFollow::default();
     let mut apply = |app: &mut App, live: &mut TestArea, follow: &mut WatchFollow, event| {
@@ -404,7 +395,6 @@ async fn store_results() {
             &session,
             follow,
             &tx,
-            &mut pending,
             &mut store_queries::StatusReads::default(),
             &mut seeds,
         );
@@ -518,15 +508,8 @@ async fn store_results() {
             }
         }
     }
-    let state: Value = serde_json::from_slice(&fs::read(dir.join("state.json")).unwrap()).unwrap();
-    let revision = &state["definition_revision"];
-    fs::write(
-        dir.join("definition-revisions")
-            .join(format!("{}.json", revision.as_str().unwrap())),
-        b"corrupt definition",
-    )
-    .unwrap();
-    let error = Gremlin::from("gr-tree")
+    gremlins::store_test_support::corrupt_saved_watch_tree();
+    let error = GremlinView::from("gr-tree")
         .unwrap()
         .definition_snapshot()
         .unwrap_err()
@@ -559,4 +542,118 @@ async fn store_results() {
     assert!(rendered(&app, &mut live).contains("disconnected:"));
     session.close().await;
     server.abort();
+}
+
+#[test]
+fn failed_tries_refresh_preserves_loaded_metadata_without_retry() {
+    const CHILD: &str = "GREMLINS_TRIES_REFRESH_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let root = tempfile::tempdir().unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tui::watch_tree_tests::failed_tries_refresh_preserves_loaded_metadata_without_retry", "--nocapture"])
+            .env(CHILD, "1")
+            .env("GREMLINS_SANDBOX_ROOT", root.path())
+            .output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(failed_tries_refresh());
+}
+
+async fn failed_tries_refresh() {
+    gremlins::config::init_global().unwrap();
+    let definition = StaticDefinition::from_expanded_bytes(
+        &serde_json::to_vec(&json!({
+            "name":"saved", "default_model":"openai/true", "stages":[
+                {"name":"a", "type":"sequence", "body":[
+                    {"name":"fork", "type":"parallel", "body":[
+                        {"name":"x", "type":"exec", "options":{"cmds":["true"]}}]}]},
+                {"name":"b", "type":"sequence", "body":[
+                    {"name":"fork", "type":"parallel", "body":[
+                        {"name":"y", "type":"exec", "options":{"cmds":["true"]}}]}]}
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let (mut app, mut live) = fixture();
+    app.apply_watch_definition(
+        true,
+        "run",
+        Ok(Box::new(definition)),
+        store_queries::WatchHistory {
+            tries: Some(vec![
+                gremlins::executor::gremlin::ParallelTry {
+                    path: vec!["a".into(), "fork".into()],
+                    group: "fork".into(),
+                    ordinal: 1,
+                },
+                gremlins::executor::gremlin::ParallelTry {
+                    path: vec!["b".into(), "fork".into()],
+                    group: "fork".into(),
+                    ordinal: 2,
+                },
+            ]),
+            ..Default::default()
+        },
+    );
+    let boundary = |run: &str| {
+        json!({"ts":1,"seq":1,
+            "corr_id":format!("r:{run}:s:x:x:inv:y:exec"),
+            "event":{"type":"stage_boundary","stage":"x","stage_run_id":"inv","stage_type":"exec","active":true}})
+    };
+    let follow = WatchFollow {
+        store_id: Some(7),
+        ..Default::default()
+    };
+    let tree = app.watch_tree.as_mut().unwrap();
+    tree.observe(&boundary("run.fork.3.unknown"));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    dispatch_watch_store_reads(&mut app, &follow, &tx);
+    let (subscription, id, result) = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let event = rx.recv().await.expect("store result channel closed");
+            if let store_queries::ResultEvent::WatchTries {
+                subscription,
+                id,
+                result,
+            } = event
+            {
+                break (subscription, id, result);
+            }
+        }
+    })
+    .await
+    .expect("tries refresh timed out");
+    assert_eq!(subscription, 7);
+    assert_eq!(id, "run");
+    assert!(result.is_err());
+    app.apply_watch_tries(true, &id, result);
+    let tree = app.watch_tree.as_mut().unwrap();
+    tree.observe(&boundary("run.fork.2.y"));
+    assert!(tree.rows.iter().any(|row| row.path == "run.fork.2.y"));
+    tree.observe(&boundary("run.fork.3.unknown"));
+    dispatch_watch_store_reads(&mut app, &follow, &tx);
+    drop(tx);
+    while let Some(event) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+    {
+        assert!(!matches!(
+            event,
+            store_queries::ResultEvent::WatchTries { .. }
+        ));
+    }
+    assert!(rendered(&app, &mut live).contains(
+        app.watch_follow_error
+            .as_deref()
+            .expect("visible tries read error")
+    ));
 }

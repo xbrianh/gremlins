@@ -1,34 +1,91 @@
+use super::checkpoint_edit::{edit_checkpoint, Change};
 use std::path::Path;
+use std::sync::Arc;
 
-use indexmap::IndexMap;
 use serde_json::{Map, Value};
 
-use super::{inherit, validate_gremlin_id, Gremlin, GremlinId, WorkDir, FORK_TRANSIENT};
-use crate::clients::client::Client;
+use super::str_field;
+use super::{inherit, validate_gremlin_id, Gremlin, GremlinId, RewindSeed, WorkDir};
 use crate::config;
-use crate::definition::{GremlinDefinition, StaticDefinition};
-use crate::executor::state::{self, StateData};
-use crate::executor::{str_field, RunError};
-use crate::model_uri::ModelURI;
+use crate::definition::GremlinDefinition;
+use crate::executor::state::contracts::{CheckpointWrite, StateStore};
+use crate::executor::RunError;
 
 impl Gremlin {
-    /// Fork a child gremlin: copy artifacts, create a workspace, and seed a
-    /// fresh `state.json` carrying the child's identity.
+    /// Compute the complete child model scope before fork commands can run.
+    pub(in crate::executor) fn parallel_child_scope(
+        &self,
+        usage_scope: &str,
+    ) -> Result<String, RunError> {
+        let checkpoint = super::strict_checkpoint(self.state.as_ref())?;
+        let prefix = super::scalar_string(checkpoint.get("model_stage_prefix"));
+        Ok(crate::executor::stage_boundary::stage_key(
+            &prefix,
+            usage_scope,
+        ))
+    }
+
+    pub(super) async fn select_child_inputs(
+        store: &super::ArtifactReader<'_>,
+        requested: &[String],
+    ) -> Result<Vec<String>, RunError> {
+        let registered = store
+            .keys()
+            .await
+            .map_err(|error| RunError::Message(error.to_string()))?;
+        if requested.is_empty() {
+            return Ok(registered);
+        }
+        for key in requested {
+            if !registered.contains(key) {
+                return Err(RunError::Message(format!(
+                    "rewind seed artifact is not registered: {key}"
+                )));
+            }
+        }
+        Ok(requested.to_vec())
+    }
+
+    #[cfg(test)]
+    pub(in crate::executor) async fn assert_registered_inputs(&self, expected: &[&str]) {
+        let mut actual = crate::executor::gremlin::ArtifactReader::new(self.state.as_ref())
+            .keys()
+            .await
+            .unwrap();
+        actual.sort();
+        assert_eq!(actual, expected);
+    }
+
+    /// Admit a fresh, unregistered child on its retained backing.
+    pub(in crate::executor) fn admit_fresh_child(
+        &mut self,
+        model_stage_prefix: &str,
+        seed: Option<&RewindSeed>,
+    ) -> Result<(), RunError> {
+        edit_checkpoint(self.state.as_ref(), |tree| {
+            tree.insert("parallel_admitted".into(), Value::Bool(seed.is_none()));
+            tree.insert(
+                "model_stage_prefix".into(),
+                Value::String(model_stage_prefix.to_owned()),
+            );
+            Ok::<_, RunError>(Change::Write(()))
+        })
+    }
+
+    /// Construct child `child_id`: copy artifacts, create a workspace, and seed
+    /// a fresh `state.json`. The caller holds the child's ID lock through setup
+    /// and registration.
     ///
     /// `child_definition_path` is the branch's hermetic `definition.json`; pass
     /// `None` to inherit the parent's persisted `definition_path`.
     ///
-    /// When `effective_model` is `Some`, the child's provider is mutated via
-    /// [`GremlinDefinition::with_model`] so `default_model()` reflects
-    /// the override, and the child also stores it as its inherited
-    /// `enclosing_model` so it is consulted before profile
-    /// `model-by-stage` resolution during dispatch.
-    ///
-    /// Fork creates the child state directory, copies artifacts, seeds the
-    /// registry, and writes an initial state.json. It does **not** populate
-    /// the child workspace — call [`run_fork_cmds`] afterwards.
+    /// Construction creates the child state directory, copies artifacts, seeds
+    /// inherited artifact keys, and writes initial state and the definition snapshot.
+    /// It does **not** populate the child workspace; the caller runs fork
+    /// commands afterwards, then admits and optionally seeds a rewind before
+    /// registration.
     #[allow(clippy::too_many_arguments)]
-    pub async fn fork(
+    pub(in crate::executor) async fn fork_with_context(
         &self,
         child_id: &str,
         parent_id: &str,
@@ -36,60 +93,11 @@ impl Gremlin {
         child_key: &str,
         child_definition_path: Option<&Path>,
         child_provider: Box<dyn GremlinDefinition>,
-        effective_model: Option<&ModelURI>,
-    ) -> Result<Gremlin, RunError> {
-        self.fork_with_context(
-            child_id,
-            parent_id,
-            group_name,
-            child_key,
-            child_definition_path,
-            child_provider,
-            effective_model,
-            self.enclosing_task_models.as_ref(),
-        )
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn fork_with_context(
-        &self,
-        child_id: &str,
-        parent_id: &str,
-        group_name: &str,
-        child_key: &str,
-        child_definition_path: Option<&Path>,
-        child_provider: Box<dyn GremlinDefinition>,
-        effective_model: Option<&ModelURI>,
-        enclosing_task_models: Option<&IndexMap<String, String>>,
     ) -> Result<Gremlin, RunError> {
         log::debug!(
             "fork: child_id={child_id}, parent_id={parent_id}, group_name={group_name}, child_key={child_key}"
         );
         let child_gremlin_id = Self::validate_fork_id(child_id, parent_id)?;
-
-        // Allow effective_model mutation via with_model.
-        let mut child_provider = child_provider;
-        let effective_model = self.select_fork_model(child_provider.as_mut(), effective_model)?;
-
-        let child_workdir = self.create_child_workspace(&child_gremlin_id)?;
-        let child_workdir_str = child_workdir.path().to_string_lossy().into_owned();
-
-        let child_state = self
-            .write_fork_state(
-                &child_gremlin_id,
-                parent_id,
-                group_name,
-                child_key,
-                child_definition_path,
-                child_workdir_str,
-                effective_model,
-                enclosing_task_models,
-            )
-            .await?;
-        Self::persist_fork_snapshot(&child_state, child_provider.as_ref(), &child_workdir).await?;
-
-        log::debug!("fork: child {child_id} ready (parent {parent_id})");
 
         let scratchpad = super::scratchpad(
             &child_gremlin_id,
@@ -98,14 +106,34 @@ impl Gremlin {
         .map_err(|error| {
             RunError::Message(format!("failed to allocate child scratchpad: {error}"))
         })?;
-        Ok(Gremlin {
+        let child_workdir = self.create_child_workspace(&child_gremlin_id)?;
+        let child_state = match self
+            .write_fork_state(
+                &child_gremlin_id,
+                parent_id,
+                group_name,
+                child_key,
+                child_definition_path,
+                &child_workdir,
+                child_provider.as_ref(),
+            )
+            .await
+        {
+            Ok(store) => store,
+            Err(failure) => {
+                Self::cleanup_failed_fork(&child_gremlin_id, &child_workdir, failure.backing);
+                return Err(failure.error);
+            }
+        };
+
+        log::debug!("fork: child {child_id} ready (parent {parent_id})");
+        let child = Gremlin {
             scratchpad,
             session_access: Default::default(),
             id: child_gremlin_id,
             definition_path: child_definition_path
                 .map(Path::to_path_buf)
                 .or_else(|| self.definition_path.clone()),
-            model_override: self.model_override.clone(),
             definition: child_provider,
             workdir: Some(child_workdir),
             project_root: self.project_root.clone(),
@@ -123,14 +151,20 @@ impl Gremlin {
             is_daemon_run: false,
             execution_inputs: self.execution_inputs.clone(),
             clean_cmds: self.clean_cmds.clone(),
-            enclosing_task_models: enclosing_task_models.cloned(),
-            enclosing_model: effective_model.cloned(),
             extra_sandbox_roots: self.extra_sandbox_roots.clone(),
             native_definition: None,
             accounting: Default::default(),
             run_log: None,
             resume_cursor: None,
-        })
+        };
+        Ok(child)
+    }
+
+    fn cleanup_failed_fork(id: &GremlinId, workdir: &WorkDir, backing: Option<FailedForkBacking>) {
+        workdir.remove_workspace();
+        if let Some((store, proposed)) = backing {
+            super::discard_failed_initial_checkpoint(id, store.as_ref(), &proposed);
+        }
     }
 
     fn create_child_workspace(&self, child_gremlin_id: &GremlinId) -> Result<WorkDir, RunError> {
@@ -148,7 +182,7 @@ impl Gremlin {
                 let path = config::work_root().join(format!(
                     "{}-{}",
                     child_gremlin_id.as_str(),
-                    state::token_hex(4)
+                    crate::core::entropy::token_hex(4)
                 ));
                 std::fs::create_dir_all(&path).map_err(|e| {
                     RunError::Message(format!(
@@ -180,37 +214,6 @@ impl Gremlin {
         Ok(child_gremlin_id)
     }
 
-    fn select_fork_model<'a>(
-        &self,
-        child_provider: &mut dyn GremlinDefinition,
-        effective_model: Option<&'a ModelURI>,
-    ) -> Result<Option<&'a ModelURI>, RunError> {
-        let effective_model = if let Some(selection) = &self.runtime_config.resolved_model_selection
-        {
-            let definition = child_provider
-                .as_any_mut()
-                .and_then(|value| value.downcast_mut::<StaticDefinition>())
-                .ok_or_else(|| {
-                    RunError::Message(
-                        "cannot apply resolved model selection to unsupported child definition; expected StaticDefinition".into(),
-                    )
-                })?;
-            definition
-                .apply_resolved_model_selection(selection.clone())
-                .map_err(|error| RunError::Message(error.to_string()))?;
-            None
-        } else {
-            effective_model
-        };
-        if let Some(model_spec) = effective_model {
-            Client::from_uri(model_spec.clone()).map_err(|e| {
-                RunError::Message(format!("invalid model spec '{model_spec}': {e}"))
-            })?;
-            child_provider.with_model(model_spec);
-        }
-        Ok(effective_model)
-    }
-
     #[allow(clippy::too_many_arguments)]
     async fn write_fork_state(
         &self,
@@ -219,29 +222,39 @@ impl Gremlin {
         group_name: &str,
         child_key: &str,
         child_definition_path: Option<&Path>,
-        child_workdir_str: String,
-        effective_model: Option<&ModelURI>,
-        enclosing_task_models: Option<&IndexMap<String, String>>,
-    ) -> Result<StateData, RunError> {
-        // fork creates the child state directory, copies artifacts, seeds the
-        // registry, and writes an initial state.json with the child id.
-        let forked_store = self
+        child_workdir: &WorkDir,
+        child_provider: &dyn GremlinDefinition,
+    ) -> Result<Arc<dyn StateStore + Send + Sync>, ForkStateError> {
+        let parent = self
             .state
-            .fork(child_gremlin_id.as_str())
-            .await
-            .map_err(|error| RunError::Message(error.to_string()))?;
+            .read_checkpoint()
+            .and_then(|snapshot| snapshot.decode_object())
+            .map_err(|error| {
+                RunError::Message(format!("failed to read parent state for fork: {error}"))
+            })?;
+        let inherited = super::artifact_reads::listed_keys(&parent).map_err(RunError::from)?;
+        let definition = Self::prepare_fork_snapshot(child_provider, child_workdir, &inherited)?;
 
-        let parent = self.state.state_tree();
         let mut child = Map::new();
-        for name in state::field_names() {
-            if FORK_TRANSIENT.contains(&name) {
-                continue;
-            }
-            if let Some(value) = parent.get(name) {
-                child.insert(name.to_string(), value.clone());
-            } else if let Some(default) = state::default_for(name) {
-                child.insert(name.to_string(), default);
-            }
+        for (name, default) in [
+            ("attempt", Value::String(String::new())),
+            ("kind", Value::String(String::new())),
+            ("project_root", Value::String(String::new())),
+            ("started_at", Value::String(String::new())),
+            ("description", Value::String(String::new())),
+            ("parent_id", Value::String(String::new())),
+            ("definition_args", Value::Array(Vec::new())),
+            ("model", Value::String(String::new())),
+            ("definition_path", Value::String(String::new())),
+            ("stage_inputs", Value::Object(Map::new())),
+            ("metadata", Value::Object(Map::new())),
+            ("group_name", Value::String(String::new())),
+            ("child_key", Value::String(String::new())),
+        ] {
+            child.insert(
+                name.to_string(),
+                parent.get(name).cloned().unwrap_or(default),
+            );
         }
 
         // A fresh branch has its own complete publication timeline; inherited
@@ -250,8 +263,8 @@ impl Gremlin {
             "parallel_loop_iter".into(),
             Value::String(self.loop_iter.clone()),
         );
-        child.insert("progress_history_complete".into(), Value::Bool(true));
-        child.insert("progress_history".into(), Value::Array(Vec::new()));
+        super::artifact_reads::set_listed_keys(&mut child, inherited);
+        Self::initialize_progress(&mut child);
         child.insert(
             "id".to_string(),
             Value::String(child_gremlin_id.to_string()),
@@ -276,69 +289,104 @@ impl Gremlin {
             }),
         );
         // Always write the child's own workspace path.
-        child.insert("workdir".to_string(), Value::String(child_workdir_str));
+        child.insert(
+            "workdir".to_string(),
+            Value::String(child_workdir.path().to_string_lossy().into_owned()),
+        );
 
         child.insert("status".to_string(), Value::String("running".to_string()));
         child.insert("pid".to_string(), Value::Null);
         child.insert("exit_code".to_string(), Value::Null);
 
-        // ID-based resume must retain the child's enclosing selection context:
-        // replacing its fallback must not erase composite/task-model precedence.
-        child.insert(
-            "model_selection_profile".into(),
-            parent
-                .get("model_selection_profile")
-                .cloned()
-                .unwrap_or_else(|| Value::String(str_field(&parent, "model_override"))),
-        );
-        child.insert(
-            "enclosing_model".into(),
-            effective_model
-                .map(|model| Value::String(model.to_string()))
-                .unwrap_or(Value::Null),
-        );
-        child.insert(
-            "enclosing_task_models".into(),
-            serde_json::to_value(enclosing_task_models)
-                .map_err(|e| RunError::Message(e.to_string()))?,
-        );
-
-        let child_state = StateData::from_store(Some(child_gremlin_id.to_string()), forked_store);
-        for field in ["definition_revision", "definition_history"] {
-            if let Some(value) = child_state.read_field(field) {
-                child.insert(field.into(), value);
+        let failed = |e: &dyn std::fmt::Display| {
+            RunError::Message(format!("failed to write child state: {e}"))
+        };
+        let bytes = serde_json::to_vec(&child).map_err(|e| failed(&e))?;
+        let forked_store = crate::executor::gremlin::prepare_binding_namespace(
+            self.state.as_ref(),
+            child_gremlin_id.as_str(),
+        )
+        .await
+        .map_err(|error| RunError::Message(error.to_string()))?;
+        let existing = match forked_store.read_checkpoint() {
+            Ok(snapshot) => Some(snapshot),
+            Err(super::StateError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                None
+            }
+            Err(error) => return Err(failed(&error).into()),
+        };
+        if let Some(existing) = existing {
+            if let Some(definition) = &definition {
+                super::snapshot::recreate(forked_store.as_ref(), definition)
+                    .map_err(RunError::from)?;
+            }
+            match forked_store.replace_checkpoint(existing.version(), &bytes) {
+                Ok(CheckpointWrite::Applied) => {}
+                Ok(CheckpointWrite::Conflict) => {
+                    return Err(failed(&"checkpoint changed during fork").into());
+                }
+                Err(error) => return Err(failed(&error).into()),
+            }
+        } else {
+            match forked_store.create_checkpoint(&bytes) {
+                Ok(CheckpointWrite::Conflict) => {
+                    return Err(failed(&"checkpoint changed during fork").into());
+                }
+                Err(error) => {
+                    return Err(ForkStateError {
+                        error: failed(&error),
+                        backing: Some((forked_store, child)),
+                    });
+                }
+                Ok(CheckpointWrite::Applied) => {}
+            }
+            if let Some(definition) = &definition {
+                if let Err(error) = super::snapshot::recreate(forked_store.as_ref(), definition) {
+                    return Err(ForkStateError {
+                        error: error.into(),
+                        backing: Some((forked_store, child)),
+                    });
+                }
             }
         }
-        child_state
-            .write_state(&child)
-            .map_err(|e| RunError::Message(format!("failed to write child state: {e}")))?;
-        Ok(child_state)
+        let forked_store: Box<dyn StateStore + Send + Sync> = forked_store;
+        Ok(Arc::from(forked_store))
     }
 
-    async fn persist_fork_snapshot(
-        child_state: &StateData,
+    fn prepare_fork_snapshot(
         child_provider: &dyn GremlinDefinition,
         child_workdir: &WorkDir,
-    ) -> Result<(), RunError> {
-        // A resumable child needs its branch-local program, not the parent's
-        // snapshot: otherwise --model could reload stages outside this branch.
+        inherited: &std::collections::BTreeSet<String>,
+    ) -> Result<Option<Vec<u8>>, RunError> {
         // Ephemeral/native children retain their live provider instead.
-        if matches!(child_workdir, WorkDir::Persistent(_)) {
-            let snapshot = child_provider.serialize().map_err(|e| {
-                RunError::Message(format!("failed to serialize child definition: {e}"))
-            })?;
-            let mut expanded: Value =
-                serde_json::from_slice(&snapshot).map_err(|e| RunError::Message(e.to_string()))?;
-            let mut inherited_inputs = child_state.keys().await;
-            inherited_inputs.sort();
-            expanded["inherited_artifact_inputs"] = serde_json::to_value(inherited_inputs)
-                .map_err(|e| RunError::Message(e.to_string()))?;
-            let snapshot =
-                serde_json::to_vec(&expanded).map_err(|e| RunError::Message(e.to_string()))?;
-            child_state
-                .initialize_definition(&snapshot)
-                .map_err(RunError::Message)?;
+        if !matches!(child_workdir, WorkDir::Persistent(_)) {
+            return Ok(None);
         }
-        Ok(())
+        let snapshot = child_provider
+            .serialize()
+            .map_err(|e| RunError::Message(format!("failed to serialize child definition: {e}")))?;
+        let mut expanded: Value =
+            serde_json::from_slice(&snapshot).map_err(|e| RunError::Message(e.to_string()))?;
+        expanded["inherited_artifact_inputs"] =
+            serde_json::to_value(inherited).map_err(|e| RunError::Message(e.to_string()))?;
+        serde_json::to_vec(&expanded)
+            .map(Some)
+            .map_err(|e| RunError::Message(e.to_string()))
+    }
+}
+
+type FailedForkBacking = (Box<dyn StateStore + Send + Sync>, Map<String, Value>);
+
+struct ForkStateError {
+    error: RunError,
+    backing: Option<FailedForkBacking>,
+}
+
+impl From<RunError> for ForkStateError {
+    fn from(error: RunError) -> Self {
+        Self {
+            error,
+            backing: None,
+        }
     }
 }

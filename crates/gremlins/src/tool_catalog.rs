@@ -118,7 +118,7 @@ pub(crate) static TOOL_SPECS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "Done",
-        description: "Ends the assignment. End each turn with a tool call: if work remains, call the next work tool. When the assignment is complete, call Done once as the only tool in that reply and put the complete final answer in `answer`. Call Done only when the request is fully done, never with a progress update. When told your previous answer is saved, do not repeat it; call Done with only `summary`.",
+        description: "Ends the assignment. End each turn with a tool call: if work remains, call the next work tool. When the assignment is complete, call Done once as the only tool in that reply and put the complete final answer in `answer`. Call Done only when the request is fully done, never with a progress update. When told your previous answer is saved, do not repeat it; call Done with only `summary`. Only when answering directly as a pipeline stage (not in chat or a delegated task), you can stop the run instead of finishing by putting `BAIL: <class>: <detail>` on the first line of `answer`, where class is one of `reviewer_requested_changes`, `security`, `secrets` or `other`.",
         fields: &[
             FieldSpec { name: "summary", description: "A short internal completion label of a few words describing what was done. The user does not see it as the response. Do not repeat, quote, or paraphrase the answer in it.", ty: "string", required: true, validated: true },
             FieldSpec { name: "answer", description: "The complete final answer. In chat the operator sees it as your reply; for a child agent it is the result returned to the parent. Markdown is fine.", ty: "string", required: false, validated: true },

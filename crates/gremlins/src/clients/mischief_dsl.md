@@ -198,8 +198,7 @@ a config key. There are no special inputs, outputs or options headings.
 | `max-concurrent`, `cancel-on-error`, `error-policy` | `parallel` | Concurrency limit; cancel siblings on failure (default false); `any` fails on any child failure, `all` only if all fail |
 
 Built-in settings such as `timeout` and `idle-timeout` are direct keys.
-Unknown config keys are errors. Builder-only `landscape`
-is not exposed because it does not survive snapshots.
+Unknown config keys are errors.
 
 Documentation can live before the first marker, under composite markers after
 config, in whole-line settings comments, or in shell comments. It never reaches
@@ -277,15 +276,19 @@ declarations, for example `arguments.plan: filepath?` followed by
 
 `bind` binds launch arguments to artifacts before `launch`. `launch` fences
 contain only shell commands and run once, after argument values are available.
-In those commands, `{name}` for a declared output is its absolute file path,
-shell-quoted like an argument value; do not put quotes around the token. The
-parent directory exists before commands run. Hyphens and underscores in names
+In those commands, `{name}` for a declared output is an absolute path in a
+private temporary artifact checkout, shell-quoted like an argument value; do
+not put quotes around the token. The parent directory exists before commands
+run. Hyphens and underscores in names
 are equivalent. An output cannot share a declared argument's name under that
 normalization; the definition fails to load if it does.
 
 `cmds` runs after `launch` in the worktree, and again for each parallel child.
-Outputs are registered after both, only where `launch` runs, not in parallel
-children. A missing required output fails bootstrap with an error naming it.
+The checkout stays alive through both command groups. Only after both succeed
+are produced regular files imported into the artifact store, only where `launch`
+runs, not in parallel children. These paths have no persistence guarantee; later
+stages must use artifact bindings, not saved output paths.
+A missing required output fails bootstrap with an error naming it.
 Use `outputs.report?: artifact://report.txt` for an optional output: its token
 is `{report}`, without `?`, and it remains unregistered if no file is written.
 Output declarations do not write files. Neither `cmds` nor `env` receives

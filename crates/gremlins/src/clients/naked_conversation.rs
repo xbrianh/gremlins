@@ -93,7 +93,6 @@ impl Conversation for NakedConversation {
 
     async fn render_turn(
         &mut self,
-        _nested: bool,
         system_prompt: Option<String>,
     ) -> Result<TurnScript, TurnScriptError> {
         let next_user_prompt = self.next_prompt.for_request();

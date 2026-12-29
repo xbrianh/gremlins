@@ -4,13 +4,16 @@
 //! 2. `bootstrap.launch_cmds` — launch-only, `{var}`-substituted shell commands.
 //! 3. `bootstrap.cmds` — per-worktree shell setup, including forks.
 //! 4. `bootstrap.outputs` — launch-only registration of command outputs.
+//!
+//! This module owns ordering, source defaults and shell execution. Gremlin owns
+//! eligibility in `gremlin::runtime`, source interpretation via `bind_argument`,
+//! and private output checkout preparation/import in `gremlin::bootstrap_outputs`.
 
 use std::collections::HashMap;
 use std::path::Path;
 
-use crate::artifacts::uri::Uri;
-use crate::core::proc::{run_logged_commands, ProcError};
-use crate::core::text::{truncate, truncate_tail};
+use crate::core::proc::run_logged_commands;
+use crate::core::text::truncate_tail;
 use crate::executor::gremlin::Gremlin;
 use crate::executor::state::contracts::StreamWriter;
 use crate::executor::RunError;
@@ -102,80 +105,11 @@ pub async fn run_bootstrap(
                 stderr: tail,
             })
         }
-        Err(ProcError::CalledProcessError(rc, stdout, stderr)) => {
-            let detail = failure_detail(&stdout, &stderr);
-            let msg = format!("bootstrap failed (exit {rc}): {}", truncate(&detail, 2000));
-            log::error!("{msg}");
-            Err(RunError::BootstrapFailed {
-                exit_code: rc,
-                stderr: truncate(&detail, 500),
-            })
-        }
         Err(error) => Err(RunError::BootstrapFailed {
             exit_code: 1,
             stderr: error.to_string(),
         }),
     }
-}
-
-/// The failure text for a non-zero bootstrap exit.
-///
-/// `stderr` is the interesting stream, but a command that fails silently on it
-/// still said something on stdout — and a stream carrying only whitespace says
-/// nothing at all, so it is no reason to ignore the other one.
-fn failure_detail(stdout: &[u8], stderr: &[u8]) -> String {
-    let stderr = String::from_utf8_lossy(stderr);
-    let trimmed = stderr.trim();
-    if trimmed.is_empty() {
-        String::from_utf8_lossy(stdout).trim().to_string()
-    } else {
-        trimmed.to_string()
-    }
-}
-
-/// Resolve a bootstrap source value and bind it as the artifact at `uri_str`.
-///
-/// A value that is an already-existing absolute path — or, when relative,
-/// one that exists under `project_root` — is copied into the registry;
-/// anything else is inline text and written. Relative values are deliberately
-/// never checked against the process cwd: a daemon might have a same-named
-/// file in its own working directory, and that must not steal a mixed
-/// `filepath`/`string` inline value. An absent or empty source is an optional
-/// source with nothing to bind, so it is a no-op rather than an error.
-async fn bind_argument(
-    source_key: &str,
-    uri_str: &str,
-    gremlin: &mut Gremlin,
-) -> Result<(), RunError> {
-    let value = match gremlin.stage_inputs.get(source_key) {
-        Some(value) if !value.is_empty() => value.clone(),
-        _ => return Ok(()),
-    };
-
-    let uri = Uri::parse(uri_str).map_err(|error| RunError::BootstrapFailed {
-        exit_code: 1,
-        stderr: error.to_string(),
-    })?;
-
-    let direct = Path::new(&value);
-    let from_project = (!gremlin.project_root.as_os_str().is_empty())
-        .then(|| gremlin.project_root.join(&value))
-        .filter(|path| path.is_file());
-
-    let bound = if direct.is_absolute() && direct.is_file() {
-        gremlin.state.copy_into_registry(&uri, direct).await
-    } else if let Some(path) = from_project {
-        gremlin.state.copy_into_registry(&uri, &path).await
-    } else {
-        gremlin.state.write_into_registry(&uri, &value).await
-    };
-
-    bound
-        .map_err(|error| RunError::BootstrapFailed {
-            exit_code: 1,
-            stderr: error.to_string(),
-        })
-        .map(|_| ())
 }
 
 // ---------------------------------------------------------------------------
@@ -191,11 +125,11 @@ pub async fn run_definition_bootstrap(
     gremlin: &mut Gremlin,
     skip_launch: bool,
 ) -> Result<(), RunError> {
-    // Snapshot the bootstrap block: binding borrows `gremlin` mutably for
-    // its registry, so the commands cannot stay borrowed from the definition.
-    let bootstrap = gremlin.definition.bootstrap().clone();
+    // Snapshot the bootstrap block before installing effective stage inputs.
+    let bootstrap = gremlin.bootstrap().clone();
     let cwd = gremlin.cwd();
     let env = gremlin.env.clone();
+    let mut output_checkout = None;
 
     // For the initial launch (not a fork), run launch_cmds first so the
     // workspace checkout exists before per-workspace cmds run against it.
@@ -240,31 +174,15 @@ pub async fn run_definition_bootstrap(
         gremlin.stage_inputs = values.clone();
 
         for (source_key, uri) in &bootstrap.bind {
-            bind_argument(source_key, uri, gremlin).await?;
+            gremlin.bind_argument(source_key, uri).await?;
         }
 
-        // Output paths are launch-only bindings, not argument values. Prepare
-        // their directories before any launch command can write to them.
-        for (name, uri_str) in &bootstrap.outputs {
-            let failed = |error: String| RunError::BootstrapFailed {
-                exit_code: 1,
-                stderr: format!("bootstrap output {name:?}: {error}"),
-            };
-            let uri = Uri::parse(uri_str).map_err(|error| failed(error.to_string()))?;
-            let path = gremlin
-                .state
-                .path_for_uri(&uri)
-                .await
-                .map_err(|error| failed(error.to_string()))?;
-            let path = std::path::absolute(path).map_err(|error| failed(error.to_string()))?;
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent).map_err(|error| failed(error.to_string()))?;
-            }
-            let name = name.strip_suffix('?').unwrap_or(name);
-            let value = path.to_string_lossy().into_owned();
-            values.insert(name.to_owned(), value.clone());
-            values.insert(name.replace('-', "_"), value.clone());
-            values.insert(name.replace('_', "-"), value);
+        if !bootstrap.outputs.is_empty() {
+            output_checkout = Some(
+                gremlin
+                    .prepare_bootstrap_outputs(&bootstrap.outputs, &mut values)
+                    .await?,
+            );
         }
 
         let shell_cmds: Vec<String> = bootstrap
@@ -274,80 +192,23 @@ pub async fn run_definition_bootstrap(
             .collect();
 
         if !shell_cmds.is_empty() {
-            let log_writer = gremlin
-                .state
-                .store_ref()
-                .append_stream("command_logs/bootstrap.log")
-                .await
-                .ok();
+            let log_writer = gremlin.bootstrap_log_writer().await;
             run_bootstrap(&shell_cmds, &cwd, &env, log_writer).await?;
         }
     }
 
     if !bootstrap.cmds.is_empty() {
-        let log_writer = gremlin
-            .state
-            .store_ref()
-            .append_stream("command_logs/bootstrap.log")
-            .await
-            .ok();
+        let log_writer = gremlin.bootstrap_log_writer().await;
         run_bootstrap(&bootstrap.cmds, &cwd, &env, log_writer).await?;
     }
 
-    if !skip_launch && !bootstrap.outputs.is_empty() {
+    if let Some(checkout) = &output_checkout {
         let msg = format!(
             "registering {} bootstrap output(s)",
             bootstrap.outputs.len()
         );
         log::info!("{msg}");
-        run_outputs(gremlin, &bootstrap.outputs).await?;
-    }
-
-    Ok(())
-}
-
-/// Register bootstrap outputs directly in the main registry.
-///
-/// Output registration stands outside the pipeline stage model — it is a mechanical
-/// binding step that registers files already written by bootstrap commands.
-/// The file already lives at the path resolved by `path_for_uri`, so we commit
-/// the binding directly rather than copying the file onto itself.
-async fn run_outputs(
-    gremlin: &mut Gremlin,
-    outputs: &HashMap<String, String>,
-) -> Result<(), RunError> {
-    for (name, uri_str) in outputs {
-        let failed = |error: String| RunError::BootstrapFailed {
-            exit_code: 1,
-            stderr: format!("bootstrap output {name:?}: {error}"),
-        };
-        let uri = Uri::parse(uri_str).map_err(|e| failed(e.to_string()))?;
-        let path = gremlin
-            .state
-            .path_for_uri(&uri)
-            .await
-            .map_err(|e| failed(e.to_string()))?;
-        match std::fs::metadata(&path) {
-            Ok(metadata) if metadata.is_file() => {}
-            Ok(_) => {
-                return Err(failed(format!(
-                    "artifact {uri_str:?} at {path} is not a file"
-                )));
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound && name.ends_with('?') => {
-                continue;
-            }
-            Err(error) => {
-                return Err(failed(format!(
-                    "cannot inspect artifact {uri_str:?} at {path}: {error}"
-                )));
-            }
-        }
-        gremlin
-            .state
-            .commit(&uri.to_string(), &path)
-            .await
-            .map_err(|e| failed(e.to_string()))?;
+        gremlin.import_bootstrap_outputs(checkout).await?;
     }
 
     Ok(())
@@ -363,22 +224,6 @@ mod tests {
     use crate::executor::test_harness::GremlinBuilder;
 
     use crate::schemas::bootstrap::{Bootstrap, InputSource, InputSources};
-
-    // --- failure detail ---
-
-    #[test]
-    fn failure_detail_prefers_stderr() {
-        assert_eq!(failure_detail(b"", b"boom\n"), "boom");
-        assert_eq!(failure_detail(b"chatter", b"boom"), "boom");
-    }
-
-    #[test]
-    fn failure_detail_falls_back_to_stdout() {
-        // An absent stderr and a whitespace-only one are equally silent.
-        assert_eq!(failure_detail(b"only stdout", b""), "only stdout");
-        assert_eq!(failure_detail(b"only stdout", b"\n\t  "), "only stdout");
-        assert_eq!(failure_detail(b"", b"\n"), "");
-    }
 
     // --- run_bootstrap ---
 
@@ -440,8 +285,12 @@ mod tests {
         let (_sandbox, gremlin) =
             bootstrapped(bootstrap, &[("plan", &source.to_string_lossy())]).await;
 
-        assert!(gremlin.state.is_registered("artifact://plan.md").await);
-        assert_artifact(&gremlin, "artifact://plan.md", "# plan\n").await;
+        gremlin
+            .assert_artifact_registered("artifact://plan.md", true)
+            .await;
+        gremlin
+            .assert_artifact_text("artifact://plan.md", "# plan\n")
+            .await;
     }
 
     #[tokio::test]
@@ -453,11 +302,9 @@ mod tests {
 
         let (_sandbox, gremlin) = bootstrapped(bind_note(), &[("note", file_name)]).await;
 
-        assert_eq!(
-            artifact(&gremlin, "artifact://note.txt").await,
-            file_name,
-            "relative inline text must stay verbatim even when the process cwd has a same-named file"
-        );
+        gremlin
+            .assert_artifact_text("artifact://note.txt", file_name)
+            .await;
     }
 
     #[tokio::test]
@@ -465,7 +312,9 @@ mod tests {
         let bootstrap = binding_bootstrap("plan", "artifact://plan.md");
         let (_sandbox, gremlin) = bootstrapped(bootstrap, &[]).await;
 
-        assert!(!gremlin.state.is_registered("artifact://plan.md").await);
+        gremlin
+            .assert_artifact_registered("artifact://plan.md", false)
+            .await;
     }
 
     #[tokio::test]
@@ -481,7 +330,11 @@ mod tests {
     #[tokio::test]
     async fn outputs_registers_artifacts() {
         let bootstrap = Bootstrap {
-            launch_cmds: strings(&["printf '123' > {pr_number}"]),
+            launch_cmds: strings(&[
+                "printf '%s' {pr_number} > output-path.txt",
+                "printf '12' > {pr_number}",
+            ]),
+            cmds: strings(&["printf '3' >> \"$(cat output-path.txt)\""]),
             outputs: HashMap::from([
                 (
                     "pr-number".to_string(),
@@ -493,14 +346,18 @@ mod tests {
         };
         let (_sandbox, gremlin) = bootstrapped(bootstrap, &[]).await;
 
-        assert!(
-            gremlin
-                .state
-                .is_registered("artifact://nested/pr.txt")
-                .await
-        );
-        assert_artifact(&gremlin, "artifact://nested/pr.txt", "123").await;
-        assert!(!gremlin.state.is_registered("artifact://report.txt").await);
+        let private_path = std::fs::read_to_string(gremlin.cwd().join("output-path.txt")).unwrap();
+        assert!(Path::new(&private_path).is_absolute());
+        assert!(!Path::new(&private_path).exists());
+        gremlin
+            .assert_artifact_registered("artifact://nested/pr.txt", true)
+            .await;
+        gremlin
+            .assert_artifact_text("artifact://nested/pr.txt", "123")
+            .await;
+        gremlin
+            .assert_artifact_registered("artifact://report.txt", false)
+            .await;
     }
 
     #[tokio::test]
@@ -517,8 +374,8 @@ mod tests {
         };
         let (_sandbox, gremlin) = bootstrapped(bootstrap, &[]).await;
 
-        assert!(gremlin.state.is_registered(uri).await);
-        assert_artifact(&gremlin, uri, "ABC").await;
+        gremlin.assert_artifact_registered(uri, true).await;
+        gremlin.assert_artifact_text(uri, "ABC").await;
     }
 
     #[tokio::test]
@@ -552,14 +409,6 @@ mod tests {
             launch_cmds: vec![command.into()],
             ..Default::default()
         }
-    }
-
-    async fn assert_artifact(gremlin: &Gremlin, uri: &str, expected: &str) {
-        assert_eq!(artifact(gremlin, uri).await, expected);
-    }
-
-    async fn artifact(gremlin: &Gremlin, uri: &str) -> String {
-        gremlin.state.content(uri, None).await.unwrap()
     }
 
     fn bootstrap_fixture(
@@ -614,8 +463,12 @@ mod tests {
         // No stage_input for "note" — the default should be used.
         let (_sandbox, gremlin) = bootstrapped(default_note_bootstrap(), &[]).await;
 
-        assert!(gremlin.state.is_registered("artifact://note.txt").await);
-        assert_artifact(&gremlin, "artifact://note.txt", "default value").await;
+        gremlin
+            .assert_artifact_registered("artifact://note.txt", true)
+            .await;
+        gremlin
+            .assert_artifact_text("artifact://note.txt", "default value")
+            .await;
     }
 
     #[tokio::test]
@@ -623,7 +476,9 @@ mod tests {
         let (_sandbox, gremlin) =
             bootstrapped(default_note_bootstrap(), &[("note", "cli override")]).await;
 
-        assert_artifact(&gremlin, "artifact://note.txt", "cli override").await;
+        gremlin
+            .assert_artifact_text("artifact://note.txt", "cli override")
+            .await;
     }
 
     #[tokio::test]

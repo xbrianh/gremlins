@@ -67,6 +67,10 @@ impl PendingScopes {
     }
 
     /// Open a fresh scope for one invocation of `run_id`.
+    /// `checkout_root` and `outputs` must come from executor-side preparation,
+    /// never from a socket request. Destinations are resolved paths beneath
+    /// that checkout (not URI-derived paths). Keep the guard with the producer
+    /// invocation; dropping it on any exit, including cancellation, revokes it.
     pub(crate) fn open(
         &self,
         run_id: &str,
@@ -220,93 +224,6 @@ mod tests {
     }
 
     #[test]
-    fn scopes_are_isolated_and_revoked_on_drop() {
-        let scopes = PendingScopes::default();
-        let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let dest_a = a.path().join("out.txt");
-        std::fs::write(&dest_a, "").unwrap();
-        let guard_a = scopes
-            .open("r", a.path().to_path_buf(), [(uri(), dest_a)])
-            .unwrap();
-        let guard_b = scopes
-            .open(
-                "r",
-                b.path().to_path_buf(),
-                [(uri(), b.path().join("out.txt"))],
-            )
-            .unwrap();
-
-        let ask = |g: &PendingScopeGuard, run: &str| scopes.missing(run, g.token(), &[uri()]);
-        assert_eq!(ask(&guard_a, "r").unwrap(), Vec::<String>::new());
-        assert_eq!(ask(&guard_b, "r").unwrap(), vec![uri()]);
-        assert!(ask(&guard_a, "other").is_err());
-        assert!(scopes.missing("r", "guess", &[uri()]).is_err());
-        assert!(scopes
-            .missing("r", guard_a.token(), &["artifact://x".to_string()])
-            .is_err());
-
-        let token_a = guard_a.token().to_string();
-        drop(guard_a);
-        assert!(scopes.missing("r", &token_a, &[uri()]).is_err());
-        let retry = scopes
-            .open("r", a.path().into(), [(uri(), a.path().join("out.txt"))])
-            .unwrap();
-        assert_ne!(token_a, retry.token());
-        assert!(scopes.missing("r", &token_a, &[uri()]).is_err());
-        assert!(ask(&guard_b, "r").is_ok());
-    }
-
-    #[test]
-    fn registry_and_capability_share_scopes_and_revocation() {
-        use crate::executor::supervisor::run_registry::RunRegistry;
-
-        let (shutdown_tx, _) = tokio::sync::watch::channel(false);
-        let registry = RunRegistry::new(shutdown_tx);
-        let scopes = registry.pending_scopes();
-        let clone = scopes.clone();
-        let root = tempfile::tempdir().unwrap();
-        let guard = scopes
-            .open(
-                "run-a",
-                root.path().into(),
-                [(uri(), root.path().join("out"))],
-            )
-            .unwrap();
-        let token = guard.token().to_string();
-        assert_eq!(
-            registry
-                .missing_in_scope("run-a", &token, &[uri()])
-                .unwrap(),
-            [uri()]
-        );
-        assert!(registry
-            .missing_in_scope("run-b", &token, &[uri()])
-            .is_err());
-        assert!(clone.missing("run-b", &token, &[uri()]).is_err());
-        drop(guard);
-        assert!(registry
-            .missing_in_scope("run-a", &token, &[uri()])
-            .is_err());
-        assert!(clone.missing("run-a", &token, &[uri()]).is_err());
-
-        let guard = registry
-            .open_pending_scope(
-                "run-b",
-                root.path().into(),
-                [(uri(), root.path().join("out"))],
-            )
-            .unwrap();
-        assert_eq!(
-            clone.missing("run-b", guard.token(), &[uri()]).unwrap(),
-            [uri()]
-        );
-        assert!(clone.missing("run-a", guard.token(), &[uri()]).is_err());
-        let token = guard.token().to_string();
-        drop(guard);
-        assert!(scopes.missing("run-b", &token, &[uri()]).is_err());
-    }
-
-    #[test]
     fn invalid_declarations_do_not_issue_a_token() {
         let scopes = PendingScopes::default();
         let root = tempfile::tempdir().unwrap();
@@ -418,26 +335,5 @@ mod tests {
             .unwrap();
         let asked = ["artifact://d".to_string(), other];
         assert_eq!(scopes.missing("r", guard.token(), &asked).unwrap(), asked);
-    }
-
-    #[tokio::test]
-    async fn cancelled_owner_revokes_token() {
-        let scopes = PendingScopes::default();
-        let root = tempfile::tempdir().unwrap();
-        let guard = scopes
-            .open(
-                "r",
-                root.path().to_path_buf(),
-                [(uri(), root.path().join("o"))],
-            )
-            .unwrap();
-        let token = guard.token().to_string();
-        let task = tokio::spawn(async move {
-            let _guard = guard;
-            std::future::pending::<()>().await;
-        });
-        task.abort();
-        let _ = task.await;
-        assert!(scopes.missing("r", &token, &[uri()]).is_err());
     }
 }

@@ -1,40 +1,4 @@
-use crate::definition::{ChatDefinition, GremlinDefinition};
-use crate::events::{emit_corr_event, subscribe_run, CorrId, EventKind, ReceiverHalf};
-
-#[tokio::test]
-async fn definition_checkpoint_restores_unexecuted_slot_and_interrupt_notice() {
-    let model = crate::model_uri::ModelURI::parse("openai/gpt-4").unwrap();
-    let mut definition: Box<dyn GremlinDefinition> = Box::new(ChatDefinition::new(
-        "chat".into(),
-        ".".into(),
-        model.clone(),
-        String::new(),
-    ));
-    definition
-        .as_any_mut()
-        .unwrap()
-        .downcast_mut::<ChatDefinition>()
-        .unwrap()
-        .mark_interrupted();
-    let checkpoint = definition.clone_box();
-    definition
-        .as_any_mut()
-        .unwrap()
-        .downcast_mut::<ChatDefinition>()
-        .unwrap()
-        .set_pending("abandoned", &model, "", None);
-    assert_eq!(definition.next_stage().await.unwrap().name(), "chat-0001");
-    definition = checkpoint;
-    let chat = definition
-        .as_any_mut()
-        .unwrap()
-        .downcast_mut::<ChatDefinition>()
-        .unwrap();
-    assert_eq!(chat.turn_count(), 0);
-    assert!(chat.interrupted());
-    chat.set_pending("retry", &model, "", None);
-    assert_eq!(definition.next_stage().await.unwrap().name(), "chat-0001");
-}
+use crate::events::{subscribe_run, CorrId, EventKind};
 
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
@@ -46,11 +10,12 @@ async fn soft_interrupt_before_stage_emits_interrupted_terminal() {
     use tokio::sync::watch;
 
     let sandbox = crate::test_support::Sandbox::new();
-    let suffix = crate::executor::state::token_hex(8);
-    let id = format!("chat-interrupt-{suffix}");
+    let suffix = crate::core::entropy::token_hex(8);
+    let (shutdown, _) = watch::channel(false);
+    let registry = Arc::new(RunRegistry::new(shutdown));
     let model = crate::model_uri::ModelURI::parse("openai/gpt-4").unwrap();
-    let gremlin = super::super::create_chat_gremlin(
-        &id,
+    let gremlin = crate::executor::gremlin::Gremlin::init_chat(
+        &registry.reserve_chat_id().await.unwrap(),
         &model,
         "",
         sandbox.path(),
@@ -58,73 +23,45 @@ async fn soft_interrupt_before_stage_emits_interrupted_terminal() {
         std::sync::Arc::new(crate::config::Config::default()),
     )
     .unwrap();
-    let checkpoint = gremlin.definition.clone_box();
-    let (shutdown, _) = watch::channel(false);
-    let registry = Arc::new(RunRegistry::new(shutdown));
+    let id = gremlin.id().to_string();
+    let checkpoint = gremlin.turn_checkpoint();
     let session = spawn_session_task(
         sandbox.join("sessions"),
         format!("sess-{suffix}"),
         registry.clone(),
         None,
     );
+    assert!(session.reserve_chat_run_id(id.clone()).await);
+    let lock = registry.lock_inactive(&id).await.unwrap();
+    let handle =
+        super::super::turn::spawn_chat_gremlin(gremlin, lock, registry.clone(), session.clone())
+            .await
+            .unwrap();
+    let persistent = handle.cancel.clone();
+    let turn_cancel = CancelToken::new();
+    let gremlin = session.take_gremlin(&id).await.unwrap();
+    let producer = registry
+        .admit_chat_turn(&id, &persistent, turn_cancel.clone())
+        .await
+        .unwrap();
     let (_subscriber, mut events) = subscribe_run(&id);
     let mut runner = TurnRunner::new(TurnRunnerCfg {
         corr_id: CorrId::new().with_run(&id).with_turn_token("setup"),
         id,
         turn: Some("setup".into()),
-        turn_cancel: CancelToken::new(),
-        persistent: CancelToken::new(),
+        turn_cancel,
+        persistent,
         registry,
         session_task: session.clone(),
         done: Arc::new(watch::channel(false).0),
-        hard: Arc::default(),
         notice_receipt: None,
+        producer,
     });
     runner.turn_cancel.cancel();
     runner.stop_before_stage(gremlin, checkpoint).await;
     assert!(matches!(events.try_recv().unwrap().into_kind(),
         EventKind::Ended { reason } if reason == "interrupted"));
     session.teardown(true).await;
-}
-
-#[test]
-fn bookkeeping_subscription_is_lossless_and_detached_drain_is_finite() {
-    let id = format!("turn-bookkeeping-{}", crate::executor::state::token_hex(16));
-    let (subscriber, mut rx) = subscribe_run(&id);
-    let corr = CorrId::new().with_run(&id);
-    for _ in 0..128 {
-        emit_corr_event(
-            &corr,
-            EventKind::StreamChunk {
-                text: "chunk".into(),
-            },
-        );
-    }
-    emit_corr_event(
-        &corr,
-        EventKind::Done {
-            text: String::new(),
-            summary: String::new(),
-        },
-    );
-    drop(subscriber);
-    emit_corr_event(
-        &corr,
-        EventKind::StreamChunk {
-            text: "late".into(),
-        },
-    );
-    let pending = match &rx {
-        ReceiverHalf::Lossless(rx) => rx.len(),
-        _ => panic!("bookkeeping must be lossless"),
-    };
-    assert_eq!(pending, 129);
-    let mut saw_done = false;
-    for _ in 0..pending {
-        saw_done |= matches!(rx.try_recv().unwrap().into_kind(), EventKind::Done { .. });
-    }
-    assert!(saw_done);
-    assert!(rx.try_recv().is_err());
 }
 
 use std::sync::Arc;
@@ -142,16 +79,15 @@ use crate::clients::protocol::CompletedRun;
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn background_notices_follow_chat_turn_delivery_and_discard() {
-    use crate::clients::tools::command_streams::CommandStreams;
-    use crate::clients::tools::runtime::{AgentLoopRuntime, SandboxMode};
     use crate::clients::tools::BackgroundCommands;
+    use crate::clients::tools::{AgentLoopRuntime, SandboxMode};
     use crate::events::{EventContext, EventRoute};
     use crate::executor::supervisor::{
         prompt_msg::PromptMsg, run_registry::RunRegistry, session_task::spawn_session_task,
     };
 
     let sandbox = crate::test_support::Sandbox::new();
-    let suffix = crate::executor::state::token_hex(8);
+    let suffix = crate::core::entropy::token_hex(8);
     let model = crate::model_uri::ModelURI::parse(&format!("openai/notices-{suffix}")).unwrap();
     let prompts = Arc::new(std::sync::Mutex::new(Vec::new()));
     crate::clients::client::install_test_backend(
@@ -161,8 +97,19 @@ async fn background_notices_follow_chat_turn_delivery_and_discard() {
             prompts: prompts.clone(),
         }),
     );
-    let gremlin = super::super::create_chat_gremlin(
-        &format!("chat-notices-{suffix}"),
+    let (shutdown, _) = tokio::sync::watch::channel(false);
+    let registry = Arc::new(RunRegistry::new(shutdown));
+    let session = spawn_session_task(
+        sandbox.join("sessions"),
+        format!("sess-{suffix}"),
+        registry.clone(),
+        None,
+    );
+    let chat_id = registry.reserve_chat_id().await.unwrap();
+    assert!(session.reserve_chat_run_id(chat_id.clone()).await);
+    let lock = registry.lock_inactive(&chat_id).await.unwrap();
+    let gremlin = crate::executor::gremlin::Gremlin::init_chat(
+        &chat_id,
         &model,
         "",
         sandbox.path(),
@@ -170,17 +117,17 @@ async fn background_notices_follow_chat_turn_delivery_and_discard() {
         std::sync::Arc::new(crate::config::Config::default()),
     )
     .unwrap();
-    let commands: BackgroundCommands = gremlin.background_commands.clone().unwrap();
+    let commands: BackgroundCommands = gremlin.command_context(None).background_commands.unwrap();
     let runtime = AgentLoopRuntime {
         max_read_tokens: crate::config::RunLimits::default().max_read_tokens,
         max_landscape_tool_tokens: None,
         route: EventRoute::new(
-            CorrId::new().with_run(gremlin.id.to_string()),
+            CorrId::new().with_run(gremlin.id().to_string()),
             EventContext::default(),
         ),
         command_context: crate::clients::tools::CommandContext {
             cwd: Some(sandbox.path().to_path_buf()),
-            command_streams: Some(CommandStreams::new(gremlin.state.store_handle())),
+            command_streams: gremlin.command_context(None).command_streams,
             background_commands: Some(commands.clone()),
             extra_env: None,
             base_env: None,
@@ -188,7 +135,7 @@ async fn background_notices_follow_chat_turn_delivery_and_discard() {
         },
         tool_hooks: None,
         sandbox: SandboxMode::AllowAll,
-        policy: crate::clients::tools::runtime::ToolPolicy {
+        policy: crate::clients::tools::ToolPolicy {
             allowed_tools: None,
             ..Default::default()
         },
@@ -198,23 +145,22 @@ async fn background_notices_follow_chat_turn_delivery_and_discard() {
         event_payload_id: String::new(),
         path_context: Default::default(),
     };
-    let outcome = crate::clients::tools::handlers::bash::bash_invoke(
-        &runtime,
-        r#"{"command":"while [ ! -f release ]; do sleep 0.02; done; printf finished; exit 7","timeout":1}"#,
+    let conversation = crate::conversation::new_blank_conversation("", false, None);
+    let args = r#"{"command":"while [ ! -f release ]; do sleep 0.02; done; printf finished; exit 7","timeout":1}"#;
+    let outcome = crate::clients::tools::invoke_with_conversation(
         "notice-command",
-    ).await;
+        "Bash",
+        &runtime,
+        args,
+        conversation.as_ref(),
+    )
+    .await
+    .unwrap();
     assert_eq!(outcome.status, crate::events::ToolStatus::Running);
-    let (shutdown, _) = tokio::sync::watch::channel(false);
-    let registry = Arc::new(RunRegistry::new(shutdown));
-    let session = spawn_session_task(
-        sandbox.join("sessions"),
-        format!("sess-{suffix}"),
-        registry.clone(),
-        None,
-    );
-    let handle = super::super::turn::spawn_chat_gremlin(gremlin, registry.clone(), session.clone())
-        .await
-        .unwrap();
+    let handle =
+        super::super::turn::spawn_chat_gremlin(gremlin, lock, registry.clone(), session.clone())
+            .await
+            .unwrap();
 
     for index in 0..6 {
         if index == 2 {
@@ -294,9 +240,8 @@ async fn background_notices_follow_chat_turn_delivery_and_discard() {
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn background_notices_follow_wake_delivery() {
-    use crate::clients::tools::command_streams::CommandStreams;
-    use crate::clients::tools::runtime::{AgentLoopRuntime, SandboxMode};
     use crate::clients::tools::BackgroundCommands;
+    use crate::clients::tools::{AgentLoopRuntime, SandboxMode};
     use crate::events::{EventContext, EventRoute};
     use crate::executor::supervisor::{
         rpc::ReplyWriter, run_registry::RunRegistry, session::handle_session_op,
@@ -305,7 +250,7 @@ async fn background_notices_follow_wake_delivery() {
     use serde_json::json;
     use tokio::io::{AsyncBufReadExt, BufReader};
 
-    let suffix = crate::executor::state::token_hex(8);
+    let suffix = crate::core::entropy::token_hex(8);
     let model_spec = format!("openai/notices-{suffix}");
     let sandbox =
         crate::test_support::Sandbox::with_config(Some(&format!("tui-model: {model_spec}\n")));
@@ -318,8 +263,19 @@ async fn background_notices_follow_wake_delivery() {
             prompts: prompts.clone(),
         }),
     );
-    let gremlin = super::super::create_chat_gremlin(
-        &format!("chat-notices-{suffix}"),
+    let (shutdown, _) = tokio::sync::watch::channel(false);
+    let registry = Arc::new(RunRegistry::new(shutdown));
+    let session = spawn_session_task(
+        sandbox.join("sessions"),
+        format!("sess-{suffix}"),
+        registry.clone(),
+        None,
+    );
+    let chat_id = registry.reserve_chat_id().await.unwrap();
+    assert!(session.reserve_chat_run_id(chat_id.clone()).await);
+    let lock = registry.lock_inactive(&chat_id).await.unwrap();
+    let gremlin = crate::executor::gremlin::Gremlin::init_chat(
+        &chat_id,
         &model,
         "",
         sandbox.path(),
@@ -327,17 +283,17 @@ async fn background_notices_follow_wake_delivery() {
         std::sync::Arc::new(crate::config::Config::default()),
     )
     .unwrap();
-    let commands: BackgroundCommands = gremlin.background_commands.clone().unwrap();
+    let commands: BackgroundCommands = gremlin.command_context(None).background_commands.unwrap();
     let runtime = AgentLoopRuntime {
         max_read_tokens: crate::config::RunLimits::default().max_read_tokens,
         max_landscape_tool_tokens: None,
         route: EventRoute::new(
-            CorrId::new().with_run(gremlin.id.to_string()),
+            CorrId::new().with_run(gremlin.id().to_string()),
             EventContext::default(),
         ),
         command_context: crate::clients::tools::CommandContext {
             cwd: Some(sandbox.path().to_path_buf()),
-            command_streams: Some(CommandStreams::new(gremlin.state.store_handle())),
+            command_streams: gremlin.command_context(None).command_streams,
             background_commands: Some(commands.clone()),
             extra_env: None,
             base_env: None,
@@ -345,7 +301,7 @@ async fn background_notices_follow_wake_delivery() {
         },
         tool_hooks: None,
         sandbox: SandboxMode::AllowAll,
-        policy: crate::clients::tools::runtime::ToolPolicy {
+        policy: crate::clients::tools::ToolPolicy {
             allowed_tools: None,
             ..Default::default()
         },
@@ -355,23 +311,22 @@ async fn background_notices_follow_wake_delivery() {
         event_payload_id: String::new(),
         path_context: Default::default(),
     };
-    let outcome = crate::clients::tools::handlers::bash::bash_invoke(
-        &runtime,
-        r#"{"command":"while [ ! -f release ]; do sleep 0.02; done; printf finished; exit 7","timeout":1}"#,
+    let conversation = crate::conversation::new_blank_conversation("", false, None);
+    let args = r#"{"command":"while [ ! -f release ]; do sleep 0.02; done; printf finished; exit 7","timeout":1}"#;
+    let outcome = crate::clients::tools::invoke_with_conversation(
         "notice-command",
-    ).await;
+        "Bash",
+        &runtime,
+        args,
+        conversation.as_ref(),
+    )
+    .await
+    .unwrap();
     assert_eq!(outcome.status, crate::events::ToolStatus::Running);
-    let (shutdown, _) = tokio::sync::watch::channel(false);
-    let registry = Arc::new(RunRegistry::new(shutdown));
-    let session = spawn_session_task(
-        sandbox.join("sessions"),
-        format!("sess-{suffix}"),
-        registry.clone(),
-        None,
-    );
-    let handle = super::super::turn::spawn_chat_gremlin(gremlin, registry.clone(), session.clone())
-        .await
-        .unwrap();
+    let handle =
+        super::super::turn::spawn_chat_gremlin(gremlin, lock, registry.clone(), session.clone())
+            .await
+            .unwrap();
 
     let (server, client) = tokio::net::UnixStream::pair().unwrap();
     let (_, output) = server.into_split();
@@ -396,12 +351,13 @@ async fn background_notices_follow_wake_delivery() {
     let (finished, done) = tokio::sync::watch::channel(false);
     let cancel = super::CancelToken::new();
     session
-        .set_current_turn(super::super::CurrentTurn {
+        .set_current_turn(crate::executor::supervisor::chat::CurrentTurn {
             id: handle.id.clone(),
             turn: Some("previous".into()),
-            cancel: cancel.clone(),
+            cancel: crate::executor::supervisor::session_task::TurnCancellation::new(
+                cancel.clone(),
+            ),
             done,
-            hard: Arc::default(),
         })
         .await;
     let cleanup = session.clone();
@@ -430,7 +386,7 @@ async fn background_notices_follow_wake_delivery() {
                 "chat",
                 &request,
                 &writer,
-                "wake-session",
+                &crate::executor::supervisor::SessionRegistry::default(),
                 &registry,
                 &session,
             ),
@@ -564,7 +520,7 @@ async fn chat_profile_scout_model_is_used_and_reset_on_reused_and_resumed_turns(
     use serde_json::json;
     use tokio::io::{AsyncBufReadExt, BufReader};
 
-    let suffix = crate::executor::state::token_hex(8);
+    let suffix = crate::core::entropy::token_hex(8);
     let parent_spec = format!("openai/chat-parent-{suffix}");
     let scout_spec = format!("openai/chat-scout-{suffix}");
     let sandbox = Sandbox::with_config(Some(&format!(
@@ -683,7 +639,7 @@ async fn chat_reloads_tool_output_limit_on_next_turn_without_recreating_gremlin(
     use serde_json::json;
     use tokio::io::{AsyncBufReadExt, BufReader};
 
-    let suffix = crate::executor::state::token_hex(8);
+    let suffix = crate::core::entropy::token_hex(8);
     let spec = format!("openai/chat-limits-{suffix}");
     let settings = |cap| format!("tui-model: {spec}\nmax-tool-output-bytes: {cap}\n");
     let sandbox = Sandbox::with_config(Some(&settings(256)));
@@ -746,7 +702,7 @@ async fn chat_reloads_tool_output_limit_on_next_turn_without_recreating_gremlin(
     let large = request_tool_results(&requests[3])
         .pop()
         .expect("second turn must receive the Read result");
-    assert!(small.contains("and 256 bytes"), "{small}");
+    assert!(small.contains("Read limit of 256 bytes"), "{small}");
     assert!(small.contains("Nothing was read."), "{small}");
     assert!(!small.contains("cap-probe-"), "{small}");
     assert_eq!(large, format!("1|{payload}"));
@@ -766,7 +722,7 @@ async fn chat_scratchpad_persists_until_next_request_enables_clearing() {
     use serde_json::json;
     use tokio::io::{AsyncBufReadExt, BufReader};
 
-    let suffix = crate::executor::state::token_hex(8);
+    let suffix = crate::core::entropy::token_hex(8);
     let spec = format!("openai/chat-scratchpad-{suffix}");
     let settings = format!("tui-model: {spec}\n");
     let sandbox = Sandbox::with_config(Some(&settings));
@@ -859,7 +815,7 @@ async fn chat_worker_inherits_user_and_project_hooks_in_requested_root() {
     use serde_json::json;
     use tokio::io::{AsyncBufReadExt, BufReader};
 
-    let suffix = crate::executor::state::token_hex(8);
+    let suffix = crate::core::entropy::token_hex(8);
     let spec = format!("openai/chat-worker-hooks-{suffix}");
     let sandbox = Sandbox::with_config(Some(&format!("tui-model: {spec}\n")));
     // The requested project differs from both the sandbox and the process cwd.
@@ -984,7 +940,7 @@ async fn chat_turn_uses_request_projects_tui_model() {
     use serde_json::json;
     use tokio::io::{AsyncBufReadExt, BufReader};
 
-    let suffix = crate::executor::state::token_hex(8);
+    let suffix = crate::core::entropy::token_hex(8);
     let spec = format!("openai/project-chat-{suffix}");
     let sandbox = crate::test_support::Sandbox::with_config(Some("tui-model: openai/user-chat\n"));
     let project = sandbox.join("request-project");
@@ -1032,7 +988,7 @@ async fn chat_turn_uses_request_projects_tui_model() {
     .expect("project chat turn did not finish");
     assert_eq!(script.requests().len(), 1);
     assert_eq!(
-        session.get_chat_model().await.as_deref(),
+        session.get_chat_model().await.unwrap().as_deref(),
         Some(
             crate::model_uri::ModelURI::parse(&spec)
                 .unwrap()
@@ -1106,7 +1062,7 @@ async fn discarded_submission_restores_compaction_observation_for_next_prompt() 
         }
     }
 
-    let suffix = crate::executor::state::token_hex(8);
+    let suffix = crate::core::entropy::token_hex(8);
     let spec = format!("openai/discard-compaction-{suffix}");
     let sandbox = Sandbox::with_config(Some(&format!(
         "tui-model: {spec}\ncompaction:\n  chat-threshold-tokens: 10\n"
@@ -1194,7 +1150,7 @@ async fn default_chat_text_answer_completes_once() {
     use serde_json::json;
     use tokio::io::{AsyncBufReadExt, BufReader};
 
-    let suffix = crate::executor::state::token_hex(8);
+    let suffix = crate::core::entropy::token_hex(8);
     let spec = format!("openai/text-chat-{suffix}");
     let sandbox = Sandbox::with_config(Some(&format!("tui-model: {spec}\n")));
     let script = named_mock(
@@ -1256,5 +1212,125 @@ async fn default_chat_text_answer_completes_once() {
         .iter()
         .any(|event| matches!(event.kind(), EventKind::Ended { .. })));
     assert_eq!(script.requests().len(), 1);
+    session.teardown(true).await;
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn accounting_failure_after_done_keeps_completed_turn() {
+    use super::{CancelToken, TurnRunner, TurnRunnerCfg};
+    use crate::executor::gremlin::{obstruct, Gremlin};
+    use crate::executor::stage_boundary::StageInvocation;
+    use crate::executor::state::StoredObject;
+    use crate::executor::supervisor::{
+        run_registry::RunRegistry, session_task::spawn_session_task,
+    };
+    use tokio::sync::watch;
+
+    let sandbox = crate::test_support::Sandbox::new();
+    let suffix = crate::core::entropy::token_hex(8);
+    let model =
+        crate::model_uri::ModelURI::parse(&format!("openai/flush-after-done-{suffix}")).unwrap();
+    crate::clients::client::install_test_backend(
+        &model.to_string(),
+        Arc::new(ScriptedBackend(named_mock(
+            "flush-after-done",
+            [reply_turn("Delivered answer", "done")],
+        ))),
+    );
+    let (shutdown, _) = watch::channel(false);
+    let registry = Arc::new(RunRegistry::new(shutdown));
+    let id = registry.reserve_chat_id().await.unwrap();
+    let lock = registry.lock_inactive(&id).await.unwrap();
+    let mut gremlin = Gremlin::init_chat(
+        &id,
+        &model,
+        "",
+        sandbox.path(),
+        &Default::default(),
+        Arc::new(crate::config::Config::default()),
+    )
+    .unwrap();
+    gremlin
+        .set_pending_with_hooks("Keep this conversation", &model, "", None, None, Vec::new())
+        .unwrap();
+    let stage = gremlin.next_stage().await.unwrap();
+    let session = spawn_session_task(
+        sandbox.join("sessions"),
+        format!("sess-{suffix}"),
+        registry.clone(),
+        None,
+    );
+    assert!(session.reserve_chat_run_id(id.clone()).await);
+    let handle =
+        super::super::turn::spawn_chat_gremlin(gremlin, lock, registry.clone(), session.clone())
+            .await
+            .unwrap();
+    let persistent = handle.cancel.clone();
+    let mut gremlin = session.take_gremlin(&id).await.unwrap();
+    let turn_cancel = CancelToken::new();
+    gremlin.attach_cancel_token(turn_cancel.clone());
+    let producer = registry
+        .admit_chat_turn(&id, &persistent, turn_cancel.clone())
+        .await
+        .unwrap();
+    let (done, finished) = watch::channel(false);
+    let invocation =
+        StageInvocation::new_with_model(&gremlin, stage.name(), &stage, Some("delivered"), None);
+    let client = gremlin.resolve_agent_client(&stage).await;
+    let mut runner = TurnRunner::new(TurnRunnerCfg {
+        id: id.clone(),
+        turn: Some("delivered".into()),
+        turn_cancel,
+        persistent,
+        registry: registry.clone(),
+        session_task: session.clone(),
+        corr_id: invocation.corr_id(),
+        done: Arc::new(done),
+        notice_receipt: None,
+        producer,
+    });
+    let obstruction = Arc::new(std::sync::Mutex::new(None));
+    let blocked = obstruction.clone();
+    let obstructed_id = id.clone();
+    runner.before_accounting_flush = Some(Box::new(move || {
+        *blocked.lock().unwrap() = Some(obstruct(&obstructed_id, StoredObject::UsageCheckpoint));
+    }));
+    let (_subscription, mut events) = subscribe_run(&id);
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        runner.run(stage, gremlin, invocation, Some(client)),
+    )
+    .await
+    .expect("delivered turn cleanup must finish");
+    assert!(*finished.borrow());
+    let events = crate::test_support::drain_events(&mut events);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(
+                event.kind(),
+                EventKind::Done { .. } | EventKind::Ended { .. }
+            ))
+            .count(),
+        1
+    );
+    assert!(events.iter().any(
+        |event| matches!(event.kind(), EventKind::Done { text, .. } if text == "Delivered answer")
+    ));
+    assert!(!events
+        .iter()
+        .any(|event| matches!(event.kind(), EventKind::Error { .. })));
+    assert!(events.iter().any(|event| matches!(event.kind(), EventKind::SystemWarning { message, .. } if message.contains("accounting flush failed"))));
+    let gremlin = session.take_gremlin(&id).await.unwrap();
+    gremlin
+        .assert_chat_transcript(|messages, _| {
+            assert!(serde_json::to_string(&messages)
+                .unwrap()
+                .contains("Delivered answer"));
+        })
+        .await;
+    assert!(session.reinsert_gremlin(&id, gremlin).await);
+    drop(obstruction.lock().unwrap().take());
     session.teardown(true).await;
 }

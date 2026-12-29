@@ -2,8 +2,8 @@
 //!
 //! The supervisor owns a lock-protected run registry (run map, connection
 //! counter, id locks) and a per-session task registry. The accept loop
-//! dispatches socket requests to the appropriate handlers, which reach the
-//! registry directly instead of through an actor mailbox.
+//! dispatches socket requests to the appropriate handlers, which call registry
+//! methods directly.
 
 pub(crate) mod attachment;
 pub(crate) mod chat;
@@ -26,8 +26,6 @@ mod store;
 #[cfg(test)]
 mod finished_marker_tests;
 #[cfg(test)]
-mod test_provider;
-#[cfg(test)]
 mod tests;
 
 use std::collections::HashMap;
@@ -46,13 +44,9 @@ use crate::executor::socket;
 use self::run_registry::RunRegistry;
 use crate::executor::gremlin::validate_gremlin_id;
 
-// ── Re-exports needed by external executor modules ──────────────────────
-#[allow(unused_imports)]
-pub(crate) use crate::clients::cancel::CancelToken;
-
 /// Registry mapping `session_id → session_task::SessionTaskHandle`.
 /// Shared between the supervisor accept loop and the control-socket dispatch
-/// so `stop_session_chat_gremlin` can locate owning sessions without the actor.
+/// so `stop_session_chat_gremlin` can find owning sessions by ID.
 pub(crate) type SessionRegistry = Arc<Mutex<HashMap<String, session_task::SessionTaskHandle>>>;
 
 // Items consumed by mod.rs itself.
@@ -62,28 +56,6 @@ pub(crate) use self::ops::{
     handle_resume, handle_rm, handle_snapshot, handle_status, handle_stop,
     stop_session_chat_gremlin,
 };
-pub(crate) use self::run_registry::LaunchResult;
-#[allow(unused_imports)]
-pub(crate) use self::session::handle_session_main;
-
-// Items needed by tests (referenced as `super::TypeName` in tests.rs).
-#[allow(unused_imports)]
-pub(crate) use self::chat::{
-    create_chat_gremlin, handle_chat, resolve_chat_env, reusable_chat_gremlin_id,
-};
-#[cfg(test)]
-pub(crate) use self::ops::parallel_runtime_keys;
-#[allow(unused_imports)]
-pub(crate) use self::ops::resolve_filepath_source_values;
-#[allow(unused_imports)]
-pub(crate) use self::ops::{handle_chat_model, handle_compact};
-
-/// The in-flight chat turn for a connection, if any.
-#[allow(unused_imports)]
-pub(crate) use self::chat::CurrentTurn;
-
-// RunState lives in `run_registry`.
-pub(crate) use self::run_registry::RunState;
 
 /// Validate `"id"` field from a JSON-RPC-style request against [`validate_gremlin_id`].
 pub(crate) fn valid_id(request: &Value) -> Result<&str, Value> {
@@ -206,7 +178,14 @@ fn drain_backlog(
                 waiting.push(tokio::net::UnixStream::from_std(stream)?);
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::Interrupted | std::io::ErrorKind::ConnectionAborted
+                ) =>
+            {
+                continue;
+            }
             Err(error) => return Err(error),
         }
     }
@@ -276,7 +255,7 @@ async fn handle_connection(
                     // control socket duplicates chat output and lets
                     // unrelated runs' stream events leak into other sessions.
                     // Log content is read from the run's store via
-                    // Gremlin::open_log(), not the session socket.
+                    // GremlinView::open_log(), not the session socket.
                     if kind.is_stream_event()
                         || matches!(kind, crate::events::EventKind::LogLine { .. })
                     {
@@ -320,16 +299,6 @@ async fn handle_connection(
             .to_string();
         log::debug!("supervisor: received op={op:?}");
 
-        if op == "attach" {
-            let _ = writer
-                .for_request(&request)
-                .write_json_line(&error_response(
-                    "attach is retired; use watch or exact execution input",
-                ))
-                .await;
-            break;
-        }
-
         let launch_wait =
             op == "launch" && request.get("wait").and_then(Value::as_bool) == Some(true);
         if op == "watch" || op == "input" || launch_wait {
@@ -340,7 +309,6 @@ async fn handle_connection(
             // attachment protocol.  Unsubscribe, drop the gate,
             // and await the forwarder's completion.
             drop(events_enabled_tx);
-            event_handle.abort();
             drop(event_sub);
             let _ = event_handle.await;
             if launch_wait {

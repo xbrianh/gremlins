@@ -3,36 +3,35 @@
 //!
 //! A session's chat gremlin is driven by a persistent task
 //! ([`turn::spawn_chat_gremlin`]); the session holds a
-//! [`ChatGremlinHandle`] and queues one prompt per operator turn. All
-//! terminal-path handling lives in [`turn`] alongside the task.
+//! [`ChatGremlinHandle`] and queues one prompt per operator turn. [`turn`]
+//! handles prompts that terminate before a turn starts. [`turn_runner`] provides
+//! shared terminal cleanup for started turns.
 //!
-//! All session state lives in the per-session task
-//! ([`super::session_task`]) and all run-map state in [`super::run_registry`]; this
-//! module reaches them exclusively through [`SessionTaskHandle`] and the
-//! [`RunRegistry`]. There is no shared session handle and no `RUN_MAP`
-//! lock — the session task serializes every session-scoped transition.
+//! Session state is owned by the per-session task behind [`SessionTaskHandle`],
+//! and run state is owned by [`RunRegistry`]. The session task serializes
+//! every session-scoped transition.
 
 mod turn;
 mod turn_runner;
 
+#[cfg(test)]
+mod race_tests;
+
 pub(crate) use super::chat_handle::ChatGremlinHandle;
 use super::prompt_msg::PromptMsg;
 use crate::skills::SkillInvocation;
-pub(crate) use turn::{handle_cancel_chat, spawn_chat_gremlin};
+pub(crate) use turn::handle_cancel_chat;
+pub(in crate::executor::supervisor) use turn::spawn_chat_gremlin;
 
 use std::collections::HashMap;
 use std::num::NonZeroU64;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
-use serde_json::{Map, Value};
+use serde_json::Value;
 
-use crate::clients::client::Client as ModelClient;
 use crate::config;
-use crate::definition::ChatDefinition;
-use crate::executor::gremlin::{validate_gremlin_id, Gremlin};
-use crate::executor::state;
+use crate::executor::gremlin::Gremlin;
 use crate::model_uri::ModelURI;
 
 use super::input_rules;
@@ -42,7 +41,7 @@ use super::session_task::SessionTaskHandle;
 use super::{error_response, ok_response};
 use tokio::sync::watch;
 
-use crate::clients::cancel::CancelToken;
+use super::session_task::TurnCancellation;
 
 /// Daemon process environment, captured once at startup. Requests without `env`
 /// fall back to this snapshot.
@@ -54,14 +53,13 @@ pub(crate) struct CurrentTurn {
     /// Client-generated turn id, used to match a `cancel_chat` to the turn
     /// it targets so a late cancel cannot hit a subsequent turn.
     pub(crate) turn: Option<String>,
-    pub(crate) cancel: Arc<CancelToken>,
+    pub(crate) cancel: TurnCancellation,
     /// Set to `true` once the turn has re-inserted its gremlin (or dropped
     /// it). A follow-up `chat` for the same id waits on this so it never
     /// sees the gremlin as "unknown" mid-turn. Waiters clone the receiver;
     /// the value is sticky so a waiter that subscribes after the turn
     /// finished still proceeds immediately.
     pub(crate) done: watch::Receiver<bool>,
-    pub(crate) hard: Arc<AtomicBool>,
 }
 
 pub(crate) fn base_process_env() -> &'static HashMap<String, String> {
@@ -125,16 +123,21 @@ pub(crate) async fn handle_chat(
     let writer = &request_writer;
     log::debug!("handle_chat: received chat request");
 
-    if let Err(message) = input_rules::chat_preflight(request) {
-        let _ = writer
-            .write_json_line(&input_rules::error(request, &message))
-            .await;
-        return;
-    }
+    let (wake, text) = match input_rules::chat_preflight(request) {
+        Ok(input_rules::ChatPreflight::Wake) => (true, ""),
+        Ok(input_rules::ChatPreflight::Prompt(text)) => (false, text),
+        Ok(input_rules::ChatPreflight::Correction { descriptor, text }) => {
+            super::input::handle_correction(request, *descriptor, text, session_task, writer).await;
+            return;
+        }
+        Err(message) => {
+            let _ = writer
+                .write_json_line(&input_rules::error(request, &message))
+                .await;
+            return;
+        }
+    };
 
-    // The daemon owns the conversation; the session owns the gremlin. The
-    // front-end never sends a gremlin id — it only addresses the session.
-    let text = request.get("text").and_then(|v| v.as_str()).unwrap_or("");
     // Optional repository-context snapshot captured by the TUI. Kept separate
     // from `text` and appended to the system prompt as low-trust metadata.
     let context = request
@@ -162,17 +165,6 @@ pub(crate) async fn handle_chat(
     // only on the in-memory `Gremlin.env` — never persisted to state or logs.
     let env = resolve_chat_env(request, base_process_env());
 
-    // ── Targeted message (correction for a live execution) ──────────
-    //
-    // When `target` is present the operator wants to correct a specific
-    // in-flight execution without starting a new turn. The message goes
-    // through the exact execution's input inbox — never through the
-    // session's persistent chat-gremlin task queue.
-    if request.get("target").is_some() {
-        super::input::handle_correction(request, session_task, writer).await;
-        return;
-    }
-
     // Decode the entire payload before admitting any part of an ordinary turn.
     let requested_skills = match decode_requested_skills(request) {
         Ok(skills) => skills,
@@ -183,16 +175,11 @@ pub(crate) async fn handle_chat(
     };
 
     // ── Concurrent submission check ─────────────────────────────────
-    // Fast-path advisory check: reject a second session chat prompt while a
-    // turn is still in-flight. The real atomic gate is `SetCurrentTurn`
-    // inside `run_turn`, which runs under the session task's single
-    // dispatcher — two concurrent submissions cannot both pass that
-    // compare-and-swap. This check merely avoids the wasted work of
-    // config init / client setup when the session is already busy.
+    // The session actor reserves the idle slot before setup. The admission
+    // stays alive through setup and is handed to the actor during submission.
     //
     // Check `is_closed` first so a dead session gets an accurate message
     // rather than the misleading "session busy" error.
-    let wake = request.get("wake").and_then(Value::as_bool) == Some(true);
     // Done reaches the UI before accounting and re-parking finish. Only
     // automatic wakes wait for that turn; ordinary prompts still fail fast.
     if wake {
@@ -205,12 +192,12 @@ pub(crate) async fn handle_chat(
         let _ = writer.write_json_line(&resp).await;
         return;
     }
-    if !session_task.is_idle_for_chat().await {
+    let Some(admission) = session_task.admit_chat().await else {
         let resp =
             error_response("session busy: a turn is in progress; use target for corrections");
         let _ = writer.write_json_line(&resp).await;
         return;
-    }
+    };
 
     // 1. Init config
     match config::init_global() {
@@ -331,8 +318,10 @@ pub(crate) async fn handle_chat(
         requested_skills,
         all_skills,
     };
-    if !handle.send(prompt).await {
-        session_task.set_chat_handle(None).await;
+    if !session_task
+        .submit_chat(&handle.id, admission, handle.prepare_submission(prompt))
+        .await
+    {
         let resp = error_response("chat gremlin task exited");
         let _ = writer.write_json_line(&resp).await;
         return;
@@ -399,7 +388,7 @@ pub(super) async fn resolve_chat_handle(
         if !registry.contains_run(existing_id).await {
             let _ = session_task.take_gremlin(existing_id).await;
             let _ = session_task.remove_chat_id(existing_id).await;
-            session_task.set_chat_handle(None).await;
+            session_task.clear_chat_handle().await;
         } else {
             // Live handle with matching id: reuse.
             if let Some(handle) = session_task.get_chat_handle().await {
@@ -408,7 +397,7 @@ pub(super) async fn resolve_chat_handle(
                 }
             }
             // Stale handle (task exited): re-drive the parked gremlin.
-            session_task.set_chat_handle(None).await;
+            session_task.clear_chat_handle().await;
             if let Some(handle) =
                 spawn_resumed_chat_gremlin(existing_id, session_task, registry).await
             {
@@ -462,22 +451,34 @@ async fn spawn_fresh_chat_gremlin(
     env: &HashMap<String, String>,
     cfg: Arc<config::Config>,
 ) -> Result<ChatGremlinHandle, Value> {
-    let chat_run_id = session_task.get_chat_run_id().await;
-    let id = match &chat_run_id {
-        Some(id) => id.clone(),
-        None => registry
-            .reserve_chat_id()
-            .await
-            .map_err(|error| error_response(&error))?,
+    let id = match session_task
+        .chat_launch_id()
+        .await
+        .map_err(|()| error_response("session closed"))?
+    {
+        Some(id) => id,
+        None => {
+            let id = registry
+                .reserve_chat_id()
+                .await
+                .map_err(|error| error_response(&error))?;
+            if !session_task.reserve_chat_run_id(id.clone()).await {
+                return Err(error_response("session closed"));
+            }
+            id
+        }
     };
-    // Parking commits the reservation atomically; every setup failure leaves
-    // the advertised identity owned by the session until retry or teardown.
-    let gremlin = create_chat_gremlin(&id, chat_model, system_prompt, project_root, env, cfg)
+    // A concurrent launch of the same session chat registers it first.
+    let lock = registry
+        .lock_inactive(&id)
+        .await
+        .ok_or_else(|| error_response("session closed"))?;
+    let gremlin = Gremlin::init_chat(&id, chat_model, system_prompt, project_root, env, cfg)
         .map_err(|error| error_response(&error))?;
     if session_task.is_closed().await {
         return Err(error_response("session closed"));
     }
-    let handle = spawn_chat_gremlin(gremlin, Arc::clone(registry), session_task.clone())
+    let handle = spawn_chat_gremlin(gremlin, lock, Arc::clone(registry), session_task.clone())
         .await
         .ok_or_else(|| error_response("session closed"))?;
     // Ownership is registered by `spawn_chat_gremlin` as part of parking.
@@ -539,97 +540,6 @@ pub(crate) async fn reusable_chat_gremlin_id(session_task: &SessionTaskHandle) -
         }
         // The turn finished — loop to re-check the parked set.
     }
-}
-
-pub(crate) fn create_chat_gremlin(
-    id: &str,
-    default_model: &ModelURI,
-    system_prompt: &str,
-    project_root: &Path,
-    env: &HashMap<String, String>,
-    cfg: Arc<config::Config>,
-) -> Result<Gremlin, String> {
-    use crate::executor::gremlin::RuntimeConfig;
-    use crate::executor::state::StateData;
-
-    let project_root = project_root.to_path_buf();
-
-    // Id is pre-reserved through the actor, so no collision check needed.
-    let gremlin_id = validate_gremlin_id(id).map_err(|e| format!("invalid id: {e}"))?;
-
-    // Build initial state and create StateData (which writes state.json).
-    let initial: Map<String, Value> = serde_json::json!({
-        "id": gremlin_id.as_str(),
-        "kind": "chat",
-        "project_root": project_root.to_string_lossy(),
-        "workdir": "",
-        "status": "running",
-        "started_at": state::now_stamp(),
-        "model": default_model.to_string(),
-        "stage": "chat",
-        "pid": std::process::id(),
-        "pid_recorded_at": state::now_stamp(),
-        "attempt": "",
-        "exit_code": null,
-        "definition_path": "",
-        "description": "",
-        "parent_id": "",
-        "definition_args": [],
-        "stage_inputs": {},
-        "group_name": "",
-        "child_key": "",
-        "metadata": {},
-    })
-    .as_object()
-    .unwrap()
-    .clone();
-
-    let state = StateData::new(gremlin_id.as_str(), &initial, /* ephemeral */ false)
-        .map_err(|e| format!("failed to write state: {e}"))?;
-
-    // Chat definitions are never serialized — skip the definition.json blob.
-
-    let runtime_config = RuntimeConfig::snapshot(cfg, None);
-    ModelClient::from_uri(default_model.clone())
-        .map_err(|e| format!("invalid default model '{default_model}': {e}"))?;
-
-    let scratchpad = crate::executor::gremlin::scratchpad(&gremlin_id, false)
-        .map_err(|e| format!("failed to prepare scratchpad: {e}"))?;
-
-    Ok(Gremlin {
-        id: gremlin_id,
-        definition_path: None,
-        model_override: None,
-        definition: Box::new(ChatDefinition::new(
-            "chat".to_string(),
-            PathBuf::from("."),
-            default_model.clone(),
-            system_prompt.to_string(),
-        )),
-        workdir: None,
-        scratchpad,
-        project_root,
-        state,
-        env: env.clone(),
-        scripts: None,
-        loop_iter: "1".to_string(),
-        stage_inputs: HashMap::new(),
-        runtime_config,
-        cancel_token: None,
-        background_commands: Some(crate::clients::tools::BackgroundCommands::for_run(id)),
-        interactive_sessions: None,
-        is_daemon_run: false,
-        execution_inputs: Default::default(),
-        accounting: Arc::new(std::sync::OnceLock::new()),
-        run_log: None,
-        clean_cmds: Vec::new(),
-        enclosing_task_models: None,
-        enclosing_model: None,
-        session_access: Default::default(),
-        extra_sandbox_roots: Vec::new(),
-        native_definition: None,
-        resume_cursor: None,
-    })
 }
 
 #[cfg(test)]

@@ -17,6 +17,10 @@ use crate::util::{
     ComprehensibilityScores,
 };
 
+#[cfg(test)]
+#[path = "comp_agent_tests.rs"]
+mod tests;
+
 const MAX_COMP_RETRIES: u32 = 3;
 const COMP_BACKOFF: [(f64, f64); 2] = [(2.0, 1.0), (8.0, 4.0)];
 
@@ -146,7 +150,7 @@ pub(crate) async fn score_comprehensibility(
             .into_owned();
 
         let fence = crate::lang::code_fence(file);
-        let prompt = format!("SOURCE FILE ({module}):\n\n```{fence}\n{source}\n```");
+        let prompt = format!("SOURCE FILE ({module}):\n\n```{fence}\n{{src}}\n```");
 
         let token_count = module_tokens.get(module.as_str()).copied().unwrap_or(0);
 
@@ -326,10 +330,9 @@ pub(crate) async fn score_comprehensibility(
 
 /// Run a single comprehensibility estimate through an ephemeral gremlin Agent stage.
 ///
-/// The Agent stage's built-in loop handles retries, stream errors, timeouts,
-/// and nudges the model when it produces text but doesn't write the expected
-/// artifact.  On a completely empty response the loop breaks, the missing
-/// artifact causes a bail, and our outer retry loop re-runs the whole gremlin.
+/// The Agent stage's built-in loop handles stream errors, timeouts, and nudges
+/// for missing artifacts. Nonzero run exits (including bail/missing artifact)
+/// are retryable by the outer scoring loop; run outcome errors remain fatal.
 #[allow(clippy::too_many_arguments)]
 async fn run_comp_agent(
     module: &str,
@@ -397,7 +400,6 @@ async fn run_comp_agent(
             generic_anchors = comprehensibility_config.generic_anchors,
         ))
         .output("comprehensibility", output("artifact://comprehensibility"))
-        .landscape(false)
         .model(model_uri.clone())
         .build()
         .map_err(|e| CompAgentError::Fatal(format!("agent build: {e}")))?;
@@ -416,7 +418,7 @@ async fn run_comp_agent(
         ephemeral: true,
         ..Default::default()
     };
-    let mut gremlin = Gremlin::init(
+    let gremlin = Gremlin::init(
         "drag-comp",
         &cwd,
         &def,
@@ -431,18 +433,19 @@ async fn run_comp_agent(
         eprintln!("  [{module}] running agent stage (model={model_spec})...");
     }
 
-    let exit_code = gremlin
-        .run(None)
-        .await
+    let result = gremlin.run(None).await;
+    let exit_code = result
+        .outcome()
+        .as_ref()
         .map_err(|e| CompAgentError::Fatal(format!("gremlin run: {e}")))?;
 
-    if exit_code != 0 {
-        return Err(CompAgentError::Fatal(format!(
+    if *exit_code != 0 {
+        return Err(CompAgentError::Retryable(format!(
             "agent stage exited {exit_code} (bail/missing artifact)"
         )));
     }
 
-    let content = gremlin
+    let content = result
         .content("artifact://comprehensibility", None)
         .await
         .map_err(|e| CompAgentError::Fatal(format!("artifact read: {e}")))?;

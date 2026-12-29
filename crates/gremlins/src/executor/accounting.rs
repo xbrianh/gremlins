@@ -1,33 +1,59 @@
 //! Durable request accounting attributed by run-scoped CorrIds.
 //! Start before backend execution, then await `flush` after it returns (including errors).
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex};
+
+use futures::FutureExt;
 
 use crate::events::{CorrId, DispatchEvent, EventKind, Recv, Subscriber};
 
+use self::journal::NativeJournal;
 use super::run_log::RunLog;
 use super::state::contracts::{StateError, StateStore};
-use super::state::usage_journal::NativeJournal;
 
-use super::state::usage_projection::validate_identity;
-
+pub(super) mod journal;
 mod ledger;
+pub(super) mod projection;
 pub use ledger::UsageLedger;
 
 pub use crate::usage_record::UsageRecord;
 
-type Registry = Mutex<HashMap<String, Weak<AccountingCollector>>>;
-fn registry() -> &'static Registry {
-    static REGISTRY: OnceLock<Registry> = OnceLock::new();
-    REGISTRY.get_or_init(Default::default)
+type AccountingEvent = DispatchEvent<EventKind>;
+
+/// Native usage validation, codec, and retained storage failures.
+#[derive(Debug, thiserror::Error)]
+pub enum AccountingError {
+    #[error("conflicting duplicate native usage request: {request_id}")]
+    RequestConflict { request_id: String },
+    #[error(transparent)]
+    Storage(#[from] StateError),
+    #[error(transparent)]
+    Shared(Arc<AccountingError>),
+    #[error("json error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("{0}")]
+    Other(String),
 }
 
-/// One lossless subscription per exact run. The task does not own this handle;
-/// dropping the last handle unsubscribes. Keep it for the whole run if possible.
+impl AccountingError {
+    pub(super) fn accounting_conflict_request_id(&self) -> Option<&str> {
+        match self {
+            Self::RequestConflict { request_id } => Some(request_id),
+            Self::Shared(error) => error.accounting_conflict_request_id(),
+            _ => None,
+        }
+    }
+}
+
+enum Command {
+    Flush(tokio::sync::oneshot::Sender<Result<(), AccountingError>>),
+    Close,
+}
+
+/// A run-owned lossless subscription and its joined accounting task.
 pub struct AccountingCollector {
-    commands:
-        tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<Result<(), StateError>>>,
-    _subscriber: Subscriber<EventKind>,
+    commands: tokio::sync::mpsc::UnboundedSender<Command>,
+    subscriber: Mutex<Option<Subscriber<EventKind>>>,
+    task: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl AccountingCollector {
@@ -35,73 +61,94 @@ impl AccountingCollector {
         run_id: &str,
         store: Arc<dyn StateStore + Send + Sync>,
         log: RunLog,
-    ) -> Result<Arc<Self>, StateError> {
-        let mut registry = registry().lock().unwrap();
-        registry.retain(|_, collector| collector.strong_count() > 0);
-        if let Some(existing) = registry.get(run_id).and_then(Weak::upgrade) {
-            return Ok(existing);
-        }
+    ) -> Arc<Self> {
         let (subscriber, mut receiver) = crate::events::subscribe_run(run_id);
-        let (commands, mut requests) = tokio::sync::mpsc::unbounded_channel::<
-            tokio::sync::oneshot::Sender<Result<(), StateError>>,
-        >();
-        let handle = Arc::new(Self {
-            commands,
-            _subscriber: subscriber,
-        });
-        registry.insert(run_id.to_owned(), Arc::downgrade(&handle));
+        let (commands, mut requests) = tokio::sync::mpsc::unbounded_channel();
         let run_id = run_id.to_owned();
-        tokio::spawn(async move {
-            let mut failure: Option<Arc<StateError>> = None;
+        let task = tokio::spawn(async move {
+            let mut failure: Option<Arc<AccountingError>> = None;
             let mut journal = None;
+            let mut subscribed = true;
             // Readable failed bytes are not durable until a later append syncs the log.
             let mut unresolved_append = false;
             loop {
                 tokio::select! {
                     request = requests.recv() => {
-                        let Some(reply) = request else { break };
+                        let Some(Command::Flush(reply)) = request else { break };
                         // Producers have returned before this barrier. Drain everything
                         // already queued, not just events selected before the command.
-                        while let Ok(event) = receiver.try_recv() {
-                            let result = capture(&run_id, &store, &log, &event, &mut journal, &mut unresolved_append).await;
-                            remember_failure(result, &mut journal, &mut failure);
+                        // A cooperative yield is not proof that the queue is empty.
+                        while subscribed {
+                            match tokio::task::unconstrained(receiver.recv()).now_or_never() {
+                                Some(Recv::Event(event)) => {
+                                    let result = capture(&run_id, &store, &log, &event, &mut journal, &mut unresolved_append).await;
+                                    remember_failure(result, &mut journal, &mut failure);
+                                }
+                                None => break,
+                                Some(_) => subscription_failed(&mut subscribed, &mut failure),
+                            }
                         }
-                        if !unresolved_append {
+                        if subscribed && !unresolved_append {
                             let result = checkpoint(&store, &mut journal).await;
                             remember_failure(result, &mut journal, &mut failure);
                         }
-                        let result = failure.as_ref().map_or(Ok(()), |e| Err(StateError::Shared(e.clone())));
+                        let result = failure.as_ref().map_or(Ok(()), |e| Err(AccountingError::Shared(e.clone())));
                         let _ = reply.send(result);
                     }
-                    event = receiver.recv() => {
+                    event = receiver.recv(), if subscribed => {
                         match event {
                             Recv::Event(event) => {
                                 let result = capture(&run_id, &store, &log, &event, &mut journal, &mut unresolved_append).await;
                                 remember_failure(result, &mut journal, &mut failure);
                             }
-                            _ => { failure.get_or_insert_with(|| Arc::new(StateError::Other("native accounting subscription closed or lagged".into()))); break; }
+                            _ => subscription_failed(&mut subscribed, &mut failure),
                         }
                     }
                 }
             }
         });
-        Ok(handle)
+        Arc::new(Self {
+            commands,
+            subscriber: Mutex::new(Some(subscriber)),
+            task: tokio::sync::Mutex::new(Some(task)),
+        })
     }
 
-    pub async fn flush(&self) -> Result<(), StateError> {
+    pub(crate) async fn close(&self) {
+        let mut task = self.task.lock().await;
+        let _ = self.commands.send(Command::Close);
+        self.subscriber.lock().unwrap().take();
+        if let Some(handle) = task.as_mut() {
+            if let Err(error) = handle.await {
+                log::error!("accounting collector task failed: {error}");
+            }
+        }
+        task.take();
+    }
+
+    pub async fn flush(&self) -> Result<(), AccountingError> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.commands
-            .send(tx)
-            .map_err(|_| StateError::Other("accounting collector stopped".into()))?;
+            .send(Command::Flush(tx))
+            .map_err(|_| AccountingError::Other("accounting collector stopped".into()))?;
         rx.await
-            .map_err(|_| StateError::Other("accounting barrier lost".into()))?
+            .map_err(|_| AccountingError::Other("accounting barrier lost".into()))?
     }
 }
 
+fn subscription_failed(subscribed: &mut bool, failure: &mut Option<Arc<AccountingError>>) {
+    *subscribed = false;
+    failure.get_or_insert_with(|| {
+        Arc::new(AccountingError::Other(
+            "native accounting subscription closed or lagged".into(),
+        ))
+    });
+}
+
 fn remember_failure(
-    result: Result<(), StateError>,
+    result: Result<(), AccountingError>,
     journal: &mut Option<NativeJournal>,
-    failure: &mut Option<Arc<StateError>>,
+    failure: &mut Option<Arc<AccountingError>>,
 ) {
     if let Err(error) = result {
         *journal = None;
@@ -112,7 +159,7 @@ fn remember_failure(
 async fn load_journal<'a>(
     store: &Arc<dyn StateStore + Send + Sync>,
     journal: &'a mut Option<NativeJournal>,
-) -> Result<&'a mut NativeJournal, StateError> {
+) -> Result<&'a mut NativeJournal, AccountingError> {
     if journal.is_none() {
         *journal = Some(NativeJournal::load(store.clone()).await?);
     }
@@ -122,7 +169,7 @@ async fn load_journal<'a>(
 async fn checkpoint(
     store: &Arc<dyn StateStore + Send + Sync>,
     journal: &mut Option<NativeJournal>,
-) -> Result<(), StateError> {
+) -> Result<(), AccountingError> {
     load_journal(store, journal)
         .await?
         .project(store.clone(), true, None)
@@ -134,10 +181,10 @@ async fn capture(
     run: &str,
     store: &Arc<dyn StateStore + Send + Sync>,
     log: &RunLog,
-    event: &DispatchEvent<EventKind>,
+    event: &AccountingEvent,
     journal: &mut Option<NativeJournal>,
     unresolved_append: &mut bool,
-) -> Result<(), StateError> {
+) -> Result<(), AccountingError> {
     if !event
         .corr_id()
         .run()
@@ -145,24 +192,16 @@ async fn capture(
     {
         return Ok(());
     }
-    let Some(usage) = event.kind().model_call_usage() else {
+    if event.kind().model_call_usage().is_none() {
         return Ok(());
-    };
-    validate_identity(event.corr_id())?;
-    let record = UsageRecord {
-        corr_id: event.corr_id().clone(),
-        usage: usage.clone(),
-    };
-    let line = crate::log_record::encode_usage_line(event)
-        .map_err(|error| StateError::Other(error.to_string()))?;
+    }
     let journal = load_journal(store, journal).await?;
-    let accepted = journal
-        .prepare(store.clone(), &record, line.as_bytes())
-        .await?;
-    if accepted {
-        if let Err(error) = log.durable_append(line.into_bytes()).await {
+    let (record, line) = journal.prepare(store.clone(), event).await?;
+    let accepted = line.is_some();
+    if let Some(line) = line {
+        if let Err(error) = log.durable_append(line).await {
             *unresolved_append = true;
-            return Err(error);
+            return Err(error.into());
         }
         *unresolved_append = false;
     } else if *unresolved_append {
@@ -178,6 +217,29 @@ async fn capture(
     crate::events::emit_usage_committed(&CorrId::new().with_run(run), usage);
     Ok(())
 }
+
+#[cfg(test)]
+#[tokio::test]
+async fn subscription_failure_survives_barriers() {
+    let run = uuid::Uuid::new_v4().to_string();
+    let store = Arc::new(crate::executor::state::temporary_store());
+    let log = RunLog::start(store.clone(), run.clone(), None);
+    let collector = AccountingCollector::start(&run, store, log.clone());
+    collector.subscriber.lock().unwrap().take();
+    let AccountingError::Shared(first) = collector.flush().await.unwrap_err() else {
+        panic!("subscription failure must retain its shared cause");
+    };
+    assert!(first.to_string().contains("subscription closed or lagged"));
+    let AccountingError::Shared(second) = collector.flush().await.unwrap_err() else {
+        panic!("later barriers must retain the shared failure");
+    };
+    assert!(Arc::ptr_eq(&first, &second));
+    collector.close().await;
+    log.close().await.unwrap();
+}
+
+#[cfg(test)]
+pub(super) mod event_fixture;
 
 #[cfg(test)]
 #[path = "accounting_tests.rs"]

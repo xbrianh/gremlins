@@ -23,7 +23,6 @@ pub(super) struct Request {
 struct Seed {
     selector: Target,
     seen: HashSet<String>,
-    requested: bool,
     finished: bool,
     generation: u64,
 }
@@ -33,7 +32,6 @@ impl Seed {
         Self {
             selector,
             seen: HashSet::new(),
-            requested: false,
             finished: false,
             generation: 0,
         }
@@ -45,7 +43,7 @@ impl Seed {
         next_generation: &mut u64,
         sender: &mpsc::UnboundedSender<store_queries::ResultEvent>,
     ) {
-        if !self.requested {
+        if self.generation == 0 {
             // Preserve boundaries observed while awaiting Opened.
             self.restart(id, next_generation, sender);
         }
@@ -62,7 +60,7 @@ impl Seed {
     }
 
     fn observe(&mut self, execution: &LiveExecution) {
-        if !self.finished && self.selector.selects(&execution.target()) {
+        if !self.finished && self.selector.run() == Some(execution.run_id.as_str()) {
             self.seen.insert(execution.key());
         }
     }
@@ -71,24 +69,28 @@ impl Seed {
         &mut self,
         live_executions: &mut LiveExecutions,
         generation: u64,
-        selector: &Target,
-        executions: Vec<LiveExecution>,
+        executions: Option<Vec<LiveExecution>>,
     ) -> bool {
-        if !self.requested
-            || self.finished
-            || self.generation != generation
-            || &self.selector != selector
-        {
+        if self.finished || self.generation != generation {
             return false;
         }
+        self.finished = true;
+        let seen = std::mem::take(&mut self.seen);
+        let Some(executions) = executions else {
+            return false;
+        };
+        let listed: HashSet<_> = executions.iter().map(LiveExecution::key).collect();
+        live_executions.retain(|key, execution| {
+            Some(execution.run_id.as_str()) != self.selector.run()
+                || listed.contains(key)
+                || seen.contains(key)
+        });
         for execution in executions {
             let key = execution.key();
-            if selector.selects(&execution.target()) && !self.seen.contains(&key) {
+            if self.selector.selects(&execution.target()) && !seen.contains(&key) {
                 live_executions.insert(key, execution);
             }
         }
-        self.finished = true;
-        self.seen = HashSet::new();
         true
     }
 
@@ -102,7 +104,6 @@ impl Seed {
             .checked_add(1)
             .expect("watch seed generation exhausted");
         self.generation = *next_generation;
-        self.requested = true;
         self.finished = false;
         fetch_active_invocations(
             sender,
@@ -171,13 +172,12 @@ impl WatchSeeds {
         &mut self,
         live_executions: &mut LiveExecutions,
         request: Request,
-        selector: &Target,
-        executions: Vec<LiveExecution>,
+        executions: Option<Vec<LiveExecution>>,
     ) -> bool {
         let Some(seed) = self.seeds.get_mut(&request.id) else {
             return false;
         };
-        seed.apply(live_executions, request.generation, selector, executions)
+        seed.apply(live_executions, request.generation, executions)
     }
 }
 
@@ -191,24 +191,24 @@ fn fetch_active_invocations(
         let run_id = selector.run().unwrap_or_default().to_owned();
         // Even failed reads complete the seed window; bus frames remain authoritative.
         let invocations = store_queries::store_read("active invocations", || {
-            gremlins::executor::gremlin::Gremlin::from(&run_id)
-                .map(|gremlin| gremlin.active_invocations())
+            gremlins::executor::gremlin::GremlinView::from(&run_id)
+                .and_then(|view| view.try_active_invocations())
         })
         .ok()
-        .and_then(Result::ok)
-        .unwrap_or_default();
-        let executions = invocations
-            .into_iter()
-            .map(|invocation| LiveExecution {
-                run_id: run_id.clone(),
-                stage: invocation.stage,
-                stage_type: invocation.stage_type,
-                stage_run_id: invocation.stage_run_id,
-            })
-            .collect();
+        .and_then(Result::ok);
+        let executions = invocations.map(|invocations| {
+            invocations
+                .into_iter()
+                .map(|invocation| LiveExecution {
+                    run_id: run_id.clone(),
+                    stage: invocation.stage,
+                    stage_type: invocation.stage_type,
+                    stage_run_id: invocation.stage_run_id,
+                })
+                .collect()
+        });
         let _ = sender.send(store_queries::ResultEvent::ActiveInvocations {
             request,
-            selector,
             executions,
         });
     });
@@ -251,34 +251,12 @@ mod tests {
     fn requested(seeds: &mut WatchSeeds, id: u64, selector: Target) -> Request {
         seeds.reconcile([(id, selector)]);
         let seed = seeds.seeds.get_mut(&id).unwrap();
-        seed.requested = true;
+        seeds.next_generation += 1;
+        seed.generation = seeds.next_generation;
         Request {
             id,
             generation: seed.generation,
         }
-    }
-
-    #[test]
-    fn reconcile_tracks_owner_snapshots_and_preserves_unchanged_state() {
-        let mut seeds = WatchSeeds::default();
-        seeds.reconcile([(1, run("A")), (2, run("B"))]);
-        assert_eq!(seeds.seeds.len(), 2);
-        seeds.seeds.get_mut(&1).unwrap().requested = true;
-        seeds
-            .seeds
-            .get_mut(&1)
-            .unwrap()
-            .seen
-            .insert("observed".into());
-        seeds.reconcile([(1, run("A"))]);
-        assert_eq!(seeds.seeds.len(), 1);
-        assert!(seeds.seeds[&1].requested);
-        assert!(seeds.seeds[&1].seen.contains("observed"));
-        seeds.reconcile([(1, run("replacement"))]);
-        assert_eq!(seeds.seeds[&1].selector, run("replacement"));
-        assert!(!seeds.seeds[&1].requested);
-        seeds.reconcile([]);
-        assert!(seeds.seeds.is_empty());
     }
 
     #[test]
@@ -296,72 +274,23 @@ mod tests {
     }
 
     #[test]
-    fn apply_rejects_selector_mismatch_and_unopened_owner() {
+    fn apply_filters_exact_invocations_and_preserves_live_siblings() {
         let mut app = LiveExecutions::new();
         let mut seeds = WatchSeeds::default();
-        seeds.reconcile([(1, run("A"))]);
-        let request = Request {
-            id: 1,
-            generation: 0,
-        };
-        assert!(!seeds.apply(&mut app, request, &run("A"), vec![execution("A", "one")]));
-        assert!(app.is_empty());
-        seeds.seeds.get_mut(&1).unwrap().requested = true;
-        assert!(!seeds.apply(&mut app, request, &run("B"), vec![execution("B", "one")]));
-        assert!(app.is_empty());
-        assert!(seeds.apply(&mut app, request, &run("A"), vec![execution("B", "one")]));
-        assert!(app.is_empty());
         let exact = execution("A", "one");
         let exact_request = requested(&mut seeds, 2, exact.target());
+        seeds.reconcile([(2, exact.target()), (3, run("A"))]);
+        let live_sibling = execution("A", "live-sibling");
+        seeds.on_frame(Some(3), &boundary_frame("A", "live-sibling", "agent", true));
+        app.insert(live_sibling.key(), live_sibling.clone());
         seeds.apply(
             &mut app,
             exact_request,
-            &exact.target(),
-            vec![execution("A", "sibling"), exact.clone()],
+            Some(vec![execution("A", "sibling"), exact.clone()]),
         );
-        assert_eq!(app.len(), 1);
+        assert_eq!(app.len(), 2);
         assert_eq!(app.get(&exact.key()), Some(&exact));
-    }
-
-    #[test]
-    fn reconcile_rejects_closed_and_replaced_owner_results() {
-        let mut app = LiveExecutions::new();
-        let mut seeds = WatchSeeds::default();
-        let closed_request = requested(&mut seeds, 1, run("A"));
-        seeds.reconcile([]);
-        seeds.apply(
-            &mut app,
-            closed_request,
-            &run("A"),
-            vec![execution("A", "one")],
-        );
-        assert!(app.is_empty());
-        let replaced_request = requested(&mut seeds, 1, run("A"));
-        seeds.reconcile([(1, run("B"))]);
-        assert!(!seeds.seeds[&1].requested);
-        seeds.apply(
-            &mut app,
-            replaced_request,
-            &run("A"),
-            vec![execution("A", "one")],
-        );
-        let current_request = requested(&mut seeds, 1, run("B"));
-        seeds.apply(
-            &mut app,
-            replaced_request,
-            &run("A"),
-            vec![execution("A", "one")],
-        );
-        assert!(app.is_empty());
-        let current = execution("B", "two");
-        seeds.apply(&mut app, current_request, &run("B"), vec![current.clone()]);
-        assert_eq!(app.get(&current.key()), Some(&current));
-    }
-
-    #[test]
-    #[should_panic(expected = "duplicate watch subscription ID")]
-    fn duplicate_subscription_ids_are_rejected() {
-        WatchSeeds::default().reconcile([(1, run("A")), (1, run("B"))]);
+        assert_eq!(app.get(&live_sibling.key()), Some(&live_sibling));
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -379,52 +308,57 @@ mod tests {
             .unwrap();
         let store_queries::ResultEvent::ActiveInvocations {
             request: Request { id, generation },
-            selector,
             executions,
         } = event
         else {
             panic!("expected silent seed completion");
         };
-        assert!(executions.is_empty());
+        assert!(executions.is_none());
         assert!(generation > 0);
         assert_eq!(generation, seeds.seeds[&id].generation);
-        seeds.apply(
-            &mut LiveExecutions::new(),
-            Request { id, generation },
-            &selector,
-            executions,
-        );
+        let existing = execution("missing", "live");
+        let mut app = LiveExecutions::from([(existing.key(), existing.clone())]);
+        assert!(!seeds.apply(&mut app, Request { id, generation }, executions));
+        assert_eq!(app.get(&existing.key()), Some(&existing));
         assert!(seeds.seeds[&1].finished);
         assert!(seeds.seeds[&1].seen.is_empty());
         assert!(receiver.recv().await.is_none());
     }
 
     #[test]
-    fn seed_updates_listed_executions_and_leaves_unlisted_entries_untouched() {
+    fn seed_reconciles_selected_run_and_preserves_other_runs_and_live_boundaries() {
         let mut app = LiveExecutions::new();
         let existing = execution("A", "one");
         let unlisted = execution("A", "unlisted");
         let unrelated = execution("B", "other");
-        for item in [&existing, &unlisted, &unrelated] {
+        let observed = execution("A", "observed");
+        for item in [&existing, &unlisted, &unrelated, &observed] {
             app.insert(item.key(), item.clone());
         }
         let mut seeds = WatchSeeds::default();
         let request = requested(&mut seeds, 1, run("A"));
-        assert_eq!(app.len(), 3);
+        seeds.on_frame(Some(1), &boundary_frame("A", "observed", "agent", true));
+        assert_eq!(app.len(), 4);
         let mut snapshot = existing.clone();
         snapshot.stage_type = "exec".into();
         let added = execution("A", "two");
         seeds.apply(
             &mut app,
             request,
-            &run("A"),
-            vec![snapshot.clone(), added.clone()],
+            Some(vec![snapshot.clone(), added.clone()]),
         );
         assert_eq!(app.len(), 4);
         assert_eq!(app.get(&existing.key()), Some(&snapshot));
-        assert_eq!(app.get(&unlisted.key()), Some(&unlisted));
+        assert!(!app.contains_key(&unlisted.key()));
+        assert_eq!(app.get(&observed.key()), Some(&observed));
         assert_eq!(app.get(&unrelated.key()), Some(&unrelated));
         assert_eq!(app.get(&added.key()), Some(&added));
+
+        seeds.closed(1);
+        let request = requested(&mut seeds, 1, run("A"));
+        assert!(seeds.apply(&mut app, request, Some(vec![])));
+        assert_eq!(app.len(), 1);
+        assert_eq!(app.get(&unrelated.key()), Some(&unrelated));
     }
 
     fn opened_run() -> (
@@ -444,7 +378,6 @@ mod tests {
     // Receive the real blocking read, then let each test choose application order.
     struct ReadResult {
         request: Request,
-        selector: Target,
         executions: Vec<LiveExecution>,
     }
 
@@ -453,7 +386,6 @@ mod tests {
             receiver: &mut mpsc::UnboundedReceiver<store_queries::ResultEvent>,
             seeds: &WatchSeeds,
             id: u64,
-            selector: &Target,
         ) -> Self {
             let event = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
                 .await
@@ -461,25 +393,22 @@ mod tests {
                 .expect("seed channel closed");
             let store_queries::ResultEvent::ActiveInvocations {
                 request,
-                selector: actual_selector,
                 executions,
             } = event
             else {
                 panic!("expected active invocations result");
             };
             assert_eq!(request.id, id);
-            assert_eq!(&actual_selector, selector);
             assert!(request.generation > 0);
             assert_eq!(request.generation, seeds.seeds[&id].generation);
             Self {
                 request,
-                selector: actual_selector,
-                executions,
+                executions: executions.expect("persisted fixture must be readable"),
             }
         }
 
         fn apply(self, seeds: &mut WatchSeeds, app: &mut LiveExecutions) {
-            seeds.apply(app, self.request, &self.selector, self.executions);
+            seeds.apply(app, self.request, Some(self.executions));
         }
     }
 
@@ -499,7 +428,7 @@ mod tests {
         ] {
             sandbox.persist("A", "before-outage");
             let (mut app, mut seeds, sender, mut receiver) = opened_run();
-            let initial = ReadResult::take(&mut receiver, &seeds, 1, &run("A")).await;
+            let initial = ReadResult::take(&mut receiver, &seeds, 1).await;
             let before = execution("A", "before-outage");
             assert_eq!(initial.executions, vec![before.clone()], "{case}");
             let initial_generation = initial.request.generation;
@@ -510,7 +439,7 @@ mod tests {
             // The new invocation starts in the store without any watch frames.
             sandbox.persist("A", "during-outage");
             seeds.reconnected(1, &sender);
-            let current = ReadResult::take(&mut receiver, &seeds, 1, &run("A")).await;
+            let current = ReadResult::take(&mut receiver, &seeds, 1).await;
             let snapshot = execution("A", "during-outage");
             assert_eq!(current.executions, vec![snapshot.clone()], "{case}");
             assert!(current.request.generation > initial_generation);
@@ -534,7 +463,7 @@ mod tests {
                 Some(false) => None,
             };
             assert_eq!(app.get(&snapshot.key()), expected, "{case}");
-            assert_eq!(app.get(&before.key()), Some(&before));
+            assert!(!app.contains_key(&before.key()));
             assert!(seeds.seeds[&1].finished);
         }
     }
@@ -551,20 +480,20 @@ mod tests {
             ("completed_active_boundary", true, true),
         ] {
             let (mut app, mut seeds, sender, mut receiver) = opened_run();
-            let old = ReadResult::take(&mut receiver, &seeds, 1, &run("A")).await;
+            let old = ReadResult::take(&mut receiver, &seeds, 1).await;
             assert_eq!(old.executions, vec![execution("A", "one")], "{case}");
             let old_generation = old.request.generation;
             if completed {
-                seeds.apply(&mut app, old.request, &run("A"), vec![]);
+                seeds.apply(&mut app, old.request, Some(vec![]));
             }
             seeds.on_frame(None, &boundary_frame("A", "before", "agent", false));
             seeds.reconnected(1, &sender);
-            assert!(seeds.seeds[&1].requested);
+            assert_ne!(seeds.seeds[&1].generation, 0);
             assert!(!seeds.seeds[&1].finished);
             assert!(seeds.seeds[&1].seen.is_empty());
             let current_generation = seeds.seeds[&1].generation;
             assert!(current_generation > old_generation);
-            let current = ReadResult::take(&mut receiver, &seeds, 1, &run("A")).await;
+            let current = ReadResult::take(&mut receiver, &seeds, 1).await;
             old.apply(&mut seeds, &mut app);
             assert_stale_read_ignored(&seeds, &app, current_generation);
 
@@ -597,12 +526,12 @@ mod tests {
         let sandbox = Sandbox::new();
         sandbox.persist("A", "one");
         let (mut app, mut seeds, sender, mut receiver) = opened_run();
-        let mut pending = vec![ReadResult::take(&mut receiver, &seeds, 1, &run("A")).await];
+        let mut pending = vec![ReadResult::take(&mut receiver, &seeds, 1).await];
         for _ in 0..3 {
             let previous = seeds.seeds[&1].generation;
             seeds.reconnected(1, &sender);
             assert!(seeds.seeds[&1].generation > previous);
-            pending.push(ReadResult::take(&mut receiver, &seeds, 1, &run("A")).await);
+            pending.push(ReadResult::take(&mut receiver, &seeds, 1).await);
         }
         let current = pending.pop().unwrap();
         let generation = current.request.generation;
@@ -624,12 +553,12 @@ mod tests {
         sandbox.persist("B", "two");
         for (case, replace) in [("reused_owner", false), ("a_b_a_replacement", true)] {
             let (mut app, mut seeds, sender, mut receiver) = opened_run();
-            let old_a = ReadResult::take(&mut receiver, &seeds, 1, &run("A")).await;
+            let old_a = ReadResult::take(&mut receiver, &seeds, 1).await;
             let mut stale = vec![old_a];
             if replace {
                 seeds.reconcile([(1, run("B"))]);
                 seeds.opened(1, &sender);
-                let b = ReadResult::take(&mut receiver, &seeds, 1, &run("B")).await;
+                let b = ReadResult::take(&mut receiver, &seeds, 1).await;
                 assert!(b.request.generation > stale[0].request.generation);
                 stale.push(b);
             } else {
@@ -637,7 +566,7 @@ mod tests {
             }
             seeds.reconcile([(1, run("A"))]);
             seeds.opened(1, &sender);
-            let current = ReadResult::take(&mut receiver, &seeds, 1, &run("A")).await;
+            let current = ReadResult::take(&mut receiver, &seeds, 1).await;
             for old in &stale {
                 assert!(current.request.generation > old.request.generation);
             }
@@ -674,22 +603,7 @@ mod tests {
         }
 
         fn persist(&self, id: &str, stage_run_id: &str) {
-            let dir = gremlins::config::state_root().join(format!("{id}-0001"));
-            std::fs::create_dir_all(&dir).unwrap();
-            std::fs::write(
-                dir.join("state.json"),
-                serde_json::to_vec(&json!({
-                    "id": id, "status": "running", "stage": "work",
-                    "started_at": "2025-01-01", "pid": std::process::id(),
-                    "project_root": "/tmp", "attempt": "0001",
-                    "definition_path": "definition.json",
-                    "active_invocations": {
-                        stage_run_id: { "stage": "work", "stage_type": "agent" }
-                    }
-                }))
-                .unwrap(),
-            )
-            .unwrap();
+            gremlins::store_test_support::seed_watch_active_invocation(id, stage_run_id);
         }
     }
 
@@ -699,7 +613,7 @@ mod tests {
         sandbox.persist("parent", "parent-invocation");
         sandbox.persist("parent.child", "child-invocation");
         assert_eq!(
-            gremlins::executor::gremlin::Gremlin::from("parent.child")
+            gremlins::executor::gremlin::GremlinView::from("parent.child")
                 .unwrap()
                 .active_invocations()
                 .len(),
@@ -720,18 +634,19 @@ mod tests {
             .unwrap();
         let store_queries::ResultEvent::ActiveInvocations {
             request: Request { id, generation },
-            selector,
             executions,
         } = event
         else {
             panic!("expected active invocations result");
         };
         assert_eq!(id, 7);
-        assert_eq!(selector, run("parent"));
-        assert_eq!(executions, vec![execution("parent", "parent-invocation")]);
+        assert_eq!(
+            executions,
+            Some(vec![execution("parent", "parent-invocation")])
+        );
         assert!(generation > 0);
         assert_eq!(generation, seeds.seeds[&id].generation);
-        seeds.apply(&mut app, Request { id, generation }, &selector, executions);
+        seeds.apply(&mut app, Request { id, generation }, executions);
         let expected = execution("parent", "parent-invocation");
         assert_eq!(app.len(), 1);
         assert_eq!(app.get(&expected.key()), Some(&expected));

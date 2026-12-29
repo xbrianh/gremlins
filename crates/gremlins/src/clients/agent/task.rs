@@ -362,10 +362,10 @@ mod tests {
             ("headless", &headless, false),
             ("nested runtime", &child, false),
         ] {
-            let defs = tools::tool_definitions(
-                &crate::clients::tools::runtime::ToolPolicy {
+            let defs = tools::definitions_for_policy(
+                &crate::clients::tools::ToolPolicy {
                     session: Default::default(),
-                    mode: crate::clients::tools::tool_specs::ToolMode::Full,
+                    mode: crate::clients::tools::ToolMode::Full,
                     allowed_tools: None,
                 },
                 runtime.command_context.background_commands.is_some(),
@@ -389,7 +389,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join("parent.rs"), "fn parent() {}\n").unwrap();
         let mut parent = depth_test_ctx();
-        parent.policy.session = tools::runtime::SessionAccess::Session(Default::default());
+        parent.policy.session = tools::SessionAccess::Session(Default::default());
         parent.policy.allowed_tools = Some(vec!["Read".into(), "LoadSkill".into()]);
         parent.path_context = PathContext::new("parent.rs");
         parent.path_context.resolve(tmp.path());
@@ -413,7 +413,7 @@ mod tests {
             Some("child-model"),
         );
 
-        let definitions = tools::definitions::definitions_for_policy(&child.policy, false);
+        let definitions = tools::definitions_for_policy(&child.policy, false);
         assert!(definitions.iter().any(|tool| tool.name.as_str() == "Read"));
         assert!(!definitions.iter().any(|tool| tool.name.as_str() == "Bash"));
         assert!(!definitions
@@ -1968,17 +1968,6 @@ mod tests {
             ]
         }
 
-        fn turn_task_call() -> Vec<rig_core::test_utils::MockStreamEvent> {
-            vec![
-                rig_core::test_utils::MockStreamEvent::tool_call(
-                    "c1",
-                    "Task",
-                    serde_json::json!({"kind": "Scout", "prompt": "child task"}),
-                ),
-                rig_core::test_utils::MockStreamEvent::final_response_with_default_usage(),
-            ]
-        }
-
         /// Per-test unique run route isolates captured bus log lines.
         fn unique_prefix() -> String {
             static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -2027,35 +2016,6 @@ mod tests {
                 }
             }
             lines
-        }
-
-        /// The child runner the parent injects is what a nested call runs, so
-        /// its task id must carry the parent's turn/segment pair as lineage.
-        #[test]
-        fn nested_task_ids_preserve_lineage_without_text_prefixes() {
-            let (runner, _guard, mut log_rx) =
-                runner_with_turns(vec![turn_task_call(), turn_text("leaf"), turn_text("done")]);
-            block_on(runner(
-                tools::TaskLaunch {
-                    kind: TaskKind::Scout,
-                    prompt: "task".into(),
-                    raw_tool_call_id: "task-launch".into(),
-                    turn: 7,
-                },
-                Box::new(ConversationStub::new("")),
-            ));
-            let lines = drain_log(&mut log_rx);
-            let segments = task_ids(&lines);
-            assert_eq!(segments.len(), 2, "got {segments:?} from {lines:?}");
-            let (parent, child) = (&segments[0], &segments[1]);
-            assert_eq!(
-                child.split(gremlins_magic_bus::HIERARCHY_SEPARATOR).count(),
-                4
-            );
-            assert!(
-                child.starts_with(&format!("{parent}.")),
-                "child {child} should extend parent {parent}"
-            );
         }
 
         /// Two invocations of the same runner are siblings: distinct ids, no

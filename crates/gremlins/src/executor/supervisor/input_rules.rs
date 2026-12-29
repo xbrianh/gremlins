@@ -6,11 +6,23 @@ use serde_json::{json, Value};
 use super::input_wire::{self, Command, Descriptor};
 use crate::clients::execution_input::Delivery;
 
+pub(super) const RECEIPT_LIMIT: usize = 32;
+
 fn is_chat(request: &Value) -> bool {
     request.get("op").and_then(Value::as_str) == Some("chat")
 }
 
-pub(super) fn chat_preflight(request: &Value) -> Result<(), String> {
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum ChatPreflight<'a> {
+    Wake,
+    Prompt(&'a str),
+    Correction {
+        descriptor: Box<Descriptor>,
+        text: &'a str,
+    },
+}
+
+pub(super) fn chat_preflight(request: &Value) -> Result<ChatPreflight<'_>, String> {
     if request.get("wake").and_then(Value::as_bool) == Some(true) {
         if request.get("target").is_some() || request.get("nonce").is_some() {
             return Err("wake cannot target an execution".into());
@@ -18,39 +30,24 @@ pub(super) fn chat_preflight(request: &Value) -> Result<(), String> {
         if request.get("text").is_some() {
             return Err("wake cannot include text".into());
         }
-        return Ok(());
+        return Ok(ChatPreflight::Wake);
     }
-    if request
-        .get("target")
-        .is_some_and(|target| !target.is_string())
-    {
-        return Err(
-            "use 'target' CorrId string with 'r' and 'x' segments, not a non-string value".into(),
-        );
-    }
-    if request.get("target").is_none() && request.get("nonce").is_some() {
-        return Err("missing 'target' CorrId string; use 'target' with 'r' and 'x' segments and top-level 'nonce'".into());
-    }
-    if request
-        .get("text")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .is_empty()
-    {
-        return Err("missing 'text' field".into());
-    }
-    Ok(())
+    input_wire::chat_request(request, validate_id).map(|decoded| match decoded {
+        input_wire::ChatRequest::Prompt(text) => ChatPreflight::Prompt(text),
+        input_wire::ChatRequest::Correction { descriptor, text } => {
+            ChatPreflight::Correction { descriptor, text }
+        }
+    })
+}
+
+fn validate_id(id: &str) -> Result<(), String> {
+    crate::executor::gremlin::validate_gremlin_id(id)
+        .map(|_| ())
+        .map_err(|error| error.to_string())
 }
 
 pub(super) fn descriptor(request: &Value) -> Result<Descriptor, String> {
-    if is_chat(request) {
-        chat_preflight(request)?;
-    }
-    input_wire::descriptor(request, |id| {
-        crate::executor::gremlin::validate_gremlin_id(id)
-            .map(|_| ())
-            .map_err(|error| error.to_string())
-    })
+    input_wire::descriptor(request, validate_id)
 }
 
 pub(super) fn bound_error(request: &Value, message: &str) -> Value {
@@ -95,10 +92,8 @@ pub(super) fn command_action<'a>(
     }
 }
 
-pub(super) fn validate_wire(request: &Value) -> Result<(), Value> {
-    input_wire::required(request, "req_id")
-        .map(|_| ())
-        .map_err(|message| bound_error(request, &message))
+pub(super) fn validate_wire(request: &Value) -> Result<&str, Value> {
+    input_wire::required(request, "req_id").map_err(|message| bound_error(request, &message))
 }
 
 #[derive(Debug, Default)]
@@ -121,7 +116,7 @@ impl PendingReceipts {
     }
 
     pub(super) fn command<'a>(&self, request: &'a Value) -> Result<Command<'a>, Value> {
-        if self.len() >= 32 {
+        if self.len() >= RECEIPT_LIMIT {
             return Err(bound_error(request, "too many pending input receipts"));
         }
         input_wire::command(request).map_err(|message| bound_error(request, &message))
@@ -184,7 +179,7 @@ mod tests {
             );
         }
         assert!(pending.is_empty());
-        for i in 0..32 {
+        for i in 0..RECEIPT_LIMIT {
             pending.queued(json!(i));
         }
         assert_eq!(
@@ -209,40 +204,14 @@ mod tests {
             command_action(&invalid, &empty, 2),
             CommandAction::Reject(empty.command(&invalid).unwrap_err())
         );
-        assert_eq!(pending.len(), 32);
+        assert_eq!(pending.len(), RECEIPT_LIMIT);
     }
 
     #[test]
-    fn chat_preflight_preserves_precedence_even_without_target() {
-        let request = json!({"op":"chat", "nonce":7, "text":null});
-        let expected = "missing 'target' CorrId string; use 'target' with 'r' and 'x' segments and top-level 'nonce'";
-        assert_eq!(chat_preflight(&request).unwrap_err(), expected);
-        assert_eq!(descriptor(&request).unwrap_err(), expected);
-        for target in [Value::Null, json!(42), json!(false), json!([])] {
-            let request = json!({"op":"chat", "target":target, "text":null});
-            let expected =
-                "use 'target' CorrId string with 'r' and 'x' segments, not a non-string value";
-            assert_eq!(chat_preflight(&request).unwrap_err(), expected);
-            assert_eq!(descriptor(&request).unwrap_err(), expected);
-        }
-        for text in [
-            Value::Null,
-            json!(false),
-            json!(3),
-            json!(""),
-            json!([]),
-            json!({}),
-        ] {
-            assert_eq!(
-                chat_preflight(&json!({"op":"chat", "text":text})).unwrap_err(),
-                "missing 'text' field"
-            );
-        }
-        assert!(chat_preflight(&json!({"op":"chat", "text":" \n "})).is_ok());
-        assert!(chat_preflight(&json!({"op":"chat", "text":"fix", "context":"x"})).is_ok());
+    fn chat_preflight_validates_wakes_and_prompts() {
         for (request, accepted) in [
             (json!({"op":"chat", "wake":true}), true),
-            (json!({"op":"chat", "wake":false}), false),
+            (json!({"op":"chat", "wake":false, "text":"prompt"}), true),
             (json!({"op":"chat", "wake":true, "text":""}), false),
             (json!({"op":"chat", "wake":true, "text":"hello"}), false),
         ] {
@@ -344,7 +313,7 @@ mod tests {
             ),
             (
                 chat(Value::Null),
-                "use 'target' CorrId string with 'r' and 'x' segments, not a non-string value",
+                "missing or invalid 'target'; use 'target' CorrId string",
             ),
             (chat(json!("r:run")), "target CorrId requires 'x' segment"),
             (
@@ -401,7 +370,17 @@ mod tests {
                         );
                         continue;
                     }
-                    let actual = descriptor(&request).unwrap();
+                    let actual = if op == "chat" {
+                        let ChatPreflight::Correction { descriptor, text } =
+                            chat_preflight(&request).unwrap()
+                        else {
+                            panic!("expected correction");
+                        };
+                        assert_eq!(text, "fix");
+                        *descriptor
+                    } else {
+                        descriptor(&request).unwrap()
+                    };
                     drop(request);
                     assert_eq!(actual.run_id(), "run_1.child-2");
                     assert_eq!(actual.stage_run_id(), " invocation:β\\ ");
@@ -467,14 +446,14 @@ mod tests {
         let mut pending = PendingReceipts::new();
         assert!(pending.is_empty());
         let request = json!({"cmd":"message", "req_id":"r", "text":" fix "});
-        for i in 0..32 {
+        for i in 0..RECEIPT_LIMIT {
             assert!(pending.command(&request).is_ok());
             assert_eq!(
                 pending.queued(json!(i)),
-                (i, json!({"type":"queued", "req_id":i}))
+                (i as u64, json!({"type":"queued", "req_id":i}))
             );
         }
-        assert_eq!(pending.len(), 32);
+        assert_eq!(pending.len(), RECEIPT_LIMIT);
         for request in [request.clone(), json!({"stage_id":null})] {
             assert_eq!(
                 pending.command(&request).unwrap_err(),
@@ -486,8 +465,8 @@ mod tests {
             Some(json!({"type":"delivered", "req_id":0}))
         );
         assert!(pending.command(&request).is_ok());
-        assert_eq!(pending.len(), 31);
-        for token in 1..32 {
+        assert_eq!(pending.len(), RECEIPT_LIMIT - 1);
+        for token in 1..RECEIPT_LIMIT as u64 {
             assert_eq!(
                 pending.settled(token, Delivery::Delivered),
                 Some(json!({"type":"delivered", "req_id":token}))

@@ -132,6 +132,18 @@ fn status_from_exchange(
     })
 }
 
+/// Copilot API key: `GITHUB_COPILOT_API_KEY` then `COPILOT_API_KEY`.
+fn copilot_api_key() -> Option<String> {
+    std::env::var("GITHUB_COPILOT_API_KEY")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("COPILOT_API_KEY")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+}
+
 /// Read a nonblank GitHub access token from the environment.
 fn github_access_token_env(name: &str) -> Option<String> {
     std::env::var(name)
@@ -414,7 +426,7 @@ fn resolve_session(
 ) -> Result<(CopilotSession, CopilotTokenRefreshMiddleware), String> {
     // Pre-exchanged session credentials always take precedence over GitHub
     // credentials; static sessions never refresh (`i64::MAX` expiry).
-    if let Some(token) = crate::config::copilot_api_key() {
+    if let Some(token) = copilot_api_key() {
         let session = static_session(token);
         return Ok((session.clone(), static_session_middleware(session)));
     }

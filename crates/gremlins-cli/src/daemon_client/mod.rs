@@ -33,7 +33,7 @@ use std::{
     },
 };
 use tokio::sync::{mpsc, Mutex, RwLock};
-use transport::{BoxFuture, ReplyEnvelope, SessionTransport, SocketConnection, TransportState};
+use transport::{BoxFuture, ReplyEnvelope, SessionTransport, SocketConnection};
 
 const EVENT_CAPACITY: usize = 256;
 #[derive(Debug)]
@@ -59,6 +59,7 @@ pub(crate) enum SessionEvent {
         result: Result<Value, String>,
     },
 }
+#[derive(PartialEq)]
 pub(crate) struct LaunchOptions {
     pub(crate) definition: String,
     pub(crate) args: Vec<String>,
@@ -97,17 +98,12 @@ pub(crate) enum SessionRequest {
     CliStatus {
         id: String,
     },
-    CliRemove {
-        id: String,
-        purge: bool,
-    },
     Snapshot {
         id: String,
     },
     ResumeWithOptions {
         id: String,
         stage: Option<String>,
-        model: Option<String>,
     },
     ArtifactExists {
         id: String,
@@ -132,9 +128,6 @@ pub(crate) enum SessionRequest {
     Stop {
         id: String,
     },
-    Resume {
-        id: String,
-    },
     Background {
         action: String,
         id: Option<String>,
@@ -155,11 +148,6 @@ pub(crate) enum SessionRequest {
     Config {
         project_root: String,
     },
-    Launch {
-        project_root: String,
-        definition: String,
-        args: Vec<String>,
-    },
     Clear,
     Input {
         execution: Execution,
@@ -169,6 +157,19 @@ pub(crate) enum SessionRequest {
         request: Pin<Box<dyn Future<Output = Value> + Send>>,
     },
 }
+impl SessionRequest {
+    pub(crate) fn launch(project_root: String, definition: String, args: Vec<String>) -> Self {
+        Self::LaunchWithOptions(LaunchOptions {
+            project_root,
+            definition,
+            args,
+            ephemeral: false,
+            model: None,
+            log_level: None,
+        })
+    }
+}
+
 struct SocketTransport {
     control: SocketConnection,
     socket: SocketConnection,
@@ -176,15 +177,7 @@ struct SocketTransport {
     inputs: Mutex<HashMap<Execution, native_input::InputConnection>>,
 }
 impl SessionTransport for SocketTransport {
-    fn state(&self) -> BoxFuture<'_, TransportState> {
-        Box::pin(async {
-            TransportState {
-                session_id: self.id.clone(),
-                retired: false,
-            }
-        })
-    }
-    fn send(&self, request: Value, _epoch: u64) -> BoxFuture<'_, Result<ReplyEnvelope, String>> {
+    fn send(&self, request: Value) -> BoxFuture<'_, Result<ReplyEnvelope, String>> {
         Box::pin(async move {
             let mut value = self.socket.request(request).await?;
             let order = value
@@ -195,21 +188,11 @@ impl SessionTransport for SocketTransport {
             Ok(ReplyEnvelope { value, order })
         })
     }
-    fn request(&self, control: bool, request: Value) -> BoxFuture<'_, Result<Value, String>> {
-        Box::pin(async move {
-            if control {
-                self.control.request(request).await
-            } else {
-                self.socket.request(request).await
-            }
-        })
+    fn request(&self, request: Value) -> BoxFuture<'_, Result<Value, String>> {
+        Box::pin(self.control.request(request))
     }
-    fn open_subscription(
-        &self,
-        session: String,
-        request: Value,
-    ) -> BoxFuture<'_, Result<stream::Opened, String>> {
-        Box::pin(watch::open(session, request))
+    fn open_subscription(&self, request: Value) -> BoxFuture<'_, stream::OpenResult> {
+        Box::pin(watch::open(self.id.clone(), request))
     }
     fn enqueue_input(
         self: Arc<Self>,
@@ -272,6 +255,7 @@ impl Drop for Subscription {
 }
 /// Owns policy and lifecycle; every daemon operation crosses the same transport seam.
 pub(crate) struct DaemonSession {
+    id: String,
     transport: Arc<dyn SessionTransport>,
     chat: chat::ChatReader,
     events: Option<mpsc::Receiver<SessionEvent>>,
@@ -294,28 +278,31 @@ impl DaemonSession {
             Arc::new(SocketTransport {
                 control,
                 socket,
-                id,
+                id: id.clone(),
                 inputs: Mutex::new(HashMap::new()),
             }),
+            id,
             run,
             sender,
             events,
         ))
     }
     #[cfg(test)]
-    fn from_transport(transport: Arc<dyn SessionTransport>, run: String) -> Self {
+    fn from_transport(transport: Arc<dyn SessionTransport>, id: String, run: String) -> Self {
         let (sender, events) = mpsc::channel(EVENT_CAPACITY);
-        Self::build(transport, run, sender, events)
+        Self::build(transport, id, run, sender, events)
     }
     fn build(
         transport: Arc<dyn SessionTransport>,
+        id: String,
         run: String,
         sender: mpsc::Sender<SessionEvent>,
         events: mpsc::Receiver<SessionEvent>,
     ) -> Self {
         Self {
-            chat: chat::ChatReader::new(transport.clone(), run, sender.clone()),
+            chat: chat::ChatReader::new(run, sender.clone()),
             transport,
+            id,
             events: Some(events),
             sender,
             epoch: AtomicU64::new(0),
@@ -358,15 +345,7 @@ impl DaemonSession {
             if request["turn"].as_str().is_none() {
                 request["turn"] = json!(session.reserve_chat_turn());
             }
-            let identity = session.transport.state().await;
-            if identity.retired {
-                return Err(chat::RETIRED.into());
-            }
-            if let Err(error) = session.chat.ensure(epoch, &identity.session_id).await {
-                if error == chat::RETIRED {
-                    return Err(error);
-                }
-            }
+            session.chat.ensure(epoch).await?;
             let turn = request["turn"].as_str().map(str::to_owned);
             let send_guard = session.chat_send.read().await;
             if session.epoch.load(Ordering::SeqCst) != epoch
@@ -375,7 +354,7 @@ impl DaemonSession {
                 return Err(chat::RETIRED.into());
             }
             let wake = request["wake"] == true;
-            let mut response = session.transport.send(request, epoch).await?;
+            let response = session.transport.send(request).await?;
             drop(send_guard);
             if session.epoch.load(Ordering::SeqCst) != epoch
                 || session.retired.load(Ordering::SeqCst)
@@ -388,17 +367,8 @@ impl DaemonSession {
             if response.value["type"] != "error" && !empty_wake {
                 session
                     .chat
-                    .confirmed_ordered(
-                        epoch,
-                        &identity.session_id,
-                        &response.value,
-                        turn,
-                        response.order,
-                    )
+                    .confirmed_ordered(epoch, &session.id, &response.value, turn, response.order)
                     .await?;
-            }
-            if let Some(object) = response.value.as_object_mut() {
-                object.remove("__client_reply_order");
             }
             Ok(response.value)
         }
@@ -473,117 +443,94 @@ impl DaemonSession {
         if self.closed.load(Ordering::SeqCst) {
             return Err("session closed".into());
         }
-        let (control, request) = match operation {
-            // CLI probes distinguish daemon error replies from connection failures.
-            SessionRequest::CliStatus { id } => {
-                return self
-                    .transport
-                    .request(true, json!({"op":"status","id":id}))
-                    .await
-            }
-            SessionRequest::CliRemove { id, purge } => {
-                return self
-                    .transport
-                    .request(true, json!({"op":"rm","id":id,"purge":purge}))
-                    .await
-            }
-            SessionRequest::Version => {
-                return self.transport.request(true, json!({"op":"version"})).await
-            }
-            SessionRequest::LogLevel { id, level } => {
-                let mut request = json!({"op":"log_level"});
-                if let Some(id) = id {
-                    request["id"] = json!(id);
-                }
-                if let Some(level) = level {
-                    request["level"] = json!(level);
-                }
-                (true, request)
-            }
-            SessionRequest::Snapshot { id } => (true, json!({"op":"snapshot","id":id})),
-            SessionRequest::ResumeWithOptions { id, stage, model } => {
-                let mut request = json!({"op":"resume","id":id});
-                if let Some(stage) = stage {
-                    request["stage"] = json!(stage);
-                }
-                if let Some(model) = model {
-                    request["model"] = json!(model);
-                }
-                (true, request)
-            }
-            SessionRequest::ArtifactExists { id, uris, scope } => {
-                let mut request = json!({"op":"artifact","id":id,"exists":uris});
-                if let Some(scope) = scope {
-                    request["scope"] = json!(scope);
-                }
-                (true, request)
-            }
-            SessionRequest::ArtifactPut { id, uri, content } => (
-                true,
-                json!({"op":"artifact","id":id,"artifact":uri,"put":content}),
-            ),
-            SessionRequest::LaunchWithOptions(options) => (true, options.request(false)),
-            SessionRequest::ClearModel { project_root } => (
-                true,
-                json!({"op":"model","clear":true,"project_root":project_root}),
-            ),
-            SessionRequest::Remove { id, purge } => {
-                (true, json!({"op":"rm","id":id,"purge":purge}))
-            }
-            SessionRequest::Artifact { id, uri, json_path } => {
-                let mut request = json!({"op":"artifact","id":id});
-                if let Some(uri) = uri {
-                    request["artifact"] = json!(uri);
-                } else {
-                    request["list"] = json!(true);
-                }
-                if let Some(path) = json_path {
-                    request["json_path"] = json!(path);
-                }
-                (true, request)
-            }
-            SessionRequest::Config { project_root } => {
-                (true, json!({"op":"config","project_root":project_root}))
-            }
-            SessionRequest::Launch {
-                definition,
-                args,
-                project_root,
-            } => (
-                true,
-                json!({"op":"launch","definition":definition,"args":args,"project_root":project_root}),
-            ),
-            SessionRequest::Model => (false, json!({"op":"chat_model"})),
-            SessionRequest::SetModel {
-                model,
-                project_root,
-            } => (
-                true,
-                json!({"op":"model","model":model,"project_root":project_root}),
-            ),
+        let response = match operation {
+            SessionRequest::Model => self.transport.send(json!({"op":"chat_model"})).await?.value,
             SessionRequest::CancelChat { turn, mode } => {
-                (false, json!({"op":"cancel_chat","turn":turn,"mode":mode}))
+                self.transport
+                    .send(json!({"op":"cancel_chat","turn":turn,"mode":mode}))
+                    .await?
+                    .value
             }
-            SessionRequest::Stop { id } => (true, json!({"op":"stop","id":id})),
-            SessionRequest::Resume { id } => (true, json!({"op":"resume","id":id})),
             SessionRequest::Background { action, id } => {
                 let mut request = json!({"op":"background", "action":action});
                 if let Some(id) = id {
                     request["id"] = json!(id);
                 }
-                (false, request)
+                self.transport.send(request).await?.value
             }
-            SessionRequest::Compact => (false, json!({"op":"compact"})),
+            SessionRequest::Compact => self.transport.send(json!({"op":"compact"})).await?.value,
             SessionRequest::Clear => {
                 self.clear().await?;
-                return Ok(json!({"chat_run_id":self.chat_run_id().await}));
+                json!({"chat_run_id":self.chat_run_id().await})
             }
-            SessionRequest::Input { execution, command } => {
-                return self.input(execution, command).await
+            SessionRequest::Input { execution, command } => self.input(execution, command).await?,
+            SessionRequest::Chat { .. } => {
+                return Err("chat requests require asynchronous dispatch".into())
             }
-            SessionRequest::Chat { .. } => unreachable!(),
+            operation => {
+                let request = match operation {
+                    SessionRequest::CliStatus { id } => json!({"op":"status","id":id}),
+                    SessionRequest::Version => json!({"op":"version"}),
+                    SessionRequest::LogLevel { id, level } => {
+                        let mut request = json!({"op":"log_level"});
+                        if let Some(id) = id {
+                            request["id"] = json!(id);
+                        }
+                        if let Some(level) = level {
+                            request["level"] = json!(level);
+                        }
+                        request
+                    }
+                    SessionRequest::Snapshot { id } => json!({"op":"snapshot","id":id}),
+                    SessionRequest::ResumeWithOptions { id, stage } => {
+                        let mut request = json!({"op":"resume","id":id});
+                        if let Some(stage) = stage {
+                            request["stage"] = json!(stage);
+                        }
+                        request
+                    }
+                    SessionRequest::ArtifactExists { id, uris, scope } => {
+                        let mut request = json!({"op":"artifact","id":id,"exists":uris});
+                        if let Some(scope) = scope {
+                            request["scope"] = json!(scope);
+                        }
+                        request
+                    }
+                    SessionRequest::ArtifactPut { id, uri, content } => {
+                        json!({"op":"artifact","id":id,"artifact":uri,"put":content})
+                    }
+                    SessionRequest::LaunchWithOptions(options) => options.request(false),
+                    SessionRequest::ClearModel { project_root } => {
+                        json!({"op":"model","clear":true,"project_root":project_root})
+                    }
+                    SessionRequest::Remove { id, purge } => {
+                        json!({"op":"rm","id":id,"purge":purge})
+                    }
+                    SessionRequest::Artifact { id, uri, json_path } => {
+                        let mut request = json!({"op":"artifact","id":id});
+                        if let Some(uri) = uri {
+                            request["artifact"] = json!(uri);
+                        } else {
+                            request["list"] = json!(true);
+                        }
+                        if let Some(path) = json_path {
+                            request["json_path"] = json!(path);
+                        }
+                        request
+                    }
+                    SessionRequest::Config { project_root } => {
+                        json!({"op":"config","project_root":project_root})
+                    }
+                    SessionRequest::SetModel {
+                        model,
+                        project_root,
+                    } => json!({"op":"model","model":model,"project_root":project_root}),
+                    SessionRequest::Stop { id } => json!({"op":"stop","id":id}),
+                    _ => return Err("request requires session dispatch".into()),
+                };
+                self.transport.request(request).await?
+            }
         };
-        let response = self.transport.request(control, request).await?;
         check(&response)?;
         Ok(response)
     }
@@ -602,8 +549,9 @@ impl DaemonSession {
         let _send = self.chat_send.write().await;
         let response = self
             .transport
-            .request(false, json!({"op":"replace_chat"}))
-            .await?;
+            .send(json!({"op":"replace_chat"}))
+            .await?
+            .value;
         check(&response)?;
         let run = response["chat_run_id"]
             .as_str()

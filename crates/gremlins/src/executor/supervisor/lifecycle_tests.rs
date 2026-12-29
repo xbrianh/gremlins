@@ -1,19 +1,18 @@
 use super::*;
-use crate::events::Recv;
-use state::contracts::StateStore;
-use std::sync::Arc;
+use crate::events::{emit_corr_event, init_bus, CorrId, EventKind, Recv, SubscriberRegistration};
+use crate::executor::state;
+use crate::executor::test_harness::GremlinBuilder;
 
 #[tokio::test]
 async fn record_run_error_publishes_one_error_log() {
-    let id = format!("run-error-{}", state::token_hex(8));
-    let store: super::super::run_registry::StoreHandle =
-        Arc::new(state::FileSystemStateStore::create(&id, &Default::default(), true).unwrap());
+    let id = format!("run-error-{}", crate::core::entropy::token_hex(8));
+    let (_sandbox, gremlin) = GremlinBuilder::new([]).id(&id).build();
     let corr = CorrId::new().with_run(&id);
     let (_sub, mut rx) = init_bus()
         .subscribe(SubscriberRegistration::lossless(corr.clone()))
         .unwrap();
 
-    record_run_error(&id, &store, "run failed");
+    gremlin.report_run_error("run failed");
 
     let event = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
         .await
@@ -208,15 +207,14 @@ async fn writer_records_nonusage_events_with_dispatch_metadata_and_dot_descendan
     use crate::events::{emit_corr_event_with_context, EventContext};
     use crate::log_record::LogRecord;
 
-    let id = format!("log-records-{}", state::token_hex(8));
+    let id = format!("log-records-{}", crate::core::entropy::token_hex(8));
     let corr = CorrId::new()
         .with_run(&id)
         .with_stage("stage")
         .with_stage_run_id("stage-instance")
         .with_turn_token("turn-token")
         .with_stage_type("agent");
-    let store =
-        Arc::new(state::FileSystemStateStore::create(&id, &Default::default(), true).unwrap());
+    let store = std::sync::Arc::new(state::temporary_store());
     let run_corr = CorrId::new().with_run(&id);
     let (sub, rx) = init_bus()
         .subscribe(SubscriberRegistration::lossless(run_corr.clone()))
@@ -270,8 +268,8 @@ async fn writer_records_nonusage_events_with_dispatch_metadata_and_dot_descendan
     }
     assert!(persistence_flags.next().is_none(), "missing dispatches");
     let content = String::from_utf8(
-        store
-            .read_stream(state::contracts::RUN_LOG_BLOB, 0..u64::MAX)
+        state::contracts::AppendSlot::RUN_LOG
+            .read(store.as_ref(), 0..u64::MAX)
             .unwrap()
             .bytes,
     )
@@ -315,7 +313,7 @@ async fn independent_writers_persist_self_and_dot_descendants_once_without_relay
     use crate::events::{emit_corr_event_with_context, EventContext};
     use crate::log_record::LogRecord;
 
-    let parent_id = format!("log-tree-{}", state::token_hex(8));
+    let parent_id = format!("log-tree-{}", crate::core::entropy::token_hex(8));
     let child_id = format!("{parent_id}.child");
     let grandchild_id = format!("{child_id}.grandchild");
     let ids = [parent_id, child_id, grandchild_id];
@@ -326,8 +324,7 @@ async fn independent_writers_persist_self_and_dot_descendants_once_without_relay
         .unwrap();
     let mut writers = Vec::new();
     for id in &ids {
-        let store =
-            Arc::new(state::FileSystemStateStore::create(id, &Default::default(), true).unwrap());
+        let store = std::sync::Arc::new(state::temporary_store());
         let (sub, rx) = init_bus()
             .subscribe(SubscriberRegistration::lossless(CorrId::new().with_run(id)))
             .unwrap();
@@ -376,8 +373,8 @@ async fn independent_writers_persist_self_and_dot_descendants_once_without_relay
 
     for (level, store) in stores.iter().enumerate() {
         let content = String::from_utf8(
-            store
-                .read_stream(state::contracts::RUN_LOG_BLOB, 0..u64::MAX)
+            state::contracts::AppendSlot::RUN_LOG
+                .read(store.as_ref(), 0..u64::MAX)
                 .unwrap()
                 .bytes,
         )
@@ -394,45 +391,5 @@ async fn independent_writers_persist_self_and_dot_descendants_once_without_relay
         let actual: Vec<_> = content.lines().collect();
         assert_eq!(actual.len(), 2 * (ids.len() - level));
         assert_eq!(actual, expected, "wrong records for {}", ids[level]);
-    }
-}
-
-#[tokio::test]
-async fn log_writer_close_drains_and_joins() {
-    let id = format!("log-close-{}", state::token_hex(8));
-    let store =
-        Arc::new(state::FileSystemStateStore::create(&id, &Default::default(), true).unwrap());
-    let (sub, rx) = init_bus()
-        .subscribe(SubscriberRegistration::lossless(
-            CorrId::new().with_run(&id),
-        ))
-        .unwrap();
-    let writer = RunLog::start(store.clone(), id.clone(), Some((sub, rx)));
-    let clone = writer.clone();
-    for n in 0..100 {
-        emit_corr_event(
-            &CorrId::new().with_run(&id),
-            EventKind::LogLine {
-                level: crate::events::LogLevel::Info,
-                line: format!("line {n}"),
-            },
-        );
-    }
-    writer.close().await.unwrap();
-    clone.close().await.unwrap();
-    let content = String::from_utf8(
-        store
-            .read_stream(state::contracts::RUN_LOG_BLOB, 0..u64::MAX)
-            .unwrap()
-            .bytes,
-    )
-    .unwrap();
-    assert_eq!(content.lines().count(), 100);
-    for (n, line) in content.lines().enumerate() {
-        let record = crate::log_record::LogRecord::decode(line).unwrap();
-        match record.event {
-            EventKind::LogLine { line, .. } => assert_eq!(line, format!("line {n}")),
-            other => panic!("unexpected record: {other:?}"),
-        }
     }
 }

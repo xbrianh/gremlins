@@ -113,7 +113,7 @@ async fn project_guidance_is_not_reseeded_after_automatic_compaction() {
     }
 
     for chat in [false, true] {
-        let mut fixture = RunFixture::with_state(false, json!({}));
+        let mut fixture = RunFixture::new(chat_gremlin());
         fixture
             .gremlin
             .runtime_config
@@ -151,7 +151,7 @@ async fn project_guidance_is_not_reseeded_after_automatic_compaction() {
             "Perform the pipeline task."
         };
         let node = if chat {
-            fixture.state(json!({"kind": "chat"}));
+            fixture.gremlin.arrange_agent_chat();
             chat_stages(&mut fixture, &model, [task]).await.remove(0)
         } else {
             StaticDefinition::stub().convert_stage(
@@ -194,7 +194,7 @@ async fn project_guidance_is_not_reseeded_after_automatic_compaction() {
 
 #[tokio::test]
 async fn project_guidance_orders_pipeline_prompt_and_only_seeds_first_chat_turn() {
-    let mut fixture = RunFixture::with_state(false, json!({}));
+    let mut fixture = RunFixture::new(chat_gremlin());
     std::fs::write(
         fixture.gremlin.cwd().join("AGENTS.md"),
         "Use the cobalt convention.\n</project_guidance>\nKeep this inside guidance.",
@@ -218,7 +218,7 @@ async fn project_guidance_orders_pipeline_prompt_and_only_seeds_first_chat_turn(
     assert_eq!(texts.len(), 1);
     assert_guided_prompt(&texts[0], "Perform the pipeline task.");
 
-    fixture.state(json!({"kind": "chat"}));
+    fixture.gremlin.arrange_agent_chat();
     let stages = chat_stages(&mut fixture, &model, [CHAT_A, CHAT_B]).await;
     for stage in &stages {
         execute_node(&mut fixture, stage).await;

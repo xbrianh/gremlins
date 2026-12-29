@@ -317,9 +317,8 @@ fn result_text(request: &CapturedHttpRequest, call_id: &str) -> String {
 // from the assessor (which must not have run yet) or the rejection message.
 struct WriteAfterReminder {
     http: SequencedHttpClient,
-    state: std::sync::Weak<dyn crate::executor::state::contracts::StateStore + Send + Sync>,
+    observer: crate::executor::gremlin::ChatGptOutputObserver,
     calls: Arc<std::sync::atomic::AtomicUsize>,
-    main_state_dir: PathBuf,
 }
 
 impl HttpMiddleware for WriteAfterReminder {
@@ -331,10 +330,7 @@ impl HttpMiddleware for WriteAfterReminder {
     ) -> WasmBoxedFuture<'a, HttpResult<()>> {
         Box::pin(async move {
             let requests = self.http.requests();
-            let state = self.state.upgrade().expect("run still owns the state");
-            for uri in [REPORT, EMPTY, OPTIONAL] {
-                assert!(!state.is_registered(uri).await, "premature commit of {uri}");
-            }
+            let checkout = self.observer.assert_unpublished().await;
             if requests.len() != 2 {
                 return Ok(());
             }
@@ -363,10 +359,7 @@ impl HttpMiddleware for WriteAfterReminder {
                 assert!(
                     path.is_absolute() && path.ends_with(uri.trim_start_matches("artifact://"))
                 );
-                assert!(
-                    !path.starts_with(&self.main_state_dir),
-                    "not a checkout: {path:?}"
-                );
+                checkout.assert_output_outside_backing(path);
                 assert!(!path.exists(), "presence check created {path:?}");
                 assert_eq!(
                     reminder.contains(path.to_str().unwrap()) || reminder.contains(uri),
@@ -377,6 +370,7 @@ impl HttpMiddleware for WriteAfterReminder {
                     tokio::fs::write(path, text).await.unwrap();
                 }
             }
+            drop(checkout);
             Ok(())
         })
     }
@@ -388,12 +382,16 @@ async fn run_producer(
     model: &str,
     summaries: &[&str],
     calls: Arc<std::sync::atomic::AtomicUsize>,
-) -> (crate::executor::gremlin::Gremlin, Vec<CapturedHttpRequest>) {
+) -> (
+    crate::executor::gremlin::DirectRunResult,
+    PathBuf,
+    Vec<CapturedHttpRequest>,
+) {
     use crate::clients::client::{install_test_backend, Client};
     use crate::events::{subscribe_run, EventKind};
     use crate::executor::gremlin::{Gremlin, GremlinConfig};
 
-    let mut gremlin = Gremlin::init(
+    let gremlin = Gremlin::init(
         "gr-producer",
         fx.definition_path(),
         definition,
@@ -407,7 +405,8 @@ async fn run_producer(
     )
     .unwrap();
     // A same-named file outside the producer's artifact checkout must not satisfy Done.
-    fs::write(gremlin.cwd().join("report.txt"), "decoy").unwrap();
+    let expected_cwd = gremlin.cwd().to_path_buf();
+    fs::write(expected_cwd.join("report.txt"), "decoy").unwrap();
     let http = SequencedHttpClient::new(
         summaries
             .iter()
@@ -417,21 +416,19 @@ async fn run_producer(
     seed_oauth();
     let transport = DynHttpClient::new(http.clone()).with_middleware(WriteAfterReminder {
         http: http.clone(),
-        state: Arc::downgrade(&gremlin.state.store_handle()),
+        observer: gremlin.bind_chatgpt_output_observer(REPORT, EMPTY, OPTIONAL),
         calls,
-        main_state_dir: gremlin.state.state_dir().canonicalize().unwrap(),
     });
     let spec = Client::parse(model).unwrap();
     let backend =
         ChatGptBackend::build_with(spec.model(), &HashMap::new(), &IndexMap::new(), transport)
             .unwrap();
     install_test_backend(&spec.to_string(), backend);
-    let (_subscription, mut events) = subscribe_run(gremlin.id.as_str());
-    let exit = tokio::time::timeout(Duration::from_secs(30), gremlin.run(None))
+    let (_subscription, mut events) = subscribe_run(gremlin.id().as_str());
+    let result = tokio::time::timeout(Duration::from_secs(30), gremlin.run(None))
         .await
-        .expect("producer timed out")
-        .unwrap();
-    assert_eq!(exit, 0);
+        .expect("producer timed out");
+    assert_eq!(*result.outcome().as_ref().unwrap(), 0);
     let mut completions = Vec::new();
     while let Ok(event) = events.try_recv() {
         if let EventKind::Done { summary, .. } = event.kind() {
@@ -440,13 +437,10 @@ async fn run_producer(
     }
     assert_eq!(completions, [*summaries.last().unwrap()]);
     assert_eq!(http.requests().len(), summaries.len());
-    assert_eq!(
-        gremlin.state.content(REPORT, None).await.unwrap(),
-        "produced"
-    );
-    assert_eq!(gremlin.state.content(EMPTY, None).await.unwrap(), "");
-    assert!(!gremlin.state.is_registered(OPTIONAL).await);
-    (gremlin, http.requests())
+    assert_eq!(result.content(REPORT, None).await.unwrap(), "produced");
+    assert_eq!(result.content(EMPTY, None).await.unwrap(), "");
+    result.assert_artifact_registered(OPTIONAL, false).await;
+    (result, expected_cwd, http.requests())
 }
 
 #[tokio::test]
@@ -483,7 +477,7 @@ async fn nested_native_done_check_retries_same_conversation_through_public_run()
             }
         })
     });
-    let (gremlin, requests) = run_producer(
+    let (result, expected_cwd, requests) = run_producer(
         &fx,
         &definition,
         model,
@@ -494,20 +488,11 @@ async fn nested_native_done_check_retries_same_conversation_through_public_run()
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     assert!(result_text(&requests[2], "call_2").contains(DIAGNOSTIC));
     let missing = result_text(&requests[1], "call_1");
-    let committed_report = PathBuf::from(gremlin.state.data_uri(REPORT).await.unwrap());
-    let committed_empty = PathBuf::from(gremlin.state.data_uri(EMPTY).await.unwrap());
-    for ctx in observed.lock().unwrap().iter() {
-        assert_eq!(ctx.cwd, gremlin.cwd());
+    let contexts = std::mem::take(&mut *observed.lock().unwrap());
+    for ctx in &contexts {
+        assert_eq!(ctx.cwd, expected_cwd);
         for output in &ctx.outputs {
-            let committed = if output.uri == REPORT {
-                &committed_report
-            } else {
-                &committed_empty
-            };
-            assert_ne!(
-                &output.path, committed,
-                "assessor saw the main registry path"
-            );
+            result.assert_committed_file(&output.uri).await;
             assert!(output
                 .path
                 .ends_with(output.uri.trim_start_matches("artifact://")));
@@ -518,7 +503,7 @@ async fn nested_native_done_check_retries_same_conversation_through_public_run()
 
 fn reload(definition: &crate::definition::StaticDefinition) -> crate::definition::StaticDefinition {
     use crate::definition::{GremlinDefinition, StaticDefinition};
-    StaticDefinition::deserialize_owned(&definition.serialize().unwrap()).unwrap()
+    StaticDefinition::from_expanded_bytes(&definition.serialize().unwrap()).unwrap()
 }
 
 fn init_gremlin(
@@ -548,7 +533,7 @@ fn init_gremlin(
 /// Runs the gremlin against `transport`; returns the run result (stringified
 /// error) and the summaries of every emitted completion.
 async fn drive(
-    gremlin: &mut crate::executor::gremlin::Gremlin,
+    gremlin: crate::executor::gremlin::Gremlin,
     model: &str,
     transport: DynHttpClient,
 ) -> (Result<i32, String>, Vec<String>) {
@@ -560,10 +545,11 @@ async fn drive(
         ChatGptBackend::build_with(spec.model(), &HashMap::new(), &IndexMap::new(), transport)
             .unwrap();
     install_test_backend(&spec.to_string(), backend);
-    let (_subscription, mut events) = subscribe_run(gremlin.id.as_str());
+    let (_subscription, mut events) = subscribe_run(gremlin.id().as_str());
     let result = tokio::time::timeout(Duration::from_secs(30), gremlin.run(None))
         .await
         .expect("run timed out")
+        .into_outcome()
         .map_err(|e| e.to_string());
     let mut completions = Vec::new();
     while let Ok(event) = events.try_recv() {
@@ -584,19 +570,24 @@ async fn no_outputs_and_no_command_complete_without_executables() {
         .stage(AgentBuilder::new("inner").prompt("go").build().unwrap())
         .build()
         .unwrap();
+    let empty = tempfile::tempdir().unwrap();
     let definition = reload(
         &DefinitionBuilder::new("nested", crate::model_uri::ModelURI::parse(model).unwrap())
+            .bootstrap(
+                crate::builders::BootstrapBuilder::new()
+                    .env(format!(
+                        "env() {{ /usr/bin/env \"$@\"; }}\nexport PATH='{}'",
+                        empty.path().display()
+                    ))
+                    .build(),
+            )
             .stage(seq)
             .build()
             .unwrap(),
     );
-    let mut gremlin = init_gremlin(&fx, "gr-bare", &definition);
-    let empty = tempfile::tempdir().unwrap();
-    gremlin
-        .env
-        .insert("PATH".into(), empty.path().display().to_string());
+    let gremlin = init_gremlin(&fx, "gr-bare", &definition);
     let http = SequencedHttpClient::new([proposed_done("finished", 1)]);
-    let (result, completions) = drive(&mut gremlin, model, DynHttpClient::new(http.clone())).await;
+    let (result, completions) = drive(gremlin, model, DynHttpClient::new(http.clone())).await;
     assert_eq!(result, Ok(0));
     assert_eq!(completions, ["finished"]);
     assert_eq!(http.requests().len(), 1);
@@ -608,7 +599,7 @@ async fn standalone_reloaded_dsl_agent_checks_checkout_files() {
     assert!(!fx.is_skipped(), "git sandbox setup must succeed");
     let model = "chatgpt/gpt-standalone-dsl";
     let definition = reload(&producer_definition(model, |agent| agent));
-    let (_, requests) = run_producer(
+    let (_result, _expected_cwd, requests) = run_producer(
         &fx,
         &definition,
         model,

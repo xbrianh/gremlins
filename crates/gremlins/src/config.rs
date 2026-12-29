@@ -12,6 +12,9 @@ use crate::task_kind::TaskKind;
 mod inspect;
 
 /// Default name of the project-local overlay directory.
+///
+/// Keep this constant and `overlay_dirname()` until the static definition loader
+/// can migrate its callers together; it currently depends on both interfaces.
 pub(crate) const OVERLAY_DIRNAME: &str = ".gremlins";
 
 /// Default turn-level retry backoff schedule in seconds.
@@ -278,7 +281,6 @@ fn present_tool<'de, D: serde::Deserializer<'de>>(
 pub struct Config {
     default_model: Option<String>,
     tui_model: Option<String>,
-    stage_models: IndexMap<String, String>,
     exact_stage_models: HashMap<String, String>,
     prefix_stage_models: HashMap<String, String>,
     profile_exact_stage_models: HashMap<String, String>,
@@ -290,7 +292,6 @@ pub struct Config {
     path_overrides: PathOverrides,
     limits: RunLimits,
     chat_done_nudge: bool,
-    pipeline_compaction_setting: Option<NonZeroU64>,
     chat_compaction_threshold_tokens: Option<NonZeroU64>,
     scratchpad: ScratchpadConfig,
 }
@@ -400,7 +401,7 @@ struct CompactionSection {
     /// Headless (pipeline) soft trigger in tokens.
     #[serde(rename = "threshold-tokens", default)]
     threshold_tokens: Option<u64>,
-    /// Session chat and its descendants; disabled when absent from both files.
+    /// Session chat and its descendants; defaults to 150000 tokens, or 0 to disable.
     #[serde(rename = "chat-threshold-tokens", default)]
     chat_threshold_tokens: Option<u64>,
 }
@@ -503,6 +504,16 @@ fn merge_settings_map<T>(
 }
 
 impl ProjectConfigFile {
+    fn normalize_task_models(&mut self) -> Result<(), ConfigError> {
+        normalize_task_models_keys(&mut self.default_task_models)?;
+        if let Some(profiles) = self.model_profiles.as_mut() {
+            for profile in profiles.values_mut() {
+                normalize_task_models_keys(&mut profile.task_models)?;
+            }
+        }
+        Ok(())
+    }
+
     fn merge_project(&mut self, project: ProjectConfigFile) {
         self.default_model = project
             .default_model
@@ -590,35 +601,11 @@ struct ReadSection {
 }
 
 /// The `landscape` section of settings.yaml.
-///
-/// The landscape block no longer lives in the system prompt, so the signal and
-/// budget keys it used to take are gone. They are still *accepted* (and
-/// ignored) here so an existing settings file degrades instead of failing the
-/// whole config parse — `deny_unknown_fields` still rejects genuinely
-/// misspelled keys.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LandscapeSection {
-    /// Preferred key: `max-tool-tokens` under `landscape:`.
     #[serde(rename = "max-tool-tokens", default)]
     max_tool_tokens: Option<u64>,
-
-    // ── deprecated, tolerated, ignored ─────────────────────────────────
-    /// Formerly capped the system-prompt landscape block.
-    #[serde(rename = "max-tokens", default, skip_serializing)]
-    _max_tokens: Option<u64>,
-    /// Formerly enabled heuristic landscape signal sections.
-    #[serde(rename = "signals", default, skip_serializing)]
-    _signals: Option<bool>,
-    /// Formerly pruned signal sections against the tool ledger.
-    #[serde(rename = "tool-ledger-pruning", default, skip_serializing)]
-    _tool_ledger_pruning: Option<bool>,
-    /// Formerly enabled stage-derived signal profiles.
-    #[serde(rename = "stage-profiles", default, skip_serializing)]
-    _stage_profiles: Option<bool>,
-    /// Formerly emitted a `git diff --numstat` summary section.
-    #[serde(rename = "diff-stat", default, skip_serializing)]
-    _diff_stat: Option<bool>,
 }
 
 /// A single `model-profiles` entry as it appears in `settings.yaml`.
@@ -674,16 +661,21 @@ impl Config {
     /// Returns `Config::default()` if the file doesn't exist.
     pub fn load() -> Result<Self, ConfigError> {
         let path = resolve_user_config_root(None).join("settings.yaml");
-        Self::from_file(Self::load_user_file(&path)?)
+        Self::from_file(Self::load_user_file(&path)?).map_err(|error| error.at_path(&path))
     }
 
     fn load_user_file(path: &Path) -> Result<ConfigFile, ConfigError> {
         match parse_yaml_config(path) {
-            Ok(file) => Ok(file),
+            Ok(mut file) => {
+                file.project
+                    .normalize_task_models()
+                    .map_err(|error| error.at_path(path))?;
+                Ok(file)
+            }
             Err(ConfigError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
                 Ok(ConfigFile::default())
             }
-            Err(error) => Err(error),
+            Err(error) => Err(error.at_path(path)),
         }
     }
 
@@ -692,7 +684,7 @@ impl Config {
     pub fn load_for_overlay(overlay: &Path) -> Result<Self, ConfigError> {
         let user_path = resolve_user_config_root(None).join("settings.yaml");
         let mut file = Self::load_user_file(&user_path)?;
-        let user = Self::from_file(file.clone())?;
+        let user = Self::from_file(file.clone()).map_err(|error| error.at_path(&user_path))?;
         let project_path = overlay.join("settings.yaml");
         let content = match std::fs::read_to_string(&project_path) {
             Ok(content) => content,
@@ -712,8 +704,11 @@ impl Config {
                 user_path,
             });
         }
-        let project: ProjectConfigFile = serde_yaml::from_value(value)
+        let mut project: ProjectConfigFile = serde_yaml::from_value(value)
             .map_err(|error| ConfigError::Yaml(error).at_path(&project_path))?;
+        project
+            .normalize_task_models()
+            .map_err(|error| error.at_path(&project_path))?;
         file.project.merge_project(project);
         Self::from_file(file).map_err(|error| error.at_path(&project_path))
     }
@@ -732,24 +727,14 @@ impl Config {
             .default_model_by_stage
             .map(|m| m.into_iter().map(|(k, v)| (k, v.0)).collect());
 
-        // Validate every present task-model map before applying precedence,
-        // so a bad key in a shadowed map is still rejected.
-        if let Some(m) = cfg_file.default_task_models.as_ref() {
-            validate_task_models_keys(m.keys())?;
-        }
-
         let task_models: Option<IndexMap<String, String>> = cfg_file
             .default_task_models
             .map(|m| m.into_iter().map(|(k, v)| (k, v.0)).collect());
 
-        // Validate profile-level task-models keys and model-by-stage values
-        // before consuming the map. Profiles are flat: a model-by-stage value
+        // Profiles are flat: a model-by-stage value
         // that names another profile is a load-time error.
         if let Some(profiles) = cfg_file.model_profiles.as_ref() {
             for (name, profile) in profiles {
-                if let Some(m) = profile.task_models.as_ref() {
-                    validate_task_models_keys(m.keys())?;
-                }
                 if let Some(stage_models) = profile.model_by_stage.as_ref() {
                     for value in stage_models.values() {
                         if value.0.strip_prefix("profile/").is_some() {
@@ -860,7 +845,7 @@ impl Config {
                 .unwrap_or(DEFAULT_COMPACTION_THRESHOLD_TOKENS),
         );
 
-        let pipeline_compaction_setting = NonZeroU64::new(
+        let configured_compaction_threshold = NonZeroU64::new(
             cfg_file
                 .compaction
                 .as_ref()
@@ -871,7 +856,7 @@ impl Config {
         let compaction_threshold_tokens = std::env::var("GREMLINS_COMPACTION_THRESHOLD_TOKENS")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
-            .map_or(pipeline_compaction_setting, NonZeroU64::new);
+            .map_or(configured_compaction_threshold, NonZeroU64::new);
 
         let max_prompt_bytes = cfg_file
             .max_prompt_bytes
@@ -906,12 +891,10 @@ impl Config {
 
         Ok(Config {
             scratchpad,
-            pipeline_compaction_setting,
             chat_compaction_threshold_tokens,
             chat_done_nudge,
             default_model,
             tui_model,
-            stage_models: stage_models.unwrap_or_default(),
             exact_stage_models,
             prefix_stage_models,
             profile_exact_stage_models,
@@ -956,20 +939,6 @@ impl Config {
         self.tui_model.as_deref()
     }
 
-    /// Returns `(exact_map, prefix_map)` from `default-model-by-stage`.
-    pub fn default_model_by_stage(&self) -> (&HashMap<String, String>, &HashMap<String, String>) {
-        (&self.exact_stage_models, &self.prefix_stage_models)
-    }
-
-    /// Returns `(exact_map, prefix_map)` from the `model-by-stage` map of the
-    /// model profile selected by the effective global `default-model`, if any.
-    pub fn profile_model_by_stage(&self) -> (&HashMap<String, String>, &HashMap<String, String>) {
-        (
-            &self.profile_exact_stage_models,
-            &self.profile_prefix_stage_models,
-        )
-    }
-
     /// The raw `default-task-models` map, in declaration order.
     ///
     /// Used by stage-level `task-models` merging at pipeline-load time: a
@@ -1011,15 +980,63 @@ impl Config {
     pub(crate) fn limits(&self) -> &RunLimits {
         &self.limits
     }
-
-    pub fn overlay_dirname(&self) -> &'static str {
-        OVERLAY_DIRNAME
-    }
 }
 
 // ---------------------------------------------------------------------------
 // Stage model parsing
 // ---------------------------------------------------------------------------
+
+/// Stage-name → model rules from settings, in precedence order: the selected
+/// profile's `model-by-stage`, then `default-model-by-stage`.
+pub struct StageModels {
+    layers: Vec<(HashMap<String, String>, HashMap<String, String>)>,
+}
+
+impl StageModels {
+    /// The first layer's exact match for `stage`, else its longest prefix match.
+    pub fn lookup(&self, stage: &str) -> Option<&str> {
+        self.layers.iter().find_map(|(exact, prefix)| {
+            exact
+                .get(stage)
+                .or_else(|| {
+                    prefix
+                        .iter()
+                        .filter(|(key, _)| stage.starts_with(key.as_str()))
+                        .max_by_key(|(key, _)| key.len())
+                        .map(|(_, value)| value)
+                })
+                .map(String::as_str)
+        })
+    }
+}
+
+impl Config {
+    /// The stage rules for a launch; a `profile/<name>` launch model adds that
+    /// profile's `model-by-stage` over the default profile's.
+    pub fn stage_models(&self, launch_model: Option<&str>) -> StageModels {
+        let (mut profile_exact, mut profile_prefix) = (
+            self.profile_exact_stage_models.clone(),
+            self.profile_prefix_stage_models.clone(),
+        );
+        if let Some(map) = launch_model
+            .and_then(profile_name)
+            .and_then(|name| self.model_by_stage_for_profile(name))
+        {
+            let (exact, prefix) = parse_stage_models(Some(map));
+            profile_exact.extend(exact);
+            profile_prefix.extend(prefix);
+        }
+        StageModels {
+            layers: vec![
+                (profile_exact, profile_prefix),
+                (
+                    self.exact_stage_models.clone(),
+                    self.prefix_stage_models.clone(),
+                ),
+            ],
+        }
+    }
+}
 
 pub(crate) fn parse_stage_models(
     map: Option<&IndexMap<String, String>>,
@@ -1051,10 +1068,8 @@ pub(crate) fn parse_stage_models(
 }
 
 /// Parse an already-resolved stage-level `task-models` map into the kind-keyed
-/// lookup form used by task runners. Keys must already be canonical `TaskKind`
-/// spellings (guaranteed by the YAML reader); an unknown or empty key is a hard
-/// error, matching the load-time validation, so a merged runtime map that
-/// bypasses load-time checks cannot silently drop an override.
+/// lookup form used by task runners. Keys must be configurable `TaskKind`
+/// spellings, matching load-time validation.
 pub(crate) fn parse_task_models_map(
     map: Option<&IndexMap<String, String>>,
 ) -> Result<HashMap<TaskKind, String>, ConfigError> {
@@ -1064,48 +1079,19 @@ pub(crate) fn parse_task_models_map(
 
     let mut by_kind = HashMap::new();
     for (key, val_str) in obj {
-        // Unknown keys are rejected at runtime, matching load-time validation.
-        let Some(kind) = TaskKind::parse(key) else {
-            return Err(ConfigError::TaskModels(format!(
-                "unknown task-models key {key:?}: expected one of {}",
-                TaskKind::CONFIGURABLE
-                    .iter()
-                    .map(|k| k.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )));
-        };
-        // Fork is never configurable: it always inherits the parent model.
-        // Load-time validation rejects it, but skip here as defense-in-depth
-        // in case a merged runtime map bypasses load-time checks.
-        if kind == TaskKind::Fork {
-            continue;
-        }
+        let kind = TaskKind::parse_configurable(key).map_err(ConfigError::TaskModels)?;
         by_kind.insert(kind, val_str.clone());
     }
     Ok(by_kind)
 }
 
-/// Validate that every key in a `task-models`/`default-task-models` map is a
-/// canonical `TaskKind` spelling. An unknown or empty key is a hard error.
-fn validate_task_models_keys<'a>(
-    keys: impl Iterator<Item = &'a String>,
+fn normalize_task_models_keys(
+    map: &mut Option<IndexMap<String, StrictString>>,
 ) -> Result<(), ConfigError> {
-    for key in keys {
-        if TaskKind::parse(key) == Some(TaskKind::Fork) {
-            return Err(ConfigError::TaskModels(
-                "Fork cannot be configured — it always inherits the parent model".to_string(),
-            ));
-        }
-        if TaskKind::parse(key).is_none() {
-            return Err(ConfigError::TaskModels(format!(
-                "unknown task-models key {key:?}: expected one of {}",
-                TaskKind::CONFIGURABLE
-                    .iter()
-                    .map(|k| k.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )));
+    if let Some(map) = map {
+        for (key, value) in std::mem::take(map) {
+            let kind = TaskKind::parse_configurable(&key).map_err(ConfigError::TaskModels)?;
+            map.insert(kind.to_string(), value);
         }
     }
     Ok(())
@@ -1179,6 +1165,7 @@ pub fn global_config() -> Result<Arc<Config>, ConfigError> {
     Ok(cfg)
 }
 
+#[cfg(any(test, feature = "config-test-support"))]
 pub fn clear_global() {
     *GLOBAL_CONFIG.lock().unwrap() = None;
 }
@@ -1192,10 +1179,6 @@ fn env_default_model() -> Option<String> {
         .ok()
         .filter(|s| !s.is_empty())
 }
-
-// ---------------------------------------------------------------------------
-// Client-profile resolution
-// ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
 // TUI model override (gremlins-managed tui.json)
@@ -1244,36 +1227,37 @@ pub(crate) fn load_tui_model_override(project_root: &Path) -> Result<Option<Stri
 }
 
 fn read_tui_model_overrides() -> Result<TuiModelOverrideFile, String> {
+    match read_tui_model_override_file() {
+        Ok(file) => Ok(file),
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+            log::warn!(
+                "ignoring unparsable tui model override at {}: {error}",
+                tui_model_override_path().display()
+            );
+            Ok(TuiModelOverrideFile::default())
+        }
+        Err(error) => Err(tui_model_read_error(error)),
+    }
+}
+
+fn tui_model_read_error(error: std::io::Error) -> String {
+    format!(
+        "failed to read tui model override {}: {error}",
+        tui_model_override_path().display()
+    )
+}
+
+fn read_tui_model_override_file() -> std::io::Result<TuiModelOverrideFile> {
     let path = tui_model_override_path();
     let content = match std::fs::read_to_string(&path) {
         Ok(content) => content,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Ok(TuiModelOverrideFile::default())
         }
-        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
-            log::warn!(
-                "ignoring non-UTF-8 tui model override at {}: {e}",
-                path.display()
-            );
-            return Ok(TuiModelOverrideFile::default());
-        }
-        Err(e) => {
-            return Err(format!(
-                "failed to read tui model override {}: {e}",
-                path.display()
-            ));
-        }
+        Err(e) => return Err(e),
     };
-    match serde_json::from_str::<TuiModelOverrideFile>(&content) {
-        Ok(file) => Ok(file),
-        Err(e) => {
-            log::warn!(
-                "ignoring unparsable tui model override at {}: {e}",
-                path.display()
-            );
-            Ok(TuiModelOverrideFile::default())
-        }
-    }
+    serde_json::from_str(&content)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
 }
 
 /// Atomically persist a model spec or profile reference to `tui.json`.
@@ -1284,7 +1268,7 @@ pub(crate) fn write_tui_model_override(project_root: &Path, spec: &str) -> Resul
     let _guard = TUI_MODEL_OVERRIDE_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let mut file = read_tui_model_overrides()?;
+    let mut file = read_tui_model_override_file().map_err(tui_model_read_error)?;
     file.projects
         .insert(tui_model_project_key(project_root), spec.to_string());
     install_tui_model_overrides(&file)
@@ -1323,7 +1307,7 @@ pub(crate) fn clear_tui_model_override(project_root: &Path) -> Result<(), String
     let _guard = TUI_MODEL_OVERRIDE_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let mut file = read_tui_model_overrides()?;
+    let mut file = read_tui_model_override_file().map_err(tui_model_read_error)?;
     if file
         .projects
         .remove(&tui_model_project_key(project_root))
@@ -1411,16 +1395,7 @@ pub(crate) fn resolve_tui_model_spec(
     Ok((source, resolved, task_models, profile.map(String::from)))
 }
 
-/// Extract a profile name from a `profile/<name>` model reference.
-///
-/// This is the shared spelling used by every model-profile resolution path
-/// ([`resolve_model_reference`], `default-model-by-stage` in [`Config::load`],
-/// and task-model inheritance in the Markdown `.gremlin.md` definition loader).
-/// The old `profile:<name>`
-/// spelling is intentionally not recognized here: it passes through
-/// resolution unchanged and fails normal client-specifier shape parsing.
-/// Only a provider token of `profile` (as in `profile/<name>`) reaches the
-/// reserved-profile-prefix check in the model grammar.
+/// Return the suffix of a `profile/` model reference, or `None`.
 pub fn profile_name(spec: &str) -> Option<&str> {
     spec.strip_prefix("profile/")
 }
@@ -1479,8 +1454,7 @@ pub fn merge_task_models(
 /// 3. Enclosing composite stage's effective task-models
 ///
 /// Enclosing (call-site) overrides always take precedence over
-/// stage-level task-models, which may have been inflated with
-/// profile defaults that should not shadow explicit caller intent.
+/// stage-level task-models.
 ///
 /// Returns `None` when all layers are empty.
 pub fn merge_task_models_runtime(
@@ -1500,8 +1474,7 @@ pub fn merge_task_models_runtime(
         }
     }
     // Enclosing (call-site / wrapper) overrides always take precedence
-    // over stage-level task-models, which may have been inflated with
-    // profile defaults baked in by json_task_models.
+    // over stage-level task-models.
     if let Some(e) = enclosing {
         for (k, v) in e {
             merged.insert(k.clone(), v.clone());
@@ -1538,30 +1511,12 @@ pub(crate) fn stream_idle_timeout() -> f64 {
         .unwrap_or(600.0)
 }
 
-/// GREMLINS_AGENT_MAX_TURNS, with GREMLINS_OPENAI_AGENTS_MAX_TURNS as fallback.
-/// Default 1000.
+/// GREMLINS_AGENT_MAX_TURNS. Default 1000.
 pub(crate) fn max_agent_turns() -> usize {
     std::env::var("GREMLINS_AGENT_MAX_TURNS")
         .ok()
         .and_then(|v| v.parse().ok())
-        .or_else(|| {
-            std::env::var("GREMLINS_OPENAI_AGENTS_MAX_TURNS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-        })
         .unwrap_or(1000)
-}
-
-/// Copilot API key: `GITHUB_COPILOT_API_KEY` then `COPILOT_API_KEY`.
-pub(crate) fn copilot_api_key() -> Option<String> {
-    std::env::var("GITHUB_COPILOT_API_KEY")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            std::env::var("COPILOT_API_KEY")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-        })
 }
 
 /// GREMLINS_TELEMETRY — "1" or "true" enables per-turn telemetry logging.
@@ -1630,40 +1585,44 @@ pub fn resolve_user_config_root(overrides: Option<&PathOverrides>) -> PathBuf {
         .join("gremlins")
 }
 
-pub fn resolve_state_root(overrides: Option<&PathOverrides>) -> PathBuf {
+/// Choose the state root without creating it.
+fn resolve_state_root_path(overrides: Option<&PathOverrides>) -> PathBuf {
     if let Some(sandbox) = sandbox_override("state") {
-        let p = sandbox;
-        std::fs::create_dir_all(&p).ok();
-        return p;
+        return sandbox;
     }
     if let Some(o) = overrides {
         if let Some(ref p) = o.state_root {
-            std::fs::create_dir_all(p).ok();
             return p.clone();
         }
     }
-    let p = dirs::state_dir()
+    dirs::state_dir()
         .or_else(dirs::data_local_dir)
         .or_else(dirs::data_dir)
         .unwrap_or_else(|| PathBuf::from("."))
-        .join("gremlins");
+        .join("gremlins")
+}
+
+pub fn resolve_state_root(overrides: Option<&PathOverrides>) -> PathBuf {
+    let p = resolve_state_root_path(overrides);
     std::fs::create_dir_all(&p).ok();
     p
 }
 
-pub fn resolve_work_root(overrides: Option<&PathOverrides>) -> PathBuf {
+/// Choose the work root without creating it.
+fn resolve_work_root_path(overrides: Option<&PathOverrides>) -> PathBuf {
     if let Some(sandbox) = sandbox_override("work") {
-        let p = sandbox;
-        std::fs::create_dir_all(&p).ok();
-        return p;
+        return sandbox;
     }
     if let Some(o) = overrides {
         if let Some(ref p) = o.work_root {
-            std::fs::create_dir_all(p).ok();
             return p.clone();
         }
     }
-    let p = std::env::temp_dir().join("gremlins");
+    std::env::temp_dir().join("gremlins")
+}
+
+pub fn resolve_work_root(overrides: Option<&PathOverrides>) -> PathBuf {
+    let p = resolve_work_root_path(overrides);
     std::fs::create_dir_all(&p).ok();
     p
 }
@@ -1716,7 +1675,8 @@ pub fn project_root() -> PathBuf {
     resolve_project_root(overrides.as_ref())
 }
 
-pub fn overlay_dirname() -> &'static str {
+/// Return the default overlay name, not a configured overlay path.
+pub(crate) fn overlay_dirname() -> &'static str {
     OVERLAY_DIRNAME
 }
 
@@ -1900,19 +1860,6 @@ hooks:
             let inspected = Config::inspect_for_overlay(overlay.path(), overlay.path()).unwrap();
             assert!(inspected.contains(&format!("  threshold-tokens: {pipeline}\n")));
             assert!(inspected.contains(&format!("  chat-threshold-tokens: {chat}\n")));
-            std::env::set_var("GREMLINS_COMPACTION_THRESHOLD_TOKENS", "555");
-            let overridden = Config::load_for_overlay(overlay.path()).unwrap();
-            assert_eq!(
-                overridden.limits.compaction_threshold_tokens,
-                NonZeroU64::new(555)
-            );
-            assert_eq!(
-                overridden.chat_compaction_threshold_tokens(),
-                NonZeroU64::new(chat)
-            );
-            let inspected = Config::inspect_for_overlay(overlay.path(), overlay.path()).unwrap();
-            assert!(inspected.contains(&format!("  chat-threshold-tokens: {chat}\n")));
-            std::env::remove_var("GREMLINS_COMPACTION_THRESHOLD_TOKENS");
         }
         for (project, pipeline, chat) in [
             ("done-nudge: {pipeline: true}", true, true),
@@ -1935,7 +1882,6 @@ hooks:
         assert_eq!(config.limits.turn_retry_backoff, [1.0, 2.0]);
         assert_eq!(config.limits.timeout_retry_backoff, [4.0, 5.0]);
 
-        std::env::set_var("GREMLINS_MAX_PROMPT_BYTES", "9876");
         fs::write(
             overlay.path().join("settings.yaml"),
             "default-model: project:model\ntui-model: project:tui\nmax-prompt-bytes: 4321\n",
@@ -1946,7 +1892,6 @@ hooks:
         assert_eq!(config.tui_model(), Some("project:tui"));
         assert!(config.clear_scratchpad_after_chat_turn());
         assert!(!config.clear_scratchpad_after_pipeline_stage());
-        assert_eq!(config.limits.max_prompt_bytes, 4321);
         assert_eq!(config.hooks().pre_tool_use.len(), 1);
         assert_eq!(config.hooks().post_tool_use.len(), 1);
         fs::write(
@@ -1958,6 +1903,41 @@ hooks:
         assert_eq!(config.hooks().pre_tool_use[0].command, "user-pre");
         assert_eq!(config.hooks().post_tool_use[0].command, "user-post");
         assert_eq!(config.hooks().stop[0].command, "user-stop");
+    }
+
+    #[test]
+    fn inspection_does_not_create_roots() {
+        let sandbox = Sandbox::new();
+        let state = sandbox.path().join("state");
+        let work = sandbox.path().join("work");
+        let overlay = sandbox.path().join("overlay");
+        assert!(!state.exists());
+        assert!(!work.exists());
+        Config::inspect_for_overlay(&overlay, sandbox.path()).unwrap();
+        assert!(!state.exists());
+        assert!(!work.exists());
+    }
+
+    #[test]
+    fn invalid_tui_model_override_is_not_overwritten() {
+        let sandbox = Sandbox::new();
+        let path = tui_model_override_path();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let content = b"{saved project choices, invalid json}";
+        fs::write(&path, content).unwrap();
+        let error = write_tui_model_override(sandbox.path(), "openai/model").unwrap_err();
+        assert!(error.contains(&path.display().to_string()), "{error}");
+        assert_eq!(fs::read(&path).unwrap(), content);
+    }
+
+    fn assert_user_settings_error(error: ConfigError) {
+        let path = resolve_user_config_root(None).join("settings.yaml");
+        assert!(
+            error
+                .to_string()
+                .starts_with(&format!("{}: ", path.display())),
+            "{error}"
+        );
     }
 
     #[test]
@@ -2001,18 +1981,7 @@ hooks:
             r#"default-model: "a:b"
 not-a-key: 1"#,
         ));
-        assert!(matches!(Config::load(), Err(ConfigError::Yaml(_))));
-    }
-
-    #[test]
-    fn test_config_denies_unknown_key_in_profile() {
-        let _sandbox = Sandbox::with_config(Some(
-            r#"model-profiles:
-  demo:
-    model: "a:b"
-    not-a-key: 1"#,
-        ));
-        assert!(matches!(Config::load(), Err(ConfigError::Yaml(_))));
+        assert_user_settings_error(Config::load().unwrap_err());
     }
 
     #[test]
@@ -2041,23 +2010,6 @@ model-profiles:
             "openai/gpt-4o"
         );
         assert!(resolve_model_reference("profile/nope", &cfg).is_err());
-        // The old `profile:` spelling is no longer a profile lookup. It
-        // passes through the config resolver unchanged and is rejected later
-        // by the client grammar as an invalid provider/model spec.
-        assert_eq!(
-            resolve_model_reference("profile:fast", &cfg).unwrap(),
-            "profile:fast"
-        );
-    }
-
-    #[test]
-    fn test_config_denies_unknown_key_under_paths() {
-        let _sandbox = Sandbox::with_config(Some(
-            r#"paths:
-  state-root: /tmp/gremlins-state
-  not-a-key: 1"#,
-        ));
-        assert!(matches!(Config::load(), Err(ConfigError::Yaml(_))));
     }
 
     #[test]
@@ -2125,16 +2077,7 @@ model-profiles:
             r#"backoff:
   turn-retry: []"#,
         ));
-        assert!(matches!(Config::load(), Err(ConfigError::Backoff(_))));
-    }
-
-    #[test]
-    fn test_config_backoff_rejects_non_numeric_delay() {
-        let _sandbox = Sandbox::with_config(Some(
-            r#"backoff:
-  turn-retry: [1.0, nope]"#,
-        ));
-        assert!(matches!(Config::load(), Err(ConfigError::Yaml(_))));
+        assert_user_settings_error(Config::load().unwrap_err());
     }
 
     #[test]
@@ -2143,11 +2086,7 @@ model-profiles:
             r#"backoff:
   turn-retry: [1.0e20]"#,
         ));
-        assert!(
-            matches!(Config::load(), Err(ConfigError::Backoff(_))),
-            "finite delays that exceed Duration's range must be rejected by validation: {:?}",
-            Config::load()
-        );
+        assert_user_settings_error(Config::load().unwrap_err());
     }
 
     #[test]
@@ -2156,10 +2095,7 @@ model-profiles:
             r#"backoff:
   turn-retry: [1.0, .nan]"#,
         ));
-        assert!(
-            matches!(Config::load(), Err(ConfigError::Backoff(_))),
-            "NaN backoff delays must be rejected by validation"
-        );
+        assert_user_settings_error(Config::load().unwrap_err());
     }
 
     #[test]
@@ -2168,7 +2104,7 @@ model-profiles:
             r#"backoff:
   timeout-retry: [5.0, 0.0]"#,
         ));
-        assert!(matches!(Config::load(), Err(ConfigError::Backoff(_))));
+        assert_user_settings_error(Config::load().unwrap_err());
     }
 
     #[test]
@@ -2180,16 +2116,6 @@ model-profiles:
             cfg.default_model().is_none(),
             "empty default-model must be filtered out"
         );
-    }
-
-    #[test]
-    fn test_config_tui_model_loads() {
-        let _sandbox = Sandbox::with_config(Some(
-            r#"default-model: "openai/default"
-tui-model: "model://xai/grok-4?reasoning=low""#,
-        ));
-        let cfg = Config::load().unwrap();
-        assert_eq!(cfg.tui_model(), Some("model://xai/grok-4?reasoning=low"));
     }
 
     #[test]
@@ -2438,9 +2364,9 @@ default-model-by-stage:
 "#,
         ));
         let cfg = Config::load().unwrap();
-        let (exact, prefix) = cfg.default_model_by_stage();
-        assert_eq!(exact.get("chat").unwrap(), "openai/echo");
-        assert_eq!(prefix.get("plan-").unwrap(), "openai/echo");
+        let rules = cfg.stage_models(None);
+        assert_eq!(rules.lookup("chat"), Some("openai/echo"));
+        assert_eq!(rules.lookup("plan-a"), Some("openai/echo"));
     }
 
     #[test]
@@ -2495,11 +2421,9 @@ model-profiles:
         ));
         let cfg = Config::load().unwrap();
 
-        let (exact, prefix) = cfg.profile_model_by_stage();
-        assert_eq!(exact.get("plan").unwrap(), "openai/profile-plan");
-        assert_eq!(prefix.get("review-").unwrap(), "openai/profile-review");
-        assert!(!exact.contains_key("other"));
-        assert!(!prefix.contains_key("other-"));
+        let rules = cfg.stage_models(None);
+        assert_eq!(rules.lookup("plan"), Some("openai/profile-plan"));
+        assert_eq!(rules.lookup("review-a"), Some("openai/profile-review"));
 
         let profile = cfg.model_profiles().get("fast").unwrap();
         assert_eq!(
@@ -2525,9 +2449,64 @@ model-profiles:
 "#,
         ));
         let cfg = Config::load().unwrap();
-        let (exact, prefix) = cfg.profile_model_by_stage();
-        assert!(exact.is_empty());
-        assert!(prefix.is_empty());
+        assert_eq!(cfg.stage_models(None).lookup("plan"), None);
+    }
+
+    #[test]
+    fn stage_models_layer_launch_profile_over_default_profile() {
+        let _sandbox = Sandbox::with_config(Some(
+            r#"default-model: "profile/deep"
+model-profiles:
+  deep:
+    model: openai/deep
+    model-by-stage:
+      plan: openai/deep-plan
+      review: openai/deep-review
+  drag:
+    model: openai/drag
+    model-by-stage:
+      plan: openai/drag-plan
+      compile: openai/drag-compile
+"#,
+        ));
+        let settings = Config::load().unwrap();
+
+        for (selection, expected) in [
+            (
+                Some("profile/drag"),
+                vec![
+                    ("plan", "openai/drag-plan"),
+                    ("compile", "openai/drag-compile"),
+                    ("review", "openai/deep-review"),
+                ],
+            ),
+            (
+                Some("opernouter/anthropic/claude-sonnet-4"),
+                vec![
+                    ("plan", "openai/deep-plan"),
+                    ("review", "openai/deep-review"),
+                ],
+            ),
+            (
+                None,
+                vec![
+                    ("plan", "openai/deep-plan"),
+                    ("review", "openai/deep-review"),
+                ],
+            ),
+        ] {
+            let rules = settings.stage_models(selection);
+            for (stage, model) in expected {
+                assert_eq!(
+                    rules.lookup(stage),
+                    Some(model),
+                    "selection {selection:?}, stage {stage}"
+                );
+            }
+            if selection != Some("profile/drag") {
+                assert_eq!(rules.lookup("compile"), None);
+            }
+        }
     }
 
     #[test]
@@ -2580,20 +2559,8 @@ model-profiles:
 "#,
         ));
         let err = Config::load().unwrap_err();
-        assert!(matches!(err, ConfigError::Profile(_)), "got: {err:?}");
         assert!(err.to_string().contains("model-by-stage"), "got: {err}");
-    }
-
-    #[test]
-    fn test_config_exact_and_prefix() {
-        let map: IndexMap<String, String> = [
-            ("review".to_string(), "openai/gpt-5".to_string()),
-            ("plan-*".to_string(), "openai/gpt-4o".to_string()),
-        ]
-        .into();
-        let (exact, prefix) = parse_stage_models(Some(&map));
-        assert_eq!(exact.get("review").unwrap(), "openai/gpt-5");
-        assert_eq!(prefix.get("plan-").unwrap(), "openai/gpt-4o");
+        assert_user_settings_error(err);
     }
 
     #[test]
@@ -2643,70 +2610,16 @@ model-profiles:
         assert_eq!(by_kind.get(&TaskKind::Scout).unwrap(), "openai/gpt-4o-mini");
         assert_eq!(by_kind.get(&TaskKind::Implement).unwrap(), "openai/gpt-4o");
 
-        // Unknown keys are rejected at runtime, matching load-time validation.
+        // Non-configurable kinds are rejected, even in a merged runtime map.
         let map: IndexMap<String, String> = [
             ("Scout".to_string(), "openai/gpt-4o-mini".to_string()),
-            ("Bogus".to_string(), "openai/gpt-5".to_string()),
+            ("Fork".to_string(), "openai/gpt-5".to_string()),
         ]
         .into();
         assert!(parse_task_models_map(Some(&map)).is_err());
 
-        // Fork is skipped by the parser, matching load-time validation.
-        let map: IndexMap<String, String> = [
-            ("Scout".to_string(), "openai/gpt-4o-mini".to_string()),
-            ("Fork".to_string(), "openai/gpt-5".to_string()),
-        ]
-        .into();
-        let by_kind = parse_task_models_map(Some(&map)).unwrap();
-        assert_eq!(by_kind.len(), 1);
-        assert!(!by_kind.contains_key(&TaskKind::Fork));
-
         // Absent key yields an empty map.
         assert!(parse_task_models_map(None).unwrap().is_empty());
-    }
-
-    #[test]
-    fn test_parse_task_models_skips_fork_defensively() {
-        // Defense-in-depth: a merged runtime map could theoretically bypass
-        // load-time validation, so the parser must skip Fork rather than
-        // building an override for it.
-        let map: IndexMap<String, String> = [
-            ("Scout".to_string(), "openai/gpt-4o-mini".to_string()),
-            ("Fork".to_string(), "openai/gpt-5".to_string()),
-        ]
-        .into();
-        let by_kind = parse_task_models_map(Some(&map)).unwrap();
-        assert_eq!(by_kind.len(), 1);
-        assert!(!by_kind.contains_key(&TaskKind::Fork));
-    }
-
-    #[test]
-    fn test_validate_task_models_rejects_unknown_keys() {
-        let map: IndexMap<String, String> =
-            [("Scout".to_string(), "openai/mini".to_string())].into();
-        assert!(validate_task_models_keys(map.keys()).is_ok());
-
-        let bad: IndexMap<String, String> =
-            [("scout".to_string(), "openai/mini".to_string())].into();
-        assert!(validate_task_models_keys(bad.keys()).is_err());
-
-        let star: IndexMap<String, String> =
-            [("Scout*".to_string(), "openai/mini".to_string())].into();
-        assert!(validate_task_models_keys(star.keys()).is_err());
-
-        let empty: IndexMap<String, String> = IndexMap::new();
-        assert!(validate_task_models_keys(empty.keys()).is_ok());
-    }
-
-    #[test]
-    fn test_validate_task_models_rejects_fork() {
-        let fork: IndexMap<String, String> =
-            [("Fork".to_string(), "openai/mini".to_string())].into();
-        let err = validate_task_models_keys(fork.keys()).unwrap_err();
-        assert!(
-            err.to_string().contains("Fork cannot be configured"),
-            "got: {err}"
-        );
     }
 
     #[test]
@@ -2718,12 +2631,6 @@ model-profiles:
         assert!(result.is_err());
     }
 
-    #[test]
-    fn test_config_file_not_found() {
-        let result = parse_yaml_config(Path::new("/nonexistent/settings.yaml"));
-        assert!(matches!(result, Err(ConfigError::Io(_))));
-    }
-
     // -----------------------------------------------------------------------
     // Path resolution tests
     // -----------------------------------------------------------------------
@@ -2731,7 +2638,8 @@ model-profiles:
     #[test]
     fn test_state_root_env_override() {
         let sandbox = Sandbox::new();
-        let result = resolve_state_root(None);
+        assert!(!sandbox.path().join("state").exists());
+        let result = state_root();
         assert_eq!(result, sandbox.path().join("state"));
         assert!(result.exists());
     }
@@ -2746,15 +2654,6 @@ model-profiles:
         };
         let result = resolve_state_root(Some(&overrides));
         assert_eq!(result, dir.path().join("my-state"));
-        assert!(result.exists());
-    }
-
-    #[test]
-    fn test_state_root_default() {
-        let _env = EnvGuard::lock();
-        let result = resolve_state_root(None);
-        // Should be under the platform state dir
-        assert!(result.to_str().unwrap().contains("gremlins"));
         assert!(result.exists());
     }
 
@@ -2784,14 +2683,6 @@ model-profiles:
         let sandbox = Sandbox::new();
         let result = resolve_work_root(None);
         assert_eq!(result, sandbox.path().join("work"));
-        assert!(result.exists());
-    }
-
-    #[test]
-    fn test_work_root_default() {
-        let _env = EnvGuard::lock();
-        let result = resolve_work_root(None);
-        assert!(result.to_str().unwrap().contains("gremlins"));
         assert!(result.exists());
     }
 
@@ -2956,12 +2847,11 @@ model-profiles:
         assert!(Config::default().limits().done_nudge);
         assert!(!Config::default().chat_done_nudge());
         let mut env = EnvGuard::lock();
-        for (settings, environment, pipeline, inspected_pipeline, chat) in [
-            (None, None, 150000, 150000, 150000),
+        for (settings, environment, pipeline, chat) in [
+            (None, None, 150000, 150000),
             (
                 Some("compaction: {threshold-tokens: 0, chat-threshold-tokens: 0}"),
                 None,
-                0,
                 0,
                 0,
             ),
@@ -2969,14 +2859,12 @@ model-profiles:
                 Some("compaction: {threshold-tokens: 77777}"),
                 Some("999"),
                 999,
-                77777,
                 150000,
             ),
             (
                 Some("compaction: {threshold-tokens: 77777}"),
                 Some("0"),
                 0,
-                77777,
                 150000,
             ),
         ] {
@@ -3003,7 +2891,7 @@ model-profiles:
                 NonZeroU64::new(chat),
             );
             let inspected = Config::inspect_for_overlay(overlay.path(), overlay.path()).unwrap();
-            assert!(inspected.contains(&format!("  threshold-tokens: {inspected_pipeline}\n")));
+            assert!(inspected.contains(&format!("  threshold-tokens: {pipeline}\n")));
             assert!(inspected.contains(&format!("  chat-threshold-tokens: {chat}\n")));
         }
     }

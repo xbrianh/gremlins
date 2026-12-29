@@ -1,12 +1,15 @@
 //! Control-plane log policies exercised against live, blocked exec runs.
 #![allow(clippy::await_holding_lock)]
 
-use super::{spawn_test_actor, TestRegistry};
+use super::{test_registry, TestRegistry};
 use crate::events::{self, CorrId, EventKind, LogLevel, ReceiverHalf, RunLogLevel};
-use crate::executor::{gremlin::Gremlin, state, supervisor};
+use crate::executor::{
+    gremlin::{log_policy_fixture, Gremlin, GremlinView},
+    supervisor,
+};
 use crate::test_support::Sandbox;
-use serde_json::{json, Value};
-use std::{fs, path::PathBuf, time::Duration};
+use serde_json::json;
+use std::{fs, io::Read, path::PathBuf, time::Duration};
 
 struct Gate {
     release_file: PathBuf,
@@ -84,11 +87,6 @@ async fn ready(rx: &mut ReceiverHalf<EventKind>, id: &str) {
     );
 }
 
-fn state_json(id: &str) -> Value {
-    let dir = Gremlin::from(id).unwrap().state.state_dir();
-    serde_json::from_slice(&fs::read(dir.join("state.json")).unwrap()).unwrap()
-}
-
 fn probe(id: &str, info: bool, debug: bool) -> Vec<String> {
     let (_sub, mut rx) = events::subscribe_run(id);
     for (level, line) in [
@@ -120,15 +118,13 @@ fn probe(id: &str, info: bool, debug: bool) -> Vec<String> {
 }
 
 fn persisted(id: &str, expected: &[String]) {
-    use crate::executor::state::contracts::StateStore;
-    let store = state::FileSystemStateStore::open(id).unwrap();
-    let text = String::from_utf8(
-        store
-            .read_stream(state::contracts::RUN_LOG_BLOB, 0..u64::MAX)
-            .unwrap()
-            .bytes,
-    )
-    .unwrap();
+    let view = GremlinView::from(id).unwrap();
+    let mut text = String::new();
+    view.open_log()
+        .unwrap()
+        .unwrap()
+        .read_to_string(&mut text)
+        .unwrap();
     let seen: Vec<_> = text
         .lines()
         .filter_map(
@@ -160,11 +156,10 @@ async fn completed(rx: &mut ReceiverHalf<EventKind>) {
 async fn launch_default_info_and_explicit_warn_filter_bus_and_persisted_log() {
     let sandbox = Sandbox::new();
     let gate = Gate::new(&sandbox);
-    let (registry, _shutdown) = spawn_test_actor().await;
+    let (registry, _shutdown) = test_registry().await;
     for level in [None, Some("warn")] {
         let id = gate.launch(&registry, level).await;
-        let data = state_json(&id);
-        assert_eq!(data.get("log_level"), level.map(|_| json!("warn")).as_ref());
+        log_policy_fixture::assert_saved_log_level(&id, level);
         assert_eq!(
             events::run_log_level(&id),
             if level.is_some() {
@@ -201,7 +196,7 @@ fn snapshot(dir: &std::path::Path) -> std::collections::BTreeMap<PathBuf, Option
 async fn invalid_launch_log_level_has_no_side_effects() {
     let sandbox = Sandbox::new();
     let gate = Gate::new(&sandbox);
-    let (registry, _shutdown) = spawn_test_actor().await;
+    let (registry, _shutdown) = test_registry().await;
     let before = snapshot(&sandbox.join(""));
     for level in [
         json!("trace"),
@@ -264,20 +259,26 @@ async fn stop_waits_for_resume_launch_and_stops_the_resumed_run() {
         std::sync::Arc::new(crate::config::Config::default()),
     )
     .unwrap();
-    let id = gremlin.id.to_string();
-    gremlin
-        .state
-        .patch(&[], json!({"status": "running"}).as_object().unwrap());
-    let (registry, _shutdown) = spawn_test_actor().await;
-    let resume_guard = registry.acquire_id_lock(&id).await;
+    let id = gremlin.id().to_string();
+    gremlin.arrange_running_resume();
+    let (registry, _shutdown) = test_registry().await;
+    let resume_lock = registry.lock_inactive(&id).await.unwrap();
     let request = json!({"id": id});
     let mut stop = std::pin::pin!(supervisor::handle_stop(&request, &registry));
     let first_poll = futures::poll!(&mut stop);
 
     registry
-        .launch_run(gremlin, "wait".into(), None, "sleep".into(), false)
-        .await;
-    drop(resume_guard);
+        .launch_locked(
+            resume_lock,
+            gremlin,
+            "wait".into(),
+            None,
+            "sleep".into(),
+            false,
+            None,
+        )
+        .await
+        .unwrap();
 
     let response = match first_poll {
         std::task::Poll::Ready(response) => response,
@@ -299,16 +300,12 @@ async fn resumed_run_is_running_with_active_stage_from_persisted_state() {
     child.wait().unwrap();
 
     for rewind in [false, true] {
-        let (registry, _shutdown) = spawn_test_actor().await;
+        let (registry, _shutdown) = test_registry().await;
         let id = gate.launch(&registry, None).await;
         let response = supervisor::handle_stop(&json!({"id": id}), &registry).await;
         assert_eq!(response["type"], "ok", "{response}");
-        let dir = Gremlin::from(id.as_str()).unwrap().state.state_dir();
-        let mut data = state_json(&id);
-        data["pid"] = json!(dead_pid);
-        data["started_at"] = json!("1970-01-01T00:00:00Z");
-        data["pid_recorded_at"] = json!("1970-01-01T00:00:00Z");
-        state::write_state(&dir, data.as_object().unwrap()).unwrap();
+        let started_at = "1970-01-01T00:00:00Z";
+        log_policy_fixture::seed_stopped_process(&id, dead_pid, started_at);
 
         let (_sub, mut rx) = events::subscribe_run(&id);
         let mut request = json!({"id": id});
@@ -319,15 +316,15 @@ async fn resumed_run_is_running_with_active_stage_from_persisted_state() {
         assert_eq!(response["type"], "ok", "{response}");
         ready(&mut rx, &id).await;
 
-        let persisted = Gremlin::from(id.as_str()).unwrap();
-        assert_eq!(persisted.status_view().status, "running");
+        let persisted = GremlinView::from(id.as_str()).unwrap();
         assert!(persisted
             .active_invocations()
             .iter()
             .any(|invocation| invocation.stage == "gate"));
-        let data = state_json(&id);
-        assert_eq!(data["pid"], std::process::id());
-        assert_eq!(data["started_at"], "1970-01-01T00:00:00Z");
+        let status = persisted.status_view();
+        assert_eq!(status.status, "running");
+        assert_eq!(status.common_json()["pid"], std::process::id());
+        assert_eq!(status.started_at, started_at);
         let response = supervisor::handle_stop(&json!({"id": id}), &registry).await;
         assert_eq!(response["type"], "ok", "{response}");
     }
@@ -337,21 +334,13 @@ async fn resumed_run_is_running_with_active_stage_from_persisted_state() {
 async fn resume_restores_policy_and_finish_and_stop_remove_only_exact_entry() {
     let sandbox = Sandbox::new();
     let gate = Gate::new(&sandbox);
-    let (registry, _shutdown) = spawn_test_actor().await;
+    let (registry, _shutdown) = test_registry().await;
     let original = gate.launch(&registry, Some("warn")).await;
     let response = supervisor::handle_stop(&json!({"id": original}), &registry).await;
     assert_eq!(response["type"], "ok", "{response}");
-    let parent = format!("gr-policy-{}", state::token_hex(8));
+    let parent = format!("gr-policy-{}", crate::core::entropy::token_hex(8));
     let child = format!("{parent}.child");
-    let dir = sandbox.join(format!("state/{child}-0001"));
-    let old_dir = Gremlin::from(original.as_str()).unwrap().state.state_dir();
-    // Keep committed definition revisions and registry blobs with the stopped run.
-    fs::rename(&old_dir, &dir).unwrap();
-    let mut data: Value =
-        serde_json::from_slice(&fs::read(dir.join("state.json")).unwrap()).unwrap();
-    data["id"] = json!(child);
-    data["status"] = json!("stopped");
-    state::write_state(&dir, data.as_object().unwrap()).unwrap();
+    log_policy_fixture::copy_stopped_attempt_to_child(&original, &child);
     events::set_run_log_level(&parent, RunLogLevel::Debug);
     for stop in [true, false] {
         assert_eq!(events::run_log_level(&child), RunLogLevel::Debug);
@@ -387,30 +376,19 @@ async fn resume_restores_policy_and_finish_and_stop_remove_only_exact_entry() {
 
 #[tokio::test]
 async fn chat_finish_closes_log_and_removes_exact_policy() {
-    use std::collections::HashMap;
     let sandbox = Sandbox::new();
-    let (registry, _shutdown) = spawn_test_actor().await;
-    let parent = format!("chat-policy-{}", state::token_hex(8));
+    let (registry, _shutdown) = test_registry().await;
+    let parent = format!("chat-policy-{}", crate::core::entropy::token_hex(8));
     let id = format!("{parent}.child");
-    let gremlin = supervisor::create_chat_gremlin(
+    let gremlin = crate::executor::gremlin::Gremlin::arrange_dotted_chat_log_policy(
         &id,
         &super::model("openai/true"),
-        "helpful",
         &sandbox.join("project"),
-        &HashMap::new(),
-        std::sync::Arc::new(crate::config::Config::default()),
-    )
-    .unwrap();
-    let mut fields = serde_json::Map::new();
-    fields.insert("log_level".into(), json!("warn"));
-    gremlin.state.patch(&[], &fields);
+    );
+    gremlin.arrange_saved_warn();
     events::set_run_log_level(&parent, RunLogLevel::Debug);
     let gremlin = registry
-        .register_chat_gremlin(
-            id.clone(),
-            gremlin,
-            crate::clients::cancel::CancelToken::new(),
-        )
+        .register_chat_for_test(gremlin, crate::clients::cancel::CancelToken::new())
         .await;
     assert_eq!(events::run_log_level(&id), RunLogLevel::Warn);
     let expected = probe(&id, false, false);
@@ -436,7 +414,7 @@ async fn dispatch_changes_live_policy_and_persists_it() {
     use tokio::io::BufReader;
     let sandbox = Sandbox::new();
     let gate = Gate::new(&sandbox);
-    let (registry, _shutdown) = spawn_test_actor().await;
+    let (registry, _shutdown) = test_registry().await;
     let id = gate.launch(&registry, None).await;
     let sessions = Arc::new(Mutex::new(HashMap::new()));
     let (client, server) = tokio::net::UnixStream::pair().unwrap();
@@ -468,7 +446,7 @@ async fn dispatch_changes_live_policy_and_persists_it() {
         .unwrap();
         assert_eq!(response, expected);
     }
-    assert_eq!(state_json(&id)["log_level"], "warn");
+    log_policy_fixture::assert_saved_log_level(&id, Some("warn"));
     let expected = probe(&id, false, false);
     let response = supervisor::handle_stop(&json!({"id": id}), &registry).await;
     assert_eq!(response["type"], "ok", "{response}");
@@ -480,25 +458,19 @@ async fn dispatch_changes_live_policy_and_persists_it() {
 async fn failed_level_write_preserves_live_and_saved_policy() {
     let sandbox = Sandbox::new();
     let gate = Gate::new(&sandbox);
-    let (registry, _shutdown) = spawn_test_actor().await;
+    let (registry, _shutdown) = test_registry().await;
     let id = gate.launch(&registry, Some("warn")).await;
-    let lock = Gremlin::from(id.as_str())
-        .unwrap()
-        .state
-        .state_dir()
-        .join("state.json.lock");
-    fs::remove_file(&lock).unwrap();
-    fs::create_dir(&lock).unwrap();
+    let fault = crate::executor::gremlin::block_checkpoint_writes(&id);
     let response =
         supervisor::ops::handle_log_level(&json!({"id": id, "level": "debug"}), &registry).await;
-    fs::remove_dir(lock).unwrap();
+    drop(fault);
     assert_eq!(response["type"], "error", "{response}");
     assert!(response["message"]
         .as_str()
         .unwrap()
         .contains("persist log level"));
     assert_eq!(events::run_log_level(&id), RunLogLevel::Warn);
-    assert_eq!(state_json(&id)["log_level"], "warn");
+    log_policy_fixture::assert_saved_log_level(&id, Some("warn"));
     let response = supervisor::handle_stop(&json!({"id": id}), &registry).await;
     assert_eq!(response["type"], "ok", "{response}");
 }

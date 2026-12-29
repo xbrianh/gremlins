@@ -7,6 +7,38 @@ use crate::definition::chat::ChatDefinition;
 use rig_core::completion::Usage;
 use rig_core::test_utils::MockStreamEvent as E;
 
+#[tokio::test]
+async fn chat_turn_fails_when_conversation_cannot_be_published() {
+    let fixture = RunFixture::new(chat_gremlin());
+    fixture.gremlin.arrange_agent_chat();
+    let stage = "chat-0001";
+    let scope = fixture
+        .gremlin
+        .begin_agent_conversation(stage)
+        .await
+        .unwrap();
+    let mut conversation = test_ctx(None).prepopulated_conversation;
+    conversation.set_next_prompt("Explain how conversation history is saved.");
+    conversation.finalize(
+        1,
+        "Each completed turn is published as a conversation artifact.",
+        &[],
+        None,
+    );
+
+    let block = crate::executor::gremlin::block_checkpoint_writes(fixture.gremlin.id());
+    let result = fixture
+        .gremlin
+        .persist_agent_conversation(&scope, conversation.as_ref(), stage)
+        .await;
+    drop(block);
+    let error = result.unwrap_err().to_string();
+    assert!(
+        error.contains("artifact://conversation/0001.json"),
+        "{error}"
+    );
+}
+
 pub(super) struct RequestBackend(Scripted);
 
 impl RequestBackend {
@@ -59,7 +91,7 @@ pub(super) fn request_backend(turns: usize) -> Arc<RequestBackend> {
 }
 
 pub(super) async fn execute_node(fixture: &mut RunFixture, node: &ExecutorStage) {
-    let invocation = StageInvocation::enter(fixture.gremlin.id.as_str(), node.name(), "agent");
+    let invocation = StageInvocation::enter(fixture.gremlin.id().as_str(), node.name(), "agent");
     fixture.execute(node, &invocation).await.unwrap();
 }
 
@@ -68,19 +100,22 @@ pub(super) async fn chat_stages<'a>(
     model: &ModelURI,
     prompts: impl IntoIterator<Item = &'a str>,
 ) -> Vec<ExecutorStage> {
-    let mut chat = ChatDefinition::new(
-        "chat".into(),
-        "chat.yaml".into(),
-        model.clone(),
-        "Answer the operator.".into(),
-    );
+    let mut chat = ChatDefinition::new("chat".into(), "chat.yaml".into(), model.clone());
     let mut stages = Vec::new();
     for prompt in prompts {
-        chat.set_pending(prompt, model, "Answer the operator.", None);
+        chat.set_pending(
+            prompt,
+            model,
+            "Answer the operator.",
+            None,
+            None,
+            Vec::new(),
+        )
+        .unwrap();
         stages.push(chat.next_stage().await.unwrap());
     }
     // Execution uses the installed definition's chat-lifetime cache key.
-    fixture.gremlin.definition = Box::new(chat);
+    fixture.gremlin.set_fixture_definition(Box::new(chat));
     stages
 }
 
@@ -94,7 +129,7 @@ async fn render_conversation(params: &mut RunParams) -> Vec<Message> {
     let conversation = &mut params.prepopulated_conversation;
     conversation.set_next_prompt(&params.prompt);
     let system = params.system_prompt.clone();
-    let script = conversation.render_turn(false, system).await.unwrap();
+    let script = conversation.render_turn(system).await.unwrap();
     let mut messages = script.messages;
     messages.push(script.next_user_prompt);
     messages

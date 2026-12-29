@@ -1,5 +1,6 @@
 //! Raw daemon startup and version handshake, below the session boundary.
 use std::{
+    io::ErrorKind,
     os::fd::{FromRawFd, IntoRawFd},
     path::Path,
 };
@@ -21,8 +22,8 @@ pub(super) async fn connect(ensure: bool) -> Result<UnixStream, String> {
 async fn connect_at(state_root: &Path, ensure: bool) -> Result<UnixStream, String> {
     match socket::connect_socket(state_root).await {
         Ok(stream) => return Ok(stream),
-        Err(error) if ensure && socket_unavailable(&error) => {}
-        Err(error) => return Err(error),
+        Err(error) if ensure && socket_unavailable(error.kind()) => {}
+        Err(error) => return Err(error.to_string()),
     }
     loop {
         match GremlinsDaemonLock::try_acquire(state_root)? {
@@ -31,25 +32,16 @@ async fn connect_at(state_root: &Path, ensure: bool) -> Result<UnixStream, Strin
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                 match socket::connect_socket(state_root).await {
                     Ok(stream) => return Ok(stream),
-                    Err(error) if socket_unavailable(&error) => continue,
-                    Err(error) => return Err(error),
+                    Err(error) if socket_unavailable(error.kind()) => continue,
+                    Err(error) => return Err(error.to_string()),
                 }
             }
         }
     }
 }
 
-fn socket_unavailable(error: &str) -> bool {
-    [
-        "Connection refused",
-        "connection refused",
-        "ECONNREFUSED",
-        "No such file",
-        "ENOENT",
-        "not found",
-    ]
-    .iter()
-    .any(|text| error.contains(text))
+fn socket_unavailable(kind: ErrorKind) -> bool {
+    matches!(kind, ErrorKind::ConnectionRefused | ErrorKind::NotFound)
 }
 
 async fn spawn_and_wait(lock: GremlinsDaemonLock, state_root: &Path) -> Result<UnixStream, String> {
@@ -75,7 +67,9 @@ async fn spawn_and_wait(lock: GremlinsDaemonLock, state_root: &Path) -> Result<U
         Ok(Ok(0)) => "executor daemon exited before binding".to_owned(),
         Ok(Ok(_)) if line.trim() == "ready" => {
             drop(lock);
-            return socket::connect_socket(state_root).await;
+            return socket::connect_socket(state_root)
+                .await
+                .map_err(|error| error.to_string());
         }
         Ok(Ok(_)) => format!(
             "unexpected daemon stdout: {:?} (expected \"ready\")",
@@ -105,14 +99,7 @@ pub(super) async fn check_version(stream: &mut UnixStream) -> Result<(), String>
         .ok_or("executor closed connection")?;
     if response["type"] == "error" {
         let message = response["message"].as_str().unwrap_or("");
-        return Err(if message.contains("unknown op") {
-            format!(
-                "version mismatch: CLI is {}, daemon is too old to report its version",
-                gremlins::VERSION
-            )
-        } else {
-            format!("version check failed: {message}")
-        });
+        return Err(format!("version check failed: {message}"));
     }
     let version = response["version"].as_str().ok_or(
         "version check failed: daemon returned an unrecognized response (no version field)",
@@ -135,8 +122,7 @@ mod tests {
     async fn connect_only_does_not_create_state_or_lock() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("missing");
-        let error = connect_at(&root, false).await.unwrap_err();
-        assert!(socket_unavailable(&error), "{error}");
+        connect_at(&root, false).await.unwrap_err();
         assert!(!root.exists());
     }
 }

@@ -12,32 +12,30 @@ use tokio::net::unix::OwnedReadHalf;
 use tokio::sync::mpsc;
 
 use super::input_rules::{self, bound_error, CommandAction, PendingReceipts};
-use super::input_wire::Command;
+use super::input_wire::{Command, Descriptor};
 use super::rpc::ReplyWriter;
 use super::run_registry::RunRegistry;
-use super::session_task::{bind_global, BoundInput, SessionTaskHandle};
-use crate::clients::execution_input::{Delivery, InputControl, InputSender, Receipt};
+use super::session_task::{bind_global, BindInputError, BoundInput, SessionTaskHandle};
+use crate::clients::execution_input::{Delivery, Receipt};
 
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 // Intentional daemon-wide backpressure: bound total retained one-shot work
 // across all sessions, even when peers keep executions unsettled.
-static CORRECTIONS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(32);
+static CORRECTIONS: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(input_rules::RECEIPT_LIMIT);
 
-fn command(command: Command<'_>, sender: &InputSender) -> Result<Receipt, String> {
-    let (req_id, control) = match command {
-        Command::Message { req_id, text } => {
-            return sender
-                .try_send(req_id.to_owned(), text.to_owned())
-                .map_err(|e| e.to_string());
+pub(super) fn binding_error(request: &Value, error: BindInputError) -> Value {
+    let message = match error {
+        BindInputError::Message(message) => message,
+        BindInputError::NotOwned(run_id) => {
+            if request.get("op").and_then(Value::as_str) == Some("chat") {
+                format!("target {run_id}: not owned by this session")
+            } else {
+                "chat input requires its owning session".into()
+            }
         }
-        Command::Pause { req_id } => (req_id, InputControl::Pause),
-        Command::Step { req_id } => (req_id, InputControl::Step),
-        Command::Resume { req_id } => (req_id, InputControl::Resume),
-        Command::Bail { req_id, reason } => (req_id, InputControl::Bail(reason.map(str::to_owned))),
     };
-    sender
-        .try_control(req_id.to_owned(), control)
-        .map_err(|e| e.to_string())
+    input_rules::error(request, &message)
 }
 
 struct WriterTask(tokio::task::JoinHandle<()>);
@@ -56,10 +54,13 @@ pub(crate) async fn handle_input(
 ) {
     let bound = match async {
         input_rules::validate_wire(request)?;
+        let descriptor = input_rules::descriptor(request)
+            .map_err(|message| input_rules::error(request, &message))?;
         match owner {
-            Some(owner) => owner.bind_input(request).await,
-            None => bind_global(request, registry).await,
+            Some(owner) => owner.bind_input(descriptor).await,
+            None => bind_global(descriptor, registry).await,
         }
+        .map_err(|error| binding_error(request, error))
     }
     .await
     {
@@ -71,7 +72,7 @@ pub(crate) async fn handle_input(
     };
     let output = writer.clone();
     tokio::select! {
-        _ = writer.closed() => { bound.release_claim(); }
+        _ = writer.closed() => { bound.close(); }
         _ = serve_bound_io(request, &bound, reader, move |frame| {
             let output = output.clone();
             async move { output.write_json_line(&frame).await }
@@ -79,40 +80,35 @@ pub(crate) async fn handle_input(
     }
 }
 
-/// Enqueue exactly once while holding ownership, then release even on rejection.
-fn correction(request: &Value, bound: &BoundInput) -> Result<Receipt, Value> {
-    let result = bound.enqueue(|sender| {
-        sender
-            .try_send(
-                request
-                    .get("req_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned(),
-                request
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned(),
-            )
-            .map_err(|error| error.to_string())
-    });
-    bound.release_claim();
+/// Enqueue exactly once while the binding is open, then close even on rejection.
+fn correction(
+    request: &Value,
+    req_id: &str,
+    text: &str,
+    bound: &BoundInput,
+) -> Result<Receipt, Value> {
+    let result = bound.enqueue(Command::Message { req_id, text });
+    bound.close();
     result.map_err(|error| bound_error(request, &error))
 }
 
 pub(super) async fn handle_correction(
     request: &Value,
+    descriptor: Descriptor,
+    text: &str,
     owner: &SessionTaskHandle,
     writer: &ReplyWriter,
 ) {
-    if let Err(frame) = input_rules::validate_wire(request) {
-        tokio::select! {
-            _ = writer.closed() => {},
-            _ = tokio::time::timeout(WRITE_TIMEOUT, writer.write_json_line(&frame)) => {},
+    let req_id = match input_rules::validate_wire(request) {
+        Ok(req_id) => req_id,
+        Err(frame) => {
+            tokio::select! {
+                _ = writer.closed() => {},
+                _ = tokio::time::timeout(WRITE_TIMEOUT, writer.write_json_line(&frame)) => {},
+            }
+            return;
         }
-        return;
-    }
+    };
     let permit = match CORRECTIONS.try_acquire() {
         Ok(permit) => permit,
         Err(_) => {
@@ -125,8 +121,11 @@ pub(super) async fn handle_correction(
         }
     };
     let result = async {
-        let bound = owner.bind_input(request).await?;
-        correction(request, &bound)
+        let bound = owner
+            .bind_input(descriptor)
+            .await
+            .map_err(|error| binding_error(request, error))?;
+        correction(request, req_id, text, &bound)
     }
     .await;
     let receipt_request = serde_json::json!({"req_id": request.get("req_id")});
@@ -162,20 +161,13 @@ where
     let acknowledged = tokio::select! {
         biased;
         _ = bound.closed() => false,
-        _ = bound.sender.closed() => false,
+        _ = bound.revoked() => false,
         result = tokio::time::timeout(WRITE_TIMEOUT, write(input_rules::input_bound(request))) => matches!(result, Ok(Ok(()))),
     };
     if acknowledged {
-        serve_pending_io(
-            Some(bound),
-            Some(reader),
-            None,
-            bound.sender.closed(),
-            write,
-        )
-        .await;
+        serve_pending_io(Some(bound), Some(reader), None, bound.revoked(), write).await;
     }
-    bound.release_claim();
+    bound.close();
 }
 
 /// The sole receipt settlement loop, used by both stream and one-shot input.
@@ -245,7 +237,7 @@ async fn serve_pending_io<R, W, F>(
             _ = &mut revoked, if !drain_output && bound.is_some() => {
                 // Preserve original incorporation results, including races with revocation.
                 drain_output = true;
-                bound.unwrap().release_claim();
+                bound.unwrap().close();
                 while let Some((token, delivery)) = pending.next().await {
                     if let Some(frame) = receipts.settled(token, delivery) {
                         if output.try_send(frame).is_err() { break; }
@@ -257,11 +249,11 @@ async fn serve_pending_io<R, W, F>(
                 break;
             }
             _ = output.closed() => break,
-            result = async { crate::executor::socket::read_json_line(reader.as_mut().unwrap()).await }, if reader.is_some() => {
-                let request = match result { Ok(Some(request)) if !drain_output => request, _ => break };
+            result = async { crate::executor::socket::read_json_line(reader.as_mut().unwrap()).await }, if !drain_output && reader.is_some() => {
+                let request = match result { Ok(Some(request)) => request, _ => break };
                 let decoded = match input_rules::command_action(&request, &receipts, output.capacity()) {
                     CommandAction::Detach => {
-                        bound.unwrap().release_claim();
+                        bound.unwrap().close();
                         if output.try_send(serde_json::json!({"type":"detached"})).is_err() { break; }
                         drain_output = true;
                         continue;
@@ -273,7 +265,7 @@ async fn serve_pending_io<R, W, F>(
                         continue;
                     }
                 };
-                match bound.unwrap().enqueue(|sender| command(decoded, sender)) {
+                match bound.unwrap().enqueue(decoded) {
                     Ok(receipt) => {
                         let (token, frame) = receipts.queued(request.get("req_id").cloned().unwrap_or(Value::Null));
                         if output.try_send(frame).is_err() { break; }
@@ -287,7 +279,7 @@ async fn serve_pending_io<R, W, F>(
         }
     }
     if let Some(bound) = bound {
-        bound.release_claim();
+        bound.close();
     }
     drop(output);
     // Disconnect stops publication; a connected, detached peer still gets final receipts.

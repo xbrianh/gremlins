@@ -4,7 +4,7 @@ use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 use gremlins::config;
 // The crate-level `gremlins::config` module already binds the name `config`,
 // so import the provider-credential helpers from `clients::config` under an
@@ -16,7 +16,7 @@ use gremlins::core::discovery;
 use gremlins::core::proc::run_shell_async;
 use gremlins::definition::{ExecutorStage, GremlinDefinition, StaticDefinition};
 use gremlins::executor::gremlin::{
-    list_runs, system_env, validate_gremlin_id, DefinitionReadError, Gremlin, GremlinStatus,
+    list_runs, system_env, validate_gremlin_id, GremlinStatus, GremlinView, LandPreparation,
 };
 use gremlins::executor::socket::{self, GremlinsDaemonLock};
 use gremlins::executor::supervisor;
@@ -122,30 +122,21 @@ enum Cmds {
     },
     /// Resume a stopped or bailed gremlin from its last recorded stage.
     ///
-    /// After an explicit resume --model replacement, omitting --model reuses that
-    /// frozen model selection. Otherwise launch-time resolution is unchanged.
-    /// History is immutable; ordinary resume keeps artifacts, while --stage forks
-    /// and preserves the parent.
+    /// The run keeps its definition snapshot. Ordinary resume keeps artifacts,
+    /// while --stage forks and preserves the parent.
     Resume {
         /// Gremlin id to resume.
         id: String,
         /// Fork from this top-level stage and rerun onward, preserving the parent.
         #[arg(long)]
         stage: Option<String>,
-        /// Replace all model-selection pins for remaining or rerun work.
-        ///
-        /// Accepts model://provider/model, provider/model, or profile/<name>.
-        /// Replaces definition, stage, composite, and task-model selections.
-        /// Profiles select exact stage, then longest prefix, then profile default.
-        /// Installs new task mappings; unmapped tasks use the effective stage model.
-        /// Completed history is unchanged.
-        #[arg(long)]
-        model: Option<String>,
     },
-    /// Re-snapshot a gremlin's definition from its .gremlin.md or expanded .json file.
+    /// Write a gremlin's definition snapshot to a new file, as expanded JSON.
     Snapshot {
-        /// Gremlin id whose definition snapshot to refresh.
+        /// Gremlin id whose definition snapshot to write.
         id: String,
+        /// Destination file; an existing file is never overwritten.
+        path: PathBuf,
     },
     /// Read or write a gremlin's artifacts.
     Artifact {
@@ -217,7 +208,8 @@ enum Cmds {
         #[arg(long, value_name = "ID")]
         stage_run_id: Option<String>,
     },
-    /// Remove a gremlin's filesystem assets.
+    /// Remove a gremlin's assets and best-effort purge confirmed state attempts.
+    /// Ambiguous or unsafe entries remain; see daemon warnings.
     Clean {
         /// Gremlin id to clean.
         id: String,
@@ -225,7 +217,7 @@ enum Cmds {
         #[arg(long)]
         keep: bool,
     },
-    /// Remove a gremlin and all its filesystem assets.
+    /// Remove a gremlin's workspace and scratchpad, preserving closed state by default.
     Rm {
         /// Gremlin id to remove.
         #[arg(required_unless_present = "all")]
@@ -233,7 +225,8 @@ enum Cmds {
         /// Remove every gremlin in a terminal state (done/stopped/orphaned).
         #[arg(long, conflicts_with = "id")]
         all: bool,
-        /// Fully delete the state directory (default: preserve state with a closed marker).
+        /// Best-effort delete confirmed state attempts; retain ambiguous or unsafe entries.
+        /// See daemon warnings (default: preserve state with a closed marker).
         #[arg(long)]
         purge: bool,
     },
@@ -400,10 +393,8 @@ async fn run_cli(cli: Cli, scope: Option<std::ffi::OsString>) {
         Some(Cmds::Ls { here }) => ls(here).await,
         Some(Cmds::Info { id }) => info(&id).await,
         Some(Cmds::Stop { id }) => stop(&id).await,
-        Some(Cmds::Resume { id, stage, model }) => {
-            resume(&id, stage.as_deref(), model.as_deref()).await
-        }
-        Some(Cmds::Snapshot { id }) => snapshot(&id).await,
+        Some(Cmds::Resume { id, stage }) => resume(&id, stage.as_deref()).await,
+        Some(Cmds::Snapshot { id, path }) => snapshot(&id, &path).await,
         Some(Cmds::Artifact { id, exists, .. }) if !exists.is_empty() => {
             exists_cmd(&id, &exists, scope).await
         }
@@ -538,14 +529,7 @@ async fn version_cmd() -> Result<(), String> {
                 Ok(resp) => {
                     if resp.get("type").and_then(|v| v.as_str()) == Some("error") {
                         let msg = resp.get("message").and_then(|v| v.as_str()).unwrap_or("");
-                        if msg.contains("unknown op") {
-                            println!(
-                                "gremlins daemon too old to report its version (CLI is {})",
-                                gremlins::VERSION,
-                            );
-                        } else {
-                            println!("gremlins daemon error: {msg}");
-                        }
+                        println!("gremlins daemon error: {msg}");
                     } else {
                         let daemon_version = resp
                             .get("version")
@@ -558,7 +542,7 @@ async fn version_cmd() -> Result<(), String> {
                         }
                     }
                 }
-                Err(_) => println!("no daemon running"),
+                Err(error) => println!("gremlins daemon error: {error}"),
             }
         }
         Err(_) => println!("no daemon running"),
@@ -619,7 +603,7 @@ async fn ls(here: bool) -> Result<(), String> {
         .unwrap_or_else(|_| PathBuf::from("."));
 
     let now = chrono::Utc::now();
-    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut listings = Vec::new();
 
     for listing in list_runs() {
         let project = listing.view.project_root.to_string_lossy();
@@ -636,10 +620,14 @@ async fn ls(here: bool) -> Result<(), String> {
             }
         }
 
-        rows.push(ls_row(listing, now));
+        listings.push(listing);
     }
 
-    rows.sort_by(|a, b| a[3].cmp(&b[3]));
+    presentation::sort_listings(&mut listings, |run| &run.view);
+    let mut rows: Vec<_> = listings
+        .into_iter()
+        .map(|listing| ls_row(listing, now))
+        .collect();
     print_table(&LIST_COLUMNS, &mut rows);
     Ok(())
 }
@@ -655,7 +643,7 @@ fn ls_row(
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or(project.as_ref());
-    let usage = presentation::Usage::from_json(view.token_usage.as_ref());
+    let usage = presentation::Usage::from(view.usage);
     presentation::listing_row(
         &view,
         project_display.to_owned(),
@@ -686,23 +674,6 @@ async fn status_external(args: &[OsString]) -> Result<(), String> {
     status(&id).await
 }
 
-/// Known subcommand names (including hidden `serve`).
-const KNOWN_SUBCOMMANDS: &[&str] = &[
-    "launch",
-    "ls",
-    "info",
-    "stop",
-    "resume",
-    "log",
-    "debug",
-    "clean",
-    "rm",
-    "land",
-    "auth",
-    "serve",
-    "log-level",
-];
-
 /// If `arg` looks like a mistyped subcommand, return the closest match by
 /// Levenshtein distance (threshold ≤ 3). Returns `None` when the arg contains
 /// a `/` (looks like a path), is longer than 16 chars, matches a known
@@ -714,12 +685,13 @@ fn closest_subcommand(arg: &str) -> Option<String> {
     if arg.len() > 16 {
         return None;
     }
-    if KNOWN_SUBCOMMANDS.contains(&arg) {
+    let command = Cli::command();
+    if command.get_subcommands().any(|cmd| cmd.get_name() == arg) {
         return None;
     }
-    let (closest, dist) = KNOWN_SUBCOMMANDS
-        .iter()
-        .map(|&cmd| (cmd, levenshtein(arg, cmd)))
+    let (closest, dist) = command
+        .get_subcommands()
+        .map(|cmd| (cmd.get_name(), levenshtein(arg, cmd.get_name())))
         .min_by_key(|&(_, d)| d)
         .unwrap();
     if dist <= 3 {
@@ -755,15 +727,17 @@ fn levenshtein(a: &str, b: &str) -> usize {
     prev[m]
 }
 
+fn check_gremlin_id(id: &str) -> Result<(), String> {
+    validate_gremlin_id(id).map(|_| ())
+}
+
 /// Print the detailed status block for one gremlin.
 async fn status(id: &str) -> Result<(), String> {
     config::init_global().map_err(|e| e.to_string())?;
 
-    validate_gremlin_id(id).map_err(|_| {
-        format!("invalid gremlin id {id:?} — ids may contain only letters, numbers, '-', and '_'")
-    })?;
+    check_gremlin_id(id)?;
 
-    let gremlin = Gremlin::from(id)
+    let gremlin = GremlinView::from(id)
         .map_err(|_| format!("unknown gremlin {id:?} — use `gremlins ls` to list gremlins"))?;
     let view = gremlin.status_view();
 
@@ -792,13 +766,11 @@ async fn status(id: &str) -> Result<(), String> {
 async fn info(id: &str) -> Result<(), String> {
     config::init_global().map_err(|e| e.to_string())?;
 
-    validate_gremlin_id(id).map_err(|_| {
-        format!("invalid gremlin id {id:?} — ids may contain only letters, numbers, '-', and '_'")
-    })?;
+    check_gremlin_id(id)?;
 
-    let gremlin = Gremlin::from(id)
-        .map_err(|_| format!("unknown gremlin {id:?} — use `gremlins show` to list gremlins"))?;
-    let response = info_response(&gremlin);
+    let gremlin = GremlinView::from(id)
+        .map_err(|_| format!("unknown gremlin {id:?} — use `gremlins ls` to list gremlins"))?;
+    let response = info_response(gremlin);
 
     println!(
         "{}",
@@ -807,13 +779,13 @@ async fn info(id: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn info_response(gremlin: &Gremlin) -> serde_json::Map<String, Value> {
-    let mut response = gremlin.status_view().info_json();
+fn info_response(view: GremlinView) -> serde_json::Map<String, Value> {
+    let active_invocations = view.active_invocations();
+    let mut response = view.status_view().info_json();
     response.insert(
         "active_invocations".into(),
         Value::Array(
-            gremlin
-                .active_invocations()
+            active_invocations
                 .into_iter()
                 .map(|invocation| {
                     json!({
@@ -835,9 +807,7 @@ fn info_response(gremlin: &Gremlin) -> serde_json::Map<String, Value> {
 async fn stop(id: &str) -> Result<(), String> {
     config::init_global().map_err(|e| e.to_string())?;
 
-    validate_gremlin_id(id).map_err(|_| {
-        format!("invalid gremlin id {id:?} — ids may contain only letters, numbers, '-', and '_'")
-    })?;
+    check_gremlin_id(id)?;
 
     let response = executor_request(SessionRequest::Stop { id: id.to_owned() }).await?;
     check_error(&response)?;
@@ -863,22 +833,19 @@ async fn stop(id: &str) -> Result<(), String> {
 // resume
 // ---------------------------------------------------------------------------
 
-fn resume_request(id: &str, stage: Option<&str>, model: Option<&str>) -> SessionRequest {
+fn resume_request(id: &str, stage: Option<&str>) -> SessionRequest {
     SessionRequest::ResumeWithOptions {
         id: id.to_owned(),
         stage: stage.map(str::to_owned),
-        model: model.map(str::to_owned),
     }
 }
 
-async fn resume(id: &str, stage: Option<&str>, model: Option<&str>) -> Result<(), String> {
+async fn resume(id: &str, stage: Option<&str>) -> Result<(), String> {
     config::init_global().map_err(|e| e.to_string())?;
 
-    validate_gremlin_id(id).map_err(|_| {
-        format!("invalid gremlin id {id:?} — ids may contain only letters, numbers, '-', and '_'")
-    })?;
+    check_gremlin_id(id)?;
 
-    let response = executor_request(resume_request(id, stage, model)).await?;
+    let response = executor_request(resume_request(id, stage)).await?;
     check_error(&response)?;
 
     println!("{id}");
@@ -889,28 +856,26 @@ async fn resume(id: &str, stage: Option<&str>, model: Option<&str>) -> Result<()
 // snapshot
 // ---------------------------------------------------------------------------
 
-/// Re-snapshot a gremlin's definition from its `.gremlin.md` or expanded `.json` file.
-///
-/// Useful after editing a pipeline definition: `resume` loads the hermetic
-/// `definition.json` snapshot, so a stale snapshot would replay the old
-/// (buggy) definition. This op re-serializes the current source file back
-/// into the state directory before resume.
-async fn snapshot(id: &str) -> Result<(), String> {
+/// Write a gremlin's definition snapshot to `path`. The run is unchanged.
+async fn snapshot(id: &str, path: &Path) -> Result<(), String> {
     config::init_global().map_err(|e| e.to_string())?;
 
-    validate_gremlin_id(id).map_err(|_| {
-        format!("invalid gremlin id {id:?} — ids may contain only letters, numbers, '-', and '_'")
-    })?;
+    check_gremlin_id(id)?;
 
     let response = executor_request(SessionRequest::Snapshot { id: id.to_owned() }).await?;
     check_error(&response)?;
-
-    let path = response
-        .get("definition_path")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    let bytes = response.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0);
-    println!("gremlin {id}: snapshot refreshed from {path} ({bytes} bytes)");
+    let definition = response
+        .get("definition")
+        .ok_or_else(|| format!("gremlin {id}: daemon returned no definition"))?;
+    let mut bytes = serde_json::to_vec_pretty(definition).map_err(|e| e.to_string())?;
+    bytes.push(b'\n');
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    std::io::Write::write_all(&mut file, &bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    println!("{}", path.display());
     Ok(())
 }
 
@@ -952,9 +917,7 @@ async fn query_missing(
     scope: Option<std::ffi::OsString>,
 ) -> Result<Vec<String>, String> {
     config::init_global().map_err(|e| e.to_string())?;
-    validate_gremlin_id(id).map_err(|_| {
-        format!("invalid gremlin id {id:?} — ids may contain only letters, numbers, '-', and '_'")
-    })?;
+    check_gremlin_id(id)?;
     let scope = parse_artifact_check_scope(scope)?;
     let response = executor_request(SessionRequest::ArtifactExists {
         id: id.to_owned(),
@@ -1020,9 +983,7 @@ async fn artifact_cmd(
 ) -> Result<(), String> {
     config::init_global().map_err(|e| e.to_string())?;
 
-    validate_gremlin_id(id).map_err(|_| {
-        format!("invalid gremlin id {id:?} — ids may contain only letters, numbers, '-', and '_'")
-    })?;
+    check_gremlin_id(id)?;
 
     if list {
         // Reject conflicting flags early so user intent is not silently ignored.
@@ -1104,9 +1065,7 @@ async fn artifact_cmd(
 async fn log_gremlin(id: &str, json: bool, corr: Option<&str>) -> Result<(), String> {
     config::init_global().map_err(|e| e.to_string())?;
 
-    validate_gremlin_id(id).map_err(|_| {
-        format!("invalid gremlin id {id:?} — ids may contain only letters, numbers, '-', and '_'")
-    })?;
+    check_gremlin_id(id)?;
 
     let follow = std::io::stdout().is_terminal();
 
@@ -1139,9 +1098,7 @@ async fn log_gremlin(id: &str, json: bool, corr: Option<&str>) -> Result<(), Str
 /// Input-only session bound to one exact stage invocation.
 async fn debug_gremlin(id: &str, stage_run_id: &str) -> Result<(), String> {
     config::init_global().map_err(|e| e.to_string())?;
-    validate_gremlin_id(id).map_err(|_| {
-        format!("invalid gremlin id {id:?} — ids may contain only letters, numbers, '-', and '_'")
-    })?;
+    check_gremlin_id(id)?;
 
     let stream = spawn::connect().await?;
     let input = std::sync::Arc::new(stream);
@@ -1283,82 +1240,36 @@ async fn debug_gremlin(id: &str, stage_run_id: &str) -> Result<(), String> {
 // rm
 // ---------------------------------------------------------------------------
 
-/// Remove a single gremlin by id.
-/// Routes through the daemon when reachable so it can broadcast RunRemoved.
-/// Falls back to direct `Gremlin::clean(purge)` only when the daemon is down.
-async fn rm_one(id: &str, purge: bool) -> Result<(), String> {
+/// Ask the daemon to serialize teardown against mutations for this run.
+async fn remove_request(id: &str, purge: bool) -> Result<(), String> {
     config::init_global().map_err(|e| e.to_string())?;
+    check_gremlin_id(id)?;
 
-    validate_gremlin_id(id).map_err(|_| {
-        format!("invalid gremlin id {id:?} — ids may contain only letters, numbers, '-', and '_'")
+    let session = spawn::connect()
+        .await
+        .map_err(|e| format!("cannot reach executor daemon to remove gremlin {id}: {e}"))?;
+    let response = session
+        .execute(SessionRequest::Remove {
+            id: id.to_owned(),
+            purge,
+        })
+        .await;
+    session.close().await;
+    let response = response.map_err(|e| {
+        format!("daemon removal request for gremlin {id} could not be confirmed: {e}")
     })?;
-
-    let handle = Gremlin::from(id)
-        .map_err(|_| format!("unknown gremlin {id:?} — use `gremlins ls` to list gremlins"))?;
-    let state_dir = handle.status_view().state_dir;
-    let state_file = state_dir.join("state.json");
-
-    // Try the daemon first so it broadcasts RunRemoved.
-    match spawn::connect().await {
-        Ok(session) => {
-            let response = session
-                .execute(SessionRequest::CliRemove {
-                    id: id.to_owned(),
-                    purge,
-                })
-                .await;
-            session.close().await;
-            match response {
-                Ok(resp) => {
-                    if resp.get("type").and_then(|v| v.as_str()) == Some("error") {
-                        let msg = resp
-                            .get("message")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("unknown error");
-                        return Err(msg.to_string());
-                    }
-                    // Verify the expected success shape.
-                    if resp.get("removed").and_then(|v| v.as_bool()) != Some(true) {
-                        return Err("daemon returned unexpected response".to_string());
-                    }
-                    println!("gremlin {id} removed");
-                    return Ok(());
-                }
-                Err(_) => {
-                    // Daemon dropped the connection mid-request.
-                    // If the state dir is gone the daemon already completed the op.
-                    if !state_dir.is_dir() || !state_file.is_file() {
-                        println!("gremlin {id} removed");
-                        return Ok(());
-                    }
-                    return Err("daemon connection lost during rm request".to_string());
-                }
-            }
-        }
-        Err(_) => {
-            // Daemon unreachable — fall through to direct path.
-        }
+    if response["type"].as_str() != Some("ok")
+        || response["id"].as_str() != Some(id)
+        || response["removed"].as_bool() != Some(true)
+    {
+        return Err("daemon returned unexpected removal response".to_string());
     }
+    Ok(())
+}
 
-    // Direct fallback: daemon is unreachable.
-    // Check status from state.json — if it still says "running", the daemon
-    // crashed mid-run. Refuse removal to avoid surprise data loss.
-    if !state_dir.is_dir() || !state_file.is_file() {
-        return Err(format!("gremlin {id} is already removed"));
-    }
-    let mut gremlin = handle;
-
-    if gremlin.status_view().status == "running" {
-        return Err(format!(
-            "gremlin {id} shows running in state — daemon may have crashed; use `gremlins stop {id}` first if the daemon is still running"
-        ));
-    }
-
-    if let Err(e) = gremlin.attach_clean_cmds() {
-        log::warn!("gremlin {id}: could not load definition for clean commands: {e}");
-    }
-
-    gremlin.clean(purge).await;
+/// Remove a single gremlin only after the daemon confirms teardown.
+async fn rm_one(id: &str, purge: bool) -> Result<(), String> {
+    remove_request(id, purge).await?;
     println!("gremlin {id} removed");
     Ok(())
 }
@@ -1416,7 +1327,7 @@ async fn rm_all_entry(
 ) -> (RmAllEntry, Option<bool>) {
     let id = view.id.as_str();
     match view.status.as_str() {
-        "done" | "stopped" => {
+        "done" | "stopped" | "orphan" => {
             // Terminal — safe to remove.
         }
         "running" => {
@@ -1477,6 +1388,7 @@ async fn is_live_in_executor(id: &str) -> Result<bool, String> {
     session.close().await;
     let response = response
         .map_err(|e| format!("executor request failed while checking gremlin {id}: {e}"))?;
+    check_error(&response)?;
     Ok(response.get("status").and_then(|v| v.as_str()) == Some("running"))
 }
 
@@ -1485,43 +1397,7 @@ async fn is_live_in_executor(id: &str) -> Result<bool, String> {
 // ---------------------------------------------------------------------------
 
 async fn clean(id: &str, keep: bool) -> Result<(), String> {
-    config::init_global().map_err(|e| e.to_string())?;
-
-    validate_gremlin_id(id).map_err(|_| {
-        format!("invalid gremlin id {id:?} — ids may contain only letters, numbers, '-', and '_'")
-    })?;
-
-    let handle = Gremlin::from(id)
-        .map_err(|_| format!("unknown gremlin {id:?} — use `gremlins ls` to list gremlins"))?;
-    let state_dir = handle.status_view().state_dir;
-    let state_file = state_dir.join("state.json");
-
-    if !state_dir.is_dir() || !state_file.is_file() {
-        println!("gremlin {id} is already cleaned");
-        return Ok(());
-    }
-    let mut gremlin = handle;
-
-    if gremlin.status_view().status == "running" {
-        match is_live_in_executor(id).await {
-            Ok(true) => {
-                return Err(format!(
-                    "gremlin {id} is running — use `gremlins stop {id}` first"
-                ));
-            }
-            Err(e) => return Err(e),
-            Ok(false) => {}
-        }
-    }
-
-    // Load clean_cmds from the run's hermetic definition snapshot — no
-    // bootstrap.env sourcing, no client build, no stage traversal. Clean
-    // commands must run even when the full runtime init would fail.
-    if let Err(e) = gremlin.attach_clean_cmds() {
-        log::warn!("gremlin {id}: could not load definition for clean commands: {e}");
-    }
-
-    gremlin.clean(!keep).await;
+    remove_request(id, !keep).await?;
     println!("gremlin {id} cleaned");
     Ok(())
 }
@@ -1530,46 +1406,33 @@ async fn clean(id: &str, keep: bool) -> Result<(), String> {
 // land
 // ---------------------------------------------------------------------------
 
-fn read_land_definition(
-    gremlin: &Gremlin,
-    default_model: Option<&str>,
-) -> Result<StaticDefinition, String> {
-    read_land_definition_bytes(gremlin.definition_bytes(), &gremlin.id, default_model)
+fn read_land_definition(preparation: &LandPreparation) -> Result<StaticDefinition, String> {
+    read_land_definition_bytes(
+        preparation.definition_bytes(),
+        &preparation.status_view().id,
+    )
 }
 
 fn read_land_definition_bytes(
-    definition_result: Result<Vec<u8>, DefinitionReadError>,
+    definition_result: Result<Vec<u8>, gremlins::executor::state::contracts::StateError>,
     id: &str,
-    default_model: Option<&str>,
 ) -> Result<StaticDefinition, String> {
-    let bytes = definition_result.map_err(|error| {
-        let error = match error {
-            DefinitionReadError::InvalidRevision => "invalid definition_revision".to_owned(),
-            DefinitionReadError::Revision(detail) => {
-                format!("failed to read definition revision: {detail}")
-            }
-            DefinitionReadError::MissingRevision => {
-                "saved definition has no committed revision".to_owned()
-            }
-        };
-        format!("gremlin {id}: {error}")
-    })?;
-    StaticDefinition::from_expanded_bytes(&bytes, None, default_model)
+    let bytes = definition_result
+        .map_err(|error| format!("gremlin {id}: failed to read definition snapshot: {error}"))?;
+    StaticDefinition::from_expanded_bytes(&bytes)
         .map_err(|e| format!("gremlin {id}: failed to load definition: {e}"))
 }
 
 async fn land(id: &str) -> Result<(), String> {
-    let settings = config::init_global().map_err(|e| e.to_string())?;
+    config::init_global().map_err(|e| e.to_string())?;
 
-    validate_gremlin_id(id).map_err(|_| {
-        format!("invalid gremlin id {id:?} — ids may contain only letters, numbers, '-', and '_'")
-    })?;
+    check_gremlin_id(id)?;
 
-    let gremlin = Gremlin::from(id)
+    let preparation = LandPreparation::open(id)
         .map_err(|_| format!("unknown gremlin {id:?} — use `gremlins ls` to list gremlins"))?;
-    let view = gremlin.status_view();
+    let view = preparation.status_view();
 
-    let definition = read_land_definition(&gremlin, settings.default_model())?;
+    let definition = read_land_definition(&preparation)?;
 
     let exec = match definition.land() {
         Some(ExecutorStage::Exec { stage, .. }) => stage,
@@ -1598,25 +1461,25 @@ async fn land(id: &str) -> Result<(), String> {
     let project_root = &view.project_root;
     let worktree = (!view.workdir.as_os_str().is_empty()).then_some(view.workdir.as_path());
 
-    let prepared = gremlin
-        .prepare_land_exec(&exec)
+    let prepared = preparation
+        .prepare(&exec)
         .await
         .map_err(|e| format!("gremlin {id}: {e}"))?;
 
-    if prepared.cmds.is_empty() {
-        return Err(format!("gremlin {id}: land block has no commands"));
+    if prepared.commands().is_empty() {
+        return Ok(());
     }
 
-    let joined = prepared.cmds.join(" && ");
+    let joined = prepared.commands().join(" && ");
     let cwd =
         std::env::current_dir().map_err(|e| format!("failed to get current directory: {e}"))?;
 
-    let scripts = gremlin
+    let scripts = preparation
         .materialize_scripts()
         .map_err(|e| format!("gremlin {id}: land: {e}"))?;
     let mut env: HashMap<String, String> = std::env::vars().collect();
     env.extend(system_env(id, project_root, worktree, scripts.path()));
-    for (k, v) in &prepared.substitution_env {
+    for (k, v) in prepared.substitution_env() {
         env.insert(k.clone(), v.clone());
     }
 
@@ -1624,12 +1487,13 @@ async fn land(id: &str) -> Result<(), String> {
         &joined,
         Some(&cwd),
         Some(&env),
-        prepared.timeout,
+        prepared.timeout(),
         None,
         None,
     )
     .await;
     drop(scripts);
+    drop(prepared);
     let result = result.map_err(|e| format!("gremlin {id}: land: {e}"))?;
 
     {
@@ -1765,10 +1629,9 @@ async fn prepare_launch(
         StaticDefinition::from_source_file(&definition_path, model_override.as_deref(), &settings)
             .map_err(|e| InvalidInvocation(format!("invalid definition: {e}")))?;
 
-    // Resolve `filepath`-typed bootstrap sources to absolute paths so the
-    // daemon can bind them regardless of its own working directory. The
-    // precedence mirrors `gremlins::executor::bootstrap::bind_argument`: the
-    // invoking cwd wins, then `project_root`.
+    // The CLI resolves `filepath` inputs before dispatch because
+    // `Gremlin::bind_argument` never searches the daemon's cwd for relative
+    // values. CLI policy tries the invoking cwd before `project_root`.
     let resolved_args = match &gremlin_def.bootstrap.source {
         Some(source) => {
             let cwd = std::env::current_dir()
@@ -1870,7 +1733,10 @@ async fn launch(
 
     check_error(&response)?;
 
-    let id = response.get("id").and_then(|v| v.as_str()).unwrap_or("");
+    let id = response
+        .get("id")
+        .and_then(|v| v.as_str())
+        .ok_or("daemon launch response missing string id")?;
     println!("{id}");
     Ok(())
 }
@@ -1908,12 +1774,10 @@ async fn validate(
 /// Rewrite `--key value` args so that `filepath`-typed bootstrap sources carry
 /// absolute paths. Other args pass through verbatim, in order.
 ///
-/// Resolution precedence mirrors `gremlins::executor::bootstrap::bind_argument`:
-/// an already-absolute path is kept as-is; otherwise the value is rooted at
-/// `cwd` when that names an existing file, then at `project_root` when that
-/// names an existing file. Values that resolve to no existing file are left
-/// untouched so validation still reports the original `expected an existing
-/// file` error.
+/// CLI resolution policy keeps an already-absolute path as-is; otherwise it
+/// tries relative files under the invoking `cwd`, then under `project_root`.
+/// Values that resolve to no existing file are left untouched so validation
+/// still reports the original `expected an existing file` error.
 fn resolve_filepath_args(
     args: &[String],
     source: &bootstrap::InputSources,
@@ -1942,11 +1806,11 @@ fn resolve_filepath_args(
     resolved
 }
 
-/// Resolve one `filepath` source value to an absolute path, mirroring
-/// `bind_argument`'s cwd-first, then `project_root` precedence. A relative
-/// `project_root` is anchored to `cwd` before joining so the resulting path is
-/// absolute even when `GREMLINS_PROJECT_ROOT` (or an equivalent override) is
-/// relative.
+/// Resolve one `filepath` source value using CLI policy: keep absolute values,
+/// try relative files under the invoking `cwd` then `project_root`, and leave
+/// unmatched values unchanged for validation. A relative `project_root` is
+/// anchored to `cwd` before joining so the resulting path is absolute even
+/// when `GREMLINS_PROJECT_ROOT` (or an equivalent override) is relative.
 fn resolve_filepath_value(value: &str, project_root: &Path, cwd: &Path) -> String {
     let path = Path::new(value);
     if path.is_absolute() {
@@ -2561,32 +2425,49 @@ fn auth_copilot_logout() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn rm_all_removes_orphan_entry() {
+        let sandbox = LandSandbox::new();
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        gremlins::store_test_support::seed_cli_crashed(&sandbox.root, pid);
+        let view = list_runs()
+            .into_iter()
+            .find(|run| run.view.id == "gr-crashed-fixture")
+            .unwrap()
+            .view;
+        assert_eq!(view.status, "orphan");
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let state_root = config::state_root();
+            let listener = socket::bind_socket(&state_root).unwrap();
+            let daemon = tokio::spawn(supervisor::run_supervisor(listener, state_root));
+            let (outcome, _) = rm_all_entry(&view, None, true).await;
+            daemon.abort();
+            assert!(matches!(outcome, RmAllEntry::Removed));
+            assert!(GremlinView::from(&view.id).is_err());
+        });
+    }
+
+    #[test]
+    fn typo_suggestions_use_clap_subcommands() {
+        for (arg, expected) in [
+            ("wach", Some("watch")),
+            ("validte", Some("validate")),
+            ("watch", None),
+        ] {
+            assert_eq!(closest_subcommand(arg).as_deref(), expected, "{arg}");
+        }
+    }
+
+    #[test]
     fn ls_shows_root_stage_with_compact_usage() {
         let _sandbox = LandSandbox::new();
-        use gremlins::executor::state::FileSystemStateStore;
-
-        let store = FileSystemStateStore::create(
-            "gr-ls-usage",
-            json!({
-                "id": "gr-ls-usage", "status": "done",
-                "cursor": {
-                    "name": "address-2", "type": "sequence", "done": false, "iteration": 2,
-                    "child": {
-                        "name": "judged-implementation", "type": "sequence", "done": false,
-                        "child": {"name": "implement", "type": "agent", "done": false}
-                    }
-                },
-                "token_usage": {
-                    "prompt_tokens": 1000, "completion_tokens": 36,
-                    "reasoning_tokens": 5, "cached_input_tokens": 260,
-                    "cache_creation_input_tokens": 0, "turns": 4
-                }
-            })
-            .as_object()
-            .unwrap(),
-            false,
-        )
-        .unwrap();
+        gremlins::store_test_support::persist_compact_usage_listing();
         let listing = list_runs()
             .into_iter()
             .find(|run| run.view.id == "gr-ls-usage")
@@ -2594,44 +2475,30 @@ mod tests {
         let row = ls_row(listing, chrono::Utc::now());
         assert_eq!(row[2], "address-2");
         assert_eq!(&row[6..12], ["740", "36", "5", "26%", "1k", "4"]);
-        drop(store);
     }
 
     #[test]
     fn info_lists_sorted_active_invocations_and_ignores_finished_leftovers() {
-        use gremlins::executor::state::contracts::StateStore;
-        use gremlins::executor::state::FileSystemStateStore;
+        use gremlins::store_test_support::{
+            assert_info_active_entries_saved, persist_info_active_done, persist_info_active_running,
+        };
 
         let _sandbox = LandSandbox::new();
-        let store = FileSystemStateStore::create(
-            "gr-info-active",
-            json!({
-                "id": "gr-info-active", "status": "running", "kind": "test",
-                "active_invocations": {
-                    "z-exec": {"stage": "build", "stage_type": "exec"},
-                    "a-agent": {"stage": "implement", "stage_type": "agent"}
-                }
-            })
-            .as_object()
-            .unwrap(),
-            false,
-        )
-        .unwrap();
-        let gremlin = Gremlin::from("gr-info-active").unwrap();
+        persist_info_active_running();
+        let view = GremlinView::from("gr-info-active").unwrap();
         assert_eq!(
-            info_response(&gremlin)["active_invocations"],
+            info_response(view)["active_invocations"],
             json!([
                 {"stage_run_id": "a-agent", "stage": "implement", "stage_type": "agent"},
                 {"stage_run_id": "z-exec", "stage": "build", "stage_type": "exec"}
             ])
         );
-        assert!(!gremlin
-            .status_view()
-            .info_json()
-            .contains_key("active_invocations"));
-        store.patch(&[], json!({"status": "done"}).as_object().unwrap());
-        assert_eq!(info_response(&gremlin)["active_invocations"], json!([]));
-        assert!(store.read_field("active_invocations").unwrap().is_object());
+        persist_info_active_done();
+        assert_eq!(
+            info_response(GremlinView::from("gr-info-active").unwrap())["active_invocations"],
+            json!([])
+        );
+        assert_info_active_entries_saved();
     }
 
     fn watch_help() -> String {
@@ -2785,7 +2652,7 @@ mod tests {
     }
 
     use super::*;
-    use gremlins::executor::gremlin::GremlinConfig;
+    use gremlins::executor::gremlin::{Gremlin, GremlinConfig};
     use gremlins::schemas::bootstrap::{InputSource, InputSources};
     use std::fs;
 
@@ -2828,22 +2695,18 @@ mod tests {
         }
 
         fn gremlin(&self, with_land: bool) -> Gremlin {
-            let definition = StaticDefinition::from_expanded_bytes(
-                &land_definition_fixture(with_land),
-                None,
-                None,
-            )
-            .unwrap();
+            self.gremlin_with_definition(&land_definition_fixture(with_land))
+        }
+
+        fn gremlin_with_definition(&self, bytes: &[u8]) -> Gremlin {
+            let definition = StaticDefinition::from_expanded_bytes(bytes).unwrap();
             Gremlin::init(
                 "land-test",
                 &self.root.path().join("land-test.json"),
                 &definition,
                 &HashMap::new(),
                 None,
-                &GremlinConfig {
-                    ephemeral: true,
-                    ..Default::default()
-                },
+                &GremlinConfig::default(),
                 std::sync::Arc::new(gremlins::config::Config::default()),
             )
             .unwrap()
@@ -2864,52 +2727,191 @@ mod tests {
     fn land_definition_reads_initialized_gremlin_snapshot() {
         let sandbox = LandSandbox::new();
         let gremlin = sandbox.gremlin(true);
-        let bytes = gremlin.definition_bytes().unwrap();
-        assert!(StaticDefinition::from_expanded_bytes(&bytes, None, None)
+        let preparation = LandPreparation::open(gremlin.id()).unwrap();
+        let bytes = preparation.definition_bytes().unwrap();
+        assert!(StaticDefinition::from_expanded_bytes(&bytes)
             .unwrap()
             .land()
             .is_some());
-        assert!(read_land_definition(&gremlin, None)
-            .unwrap()
-            .land()
-            .is_some());
+        assert!(read_land_definition(&preparation).unwrap().land().is_some());
     }
 
     #[test]
-    fn land_definition_preserves_typed_read_errors() {
-        for (error, expected) in [
-            (
-                DefinitionReadError::InvalidRevision,
-                "invalid definition_revision",
-            ),
-            (
-                DefinitionReadError::Revision("revision detail".into()),
-                "failed to read definition revision: revision detail",
-            ),
-            (
-                DefinitionReadError::MissingRevision,
-                "saved definition has no committed revision",
-            ),
-        ] {
-            let error = match read_land_definition_bytes(Err(error), "land-test", None) {
-                Err(error) => error,
-                Ok(_) => panic!("expected a definition read error"),
-            };
-            assert_eq!(error, format!("gremlin land-test: {expected}"));
-        }
-    }
-
-    #[test]
-    fn land_exec_prepares_through_gremlin_handle() {
+    fn land_exec_prepares_through_read_only_checkout() {
         let sandbox = LandSandbox::new();
-        let gremlin = sandbox.gremlin(true);
-        let definition = read_land_definition(&gremlin, None).unwrap();
+        let bytes = serde_json::to_vec(&json!({
+            "name": "land-test",
+            "default_model": "openai/gpt-4",
+            "stages": [{
+                "name": "produce",
+                "type": "exec",
+                "interpolation": {"outputs": {
+                    "file": "artifact://payload.bin",
+                    "text": "artifact://message.txt"
+                }},
+                "options": {"cmds": [
+                    "printf 'binary\\000payload\\n' > \"{file}\"",
+                    "printf '%s' \"committed 'text' \\$(must-not-run)\" > \"{text}\""
+                ]}
+            }],
+            "land": {
+                "interpolation": {"inputs": {
+                    "file": "artifact://payload.bin",
+                    "text": "content(\"artifact://message.txt\")"
+                }},
+                "options": {"timeout": 10.0},
+                "land_cmds": [
+                    "cat \"{file}\"",
+                    "printf '%s' \"{text}\"",
+                    "printf edited > \"{file}\""
+                ]
+            }
+        }))
+        .unwrap();
+        let gremlin = sandbox.gremlin_with_definition(&bytes);
+        let id = gremlin.id().to_string();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let run_result = runtime.block_on(gremlin.run(None));
+        run_result.outcome().as_ref().unwrap();
+        let payload = b"binary\0payload\n";
+        let text = "committed 'text' $(must-not-run)";
+        // Preparation opens persisted state independently of the launched writer.
+        let preparation = LandPreparation::open(&id).unwrap();
+        let definition = read_land_definition(&preparation).unwrap();
         let Some(ExecutorStage::Exec { stage, .. }) = definition.land() else {
             panic!("expected land exec");
         };
+        let prepared = runtime.block_on(preparation.prepare(&stage)).unwrap();
+        assert_eq!(prepared.timeout(), Some(10.0));
+        let checkout_file = prepared
+            .substitution_env()
+            .values()
+            .find(|value| Path::new(value).is_file())
+            .unwrap();
+        let checkout_file = PathBuf::from(checkout_file);
+        assert_eq!(fs::read(&checkout_file).unwrap(), payload);
+        let mut env: HashMap<String, String> = std::env::vars().collect();
+        env.extend(prepared.substitution_env().clone());
+        let result = runtime.block_on(run_shell_async(
+            &prepared.commands().join(" && "),
+            Some(sandbox.root.path()),
+            Some(&env),
+            prepared.timeout(),
+            None,
+            None,
+        ));
+        drop(prepared);
+        let result = result.unwrap();
+        assert_eq!(result.returncode, 0, "{:?}", result.stderr);
+        assert_eq!(
+            result.stdout,
+            [payload.as_slice(), text.as_bytes()].concat()
+        );
+        assert_eq!(
+            runtime
+                .block_on(run_result.content("artifact://payload.bin", None))
+                .unwrap()
+                .as_bytes(),
+            payload
+        );
+        assert_eq!(
+            runtime
+                .block_on(run_result.content("artifact://message.txt", None))
+                .unwrap(),
+            text
+        );
+        assert!(!checkout_file.exists());
+    }
+
+    #[test]
+    fn land_prepares_optional_inputs_and_unregistered_outputs() {
+        let sandbox = LandSandbox::new();
+        let bytes = serde_json::to_vec(&json!({
+            "name": "land-test",
+            "default_model": "openai/gpt-4",
+            "stages": [{
+                "name": "produce",
+                "type": "exec",
+                "interpolation": {"outputs": {"report": "artifact://report"}},
+                "options": {"cmds": ["printf committed > \"{report}\""]}
+            }],
+            "land": {
+                "interpolation": {
+                    "inputs": {
+                        "report": "artifact://report",
+                        "detail": "artifact://report/detail?none"
+                    },
+                    "outputs": {"summary": "artifact://summary"}
+                },
+                "land_cmds": [
+                    "cat \"{report}\"",
+                    "printf '%s' \"{detail}\"",
+                    "printf temporary > \"{summary}\""
+                ]
+            }
+        }))
+        .unwrap();
+        let gremlin = sandbox.gremlin_with_definition(&bytes);
+        let id = gremlin.id().to_string();
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        let prepared = runtime.block_on(gremlin.prepare_land_exec(&stage)).unwrap();
-        assert_eq!(prepared.cmds, ["echo committed"]);
+        let run_result = runtime.block_on(gremlin.run(None));
+        run_result.outcome().as_ref().unwrap();
+        let preparation = LandPreparation::open(&id).unwrap();
+        let definition = read_land_definition(&preparation).unwrap();
+        let Some(ExecutorStage::Exec { stage, .. }) = definition.land() else {
+            panic!("expected land exec");
+        };
+        let prepared = runtime.block_on(preparation.prepare(&stage)).unwrap();
+        let mut env: HashMap<String, String> = std::env::vars().collect();
+        env.extend(prepared.substitution_env().clone());
+        let result = runtime
+            .block_on(run_shell_async(
+                &prepared.commands().join(" && "),
+                Some(sandbox.root.path()),
+                Some(&env),
+                prepared.timeout(),
+                None,
+                None,
+            ))
+            .unwrap();
+        assert_eq!(result.returncode, 0, "{:?}", result.stderr);
+        assert_eq!(result.stdout, b"committednone");
+        let summary = prepared
+            .substitution_env()
+            .values()
+            .map(PathBuf::from)
+            .find(|path| fs::read(path).is_ok_and(|bytes| bytes == b"temporary"))
+            .expect("land output must have a writable temporary path");
+        drop(prepared);
+        assert!(!summary.exists());
+        assert_eq!(
+            runtime
+                .block_on(run_result.content("artifact://report", None))
+                .unwrap(),
+            "committed"
+        );
+        assert!(runtime
+            .block_on(run_result.content("artifact://summary", None))
+            .is_err());
+    }
+
+    #[test]
+    fn land_cleanup_only_block_is_a_successful_noop() {
+        let sandbox = LandSandbox::new();
+        let marker = sandbox.root.path().join("cleanup-ran");
+        let bytes = serde_json::to_vec(&json!({
+            "name": "land-test",
+            "default_model": "openai/gpt-4",
+            "stages": [],
+            "land": {"clean_cmds": [format!("touch '{}'", marker.display())]}
+        }))
+        .unwrap();
+        let gremlin = sandbox.gremlin_with_definition(&bytes);
+        let id = gremlin.id().to_string();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(gremlin.run(None)).into_outcome().unwrap();
+        runtime.block_on(land(&id)).unwrap();
+        assert!(!marker.exists());
     }
 
     #[test]
@@ -2920,30 +2922,16 @@ mod tests {
                 serde_json::json!({"op": "resume", "id": "demo"}),
             ),
             (
-                vec!["gremlins", "resume", "demo", "--model", "openai/true"],
-                serde_json::json!({"op": "resume", "id": "demo", "model": "openai/true"}),
-            ),
-            (
-                vec![
-                    "gremlins",
-                    "resume",
-                    "demo",
-                    "--stage",
-                    "review",
-                    "--model",
-                    "openai/true",
-                ],
-                serde_json::json!({
-                    "op": "resume", "id": "demo", "stage": "review", "model": "openai/true"
-                }),
+                vec!["gremlins", "resume", "demo", "--stage", "review"],
+                serde_json::json!({"op": "resume", "id": "demo", "stage": "review"}),
             ),
         ] {
             let cli = Cli::try_parse_from(args).expect("resume args must parse");
-            let Some(Cmds::Resume { id, stage, model }) = cli.command else {
+            let Some(Cmds::Resume { id, stage }) = cli.command else {
                 panic!("expected resume command");
             };
-            let SessionRequest::ResumeWithOptions { id, stage, model } =
-                resume_request(&id, stage.as_deref(), model.as_deref())
+            let SessionRequest::ResumeWithOptions { id, stage } =
+                resume_request(&id, stage.as_deref())
             else {
                 panic!("expected typed resume request");
             };
@@ -2951,10 +2939,6 @@ mod tests {
             assert_eq!(
                 stage.as_deref(),
                 expected.get("stage").and_then(Value::as_str)
-            );
-            assert_eq!(
-                model.as_deref(),
-                expected.get("model").and_then(Value::as_str)
             );
         }
     }

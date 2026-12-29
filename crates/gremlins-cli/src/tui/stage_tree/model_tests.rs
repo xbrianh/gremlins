@@ -5,7 +5,7 @@ use serde_json::json;
 use unicode_width::UnicodeWidthStr;
 
 fn definition() -> StaticDefinition {
-    StaticDefinition::deserialize_owned(
+    StaticDefinition::from_expanded_bytes(
         &serde_json::to_vec(&json!({
             "name": "models", "default_model": "openai/true",
             "stages": [
@@ -55,8 +55,9 @@ fn task(id: &str, kind: &str, model: Option<&str>, finished: bool) -> LogRecord 
 }
 
 fn rendered(tree: &StageTree, width: u16) -> Vec<String> {
-    let app = App::new();
-    let mut ctx = render_context(&app, "0");
+    let app = App::new("test-project".to_owned());
+
+    let mut ctx = render_context(&app, "0", None, |_| false);
     ctx.watch_tree = Some(tree);
     let area = Rect::new(0, 0, width, tree.rows.len() as u16 + 1);
     let mut buf = Buffer::empty(area);

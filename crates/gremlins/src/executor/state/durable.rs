@@ -1,10 +1,10 @@
 //! Filesystem discovery, locking, and atomic persistence primitives.
 use super::contracts::StateError;
 use crate::config;
+#[cfg(any(test, feature = "store-test-support"))]
 use serde_json::{Map, Value};
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::fs::File;
-use std::io::Read;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
@@ -15,31 +15,274 @@ impl Drop for RemoveOnDrop {
     }
 }
 
-pub(super) fn durable_replace(path: &Path, bytes: &[u8]) -> Result<(), StateError> {
-    use std::io::Write;
-    let tmp = path.with_extension(format!("{}.tmp", rand_hex(12)));
-    let _cleanup = RemoveOnDrop(tmp.clone());
-    let mut file = std::fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&tmp)?;
-    file.write_all(bytes)?;
-    crate::core::durable::sync(&file)?;
-    std::fs::rename(&tmp, path)?;
-    crate::core::durable::sync(&File::open(path.parent().unwrap())?)?;
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ReplaceFault {
+    Start,
+    AfterDirectorySync,
+    DuringAppend,
+    AfterAppendDirectorySync,
+    BeforeRename,
+    BeforeDirectorySync,
+}
+
+#[cfg(test)]
+thread_local! {
+    static REPLACE_FAULT: std::cell::Cell<Option<ReplaceFault>> = const { std::cell::Cell::new(None) };
+    static REPLACE_PROBE: std::cell::RefCell<Option<ReplaceProbe>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+type ReplaceProbe = Box<dyn FnMut(&Path, ReplaceFault) -> Result<(), StateError>>;
+
+#[cfg(test)]
+pub(super) fn with_replace_probe<T>(probe: ReplaceProbe, operation: impl FnOnce() -> T) -> T {
+    struct Restore(Option<ReplaceProbe>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            REPLACE_PROBE.with(|probe| *probe.borrow_mut() = self.0.take());
+        }
+    }
+    let _restore = Restore(REPLACE_PROBE.with(|slot| slot.replace(Some(probe))));
+    operation()
+}
+
+#[cfg(test)]
+fn replacement_probe(path: &Path, point: ReplaceFault) -> Result<(), StateError> {
+    REPLACE_PROBE.with(|probe| match probe.borrow_mut().as_mut() {
+        Some(probe) => probe(path, point),
+        None => Ok(()),
+    })
+}
+
+/// Scope injection to this thread and restore even when the operation unwinds.
+#[cfg(test)]
+pub(super) fn with_replace_fault<T>(point: ReplaceFault, operation: impl FnOnce() -> T) -> T {
+    struct Restore(Option<ReplaceFault>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            REPLACE_FAULT.with(|fault| fault.set(self.0));
+        }
+    }
+    let _restore = Restore(REPLACE_FAULT.with(|fault| fault.replace(Some(point))));
+    operation()
+}
+
+#[cfg(test)]
+fn replace_fault(point: ReplaceFault) -> Result<(), StateError> {
+    if REPLACE_FAULT.with(|fault| fault.get() == Some(point)) {
+        return Err(StateError::Io(std::io::Error::other(format!(
+            "injected durable replacement failure: {point:?}"
+        ))));
+    }
     Ok(())
 }
 
-/// The first attempt directory for `gremlin_id` under the state root.
-pub(crate) fn attempt_dir_path(gremlin_id: &str, attempt: u32) -> PathBuf {
-    config::state_root().join(format!("{gremlin_id}-{attempt:04}"))
+pub(super) fn sync_blob_directory(root: &Path, relative: &Path) -> std::io::Result<()> {
+    crate::core::durable::sync(&File::open(root.join(relative))?)
+}
+
+/// Caller holds the checkpoint writer lock. This never publishes a boundary.
+pub(super) fn durable_append(
+    path: &Path,
+    append: &super::contracts::CheckpointAppend,
+) -> Result<(), StateError> {
+    use std::io::{Seek, SeekFrom, Write};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    append.checked_end()?;
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if !metadata.is_file() || metadata.nlink() != 1 => {
+            return Err(StateError::Other(
+                "unsafe reserved stream backing file".into(),
+            ));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .custom_flags(libc::O_NOFOLLOW)
+        .create(append.committed_bytes() == 0)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.nlink() != 1 {
+        return Err(StateError::Other(
+            "unsafe reserved stream backing file".into(),
+        ));
+    }
+    if metadata.len() < append.committed_bytes() {
+        return Err(StateError::Other("truncated reserved stream".into()));
+    }
+    file.set_len(append.committed_bytes())?;
+    file.seek(SeekFrom::Start(append.committed_bytes()))?;
+    #[cfg(test)]
+    if REPLACE_FAULT.with(|fault| fault.get() == Some(ReplaceFault::DuringAppend)) {
+        file.write_all(&append.suffix()[..append.suffix().len().div_ceil(2)])?;
+        replace_fault(ReplaceFault::DuringAppend)?;
+    }
+    file.write_all(append.suffix())?;
+    crate::core::durable::sync(&file)?;
+    crate::core::durable::sync(&File::open(path.parent().unwrap())?)?;
+    #[cfg(test)]
+    replace_fault(ReplaceFault::AfterAppendDirectorySync)?;
+    Ok(())
+}
+
+pub(super) fn durable_replace(path: &Path, bytes: &[u8]) -> Result<(), StateError> {
+    durable_replace_phased(path, bytes).map_err(ReplaceError::into_state_error)
+}
+
+#[derive(Debug)]
+pub(super) enum ReplaceError {
+    BeforeRename(StateError),
+    AfterRename(StateError),
+}
+
+impl ReplaceError {
+    fn into_state_error(self) -> StateError {
+        match self {
+            Self::BeforeRename(error) | Self::AfterRename(error) => error,
+        }
+    }
+}
+
+pub(super) fn durable_replace_phased(path: &Path, bytes: &[u8]) -> Result<(), ReplaceError> {
+    durable_replace_with_mode(path, bytes, 0o666)
+}
+
+fn durable_replace_with_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<(), ReplaceError> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let (_cleanup, _file) = (|| -> Result<_, StateError> {
+        #[cfg(test)]
+        replacement_probe(path, ReplaceFault::Start)?;
+        let tmp = path.with_extension(format!("{}.tmp", crate::core::entropy::token_hex(12)));
+        let cleanup = RemoveOnDrop(tmp.clone());
+        let mut file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(mode)
+            .open(&tmp)?;
+        file.write_all(bytes)?;
+        crate::core::durable::sync(&file)?;
+        #[cfg(test)]
+        {
+            replacement_probe(path, ReplaceFault::BeforeRename)?;
+            replace_fault(ReplaceFault::BeforeRename)?;
+        }
+        std::fs::rename(&tmp, path)?;
+        Ok((cleanup, file))
+    })()
+    .map_err(ReplaceError::BeforeRename)?;
+    (|| -> Result<(), StateError> {
+        #[cfg(test)]
+        {
+            replacement_probe(path, ReplaceFault::BeforeDirectorySync)?;
+            replace_fault(ReplaceFault::BeforeDirectorySync)?;
+        }
+        crate::core::durable::sync(&File::open(path.parent().unwrap())?)?;
+        #[cfg(test)]
+        replacement_probe(path, ReplaceFault::AfterDirectorySync)?;
+        Ok(())
+    })()
+    .map_err(ReplaceError::AfterRename)
+}
+
+/// The supplied attempt directory for `gremlin_id` under the state root.
+pub(super) fn attempt_dir_path(gremlin_id: &str, attempt: u32) -> PathBuf {
+    config::state_root().join(attempt_dir_name(gremlin_id, attempt))
+}
+
+pub(super) fn attempt_dir_name(gremlin_id: &str, attempt: u32) -> String {
+    format!("{gremlin_id}-{attempt:04}")
+}
+
+/// Exclusively create the first entry of a validated persisted family.
+pub(in crate::executor) fn create_first_entry(key: &str) -> std::io::Result<()> {
+    super::validate_namespace_key(key).map_err(|error| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, error.to_string())
+    })?;
+    std::fs::create_dir(attempt_dir_path(key, 1))
+}
+
+/// Observe occupied families without requiring a checkpoint or opening a backing.
+pub(in crate::executor) fn occupied_families(prefix: &str) -> std::io::Result<HashSet<String>> {
+    occupied_families_at(&config::state_root(), prefix)
+}
+
+fn occupied_families_at(root: &Path, prefix: &str) -> std::io::Result<HashSet<String>> {
+    let mut families = HashSet::new();
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(families),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let Some(name) = entry.file_name().into_string().ok() else {
+            continue;
+        };
+        let Some(base) = strip_attempt_suffix(&name) else {
+            continue;
+        };
+        if !base.starts_with(prefix) {
+            continue;
+        }
+        if std::fs::metadata(entry.path())?.is_dir() {
+            families.insert(base);
+        }
+    }
+    Ok(families)
+}
+
+#[cfg(test)]
+pub(in crate::executor) struct EmptyAttemptEvidence(PathBuf);
+
+#[cfg(test)]
+impl EmptyAttemptEvidence {
+    pub(in crate::executor) fn assert_empty(&self) {
+        assert_eq!(std::fs::read_dir(&self.0).unwrap().count(), 0);
+    }
+}
+
+#[cfg(test)]
+pub(in crate::executor) fn seed_empty_attempt(id: &str, number: u32) -> EmptyAttemptEvidence {
+    let directory = attempt_dir_path(id, number);
+    std::fs::create_dir_all(&directory).unwrap();
+    EmptyAttemptEvidence(directory)
+}
+
+#[cfg(test)]
+pub(in crate::executor) fn seed_checkpoint_attempt(
+    id: &str,
+    number: u32,
+    bytes: &[u8],
+) -> EmptyAttemptEvidence {
+    let evidence = seed_empty_attempt(id, number);
+    std::fs::write(evidence.0.join("state.json"), bytes).unwrap();
+    evidence
+}
+
+#[cfg(feature = "store-test-support")]
+pub(crate) fn write_first_entry_record(id: &str, record: &Map<String, Value>) {
+    let directory = attempt_dir_path(id, 1);
+    std::fs::create_dir_all(&directory).unwrap();
+    write_state(&directory, record).expect("write complete fixture record");
+}
+
+#[cfg(feature = "store-test-support")]
+pub(crate) fn write_first_entry_finished_marker(id: &str) {
+    super::marker_fixture::write_finished_marker(&attempt_dir_path(id, 1)).unwrap();
 }
 
 /// Strip a trailing `-NNNN` attempt suffix from a state directory name.
 ///
 /// Returns `None` when the name does not look like a padded attempt
 /// directory. The suffix must be exactly 4 ASCII digits; the base may be
-/// any non-empty string (including gremlin ids with no internal hyphen).
+/// any string, including an empty base.
 pub(super) fn strip_attempt_suffix(name: &str) -> Option<String> {
     let (base, suffix) = name.rsplit_once('-')?;
     if suffix.len() == 4 && suffix.bytes().all(|b| b.is_ascii_digit()) {
@@ -49,167 +292,76 @@ pub(super) fn strip_attempt_suffix(name: &str) -> Option<String> {
     }
 }
 
-/// Resolve the latest attempt directory for `gremlin_id` as the
-/// lexicographically largest valid `<gremlin_id>-NNNN` directory.
-///
-/// Scans the entire state root; only considers directories whose state.json
-/// records the matching gremlin id.
-pub(super) fn latest_attempt_dir(gremlin_id: &str) -> Result<PathBuf, StateError> {
-    let root = config::state_root();
-
-    // Scan all `<gremlin_id>-NNNN` directories and pick the
-    // lexicographically largest valid one. Only considers directories
-    // whose state.json contains the matching recorded gremlin id.
-    let prefix = format!("{gremlin_id}-");
-    let mut best: Option<(String, PathBuf)> = None;
-
-    if let Ok(entries) = std::fs::read_dir(&root) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_dir() {
-                continue;
-            }
-            let Ok(name) = entry.file_name().into_string() else {
-                continue;
-            };
-            if !name.starts_with(&prefix) {
-                continue;
-            }
-            let suffix = &name[prefix.len()..];
-            if suffix.len() != 4 || !suffix.bytes().all(|b| b.is_ascii_digit()) {
-                continue;
-            }
-            let state_json = path.join("state.json");
-            if !state_json.is_file() {
-                continue;
-            }
-            // Verify the gremlin id recorded inside matches so that a
-            // stale or mis-planted directory is never selected, and so
-            // that gremlin ids that themselves end in four digits are not
-            // mistaken for attempt directories of a different gremlin.
-            let recorded_id = read_state_json(Some(&state_json))
-                .get("id")
-                .and_then(|v| v.as_str())
-                .map(str::to_string);
-            if recorded_id.as_deref() != Some(gremlin_id) {
-                continue;
-            }
-            if best.as_ref().is_none_or(|(best_name, _)| name > *best_name) {
-                best = Some((name, path));
-            }
-        }
-    }
-
-    if let Some((_, path)) = best {
-        return Ok(path);
-    }
-
-    Err(StateError::Other(format!(
-        "no state directory for {gremlin_id:?}"
-    )))
-}
-
-/// Enumerate `(id, state.json path)` pairs under the state root.
-///
-/// Only subdirectories that actually contain a `state.json` are returned.
-/// Attempt directories (`<id>-NNNN`) are collapsed to a single entry per
-/// gremlin id, keeping the lexicographically largest attempt. Callers that
-/// need to skip closed gremlins check the marker file next to the returned
-/// path themselves.
-pub fn list_state_dirs() -> Vec<(String, PathBuf)> {
-    let root = config::state_root();
+fn physical_entries(
+    root: &Path,
+    admit: impl Fn(&str) -> bool + 'static,
+) -> Box<dyn Iterator<Item = (String, PathBuf)>> {
     let Ok(entries) = std::fs::read_dir(root) else {
-        return Vec::new();
+        return Box::new(std::iter::empty());
     };
-    let mut latest: HashMap<String, (String, PathBuf)> = HashMap::new();
-    for entry in entries.flatten() {
+    Box::new(entries.flatten().filter_map(move |entry| {
+        let name = entry.file_name().into_string().ok()?;
+        if !admit(&name) {
+            return None;
+        }
         let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-        let Ok(name) = entry.file_name().into_string() else {
-            continue;
-        };
-        if name.starts_with(".fork-to-stage-") {
-            continue;
-        }
-        let state_json_path = path.join("state.json");
-        if !state_json_path.is_file() {
-            continue;
-        }
-
-        // Prefer the recorded gremlin id from state.json; otherwise use the
-        // directory name with any attempt suffix stripped.
-        let id = read_state_json(Some(&state_json_path))
-            .get("id")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .or_else(|| strip_attempt_suffix(&name))
-            .unwrap_or_else(|| name.clone());
-
-        match latest.get(&id) {
-            None => {
-                latest.insert(id.clone(), (name.clone(), state_json_path));
-            }
-            Some((best_name, _)) if name > *best_name => {
-                latest.insert(id.clone(), (name.clone(), state_json_path));
-            }
-            _ => {}
-        }
-    }
-
-    let mut out: Vec<(String, PathBuf)> = latest
-        .into_iter()
-        .map(|(id, (_name, state_json_path))| (id, state_json_path))
-        .collect();
-    out.sort_by(|a, b| a.0.cmp(&b.0));
-    out
+        (path.is_dir() && path.join("state.json").is_file()).then_some((name, path))
+    }))
 }
 
-pub fn read_state_json(sf: Option<&Path>) -> Map<String, Value> {
-    let Some(p) = sf else {
-        return Map::new();
-    };
-    std::fs::read_to_string(p)
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_default()
+pub(super) fn physical_family(id: &str) -> Box<dyn Iterator<Item = (String, PathBuf)>> {
+    physical_family_at(&config::state_root(), id)
 }
 
-pub fn write_state(state_dir: &Path, data: &Map<String, Value>) -> Result<(), StateError> {
+pub(super) fn physical_family_at(
+    root: &Path,
+    id: &str,
+) -> Box<dyn Iterator<Item = (String, PathBuf)>> {
+    let prefix = format!("{id}-");
+    physical_entries(root, move |name| {
+        name.strip_prefix(&prefix)
+            .is_some_and(|suffix| suffix.len() == 4 && suffix.bytes().all(|b| b.is_ascii_digit()))
+    })
+}
+
+pub(super) fn physical_catalogue(
+) -> impl Iterator<Item = (String, Option<String>, Vec<u8>, PathBuf)> {
+    physical_entries(&config::state_root(), |name| {
+        !name.starts_with(".fork-to-stage-")
+    })
+    .map(|(key, path)| {
+        let base = strip_attempt_suffix(&key);
+        let raw = read_state_bytes(&path.join("state.json"));
+        (key, base, raw, path)
+    })
+}
+
+#[cfg(test)]
+pub(in crate::executor) fn seed_listing_extra_attempt(raw: &Map<String, Value>) {
+    let path = attempt_dir_path("gr-list", 3);
+    std::fs::create_dir_all(&path).unwrap();
+    write_state(&path, raw).unwrap();
+}
+
+pub(super) fn read_state_bytes(path: &Path) -> Vec<u8> {
+    std::fs::read(path).unwrap_or_default()
+}
+
+#[cfg(any(test, feature = "store-test-support"))]
+pub(super) fn write_state(state_dir: &Path, data: &Map<String, Value>) -> Result<(), StateError> {
     let sf = state_dir.join("state.json");
     let _lock = acquire_lock(&sf)?;
     let tmp = state_dir.join(format!(
         "state.json.{}.{}.tmp",
         std::process::id(),
-        rand_hex(4)
+        crate::core::entropy::token_hex(4)
     ));
     std::fs::write(&tmp, serde_json::to_string(data)?)?;
     std::fs::rename(&tmp, &sf)?;
     Ok(())
 }
 
-pub(crate) fn validate_resume_attempt(dir: &Path) -> Result<(), String> {
-    let Some(name) = dir.file_name().and_then(|name| name.to_str()) else {
-        return Ok(());
-    };
-    let Some(base) = strip_attempt_suffix(name) else {
-        return Ok(());
-    };
-    let id = base;
-    let state = read_state_json(Some(&dir.join("state.json")));
-    // Arbitrary backend paths are not part of persisted attempt discovery.
-    if state.get("id").and_then(Value::as_str) != Some(id.as_str()) {
-        return Ok(());
-    }
-    if latest_attempt_dir(&id).map_err(|error| error.to_string())? != dir {
-        return Err("resume conflict: a newer attempt exists".into());
-    }
-    Ok(())
-}
-
-fn lock_path(sf: &Path) -> PathBuf {
+pub(super) fn lock_path(sf: &Path) -> PathBuf {
     let name = sf
         .file_name()
         .and_then(|s| s.to_str())
@@ -217,88 +369,46 @@ fn lock_path(sf: &Path) -> PathBuf {
     sf.with_file_name(format!("{name}.lock"))
 }
 
-pub fn acquire_lock(sf: &Path) -> Result<File, StateError> {
+#[cfg(test)]
+static LOCK_ATTEMPTS: std::sync::Mutex<Vec<(PathBuf, tokio::sync::oneshot::Sender<()>)>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(super) fn signal_lock_attempt(path: &Path) -> tokio::sync::oneshot::Receiver<()> {
+    let (signal, observed) = tokio::sync::oneshot::channel();
+    LOCK_ATTEMPTS
+        .lock()
+        .unwrap()
+        .push((path.to_owned(), signal));
+    observed
+}
+
+#[cfg(test)]
+fn notify_lock_attempt(path: &Path) {
+    let signal = {
+        let mut attempts = LOCK_ATTEMPTS.lock().unwrap();
+        attempts
+            .iter()
+            .position(|(expected, _)| expected == path)
+            .map(|index| attempts.swap_remove(index).1)
+    };
+    if let Some(signal) = signal {
+        let _ = signal.send(());
+    }
+}
+
+pub(super) fn acquire_lock(sf: &Path) -> Result<File, StateError> {
     let f = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(lock_path(sf))?;
+    #[cfg(test)]
+    notify_lock_attempt(sf);
     let rc = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) };
     if rc != 0 {
         return Err(StateError::Io(std::io::Error::last_os_error()));
     }
     Ok(f)
-}
-
-/// Async counterpart of [`acquire_lock`]: runs the flock on a blocking thread
-/// so the tokio runtime is never blocked on filesystem locks.
-pub async fn acquire_lock_async(sf: &Path) -> Result<File, StateError> {
-    let sf = sf.to_path_buf();
-    tokio::task::spawn_blocking(move || acquire_lock(&sf))
-        .await
-        .map_err(|e| StateError::Io(std::io::Error::other(e.to_string())))?
-}
-
-pub fn read_json_map(sf: &Path) -> Result<Map<String, Value>, StateError> {
-    Ok(serde_json::from_str(&std::fs::read_to_string(sf)?)?)
-}
-
-#[cfg(test)]
-thread_local! {
-    static RESUME_WRITE_FAILURE: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
-}
-
-#[cfg(test)]
-pub(crate) fn set_resume_write_failure(point: Option<&'static str>) {
-    RESUME_WRITE_FAILURE.with(|failure| failure.set(point));
-}
-
-pub(crate) fn resume_write_failure(point: &str) -> std::io::Result<()> {
-    #[cfg(test)]
-    if RESUME_WRITE_FAILURE.with(|failure| failure.get() == Some(point)) {
-        return Err(std::io::Error::other(format!(
-            "injected resume {point} write failure"
-        )));
-    }
-    let _ = point;
-    Ok(())
-}
-
-pub fn atomic_write_json(sf: &Path, data: &Map<String, Value>) -> Result<(), StateError> {
-    let name = sf
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("state.json");
-    let tmp = sf.with_file_name(format!("{name}.{}.{}.tmp", std::process::id(), rand_hex(8)));
-    std::fs::write(&tmp, serde_json::to_string(data)?)?;
-    std::fs::rename(&tmp, sf)?;
-    Ok(())
-}
-
-/// Async counterpart of [`atomic_write_json`]: uses [`tokio::fs::write`] and
-/// [`tokio::fs::rename`] so the write + rename never block the runtime.
-pub async fn atomic_write_json_async(
-    sf: &Path,
-    data: &Map<String, Value>,
-) -> Result<(), StateError> {
-    let name = sf
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("state.json");
-    let tmp = sf.with_file_name(format!("{name}.{}.{}.tmp", std::process::id(), rand_hex(8)));
-    tokio::fs::write(&tmp, serde_json::to_string(data)?).await?;
-    tokio::fs::rename(&tmp, sf).await?;
-    Ok(())
-}
-
-/// Exclusive-lock, read, apply, atomically replace.
-pub fn locked_update(
-    sf: &Path,
-    apply: impl FnOnce(&mut Map<String, Value>),
-) -> Result<(), StateError> {
-    let _lock = acquire_lock(sf)?;
-    let mut data = read_json_map(sf)?;
-    apply(&mut data);
-    atomic_write_json(sf, &data)
 }
 
 /// Recursively copy `src` into `dst`, creating directories as needed.
@@ -325,19 +435,59 @@ pub(super) fn copy_dir_sync(src: &Path, dst: &Path) -> Result<(), std::io::Error
     Ok(())
 }
 
-pub(super) fn rand_hex(n_bytes: usize) -> String {
-    let mut buf = vec![0u8; n_bytes];
-    let filled = File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut buf))
-        .is_ok();
-    if !filled {
-        let seed = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        for (i, b) in buf.iter_mut().enumerate() {
-            *b = (seed >> ((i % 16) * 8)) as u8;
+#[cfg(test)]
+mod chat_id_scan_tests {
+    use super::*;
+
+    #[test]
+    fn scan_collects_only_chat_attempt_directories() {
+        let root = tempfile::tempdir().unwrap();
+        for name in ["chat-0001-0001", "chat-0001-0002", "chat-000a-9999"] {
+            std::fs::create_dir(root.path().join(name)).unwrap();
         }
+        for name in ["other-0001", "chat-0002-001", "chat-0003-abcd"] {
+            std::fs::create_dir(root.path().join(name)).unwrap();
+        }
+        std::fs::write(root.path().join("chat-0004-0001"), b"").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("chat-0001-0001", root.path().join("chat-000b-0001")).unwrap();
+        assert_eq!(
+            occupied_families_at(root.path(), "chat-").unwrap(),
+            HashSet::from([
+                "chat-0001".to_string(),
+                "chat-000a".to_string(),
+                #[cfg(unix)]
+                "chat-000b".to_string(),
+            ])
+        );
     }
-    buf.iter().map(|b| format!("{b:02x}")).collect()
+
+    #[test]
+    fn missing_root_is_empty_but_other_root_errors_propagate() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(occupied_families_at(&root.path().join("missing"), "chat-")
+            .unwrap()
+            .is_empty());
+        let file = root.path().join("file");
+        std::fs::write(&file, b"").unwrap();
+        assert!(occupied_families_at(&file, "chat-").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn entry_metadata_errors_propagate() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        symlink("missing", root.path().join("other-0001-0001")).unwrap();
+        assert!(occupied_families_at(root.path(), "chat-")
+            .unwrap()
+            .is_empty());
+        std::fs::create_dir(root.path().join("chat-0001-0002")).unwrap();
+        let link = root.path().join("chat-0001-0001");
+        symlink("missing", &link).unwrap();
+        assert!(occupied_families_at(root.path(), "chat-").is_err());
+        std::fs::remove_file(&link).unwrap();
+        symlink("chat-0001-0001", &link).unwrap();
+        assert!(occupied_families_at(root.path(), "chat-").is_err());
+    }
 }

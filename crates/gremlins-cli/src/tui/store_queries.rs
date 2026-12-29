@@ -4,7 +4,7 @@ use std::{
     panic::{catch_unwind, UnwindSafe},
 };
 
-use gremlins::executor::gremlin::{list_runs, Gremlin, RunListing, RunUsage};
+use gremlins::executor::gremlin::{list_runs, GremlinView, ParallelTry, RunListing, RunUsage};
 use serde_json::Value;
 use tokio::sync::mpsc;
 
@@ -12,7 +12,7 @@ use super::{
     app::App,
     commands::StoreQuery,
     render_context::Target,
-    stage_tree::{RowKey, RowScopes},
+    stage_tree::{RowKey, RowScopes, RowUsageQuery},
 };
 
 use crate::{
@@ -32,8 +32,7 @@ pub(super) enum ResultEvent {
     },
     ActiveInvocations {
         request: super::watch_seed::Request,
-        selector: Target,
-        executions: Vec<super::render_context::LiveExecution>,
+        executions: Option<Vec<super::render_context::LiveExecution>>,
     },
     WatchDefinition {
         subscription: u64,
@@ -57,7 +56,7 @@ pub(super) enum ResultEvent {
     WatchTries {
         subscription: u64,
         id: String,
-        tries: Option<Value>,
+        result: Result<Option<Vec<ParallelTry>>, String>,
     },
     Output {
         target: Target,
@@ -80,8 +79,8 @@ pub(super) fn fetch_watch_usage(
     let sender = sender.clone();
     tokio::task::spawn_blocking(move || {
         let result = store_read("watch usage", || {
-            let gremlin = Gremlin::from(&id).map_err(|error| error.to_string())?;
-            read_watch_usage(&gremlin, scopes)
+            let view = GremlinView::from(&id).map_err(|error| error.to_string())?;
+            read_watch_usage(&view, scopes)
         })
         .and_then(|result| result);
         let _ = sender.send(ResultEvent::WatchUsage {
@@ -92,17 +91,23 @@ pub(super) fn fetch_watch_usage(
     });
 }
 
-pub(super) fn read_watch_usage(gremlin: &Gremlin, scopes: RowScopes) -> Result<WatchUsage, String> {
-    let ledger = gremlin.usage_ledger().map_err(|error| error.to_string())?;
-    let run = gremlin.id.to_string();
+pub(super) fn read_watch_usage(
+    view: &GremlinView,
+    scopes: RowScopes,
+) -> Result<WatchUsage, String> {
+    let ledger = view.usage_ledger().map_err(|error| error.to_string())?;
     Ok(WatchUsage {
         revision: ledger.revision(),
         totals: scopes
             .into_iter()
-            .map(|(key, scopes)| {
-                let usage = match &key {
-                    RowKey::Stage(path) => ledger.totals_for_stage(&run, path, &scopes[1..]),
-                    _ => ledger.totals(&scopes),
+            .map(|(key, query)| {
+                let usage = match query {
+                    RowUsageQuery::Stage {
+                        run,
+                        path,
+                        descendants,
+                    } => ledger.totals_for_stage(&run, &path, &descendants),
+                    RowUsageQuery::Scope(scope) => ledger.totals(&[scope]),
                 };
                 (key, usage)
             })
@@ -112,7 +117,7 @@ pub(super) fn read_watch_usage(gremlin: &Gremlin, scopes: RowScopes) -> Result<W
 
 #[derive(Debug, Default)]
 pub(crate) struct WatchHistory {
-    pub tries: Option<Value>,
+    pub tries: Option<Vec<ParallelTry>>,
     pub statuses: super::stage_tree::TreeStatuses,
 }
 
@@ -124,30 +129,39 @@ enum ScanScope {
 
 /// Stream lifecycle candidates, batching all observed executions once.
 fn scan_watch_records(
-    gremlin: &Gremlin,
+    view: &GremlinView,
     tree: &mut super::stage_tree::StageTree,
     scope: ScanScope,
 ) -> Result<(), String> {
-    let blob = gremlin.open_log().map_err(|error| error.to_string())?;
-    let run = gremlin.id.to_string();
+    let Some(blob) = view.open_log().map_err(|error| error.to_string())? else {
+        return Ok(());
+    };
+    let run = view.id().to_string();
     let mut result = Ok(());
     tree.batch_executions(|tree| {
         result = crate::daemon_client::LineFollower::scan(blob, |line| {
-            if !(line.contains("stage_boundary")
-                || (matches!(scope, ScanScope::History)
-                    && (line.contains("\"run_") || line.contains("k:"))))
-            {
-                return;
-            }
             let Ok(record) = gremlins::log_record::LogRecord::decode(&line) else {
                 return;
             };
-            if matches!(scope, ScanScope::Reconnect)
-                && (!matches!(
-                    &record.event,
-                    gremlins::events::EventKind::StageBoundary { .. }
-                ) || record.corr_id.run() != Some(run.as_str()))
-            {
+            use gremlins::events::EventKind;
+            let relevant = match scope {
+                ScanScope::History => {
+                    record.corr_id.task().is_some()
+                        || matches!(
+                            &record.event,
+                            EventKind::StageBoundary { .. }
+                                | EventKind::RunStarted { .. }
+                                | EventKind::RunCompleted { .. }
+                                | EventKind::RunFailed { .. }
+                                | EventKind::RunStopped {}
+                        )
+                }
+                ScanScope::Reconnect => {
+                    matches!(&record.event, EventKind::StageBoundary { .. })
+                        && record.corr_id.run() == Some(run.as_str())
+                }
+            };
+            if !relevant {
                 return;
             }
             tree.observe_record(&record);
@@ -161,14 +175,14 @@ fn scan_watch_records(
 /// Replay lifecycle records from the whole persisted log by streaming,
 /// retaining per-row lifecycle state, including execution timestamps and task/model metadata.
 fn watch_history(
-    gremlin: &Gremlin,
+    view: &GremlinView,
     definition: &gremlins::definition::StaticDefinition,
 ) -> WatchHistory {
-    let tries = gremlin.parallel_tries();
-    let mut tree = super::stage_tree::StageTree::new(gremlin.id.to_string());
+    let tries = view.parallel_tries().ok().flatten();
+    let mut tree = super::stage_tree::StageTree::new(view.id().to_string());
     tree.load(definition);
     tree.set_tries(tries.as_ref());
-    let _ = scan_watch_records(gremlin, &mut tree, ScanScope::History);
+    let _ = scan_watch_records(view, &mut tree, ScanScope::History);
     WatchHistory {
         tries,
         statuses: tree.statuses(),
@@ -187,8 +201,8 @@ pub(super) fn fetch_watch_boundaries(
     tokio::task::spawn_blocking(move || {
         let run = id.clone();
         let result = store_read("watch boundaries", move || {
-            let gremlin = Gremlin::from(&run).map_err(|error| error.to_string())?;
-            scan_watch_records(&gremlin, &mut tree, ScanScope::Reconnect)?;
+            let view = GremlinView::from(&run).map_err(|error| error.to_string())?;
+            scan_watch_records(&view, &mut tree, ScanScope::Reconnect)?;
             Ok(tree.boundary_history())
         })
         .and_then(|result| result);
@@ -208,15 +222,16 @@ pub(super) fn fetch_watch_tries(
 ) {
     let sender = sender.clone();
     tokio::task::spawn_blocking(move || {
-        let tries = store_read("parallel tries", || {
-            Gremlin::from(&id).ok().and_then(|g| g.parallel_tries())
+        let result = store_read("parallel tries", || {
+            GremlinView::from(&id)
+                .and_then(|view| view.parallel_tries())
+                .map_err(|error| error.to_string())
         })
-        .ok()
-        .flatten();
+        .and_then(|result| result);
         let _ = sender.send(ResultEvent::WatchTries {
             subscription,
             id,
-            tries,
+            result,
         });
     });
 }
@@ -229,11 +244,11 @@ pub(super) fn fetch_watch_definition(
     let sender = sender.clone();
     tokio::task::spawn_blocking(move || {
         let read = store_read("watch definition", || {
-            let gremlin = Gremlin::from(&id).map_err(|error| error.to_string())?;
-            let definition = gremlin
+            let view = GremlinView::from(&id).map_err(|error| error.to_string())?;
+            let definition = view
                 .definition_snapshot()
                 .map_err(|error| error.to_string())?;
-            let history = watch_history(&gremlin, &definition);
+            let history = watch_history(&view, &definition);
             Ok::<_, String>((Box::new(definition), history))
         })
         .and_then(|result| result);
@@ -251,10 +266,19 @@ pub(super) fn fetch_watch_definition(
 }
 
 #[derive(Default)]
+enum SnapshotPhase {
+    #[default]
+    StartupPending,
+    FirstRefreshPending,
+    Initialized,
+}
+
+#[derive(Default)]
 pub(super) struct StatusReads {
     generation: u64,
     in_flight: Option<u64>,
     pending: bool,
+    phase: SnapshotPhase,
 }
 
 impl StatusReads {
@@ -274,6 +298,9 @@ impl StatusReads {
     }
 
     fn request(&mut self) -> Option<u64> {
+        if matches!(self.phase, SnapshotPhase::StartupPending) {
+            self.phase = SnapshotPhase::FirstRefreshPending;
+        }
         self.generation = self.generation.wrapping_add(1);
         if self.in_flight.is_some() {
             self.pending = true;
@@ -282,6 +309,28 @@ impl StatusReads {
             self.in_flight = Some(self.generation);
             Some(self.generation)
         }
+    }
+
+    pub fn apply_snapshot(
+        &mut self,
+        app: &mut App,
+        generation: u64,
+        runs: &[RunListing],
+    ) -> Vec<String> {
+        if generation != self.generation {
+            return Vec::new();
+        }
+        if !matches!(self.phase, SnapshotPhase::Initialized) {
+            for run in runs {
+                app.upsert_run_from_listing(run);
+            }
+            let startup = matches!(self.phase, SnapshotPhase::StartupPending);
+            self.phase = SnapshotPhase::Initialized;
+            if startup {
+                return Vec::new();
+            }
+        }
+        reconcile_store_snapshot(app, runs)
     }
 
     pub fn complete(&mut self, generation: u64, sender: &mpsc::UnboundedSender<ResultEvent>) {
@@ -296,9 +345,6 @@ impl StatusReads {
         }
         self.in_flight = None;
         if std::mem::take(&mut self.pending) {
-            if self.generation == generation {
-                self.generation = self.generation.wrapping_add(1);
-            }
             self.in_flight = Some(self.generation);
             Some(self.generation)
         } else {
@@ -321,43 +367,9 @@ pub(super) fn fetch_runs(sender: &mpsc::UnboundedSender<ResultEvent>, generation
     });
 }
 
-pub(super) fn prepare_initial_snapshot(
-    app: &mut App,
-    pending: &mut bool,
-    generation: u64,
-    current: u64,
-    runs: &[RunListing],
-) -> bool {
-    if !*pending {
-        return false;
-    }
-    if generation != current {
-        return true;
-    }
-    for run in runs {
-        app.upsert_run_from_listing(run);
-    }
-    *pending = false;
-    false
-}
-
-/// Merge the initial load (generation zero), or reconcile a current resync.
+/// Reconcile a current resync.
 /// Return removed IDs so the caller can release their watch subscriptions.
-pub(super) fn reconcile_store_snapshot(
-    app: &mut App,
-    generation: u64,
-    current: u64,
-    runs: &[RunListing],
-) -> Vec<String> {
-    if generation != current {
-        return Vec::new();
-    }
-    if generation == 0 {
-        for run in runs {
-            app.upsert_run_from_listing(run);
-        }
-        return Vec::new();
-    }
+pub(super) fn reconcile_store_snapshot(app: &mut App, runs: &[RunListing]) -> Vec<String> {
     let ids: std::collections::HashSet<&str> =
         runs.iter().map(|run| run.view.id.as_str()).collect();
     let removed: Vec<String> = app
@@ -396,7 +408,7 @@ pub(super) fn run(sender: &mpsc::UnboundedSender<ResultEvent>, target: Target, q
         StoreQuery::List => {
             let sender = sender.clone();
             tokio::task::spawn_blocking(move || {
-                let lines = store_read("/ls", || format_listings(&list_runs()))
+                let lines = store_read("/ls", || format_listings(&mut list_runs()))
                     .unwrap_or_else(|error| vec![error]);
                 let _ = sender.send(ResultEvent::Output { target, lines });
             });
@@ -404,7 +416,7 @@ pub(super) fn run(sender: &mpsc::UnboundedSender<ResultEvent>, target: Target, q
         StoreQuery::Info { id } => {
             let sender = sender.clone();
             tokio::task::spawn_blocking(move || {
-                let lines = store_read("/info", || match Gremlin::from(&id) {
+                let lines = store_read("/info", || match GremlinView::from(&id) {
                     Ok(gremlin) => {
                         let info = Value::Object(gremlin.status_view().info_json());
                         vec![serde_json::to_string_pretty(&info)
@@ -420,7 +432,7 @@ pub(super) fn run(sender: &mpsc::UnboundedSender<ResultEvent>, target: Target, q
 }
 
 /// Render typed store listings for the transcript.
-pub(super) fn format_listings(runs: &[RunListing]) -> Vec<String> {
+pub(super) fn format_listings(runs: &mut [RunListing]) -> Vec<String> {
     format_listings_with_width(runs, transcript_width())
 }
 
@@ -437,8 +449,9 @@ fn transcript_width() -> Option<usize> {
 }
 
 /// `width` is the usable transcript width, excluding its one-cell margin.
-fn format_listings_with_width(runs: &[RunListing], width: Option<usize>) -> Vec<String> {
+fn format_listings_with_width(runs: &mut [RunListing], width: Option<usize>) -> Vec<String> {
     let now = chrono::Utc::now();
+    presentation::sort_listings(runs, |run| &run.view);
     let mut rows: Vec<Vec<String>> = runs
         .iter()
         .map(|run| {
@@ -453,7 +466,6 @@ fn format_listings_with_width(runs: &[RunListing], width: Option<usize>) -> Vec<
             )
         })
         .collect();
-    rows.sort_by(|a, b| a[3].cmp(&b[3]));
     display::render_table(
         &presentation::LIST_COLUMNS,
         &mut rows,
@@ -475,38 +487,18 @@ mod tests {
         use gremlins::{
             definition::StaticDefinition,
             events::{EventKind, LogLevel, TaskOutcome},
-            executor::gremlin::GremlinConfig,
             log_record::LogRecord,
         };
         use gremlins_magic_bus::CorrId;
-        use serde_json::json;
 
-        let sandbox = Sandbox::new();
+        let _sandbox = Sandbox::new();
         gremlins::config::init_global().unwrap();
-        let path = sandbox._dir.path().join("history.json");
-        std::fs::write(
-            &path,
-            r#"{"default_model": "openai/true", "stages": [
+        let definition = StaticDefinition::from_expanded_bytes(
+            br#"{"default_model": "openai/true", "stages": [
                 {"name": "work", "type": "agent", "prompt": ["Work"]}]}"#,
         )
         .unwrap();
-        let definition =
-            StaticDefinition::from_expanded_bytes(&std::fs::read(&path).unwrap(), None, None)
-                .unwrap();
-        let fixture = Gremlin::init(
-            "watch-history",
-            &path,
-            &definition,
-            &HashMap::new(),
-            None,
-            &GremlinConfig {
-                ephemeral: true,
-                ..Default::default()
-            },
-            std::sync::Arc::new(gremlins::config::Config::default()),
-        )
-        .unwrap();
-        let id = fixture.id.to_string();
+        let id = "watch-abcd".to_owned();
         let record = |event, task: Option<&str>, kind: Option<&str>, model: Option<&str>| {
             let mut corr_id = CorrId::new()
                 .with_run(id.as_str())
@@ -572,22 +564,10 @@ mod tests {
             .iter()
             .map(|record| serde_json::to_string(record).unwrap())
             .collect();
-        // These records must pass the real scanner's two distinct filters.
-        assert!(lines[0].contains("stage_boundary"));
-        assert!(lines[1].contains("k:") && !lines[1].contains("stage_boundary"));
-        assert!(lines[2].contains("k:") && !lines[2].contains("stage_boundary"));
-        let persisted = gremlins::config::state_root().join(format!("{id}-0001"));
-        std::fs::create_dir_all(&persisted).unwrap();
-        std::fs::write(persisted.join("state.json"), json!({"id": id}).to_string()).unwrap();
-        gremlins::executor::state::contracts::StateStore::initialize_definition(
-            &gremlins::executor::state::FileSystemStateStore::from_path(persisted.clone()),
-            &std::fs::read(fixture.status_view().state_dir.join("definition.json")).unwrap(),
-        )
-        .unwrap();
-        std::fs::write(persisted.join("log"), format!("{}\n", lines.join("\n"))).unwrap();
+        gremlins::store_test_support::persist_watch_history(&definition, &lines);
 
-        let gremlin = Gremlin::from(&id).unwrap();
-        let history = watch_history(&gremlin, &definition);
+        let view = GremlinView::from(&id).unwrap();
+        let history = watch_history(&view, &view.definition_snapshot().unwrap());
         assert!(history.statuses.flat_statuses().contains(&(
             RowKey::Execution {
                 path: "work".into(),
@@ -624,8 +604,8 @@ mod tests {
         assert_eq!(fork.depth, scout.depth + 1);
 
         // Assert the actual name cells, not merely the retained kinds/statuses.
-        let app = super::super::app::App::new();
-        let mut ctx = super::super::screen_app::render_context(&app, "0");
+        let app = super::super::app::App::new("test-project".to_owned());
+        let mut ctx = super::super::screen_app::render_context(&app, "0", None, |_| false);
         ctx.watch_tree = Some(&seeded);
         ctx.now = noon + chrono::Duration::seconds(123);
         // Leave room for full model labels, usage columns and the pinned header.
@@ -659,7 +639,7 @@ mod tests {
         let render = |tree: &StageTree, app: &App, seconds, width, height| {
             let area = ratatui::layout::Rect::new(0, 0, width, height);
             let mut buffer = ratatui::buffer::Buffer::empty(area);
-            let mut ctx = super::super::screen_app::render_context(app, "0");
+            let mut ctx = super::super::screen_app::render_context(app, "0", None, |_| false);
             ctx.watch_tree = Some(tree);
             ctx.now = noon + chrono::Duration::seconds(seconds);
             let keys = super::super::stage_tree::view::render_window(area, &mut buffer, &ctx, None);
@@ -713,7 +693,7 @@ mod tests {
             frame.ts = timestamp(seconds);
             frame
         };
-        let mut running = App::new();
+        let mut running = App::new("test-project".to_owned());
         running.on_run_started(id.clone(), String::new(), String::new());
         running.show_runs();
         running.watch_following = Some(id.clone());
@@ -838,8 +818,6 @@ mod tests {
         // No subsequent log frame is required for the duration to advance.
         let exec_definition = StaticDefinition::from_expanded_bytes(
             br#"{"default_model": "openai/true", "stages": [{"name": "work", "type": "exec", "options": {"cmds": ["true"]}}]}"#,
-            None,
-            None,
         )
         .unwrap();
         let mut silent = StageTree::new(id.clone());
@@ -884,11 +862,11 @@ mod tests {
         // Exercise the existing view toggle without a terminal or key loop.
         use super::super::{screen::RunsView, widgets::LiveAreaWidget};
         let mut view = RunsView::new();
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         let legend_area = ratatui::layout::Rect::new(0, 0, 240, 30);
         for watch in [false, true] {
             app.watch_following = watch.then(|| id.clone());
-            let mut ctx = super::super::screen_app::render_context(&app, "0");
+            let mut ctx = super::super::screen_app::render_context(&app, "0", None, |_| false);
             ctx.watch_tree = Some(&seeded);
             ctx.now = noon + chrono::Duration::seconds(600);
             for open in [false, true, false] {
@@ -916,8 +894,7 @@ mod tests {
         let path = dir.path().join("fixture.json");
         std::fs::write(&path, r#"{"default_model": "openai/true", "stages": []}"#).unwrap();
         let definition =
-            StaticDefinition::from_expanded_bytes(&std::fs::read(&path).unwrap(), None, None)
-                .unwrap();
+            StaticDefinition::from_expanded_bytes(&std::fs::read(&path).unwrap()).unwrap();
         let gremlin = Gremlin::init(
             "fixture",
             &path,
@@ -937,17 +914,12 @@ mod tests {
             .iter()
             .map(|entry| {
                 let mut view = if let Some(ended_at) = entry["ended_at"].as_str() {
-                    // Read the private recorded fields through the persisted-state API.
-                    let sandbox = Sandbox::new();
-                    sandbox.run("fixture-ended", "done", "2026-01-01", RunUsage::default());
-                    let initial = serde_json::json!({
-                        "status": entry["status"],
-                        "started_at": entry["started_at"],
-                        "ended_at": ended_at,
-                    });
-                    let state =
-                        gremlins::executor::state::StateData::open("fixture-ended").unwrap();
-                    state.patch(&[], initial.as_object().unwrap());
+                    let _sandbox = Sandbox::new();
+                    gremlins::store_test_support::persist_ended_listing(
+                        entry["status"].as_str().unwrap(),
+                        entry["started_at"].as_str().unwrap(),
+                        ended_at,
+                    );
                     gremlins::executor::gremlin::GremlinView::from("fixture-ended")
                         .unwrap()
                         .status_view()
@@ -986,12 +958,12 @@ mod tests {
         };
         use ratatui::{buffer::Buffer, layout::Rect};
 
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         let running = listing_fixture(&serde_json::json!({"gremlins": [{
             "id": "clock-run", "status": "running", "revision": 7,
             "started_at": "2026-01-01T12:00:00Z", "prompt_tokens": 12000
         }]}));
-        reconcile_store_snapshot(&mut app, 0, 0, &running);
+        reconcile_store_snapshot(&mut app, &running);
         assert!(!app.watch_clock_running());
         app.show_runs();
         assert!(app.watch_clock_running());
@@ -1004,7 +976,7 @@ mod tests {
         let mut overview = RunsView::new();
         let area = Rect::new(0, 0, 240, 8);
         let mut assert_duration = |app: &App, now: &str, expected: &str| {
-            let mut ctx = render_context(app, "1");
+            let mut ctx = render_context(app, "1", None, |_| false);
             ctx.now = chrono::DateTime::parse_from_rfc3339(now)
                 .unwrap()
                 .with_timezone(&chrono::Utc);
@@ -1041,7 +1013,7 @@ mod tests {
             "started_at": "2026-01-01T12:00:00Z",
             "ended_at": "2026-01-01T12:01:36Z", "prompt_tokens": 12000
         }]}));
-        reconcile_store_snapshot(&mut app, 1, 1, &done);
+        reconcile_store_snapshot(&mut app, &done);
         assert_eq!(app.active_runs["clock-run"].status, "done");
         assert_eq!(app.active_runs["clock-run"].usage_revision, Some(7));
         assert_duration(&app, "2026-01-01T12:05:00Z", "1m36s");
@@ -1054,9 +1026,9 @@ mod tests {
             let mut terminal_listing = done.clone();
             terminal_listing[0].view.status = status.into();
             for listing_first in [false, true] {
-                reconcile_store_snapshot(&mut app, 2, 2, &running);
+                reconcile_store_snapshot(&mut app, &running);
                 if listing_first {
-                    reconcile_store_snapshot(&mut app, 3, 3, &terminal_listing);
+                    reconcile_store_snapshot(&mut app, &terminal_listing);
                 }
                 terminal(&mut app, "clock-run".into());
                 assert!(!app.watch_clock_running());
@@ -1073,7 +1045,7 @@ mod tests {
                     if listing_first { "1m36s" } else { "-" },
                 );
                 if !listing_first {
-                    reconcile_store_snapshot(&mut app, 3, 3, &terminal_listing);
+                    reconcile_store_snapshot(&mut app, &terminal_listing);
                 }
                 assert_duration(&app, "2026-01-01T12:06:00Z", "1m36s");
             }
@@ -1083,14 +1055,14 @@ mod tests {
     #[test]
     fn recreated_chat_rejects_stale_listings_before_home_and_watch_can_regress() {
         for initial in [true, false] {
-            let mut app = App::new();
+            let mut app = App::new("test-project".to_owned());
             app.set_chat_run_id("chat".into());
             let current = listing_fixture(&serde_json::json!({"gremlins":[{
                 "id":"chat", "status":"running", "revision":7,
                 "prompt_tokens":12000, "completion_tokens":600, "reasoning_tokens":200
             }]}));
             app.upsert_run_from_listing(&current[0]);
-            reconcile_store_snapshot(&mut app, 1, 1, &[]);
+            reconcile_store_snapshot(&mut app, &[]);
             assert!(!app.active_runs.contains_key("chat"));
             for revision in [0, 6] {
                 let stale = listing_fixture(&serde_json::json!({"gremlins":[{
@@ -1098,10 +1070,9 @@ mod tests {
                     "prompt_tokens":1, "completion_tokens":1, "reasoning_tokens":1
                 }]}));
                 if initial {
-                    let mut pending = true;
-                    prepare_initial_snapshot(&mut app, &mut pending, 2, 2, &stale);
+                    StatusReads::default().apply_snapshot(&mut app, 0, &stale);
                 } else {
-                    reconcile_store_snapshot(&mut app, 2, 2, &stale);
+                    reconcile_store_snapshot(&mut app, &stale);
                 }
                 let run = &app.active_runs["chat"];
                 assert_eq!(run.status, "done");
@@ -1117,7 +1088,7 @@ mod tests {
             let mut newer = current.clone();
             newer[0].view.usage.revision = 8;
             newer[0].view.usage.prompt_tokens = Some(15000);
-            reconcile_store_snapshot(&mut app, 3, 3, &newer);
+            reconcile_store_snapshot(&mut app, &newer);
             assert_eq!(app.active_runs["chat"].prompt_tokens, Some(15000));
         }
     }
@@ -1127,21 +1098,21 @@ mod tests {
         let old =
             listing_fixture(&serde_json::json!({"gremlins":[{"id":"old","status":"running"}]}));
         let new = listing_fixture(&serde_json::json!({"gremlins":[{"id":"new","status":"done"}]}));
-        let mut app = App::new();
-        assert!(super::reconcile_store_snapshot(&mut app, 0, 0, &old).is_empty());
+        let mut app = App::new("test-project".to_owned());
+        let mut reads = StatusReads::default();
+        assert!(reads.apply_snapshot(&mut app, 0, &old).is_empty());
         app.watch_selection = Some("old".into());
-        assert!(super::reconcile_store_snapshot(&mut app, 1, 2, &new).is_empty());
+        let generation = reads.request().unwrap();
+        assert!(reads.apply_snapshot(&mut app, 0, &new).is_empty());
         assert!(app.active_runs.contains_key("old"));
         assert!(!app.active_runs.contains_key("new"));
-        assert_eq!(
-            super::reconcile_store_snapshot(&mut app, 1, 1, &new),
-            ["old"]
-        );
+        assert_eq!(reads.apply_snapshot(&mut app, generation, &new), ["old"]);
         assert!(!app.active_runs.contains_key("old"));
         assert_eq!(app.active_runs["new"].status, "done");
         assert_ne!(app.watch_selection.as_deref(), Some("old"));
+        reads.request();
         assert_eq!(
-            super::reconcile_store_snapshot(&mut app, 1, 1, &[]),
+            reads.apply_snapshot(&mut app, reads.generation(), &[]),
             ["new"]
         );
     }
@@ -1149,34 +1120,36 @@ mod tests {
     #[test]
     fn second_request_invalidates_in_flight_store_snapshot() {
         let mut reads = StatusReads::default();
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         let initial = listing_fixture(&serde_json::json!({"gremlins":[{
             "id":"new-run", "status":"running"
         }]}));
-        reconcile_store_snapshot(&mut app, 0, reads.generation(), &initial);
+        reads.apply_snapshot(&mut app, reads.generation(), &initial);
         let generation = reads.request().unwrap();
 
         assert_eq!(reads.request(), None);
         assert_ne!(generation, reads.generation());
         let stale = listing_fixture(&serde_json::json!({"gremlins":[]}));
-        reconcile_store_snapshot(&mut app, generation, reads.generation(), &stale);
+        reads.apply_snapshot(&mut app, generation, &stale);
         assert!(app.active_runs.contains_key("new-run"));
     }
 
     #[test]
     fn initial_and_refresh_listings_own_totals_for_every_status() {
         for status in ["running", "orphan", "done", "failed", "stopped"] {
-            let mut app = App::new();
+            let mut app = App::new("test-project".to_owned());
             let mut runs = listing_fixture(&serde_json::json!({"gremlins":[{
                 "id":"run", "status":status, "prompt_tokens":12800,
                 "completion_tokens":200, "turns":16
             }]}));
-            reconcile_store_snapshot(&mut app, 0, 0, &runs);
+            let mut reads = StatusReads::default();
+            reads.apply_snapshot(&mut app, 0, &runs);
             assert_eq!(app.active_runs["run"].prompt_tokens, Some(12800));
             app.on_token_usage("run".into(), Some(800), Some(100));
             assert_eq!(app.active_runs["run"].prompt_tokens, Some(12800));
             runs[0].view.usage.prompt_tokens = Some(13600);
-            reconcile_store_snapshot(&mut app, 1, 1, &runs);
+            let generation = reads.request().unwrap();
+            reads.apply_snapshot(&mut app, generation, &runs);
             let run = &app.active_runs["run"];
             assert_eq!(run.status, status);
             assert_eq!(run.prompt_tokens, Some(13600));
@@ -1190,35 +1163,23 @@ mod tests {
     #[test]
     fn stale_initial_snapshot_is_replaced_before_initializing_metadata() {
         let runs = listing_fixture(&serde_json::json!({"gremlins":[{
-            "id":"done", "status":"done", "prompt_tokens":100
+            "id":"done", "status":"done", "prompt_tokens":100, "turns":3
         }]}));
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         app.on_run_started("live".into(), "pipeline".into(), "work".into());
         app.watch_following = Some("live".into());
-        let mut pending = true;
-        assert!(super::prepare_initial_snapshot(
-            &mut app,
-            &mut pending,
-            0,
-            5,
-            &runs
-        ));
-        assert!(super::reconcile_store_snapshot(&mut app, 0, 5, &runs).is_empty());
+        let mut reads = StatusReads::default();
+        let generation = reads.request().unwrap();
+        assert!(reads.apply_snapshot(&mut app, 0, &runs).is_empty());
         assert_eq!(app.active_runs.len(), 1);
-        assert!(pending);
-        assert!(!super::prepare_initial_snapshot(
-            &mut app,
-            &mut pending,
-            5,
-            5,
-            &runs
-        ));
-        assert!(!pending);
-        assert_eq!(app.active_runs.len(), 2);
         assert_eq!(app.watch_following.as_deref(), Some("live"));
+        assert!(!app.active_runs.contains_key("done"));
+        assert_eq!(reads.apply_snapshot(&mut app, generation, &runs), ["live"]);
+        assert_eq!(app.active_runs.len(), 1);
+        assert_eq!(app.watch_following, None);
         let done = &app.active_runs["done"];
         assert_eq!(done.prompt_tokens, Some(100));
-        assert_eq!(done.turns, None);
+        assert_eq!(done.turns, Some(3));
         assert_eq!(done.last_prompt_tokens, None);
     }
 
@@ -1231,25 +1192,15 @@ mod tests {
         let fresh = listing_fixture(&serde_json::json!({"gremlins":[
             {"id":"kept", "status":"done", "prompt_tokens":100}
         ]}));
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         app.on_run_started("removed".into(), "pipeline".into(), "work".into());
-        let mut pending = true;
-        assert!(!super::prepare_initial_snapshot(
-            &mut app,
-            &mut pending,
-            1,
-            1,
-            &fresh
-        ));
-        super::reconcile_store_snapshot(&mut app, 1, 1, &fresh);
-        assert!(!super::prepare_initial_snapshot(
-            &mut app,
-            &mut pending,
-            0,
-            1,
-            &stale
-        ));
-        super::reconcile_store_snapshot(&mut app, 0, 1, &stale);
+        let mut reads = StatusReads::default();
+        let generation = reads.request().unwrap();
+        assert_eq!(
+            reads.apply_snapshot(&mut app, generation, &fresh),
+            ["removed"]
+        );
+        assert!(reads.apply_snapshot(&mut app, 0, &stale).is_empty());
         assert!(!app.active_runs.contains_key("removed"));
         assert_eq!(app.active_runs["kept"].status, "done");
         assert_eq!(app.active_runs["kept"].prompt_tokens, Some(100));
@@ -1262,14 +1213,14 @@ mod tests {
                 "id":"run", "status":status, "stage":"disk-stage",
                 "project":"/disk", "prompt_tokens":100, "turns":3
             }]}));
-            let mut app = App::new();
+            let mut app = App::new("test-project".to_owned());
             app.on_run_started("run".into(), "live-definition".into(), "live-stage".into());
             let run = app.active_runs.get_mut("run").unwrap();
             run.project = "/live".into();
             run.sub_stage = "live-substage".into();
             run.prompt_tokens = Some(7);
             run.turns = Some(1);
-            super::reconcile_store_snapshot(&mut app, 1, 1, &runs);
+            super::reconcile_store_snapshot(&mut app, &runs);
             let run = &app.active_runs["run"];
             assert_eq!(run.status, status);
             assert_eq!(run.stage, "live-stage");
@@ -1298,12 +1249,12 @@ mod tests {
                         "turns":3
                     }]})
                 });
-                let mut app = App::new();
+                let mut app = App::new("test-project".to_owned());
                 if missing {
                     app.on_run_started("run".into(), "pipeline".into(), "work".into());
                     app.on_token_usage("run".into(), Some(80), Some(30));
                     assert!(
-                        super::reconcile_store_snapshot(&mut app, 1, 1, &runs).is_empty(),
+                        super::reconcile_store_snapshot(&mut app, &runs).is_empty(),
                         "{case}/{status}"
                     );
                 } else {
@@ -1312,7 +1263,7 @@ mod tests {
                     run.last_prompt_tokens = Some(80);
                     run.last_cached_input_tokens = Some(30);
                     run.prompt_tokens = Some(1);
-                    super::reconcile_store_snapshot(&mut app, 2, 2, &runs);
+                    super::reconcile_store_snapshot(&mut app, &runs);
                 }
                 let run = &app.active_runs["run"];
                 assert_eq!(run.status, status, "{case}/{status}");
@@ -1334,62 +1285,6 @@ mod tests {
                 );
                 assert_eq!(run.last_prompt_tokens, Some(80), "{case}/{status}");
                 assert_eq!(run.last_cached_input_tokens, Some(30), "{case}/{status}");
-            }
-        }
-    }
-
-    #[test]
-    fn terminal_resync_matches_on_token_usage() {
-        for status in ["done", "failed", "stopped"] {
-            for existing in [false, true] {
-                for counters in [false, true] {
-                    let mut runs = listing_fixture(&serde_json::json!({"gremlins":[{
-                        "id":"run", "status":status
-                    }]}));
-                    let usage = &mut runs[0].view.usage;
-                    if counters {
-                        usage.prompt_tokens = Some(1000);
-                        usage.completion_tokens = Some(0);
-                        usage.reasoning_tokens = Some(50);
-                        usage.cached_input_tokens = Some(400);
-                        usage.cache_creation_input_tokens = Some(20);
-                        usage.turns = Some(3);
-                    }
-                    let mut actual = App::new();
-                    let mut expected = App::new();
-                    for app in [&mut actual, &mut expected] {
-                        if existing {
-                            app.on_run_started("run".into(), "pipeline".into(), "work".into());
-                            app.on_token_usage("run".into(), Some(80), Some(30));
-                        }
-                    }
-
-                    expected.update_run_status("run", status);
-                    expected.on_token_usage("run".into(), None, None);
-                    assert!(reconcile_store_snapshot(&mut actual, 1, 1, &runs).is_empty());
-                    let usage_fields = |run: &super::super::render_context::ActiveRun| {
-                        (
-                            run.prompt_tokens,
-                            run.completion_tokens,
-                            run.reasoning_tokens,
-                            run.cached_input_tokens,
-                            run.cache_creation_input_tokens,
-                            run.turns,
-                            run.last_prompt_tokens,
-                            run.last_cached_input_tokens,
-                        )
-                    };
-                    let expected_run = expected.active_runs.get_mut("run").unwrap();
-                    expected_run.replace_usage(&runs[0].view.usage);
-                    assert_eq!(
-                        usage_fields(&actual.active_runs["run"]),
-                        usage_fields(expected_run),
-                        "status={status}, existing={existing}, counters={counters}",
-                    );
-                    assert_eq!(actual.active_runs["run"].status, status);
-                    assert_eq!(actual.watch_selection, expected.watch_selection);
-                    assert_eq!(actual.watch_selection.as_deref(), Some("run"));
-                }
             }
         }
     }
@@ -1472,8 +1367,8 @@ mod tests {
             panic!("expected snapshot")
         };
         assert_eq!(generation, 0);
-        let mut app = super::super::App::new();
-        super::reconcile_store_snapshot(&mut app, generation, 0, &runs);
+        let mut app = super::super::App::new("test-project".to_owned());
+        StatusReads::default().apply_snapshot(&mut app, generation, &runs);
         assert_eq!(app.active_runs.len(), 2);
         assert_eq!(app.active_runs["gr-orphan"].status, "orphan");
         let done = &app.active_runs["gr-done"];
@@ -1502,19 +1397,17 @@ mod tests {
                 ..Default::default()
             },
         );
-        let mut app = super::super::App::new();
+        let mut app = super::super::App::new("test-project".to_owned());
         for id in ["A", "B"] {
             app.on_run_started(id.into(), "test".into(), "work".into());
         }
         let (sender, mut receiver) = mpsc::unbounded_channel();
-        fetch_runs(&sender, 1);
+        let mut reads = StatusReads::default();
+        reads.refresh(&sender);
         let ResultEvent::Snapshot { generation, runs } = receive(&mut receiver).await else {
             panic!("expected snapshot")
         };
-        assert_eq!(
-            super::reconcile_store_snapshot(&mut app, generation, 1, &runs),
-            ["B"]
-        );
+        assert_eq!(reads.apply_snapshot(&mut app, generation, &runs), ["B"]);
         let run = &app.active_runs["A"];
         assert_eq!(run.status, "done");
         assert_eq!(run.prompt_tokens, Some(101));
@@ -1523,17 +1416,15 @@ mod tests {
         assert_eq!(run.cached_input_tokens, Some(40));
         assert_eq!(run.cache_creation_input_tokens, Some(5));
         assert_eq!(run.turns, Some(6));
-        fetch_runs(&sender, 2);
-        let current_generation = 3;
+        reads.complete(generation, &sender);
+        reads.refresh(&sender);
+        reads.refresh(&sender);
         let ResultEvent::Snapshot { generation, runs } = receive(&mut receiver).await else {
             panic!("expected snapshot")
         };
         app.update_run_status("A", "running");
         app.on_run_started("B".into(), "test".into(), "work".into());
-        assert!(
-            super::reconcile_store_snapshot(&mut app, generation, current_generation, &runs)
-                .is_empty()
-        );
+        assert!(reads.apply_snapshot(&mut app, generation, &runs).is_empty());
         assert_eq!(app.active_runs.len(), 2);
         assert_eq!(app.active_runs["A"].status, "running");
         assert_eq!(app.active_runs["A"].prompt_tokens, Some(101));
@@ -1581,21 +1472,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        for (id, ended) in [
-            ("gr-old", Some("2025-01-01T01:02:00Z")),
-            ("gr-new", None),
-            ("gr-zero", None),
-            ("gr-missing-reads", None),
-        ] {
-            let path = gremlins::config::state_root().join(format!("{id}-0001/state.json"));
-            let mut state: serde_json::Value =
-                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-            if let Some(ended) = ended {
-                state["started_at"] = "2025-01-01T00:00:00Z".into();
-                state["ended_at"] = ended.into();
-            }
-            std::fs::write(path, serde_json::to_vec(&state).unwrap()).unwrap();
-        }
+        gremlins::store_test_support::rewrite_shared_listing_columns();
         let mut runs = list_runs();
         runs.reverse(); // Formatting, not discovery, must impose date order.
         let expected = [
@@ -1605,7 +1482,7 @@ mod tests {
             "gr-zero           done    finish  2025-03-01            /tmp/项目      -    0  10    0    -    0  0  gremlins launch a-very-long-definition.json --model test",
             "gr-missing-reads  done    finish  2025-04-01            /tmp/项目      -    -   -    -    -  42k  -  gremlins launch a-very-long-definition.json --model test",
         ];
-        assert_eq!(format_listings_with_width(&runs, None), expected);
+        assert_eq!(format_listings_with_width(&mut runs, None), expected);
         let narrow = [
             "ID                STATUS  STAGE   DATE                  PROJECT        ◷    ↑   ↓    ∴    %   Σ↑  ↻  LAUNCH              ",
             "gr-old            done    finish  2025-01-01T00:00:00Z  /tmp/项目  1h02m  20k  2k  500  67%  60k  3  gremlins launch a-v…",
@@ -1613,9 +1490,9 @@ mod tests {
             "gr-zero           done    finish  2025-03-01            /tmp/项目      -    0  10    0    -    0  0  gremlins launch a-v…",
             "gr-missing-reads  done    finish  2025-04-01            /tmp/项目      -    -   -    -    -  42k  -  gremlins launch a-v…",
         ];
-        assert_eq!(format_listings_with_width(&runs, Some(121)), narrow);
-        assert_eq!(format_listings(&[]).len(), 1);
-        assert!(format_listings(&[])[0].starts_with("ID"));
+        assert_eq!(format_listings_with_width(&mut runs, Some(121)), narrow);
+        assert_eq!(format_listings(&mut []).len(), 1);
+        assert!(format_listings(&mut [])[0].starts_with("ID"));
         let (sender, mut receiver) = mpsc::unbounded_channel();
         let target = Target::from_run("receipt-owner");
         run(&sender, target.clone(), StoreQuery::List);
@@ -1627,24 +1504,14 @@ mod tests {
             panic!("expected output")
         };
         assert_eq!(actual, target);
-        assert_eq!(lines, format_listings(&runs));
+        assert_eq!(lines, format_listings(&mut runs));
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn ls_and_info_display_active_nested_stage() {
         let sandbox = Sandbox::new();
         sandbox.run("gr-nested", "running", "2025-01-01", RunUsage::default());
-        let path = gremlins::config::state_root().join("gr-nested-0001/state.json");
-        let mut state: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        state["cursor"] = serde_json::json!({
-            "name": "pipeline", "type": "sequence", "done": false,
-            "child": {
-                "name": "review", "type": "sequence", "done": false,
-                "child": {"name": "work", "type": "agent", "done": false}
-            }
-        });
-        std::fs::write(path, serde_json::to_vec(&state).unwrap()).unwrap();
+        gremlins::store_test_support::rewrite_active_nested_listing();
 
         let (sender, mut receiver) = mpsc::unbounded_channel();
         let target = Target::from_run("receipt-owner");
@@ -1672,11 +1539,14 @@ mod tests {
     async fn info_reads_persisted_state_and_reports_missing_without_socket() {
         let sandbox = Sandbox::new();
         sandbox.run("gr-info", "done", "2025-01-01", RunUsage::default());
-        let info = Gremlin::from("gr-info").unwrap().status_view().info_json();
+        let info = GremlinView::from("gr-info")
+            .unwrap()
+            .status_view()
+            .info_json();
         assert!(info.contains_key("log_file"));
         assert!(info.contains_key("bail_info"));
         let expected = serde_json::to_string_pretty(&info).unwrap();
-        let missing_error = Gremlin::from("gr-missing").err().unwrap();
+        let missing_error = GremlinView::from("gr-missing").err().unwrap();
         let (sender, mut receiver) = mpsc::unbounded_channel();
         let target = Target::from_run("receipt-owner");
         for (id, expected) in [

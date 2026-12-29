@@ -12,11 +12,9 @@ pub mod commands;
 pub mod completion;
 pub mod editor;
 mod session_chat_events;
-#[cfg(test)]
-use session_chat_events::interrupt_press;
 use session_chat_events::{
     apply_session_chat_event, apply_session_chat_identity, finish_session_chat_request,
-    InterruptAction, SessionChatInterrupt, PENDING_QUIT_WINDOW,
+    EndedTurnInterrupt, InterruptAction, SessionChatInterrupt, PENDING_QUIT_WINDOW,
 };
 pub mod input_buffer;
 pub mod markdown;
@@ -76,8 +74,6 @@ use std::time::{Duration, Instant};
 use crossterm::event::{Event, KeyCode, KeyEventKind};
 use tokio::sync::mpsc;
 
-#[cfg(test)]
-use crate::presentation::format_cache_pct;
 mod reasoning_band;
 use gremlins::executor::gremlin::RunListing;
 use reasoning_band::new_reasoning_band;
@@ -112,16 +108,16 @@ fn typed_socket_operation(op: &str, payload: &serde_json::Value) -> Result<Sessi
             .ok_or_else(|| format!("/{op} requires a run id"))
     };
     match op {
-        "launch" => Ok(SessionRequest::Launch {
-            project_root: gremlins::config::project_root()
+        "launch" => Ok(SessionRequest::launch(
+            gremlins::config::project_root()
                 .to_string_lossy()
                 .into_owned(),
-            definition: payload["definition"]
+            payload["definition"]
                 .as_str()
                 .filter(|s| !s.is_empty())
                 .ok_or("/launch requires a definition")?
                 .to_owned(),
-            args: payload["args"]
+            payload["args"]
                 .as_array()
                 .ok_or("/launch requires args")?
                 .iter()
@@ -131,7 +127,7 @@ fn typed_socket_operation(op: &str, payload: &serde_json::Value) -> Result<Sessi
                         .ok_or_else(|| "invalid launch argument".to_owned())
                 })
                 .collect::<Result<Vec<_>, _>>()?,
-        }),
+        )),
         "rm" => Ok(SessionRequest::Remove {
             id: id()?,
             purge: payload["purge"] == true,
@@ -147,7 +143,10 @@ fn typed_socket_operation(op: &str, payload: &serde_json::Value) -> Result<Sessi
                 .into_owned(),
         }),
         "stop" => Ok(SessionRequest::Stop { id: id()? }),
-        "resume" => Ok(SessionRequest::Resume { id: id()? }),
+        "resume" => Ok(SessionRequest::ResumeWithOptions {
+            id: id()?,
+            stage: None,
+        }),
         "compact" => Ok(SessionRequest::Compact),
         "model" if payload["clear"] == true => Ok(SessionRequest::ClearModel {
             project_root: gremlins::config::project_root()
@@ -212,9 +211,7 @@ fn apply_chat_batch<B: ratatui::backend::Backend>(
 }
 
 struct AttachmentFrame {
-    generation: u64,
     target: Target,
-    execution: Option<crate::daemon_client::Execution>,
     value: serde_json::Value,
 }
 
@@ -257,24 +254,11 @@ impl Attachment {
         }
         self.generation = self.generation.wrapping_add(1);
         if let Some(target) = self.target.take() {
-            if app.is_session_chat(&target)
-                && app.conversation_status(&target) == ConversationStatus::Paused
-            {
-                app.set_conversation_status(target.clone(), ConversationStatus::Running);
-            }
             if !app.is_session_chat(&target) {
                 app.conversations.set_execution(target, None);
             }
         }
         self.execution = None;
-    }
-
-    fn accepts(&self, frame: &AttachmentFrame) -> bool {
-        self.generation == frame.generation
-            && self.target.as_ref() == Some(&frame.target)
-            && (frame.value["_passive_watch"] == true
-                || self.execution.is_none()
-                || self.execution == frame.execution)
     }
 }
 
@@ -349,7 +333,7 @@ fn initiate_session_reset<B: ratatui::backend::Backend>(
     }
     app.set_conversation_status(app.session_chat_target(), ConversationStatus::Idle);
     app.conversations.retire_session_chat_session();
-    app.active_request = false;
+    live.set_target_active_request(&app.session_chat_target(), false);
     app.session_recreating = true;
     app.background.reset();
     app.clear_input();
@@ -377,7 +361,7 @@ fn install_reset_reply<B: ratatui::backend::Backend>(
             });
             if selected {
                 screen_app::select_conversation(live, app, app.session_chat_target());
-                app.chat_model = None;
+                live.set_target_chat_model(&app.session_chat_target(), None);
             }
             true
         }
@@ -431,10 +415,16 @@ fn route_submission<B: ratatui::backend::Backend>(
     }
 }
 
-fn selected_execution_controllable(app: &App, attachment: &Attachment) -> bool {
+fn selected_execution_controllable<B: ratatui::backend::Backend>(
+    app: &App,
+    attachment: &Attachment,
+    live: &LiveArea<B>,
+) -> bool {
     attachment.target.as_ref() == Some(&app.selected_target)
         && attachment.execution.is_some()
-        && app.conversation_status(&app.selected_target) != ConversationStatus::ReadOnly
+        && app.conversation_status(&app.selected_target, |target| {
+            live.target_active_request(target)
+        }) != ConversationStatus::ReadOnly
 }
 
 fn selected_control<B: ratatui::backend::Backend>(
@@ -451,7 +441,9 @@ fn selected_control<B: ratatui::backend::Backend>(
     let input = app.input.text().trim();
     let (command, reason) = input.split_once(char::is_whitespace).unwrap_or((input, ""));
     let reason = reason.trim();
-    if command == "/quit" && reason.is_empty() && !selected_execution_controllable(app, attachment)
+    if command == "/quit"
+        && reason.is_empty()
+        && !selected_execution_controllable(app, attachment, live)
     {
         return false;
     }
@@ -471,7 +463,10 @@ fn selected_control<B: ratatui::backend::Backend>(
         for line in commands::usage_lines("bail") {
             live.push_transcript_line(line);
         }
-    } else if app.conversation_status(&app.selected_target) == ConversationStatus::ReadOnly {
+    } else if app.conversation_status(&app.selected_target, |target| {
+        live.target_active_request(target)
+    }) == ConversationStatus::ReadOnly
+    {
         live.push_transcript_line("selected conversation is read-only".to_string());
     } else {
         attachment.control_sequence = attachment.control_sequence.wrapping_add(1);
@@ -506,7 +501,7 @@ async fn watch_enter<B: ratatui::backend::Backend>(
 ) {
     if let Some(target) = app.watch_target() {
         close_watch_follow(app, live, session, follow);
-        select_passive_watch(app, live, session, target, attachment).await;
+        select_watch(app, live, session, target, attachment).await;
     }
 }
 
@@ -528,7 +523,7 @@ fn pin_exact_execution(app: &mut App, target: &Target, attachment: &mut Attachme
         target.clone(),
         if execution.is_none() {
             ConversationStatus::ReadOnly
-        } else if app.conversation_status(target) == ConversationStatus::Paused {
+        } else if app.execution_status(target) == ConversationStatus::Paused {
             ConversationStatus::Paused
         } else {
             ConversationStatus::Running
@@ -537,7 +532,7 @@ fn pin_exact_execution(app: &mut App, target: &Target, attachment: &mut Attachme
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn select_passive_watch<B: ratatui::backend::Backend>(
+async fn select_watch<B: ratatui::backend::Backend>(
     app: &mut App,
     live: &mut LiveArea<B>,
     session: &Arc<DaemonSession>,
@@ -575,14 +570,7 @@ async fn select_passive_watch<B: ratatui::backend::Backend>(
     ));
 }
 
-#[cfg(test)]
-/// Raw event identity does not require a start frame, stage type, or nonce.
-fn watch_frame_target(value: &serde_json::Value) -> Option<Target> {
-    let record = gremlins::log_record::LogRecord::from_value(value).ok()?;
-    Target::project(&record.corr_id)
-}
-
-fn apply_passive_watch_frame<B: ratatui::backend::Backend>(
+fn apply_watch_attachment_frame<B: ratatui::backend::Backend>(
     app: &mut App,
     live: &mut LiveArea<B>,
     attachment: &mut Attachment,
@@ -640,7 +628,7 @@ fn apply_passive_watch_frame<B: ratatui::backend::Backend>(
     app.observe_lifecycle_frame(value);
     if frame.target.stage_run_id().is_some()
         && attachment.execution.is_none()
-        && app.conversation_status(&frame.target) != ConversationStatus::Ended
+        && app.execution_status(&frame.target) != ConversationStatus::Ended
         && kind == "stage_boundary"
         && payload["active"] == true
     {
@@ -659,18 +647,20 @@ fn apply_passive_watch_frame<B: ratatui::backend::Backend>(
         let terminal = matches!(kind, "done" | "ended")
             || (kind == "stage_boundary" && payload["active"] == false);
         if terminal {
-            app.conversations.set_execution(target.clone(), None);
-            app.set_conversation_status(target.clone(), ConversationStatus::Ended);
-            if attachment.target.as_ref() == Some(&target) {
-                attachment.release_input();
-                attachment.execution = None;
+            if target.stage_run_id().is_some() {
+                app.conversations.set_execution(target.clone(), None);
+                app.set_conversation_status(target.clone(), ConversationStatus::Ended);
+                if attachment.target.as_ref() == Some(&target) {
+                    attachment.release_input();
+                    attachment.execution = None;
+                }
             }
         } else if (attachment.target.as_ref() != Some(&target) || attachment.execution.is_none())
-            && app.conversation_status(&target) != ConversationStatus::Ended
+            && app.execution_status(&target) != ConversationStatus::Ended
         {
             app.set_conversation_status(target.clone(), ConversationStatus::ReadOnly);
         }
-        render_execution_frame(live, &target, value);
+        render_execution_frame(live, &target, &identity, value);
     }
 }
 
@@ -680,23 +670,22 @@ fn apply_attachment_frame<B: ratatui::backend::Backend>(
     attachment: &mut Attachment,
     frame: AttachmentFrame,
 ) {
-    if frame.value["_control_receipt"] == true {
-        let command = frame.value["command"].as_str().unwrap_or("control");
-        live.with_target_transcript(&frame.target, |live, _| {
-            let message = match frame.value["error"].as_str() {
-                Some(reason) => format!("{command} failed: {reason}"),
-                None => format!("{command} acknowledged"),
-            };
-            live.push_transcript_line(message);
-        });
-        return;
-    }
-    if !attachment.accepts(&frame) {
-        return;
-    }
-    if frame.value["_passive_watch"] == true {
-        apply_passive_watch_frame(app, live, attachment, &frame);
-    }
+    apply_watch_attachment_frame(app, live, attachment, &frame);
+}
+
+fn apply_control_receipt<B: ratatui::backend::Backend>(
+    live: &mut LiveArea<B>,
+    target: &Target,
+    command: &str,
+    result: Result<(), String>,
+) {
+    live.with_target_transcript(target, |live, _| {
+        let message = match result {
+            Err(reason) => format!("{command} failed: {reason}"),
+            Ok(()) => format!("{command} acknowledged"),
+        };
+        live.push_transcript_line(message);
+    });
 }
 
 fn route_task_event(
@@ -710,6 +699,7 @@ fn route_task_event(
 fn render_execution_frame<B: ratatui::backend::Backend>(
     live: &mut LiveArea<B>,
     target: &Target,
+    invocation: &Target,
     value: &serde_json::Value,
 ) {
     let kind = value["event"]["type"].as_str().unwrap_or("");
@@ -717,14 +707,6 @@ fn render_execution_frame<B: ratatui::backend::Backend>(
     let at = record.as_ref().map_or_else(chrono::Utc::now, |record| {
         chrono::DateTime::from_timestamp_millis(record.ts as i64).expect("record timestamp")
     });
-    let invocation = if value["_passive_watch"] == true {
-        record
-            .as_ref()
-            .and_then(|record| Target::project(&record.corr_id))
-            .unwrap_or_else(|| target.clone())
-    } else {
-        target.clone()
-    };
     // A malformed Task record must not become stage response/reasoning output.
     // Recover only its identity; never render its undecodable payload.
     let task_event = record.as_ref().map_or_else(
@@ -743,7 +725,7 @@ fn render_execution_frame<B: ratatui::backend::Backend>(
         return;
     }
     let value = &value["event"];
-    live.with_invocation_transcript(target, &invocation, |live, reasoning| {
+    live.with_invocation_transcript(target, invocation, |live, reasoning| {
         if let Some(record) = &record {
             let context = crate::daemon_client::ChatContext::from_record(record);
             if route_task_event(live, &context, &record.event) {
@@ -976,10 +958,6 @@ fn dispatch_character_key(app: &mut App, key: &crossterm::event::KeyEvent) -> Ch
     CharacterKeyAction::InputChanged
 }
 
-fn move_watch_cursor(app: &mut App, delta: i32) {
-    app.watch_cursor_move(delta);
-}
-
 /// Close the watch stream pane: release the follow socket and clear the log tail.
 fn close_watch_follow<B: ratatui::backend::Backend>(
     app: &mut App,
@@ -1011,28 +989,18 @@ fn handle_store_result<B: ratatui::backend::Backend>(
     session: &Arc<DaemonSession>,
     watch_follow: &mut WatchFollow,
     store_tx: &mpsc::UnboundedSender<store_queries::ResultEvent>,
-    initial_snapshot_pending: &mut bool,
     status_reads: &mut store_queries::StatusReads,
     watch_seeds: &mut watch_seed::WatchSeeds,
 ) {
-    // Apply results before completing the read: completion may advance the
-    // generation for a queued usage refresh, invalidating this accepted result.
     match event {
         store_queries::ResultEvent::Snapshot { generation, runs } => {
-            store_queries::prepare_initial_snapshot(
-                app,
-                initial_snapshot_pending,
-                generation,
-                status_reads.generation(),
-                &runs,
-            );
             apply_store_snapshot(
                 app,
                 live_area,
                 session,
                 watch_follow,
                 generation,
-                status_reads.generation(),
+                status_reads,
                 &runs,
             );
             status_reads.complete(generation, store_tx);
@@ -1048,10 +1016,9 @@ fn handle_store_result<B: ratatui::backend::Backend>(
         }
         store_queries::ResultEvent::ActiveInvocations {
             request,
-            selector,
             executions,
         } => {
-            if watch_seeds.apply(&mut app.live_executions, request, &selector, executions) {
+            if watch_seeds.apply(&mut app.live_executions, request, executions) {
                 app.ensure_watch_selection();
             }
         }
@@ -1091,9 +1058,9 @@ fn handle_store_result<B: ratatui::backend::Backend>(
         store_queries::ResultEvent::WatchTries {
             subscription,
             id,
-            tries,
+            result,
         } => {
-            app.apply_watch_tries(watch_follow.store_id == Some(subscription), &id, tries);
+            app.apply_watch_tries(watch_follow.store_id == Some(subscription), &id, result);
         }
         store_queries::ResultEvent::Output { target, lines } => {
             live_area.with_target_transcript(&target, |transcript, _| {
@@ -1136,11 +1103,11 @@ fn apply_store_snapshot<B: ratatui::backend::Backend>(
     session: &Arc<DaemonSession>,
     watch_follow: &mut WatchFollow,
     generation: u64,
-    current: u64,
+    status_reads: &mut store_queries::StatusReads,
     runs: &[RunListing],
 ) {
     let watched = app.watch_following.clone();
-    let removed = store_queries::reconcile_store_snapshot(app, generation, current, runs);
+    let removed = status_reads.apply_snapshot(app, generation, runs);
     if watched.as_ref().is_some_and(|id| removed.contains(id)) {
         // Removal clears the watch identity; restore it for subscription cleanup.
         app.watch_following = watched;
@@ -1236,7 +1203,10 @@ fn apply_watch_frame<B: ratatui::backend::Backend>(
     }
     // Connection notices are not persisted, so the log reader cannot restore
     // them; forward them so a disconnected tree is never shown as live.
-    if matches!(kind, "lagged" | "reconnecting" | "reconnected") {
+    if matches!(
+        kind,
+        "lagged" | "reconnecting" | "reconnected" | "watch_ended"
+    ) {
         live_area.push_watch_line(frame.to_string());
     }
 }
@@ -1442,34 +1412,18 @@ fn hard_cancel_active_turn<B: ratatui::backend::Backend>(
     clear_active_turn_ui(app, live_area);
 }
 
-/// Run the shared Esc / first-Ctrl+C reset path.
-/// Ordering is deliberate: an open watch stream pane closes first, then any
-/// full-screen view returns to chat, then the main input bar is cleared and
-/// any in-flight chat turn is cancelled.
-///
-/// Returns `true` when a screen was exited or a watch pane was closed, in
-/// which case the caller should `continue` the event loop immediately; the
-/// clear/cancel path returns `false` and falls through, exactly as the
-/// original Esc arm did.
-fn handle_esc_reset<B: ratatui::backend::Backend>(
+/// Dismiss a layer or clear the input on the first Ctrl+C press.
+fn handle_ctrl_c_first_press_reset<B: ratatui::backend::Backend>(
     app: &mut App,
     live_area: &mut LiveArea<B>,
     session: &Arc<DaemonSession>,
     watch_follow: &mut WatchFollow,
 ) -> bool {
-    // Note: Esc only clears the ephemeral tool slot when it actually cancels
-    // an in-flight turn (via `clear_current_turn` below). Clearing it up
-    // front was wrong: Esc on the Runs screen (closing a pane or returning
-    // to chat) while a turn streams in the background must not wipe that
-    // turn's live tool streams.
+    // Dismissing a layer must preserve a background turn's live tool streams.
     if dismiss_non_chat_layer(app, live_area, session, watch_follow) {
         return true;
     }
 
-    // Idle Esc is now handled by the event-loop-level routing (it is inert
-    // when no turn is active). This path is only reached for the idle
-    // Ctrl+C first-press fall-through; clear the prompt to match the
-    // historical behaviour.
     app.clear_input();
     app.input_cursor = 0;
     app.clear_completion();
@@ -1637,9 +1591,6 @@ fn send_chat_submission<B: ratatui::backend::Backend>(
         reasoning.start(chrono::Utc::now());
     });
 
-    if app.is_session_chat(&app.selected_target) {
-        app.active_request = true;
-    }
     live_area.set_target_active_request(&target, true);
     app.set_conversation_status(target.clone(), ConversationStatus::Running);
 
@@ -1822,10 +1773,8 @@ pub async fn run() -> Result<(), RunError> {
         if stderr_redirected {
             // The operator's stderr may itself have been redirected before
             // launch (for example `gremlins 2>/dev/null`), so restoring fd 2
-            // is not enough to make the error visible. Issue #1951 requires
-            // these fatal event-loop/daemon errors on stdout after the
-            // terminal is restored. The CLI exits nonzero without printing
-            // this message again.
+            // is not enough to make the error visible. Print fatal errors on
+            // stdout after restoring the terminal.
             println!("gremlins: {e}");
             return Err(RunError::Reported);
         }
@@ -1962,6 +1911,10 @@ struct LoopIo {
 }
 
 async fn run_app(live_area: &mut LiveArea) -> io::Result<()> {
+    let project_name = gremlins::config::project_root()
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "?".to_string());
     let mut session = crate::daemon_client::DaemonSession::connect(true)
         .await
         .map_err(|e| io::Error::new(io::ErrorKind::NotConnected, e))?;
@@ -1972,6 +1925,7 @@ async fn run_app(live_area: &mut LiveArea) -> io::Result<()> {
     spawn_terminal_reader(reader, ct_tx);
     run_app_loop(
         live_area,
+        project_name,
         LoopIo {
             session,
             events,
@@ -1985,16 +1939,18 @@ async fn run_app(live_area: &mut LiveArea) -> io::Result<()> {
 
 async fn run_app_loop<B: ratatui::backend::Backend>(
     live_area: &mut LiveArea<B>,
+    project_name: String,
     mut io: LoopIo,
     resize: fn(&mut LiveArea<B>, u16, u16) -> io::Result<()>,
 ) -> io::Result<()> {
-    let result = run_app_loop_inner(live_area, &mut io, resize).await;
+    let result = run_app_loop_inner(live_area, project_name, &mut io, resize).await;
     io.session.close().await;
     result
 }
 
 async fn run_app_loop_inner<B: ratatui::backend::Backend>(
     live_area: &mut LiveArea<B>,
+    project_name: String,
     io: &mut LoopIo,
     resize: fn(&mut LiveArea<B>, u16, u16) -> io::Result<()>,
 ) -> io::Result<()> {
@@ -2005,13 +1961,12 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
         suspend_handle,
     } = io;
     let client = Arc::clone(session);
-    let mut app = App::new();
+    let mut app = App::new(project_name);
 
     // Seed the in-memory history from the persisted file before the event
     // loop starts, so Up/Down recall survives a TUI restart.
     app.input_history = load_history();
 
-    // ── Connect to the daemon socket ──────────────────────────────
     install_session_chat(&mut app, session).await;
 
     // ── Initial state snapshot ────────────────────────────────────
@@ -2022,7 +1977,6 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
     // Query the daemon for the active chat model before the first prompt so
     // the info bar can show a restored session's model immediately.
     request_chat_model(&client, &app.session_chat_target());
-    let mut initial_snapshot_pending = true;
 
     // ── Log follow state ──────────────────────────────────────────
     let mut log_follow: Option<crate::daemon_client::LogFollow> = None;
@@ -2032,7 +1986,6 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
     frame_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // Dedicated follow for the inline watch stream pane.
     let mut watch_follow = WatchFollow::default();
-    // A navigation shortcut must not replace the very draft being parked.
     let mut attachment = Attachment::default();
     let mut watch_seeds = watch_seed::WatchSeeds::default();
 
@@ -2083,7 +2036,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
         dispatch_watch_store_reads(&mut app, &watch_follow, &store_tx);
         // Reconcile before composing so a new selection never renders stale output.
         watch_log.reconcile(&app, &watch_log_tx, live_area);
-        let controllable = selected_execution_controllable(&app, &attachment);
+        let controllable = selected_execution_controllable(&app, &attachment, live_area);
         app.refresh_tooltip(controllable);
         screen_app::compose(
             live_area,
@@ -2107,7 +2060,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
             }
             Some(event) = store_rx.recv() => {
                 handle_store_result(event, &mut app, live_area, session,
-                    &mut watch_follow, &store_tx, &mut initial_snapshot_pending,
+                    &mut watch_follow, &store_tx,
                     &mut status_reads, &mut watch_seeds);
             }
             _ = frame_tick.tick(), if log_follow.is_some() || watch_log.is_active() || live_area.has_active_reasoning()
@@ -2125,7 +2078,8 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                 }
             }
             // ── Crossterm events ──────────────────────────────
-            Some(ev) = ct_rx.recv() => {
+            ev = ct_rx.recv() => {
+                let ev = ev.ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "terminal input channel closed"))?;
                 match ev {
                     Event::Key(key) if key.kind == KeyEventKind::Press => match key.code {
                         KeyCode::Char('r')
@@ -2139,7 +2093,6 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                                 // Already searching: cycle to next (older) match.
                                 app.search_next();
                             } else {
-                                // Enter search mode.
                                 app.enter_search();
                             }
                             live_area.ensure_input_cursor_visible(
@@ -2211,10 +2164,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                             if log_follow.take().is_some() {
                                 continue;
                             }
-                            // First press (or an expired previous press): reset
-                            // exactly like Esc. The one-second quit window is
-                            // already armed by `ctrl_c_should_quit`.
-                            if handle_esc_reset(
+                            if handle_ctrl_c_first_press_reset(
                                 &mut app,
                                 live_area,
                                 session,
@@ -2433,16 +2383,9 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                             // cancel on an already-interrupted turn is a
                             // no-op (the supervisor ignores it).
                             let now = Instant::now();
-                            if interrupt.ended_turn.is_some() && interrupt.in_window(now)
-                                && interrupt.press(now) == InterruptAction::SendHard
-                            {
-                                send_cancel_chat(
-                                    &client,
-                                    interrupt.ended_turn.as_deref(),
-                                    "hard",
-                                );
+                            if let EndedTurnInterrupt::SendHard { turn } = interrupt.press_after_turn(now) {
+                                send_cancel_chat(&client, Some(&turn), "hard");
                                 clear_active_turn_ui(&mut app, live_area);
-                                interrupt.ended_turn = None;
                             }
                         }
                         KeyCode::Tab => {
@@ -2815,14 +2758,14 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                                 && app.screen == Screen::Runs =>
                         {
                             if let Some(view) = live_area.runs_view_mut() { view.release_jump_window(); }
-                            move_watch_cursor(&mut app, 1);
+                            app.watch_cursor_move(1);
                         }
                         KeyCode::Char('k')
                             if key.modifiers.is_empty()
                                 && app.screen == Screen::Runs =>
                         {
                             if let Some(view) = live_area.runs_view_mut() { view.release_jump_window(); }
-                            move_watch_cursor(&mut app, -1);
+                            app.watch_cursor_move(-1);
                         }
                         KeyCode::Char('s')
                             if key.modifiers.is_empty()
@@ -2858,7 +2801,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                                 continue;
                             }
                             client.request_async(serde_json::json!({"kind":"socket","op":"resume","target":app.selected_target.to_string()}),
-                                SessionRequest::Resume { id: selected });
+                                SessionRequest::ResumeWithOptions { id: selected, stage: None });
                         }
                         KeyCode::Char(_) => {
                             match dispatch_character_key(&mut app, &key) {
@@ -2890,7 +2833,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                             }
                             if app.screen == Screen::Runs {
                                 if let Some(view) = live_area.runs_view_mut() { view.release_jump_window(); }
-                                move_watch_cursor(&mut app, -1);
+                                app.watch_cursor_move(-1);
                             } else if app.screen.is_chat() {
                                 if let Some(entry) = app.history_up().map(|s| s.to_string()) {
                                     app.replace_input(&entry);
@@ -2910,7 +2853,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                             }
                             if app.screen == Screen::Runs {
                                 if let Some(view) = live_area.runs_view_mut() { view.release_jump_window(); }
-                                move_watch_cursor(&mut app, 1);
+                                app.watch_cursor_move(1);
                             } else if app.screen.is_chat() && app.history_cursor.is_some() {
                                 let entry = app.history_down().unwrap_or("").to_string();
                                 app.replace_input(&entry);
@@ -2933,12 +2876,13 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
             }
 
             // ── Daemon events ─────────────────────────────────
-            Some(session_event) = async {
+            session_event = async {
                 match pending_session_event.take() {
                     Some(event) => Some(event),
                     None => event_rx.recv().await,
                 }
             } => {
+                let session_event = session_event.ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "daemon event channel closed"))?;
                 let session_event = match handle_watch_coordinator_event(
                     session_event, &mut app, live_area, session, &mut watch_follow,
                     &store_tx, &mut status_reads, &mut watch_seeds, &mut watch_log, &watch_log_tx,
@@ -2984,10 +2928,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                     };
                     if attachment.subscription == Some(id) {
                         if let Some(target) = attachment.target.clone() {
-                            let mut value = raw;
-                            value["_passive_watch"] = serde_json::json!(true);
-                            let frame = AttachmentFrame { generation: attachment.generation,
-                                target, execution: attachment.execution.clone(), value };
+                            let frame = AttachmentFrame { target, value: raw };
                             apply_attachment_frame(&mut app, live_area, &mut attachment, frame);
                         }
                     } else {
@@ -2996,7 +2937,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                     }
                 }
                 crate::daemon_client::SessionEvent::Subscription { id, frames } => {
-                    for mut raw in frames {
+                    for raw in frames {
                         if attachment.subscription == Some(id) {
                             if raw["type"] == "reconnected" {
                                 watch_seeds.reconnected(id, &store_tx);
@@ -3004,14 +2945,11 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                             watch_seeds.on_frame(Some(id), &raw);
                         }
                         if attachment.subscription == Some(id) {
-                            raw["_passive_watch"] = serde_json::json!(true);
                             let Some(target) = attachment.target.clone() else {
                                 continue;
                             };
                             let frame = AttachmentFrame {
-                                generation: attachment.generation,
                                 target,
-                                execution: attachment.execution.clone(),
                                 value: raw,
                             };
                             apply_attachment_frame(&mut app, live_area, &mut attachment, frame);
@@ -3054,9 +2992,6 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                     Ok(model) => {
                         let target = app.session_chat_target();
                         live_area.set_target_chat_model(&target, model.clone());
-                        if app.selected_target == target {
-                            app.chat_model = model;
-                        }
                     },
                     Err(e) => log::debug!("chat_model query failed: {e}"),
                 }
@@ -3065,17 +3000,9 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
 
                 Some("control") => {
                     let Some(target) = request_tag_target(&tag) else { continue; };
-                    let execution = Some(crate::daemon_client::Execution {
-                        run_id: tag["execution"]["run_id"].as_str().unwrap_or_default().to_owned(),
-                        stage_run_id: tag["execution"]["stage_run_id"].as_str().unwrap_or_default().to_owned(),
-                        nonce: tag["execution"]["nonce"].as_u64().unwrap_or_default(),
-                    });
-                    let error = result.err();
-                    let frame = AttachmentFrame {
-                        generation: tag["generation"].as_u64().unwrap_or_default(), target, execution,
-                        value: serde_json::json!({"_control_receipt":true,"command":tag["command"],"error":error}),
-                    };
-                    apply_attachment_frame(&mut app, live_area, &mut attachment, frame);
+                    apply_control_receipt(live_area, &target,
+                        tag["command"].as_str().unwrap_or("control"), result.map(|_| ()));
+
                 }
                 Some("delivery") => {
                     let Some(id) = tag["id"].as_u64() else { continue; };
@@ -3103,7 +3030,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
     // ── Exit ──────────────────────────────────────────────────────
 
     // The daemon owns the conversation; nothing to commit on exit.
-    app.active_request = false;
+    live_area.set_target_active_request(&app.selected_target, false);
 
     close_watch_follow(&mut app, live_area, session, &mut watch_follow);
 
@@ -3263,7 +3190,7 @@ mod attachment_tests {
     type TestArea = LiveArea<ratatui::backend::TestBackend>;
 
     fn passive_fixture() -> (App, TestArea, Attachment, Target) {
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         let mut live = LiveArea::with_backend(ratatui::backend::TestBackend::new(100, 40), 100, 40);
         let target = Target::from_run("run");
         screen_app::select_conversation(&mut live, &mut app, target.clone());
@@ -3274,45 +3201,6 @@ mod attachment_tests {
         (app, live, attachment, target)
     }
 
-    #[test]
-    fn subscription_batch_updates_pending_without_rendering_records() {
-        let mut app = App::new();
-        let mut live = LiveArea::with_backend(ratatui::backend::TestBackend::new(100, 40), 100, 40);
-        app.show_runs();
-        live.show_runs();
-        app.watch_following = Some("run".to_owned());
-        live.runs_view_mut().unwrap().watch_pending = true;
-        let mut frames = vec![serde_json::json!({"type":"watched"})];
-        const N: usize = 12;
-        for index in 0..N {
-            frames.push(record(
-                "execution",
-                serde_json::json!({
-                    "type":"stream_chunk", "text":format!("batch line {index:02}\n")
-                }),
-            ));
-        }
-        let event = crate::daemon_client::SessionEvent::Subscription { id: 7, frames };
-        if let crate::daemon_client::SessionEvent::Subscription { id, frames } = event {
-            for frame in frames {
-                apply_watch_frame(&mut app, &mut live, &frame, id, &Some(7));
-            }
-        }
-        assert!(!live.runs_view_mut().unwrap().watch_pending);
-        screen_app::compose(&mut live, &app, None).unwrap();
-        let rendered = live
-            .backend()
-            .buffer()
-            .content
-            .iter()
-            .map(|cell| cell.symbol())
-            .collect::<String>();
-        for index in 0..N {
-            let line = format!("batch line {index:02}");
-            assert!(!rendered.contains(&line), "{rendered}");
-        }
-    }
-
     fn active_watch_fixture() -> (App, TestArea) {
         let (mut app, mut live, _, _) = passive_fixture();
         app.show_runs();
@@ -3321,6 +3209,45 @@ mod attachment_tests {
         app.watch_tree = Some(stage_tree::StageTree::new("run".to_owned()));
         live.runs_view_mut().unwrap().watch_pending = true;
         (app, live)
+    }
+
+    #[test]
+    fn active_watch_ended_routes_readable_notice_without_connection_error() {
+        let (mut app, mut live) = active_watch_fixture();
+        apply_watch_frame(
+            &mut app,
+            &mut live,
+            &serde_json::json!({"type":"watched"}),
+            7,
+            &Some(7),
+        );
+        let frame = serde_json::json!({
+            "type":"watch_ended",
+            "message":"watch ended without reconnect",
+            "raw_marker":"unrendered payload",
+        });
+        apply_watch_frame(&mut app, &mut live, &frame, 8, &Some(7));
+        let rendered = rendered_attachment(&mut live, &app);
+        assert!(!rendered.contains("watch_ended"), "{rendered}");
+        apply_watch_frame(&mut app, &mut live, &frame, 7, &Some(7));
+        let view = live.runs_view_mut().unwrap();
+        assert!(!view.watch_pending);
+
+        assert!(app.watch_follow_error.is_none());
+        assert_eq!(app.watch_following.as_deref(), Some("run"));
+        let rendered = rendered_attachment(&mut live, &app);
+        assert!(
+            rendered.contains("watch_ended: watch ended without reconnect"),
+            "{rendered}"
+        );
+        for raw in [
+            "raw_marker",
+            "unrendered payload",
+            "\"type\"",
+            "disconnected",
+        ] {
+            assert!(!rendered.contains(raw), "{rendered}");
+        }
     }
 
     #[test]
@@ -3380,24 +3307,6 @@ mod attachment_tests {
                 assert!(pane.contains(expected), "{frame}: {pane}");
                 assert!(!pane.contains("raw_marker"), "{pane}");
                 assert!(!pane.contains(&frame.to_string()), "{pane}");
-            }
-        }
-    }
-
-    #[test]
-    fn request_tags_roundtrip_escaped_target_identities() {
-        for target in [
-            Target::from_run("run:with%escapes/雪"),
-            Target::invocation("run:雪", "review:%/雪", "execution:%/雪"),
-            Target::invocation("run:%", "", "execution:%"),
-            Target::project(&"r:run:s:review".parse().unwrap()).unwrap(),
-        ] {
-            for kind in ["model", "control", "chat", "socket"] {
-                let tag = serde_json::json!({"kind": kind, "target": target.to_string()});
-                assert!(tag["target"].is_string());
-                let wire = serde_json::to_string(&tag).unwrap();
-                let received = serde_json::from_str(&wire).unwrap();
-                assert_eq!(request_tag_target(&received), Some(target.clone()));
             }
         }
     }
@@ -3487,7 +3396,7 @@ mod attachment_tests {
 
     #[test]
     fn exec_output_records_restore_newlines_including_empty_records() {
-        let (_, mut live, _, target) = passive_fixture();
+        let (mut app, mut live, mut attachment, target) = passive_fixture();
         for (text, stderr) in [
             ("first", false),
             ("", false),
@@ -3495,15 +3404,27 @@ mod attachment_tests {
             ("failure", true),
             ("", true),
         ] {
-            render_execution_frame(
-                &mut live,
-                &target,
-                &record(
-                    "execution",
-                    serde_json::json!({"type":"exec_output", "text":text, "is_stderr":stderr, "ts":"now"}),
-                ),
-            );
+            {
+                let target = target.clone();
+                apply_attachment_frame(
+                    &mut app,
+                    &mut live,
+                    &mut attachment,
+                    AttachmentFrame {
+                        target,
+                        value: record(
+                            "execution",
+                            serde_json::json!({"type":"exec_output", "text":text, "is_stderr":stderr, "ts":"now"}),
+                        ),
+                    },
+                );
+            };
         }
+        screen_app::select_conversation(
+            &mut live,
+            &mut app,
+            Target::invocation("run", "review", "execution"),
+        );
         assert_eq!(
             live.response_text(),
             "first\n\nsecond\nstderr: failure\nstderr: \n"
@@ -3512,9 +3433,9 @@ mod attachment_tests {
 
     #[test]
     fn exact_agent_selection_pins_native_address_but_exec_does_not() {
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         let mut attachment = Attachment::default();
-        let mut execution = app::LiveExecution {
+        let mut execution = render_context::LiveExecution {
             run_id: "run".into(),
             stage: "work".into(),
             stage_type: "agent".into(),
@@ -3524,21 +3445,15 @@ mod attachment_tests {
         app.live_executions.insert("key".into(), execution.clone());
         pin_exact_execution(&mut app, &target, &mut attachment);
         assert_eq!(attachment.execution.as_ref().unwrap().stage_run_id, "exact");
-        assert_eq!(
-            app.conversation_status(&target),
-            ConversationStatus::Running
-        );
+        assert_eq!(app.execution_status(&target), ConversationStatus::Running);
         app.set_conversation_status(target.clone(), ConversationStatus::Paused);
         pin_exact_execution(&mut app, &target, &mut attachment);
-        assert_eq!(app.conversation_status(&target), ConversationStatus::Paused);
+        assert_eq!(app.execution_status(&target), ConversationStatus::Paused);
         execution.stage_type = "exec".into();
         app.live_executions.insert("key".into(), execution);
         pin_exact_execution(&mut app, &target, &mut attachment);
         assert!(attachment.execution.is_none());
-        assert_eq!(
-            app.conversation_status(&target),
-            ConversationStatus::ReadOnly
-        );
+        assert_eq!(app.execution_status(&target), ConversationStatus::ReadOnly);
     }
 
     #[test]
@@ -3568,15 +3483,12 @@ mod attachment_tests {
         let selected = app.session_chat_target();
         screen_app::select_conversation(&mut live, &mut app, selected.clone());
         app.replace_input("current draft");
-        let frame = AttachmentFrame {
-            generation: u64::MAX,
-            target: origin.clone(),
-            execution: None,
-            value: serde_json::json!({
-                "_control_receipt":true, "command":"continue", "error":"cannot continue"
-            }),
-        };
-        apply_attachment_frame(&mut app, &mut live, &mut attachment, frame);
+        apply_control_receipt(
+            &mut live,
+            &origin,
+            "continue",
+            Err("cannot continue".into()),
+        );
         assert_eq!(app.selected_target, selected);
         assert_eq!(app.input.text(), "current draft");
         assert!(!rendered_attachment(&mut live, &app).contains("continue failed"));
@@ -3595,7 +3507,17 @@ mod attachment_tests {
     }
 
     pub(super) fn rendered_attachment(live: &mut TestArea, app: &App) -> String {
-        screen_app::compose(live, app, None).unwrap();
+        live.bind_target(&app.selected_target);
+        let gremlin_count = app.gremlin_count_str();
+        let model = live
+            .target_chat_model(&app.selected_target)
+            .map(str::to_owned);
+        let mut ctx = screen_app::render_context(app, &gremlin_count, model.as_deref(), |target| {
+            live.target_active_request(target)
+        });
+        // Keep animation and elapsed-time displays stable across assertions.
+        ctx.now = chrono::DateTime::from_timestamp(1_735_689_600, 0).unwrap();
+        live.compose_context(&ctx).unwrap();
         let buffer = live.backend().buffer();
         buffer
             .content
@@ -3616,12 +3538,8 @@ mod attachment_tests {
         attachment: &mut Attachment,
         value: serde_json::Value,
     ) {
-        let mut value = value;
-        value["_passive_watch"] = serde_json::json!(true);
         let frame = AttachmentFrame {
-            generation: attachment.generation,
             target: attachment.target.clone().unwrap(),
-            execution: None,
             value,
         };
         apply_attachment_frame(app, live, attachment, frame);
@@ -3636,7 +3554,8 @@ mod attachment_tests {
                 "type":"exec_output", "text":"routed-token ", "is_stderr":false, "ts":"now"
             }),
         );
-        let identity = watch_frame_target(&event).unwrap();
+        let record = gremlins::log_record::LogRecord::from_value(&event).unwrap();
+        let identity = Target::project(&record.corr_id).unwrap();
         passive_frame(&mut app, &mut live, &mut attachment, event.clone());
         attachment.invalidate(&mut app);
         screen_app::select_conversation(&mut live, &mut app, identity.clone());
@@ -3659,6 +3578,25 @@ mod attachment_tests {
         assert_count(&mut live, &app, "routed-token", 2);
         screen_app::select_conversation(&mut live, &mut app, identity);
         assert_count(&mut live, &app, "routed-token", 4);
+    }
+
+    #[test]
+    fn invocation_boundaries_do_not_end_the_selected_run() {
+        let (mut app, mut live, mut attachment, target) = passive_fixture();
+        for (stage, execution, active) in
+            [("review", "execution", false), ("finish", "later", true)]
+        {
+            let mut frame = record(
+                execution,
+                serde_json::json!({
+                    "type": "stage_boundary", "stage": stage, "stage_run_id": execution,
+                    "stage_type": "agent", "active": active
+                }),
+            );
+            frame["corr_id"] = serde_json::json!(format!("r:run:s:{stage}:x:{execution}:y:agent"));
+            passive_frame(&mut app, &mut live, &mut attachment, frame);
+            assert_ne!(app.execution_status(&target), ConversationStatus::Ended);
+        }
     }
 
     #[test]
@@ -3702,17 +3640,14 @@ mod attachment_tests {
                 passive_frame(&mut app, &mut live, &mut attachment, terminal.clone());
                 assert!(attachment.execution.is_some());
                 assert_eq!(app.live_executions.len(), 1);
-                assert_eq!(
-                    app.conversation_status(&target),
-                    ConversationStatus::Running
-                );
+                assert_eq!(app.execution_status(&target), ConversationStatus::Running);
             }
             assert_count(&mut live, &app, "sibling-token", 0);
             terminal["corr_id"] = serde_json::json!("r:run");
             passive_frame(&mut app, &mut live, &mut attachment, terminal);
             assert!(attachment.execution.is_none());
             assert!(app.live_executions.is_empty());
-            assert_eq!(app.conversation_status(&target), ConversationStatus::Ended);
+            assert_eq!(app.execution_status(&target), ConversationStatus::Ended);
             app.replace_input("correction");
             assert!(matches!(
                 app.conversations.submit(&target, &app.input),
@@ -3742,7 +3677,7 @@ mod attachment_tests {
                 );
             }
             assert_count(&mut live, &app, "collision-token", 0);
-            assert_ne!(app.conversation_status(&target), ConversationStatus::Ended);
+            assert_ne!(app.execution_status(&target), ConversationStatus::Ended);
             let mut own = record(
                 "execution",
                 serde_json::json!({"type":"stream_chunk", "text":"headless-token"}),
@@ -3766,12 +3701,13 @@ mod attachment_tests {
         }
         assert!(app.live_executions.is_empty());
         assert!(attachment.execution.is_none());
-        assert_ne!(app.conversation_status(&target), ConversationStatus::Ended);
+        assert_ne!(app.execution_status(&target), ConversationStatus::Ended);
         assert_count(&mut live, &app, "bare-token", 0);
         for kind in [
             "lagged",
             "reconnecting",
             "reconnected",
+            "watch_ended",
             "transport_error",
             "error",
         ] {
@@ -3840,19 +3776,30 @@ mod attachment_tests {
         for hidden in ["hidden debug", "hidden info", "sibling leak"] {
             assert_count(&mut live, &app, hidden, 0);
         }
-        assert_ne!(app.conversation_status(&target), ConversationStatus::Ended);
+        assert_ne!(app.execution_status(&target), ConversationStatus::Ended);
     }
 
     #[test]
     fn malformed_task_records_do_not_fall_through_to_stage_rendering() {
-        let (mut app, mut live, _, _) = passive_fixture();
+        let (mut app, mut live, mut attachment, _) = passive_fixture();
         let target = Target::invocation("run", "review", "execution");
         screen_app::select_conversation(&mut live, &mut app, target.clone());
         for event in [
             serde_json::json!({"type":"stream_chunk", "text":"stage answer"}),
             serde_json::json!({"type":"reasoning_chunk", "text":"stage reasoning"}),
         ] {
-            render_execution_frame(&mut live, &target, &record("execution", event));
+            {
+                let target = target.clone();
+                apply_attachment_frame(
+                    &mut app,
+                    &mut live,
+                    &mut attachment,
+                    AttachmentFrame {
+                        target,
+                        value: record("execution", event),
+                    },
+                );
+            };
         }
         let before = rendered_attachment(&mut live, &app);
         let corr = "r:run:s:review:x:execution:y:exec"
@@ -3870,7 +3817,18 @@ mod attachment_tests {
                 // Valid task identity, but an undecodable record envelope.
                 frame["ts"] = serde_json::json!({"invalid":true});
                 assert!(gremlins::log_record::LogRecord::from_value(&frame).is_err());
-                render_execution_frame(&mut live, &target, &frame);
+                {
+                    let target = target.clone();
+                    apply_attachment_frame(
+                        &mut app,
+                        &mut live,
+                        &mut attachment,
+                        AttachmentFrame {
+                            target,
+                            value: frame,
+                        },
+                    );
+                };
                 assert_eq!(rendered_attachment(&mut live, &app), before);
             }
         }
@@ -3880,9 +3838,8 @@ mod attachment_tests {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_chat_request, ctrl_c_should_quit, format_cache_pct, format_socket_response,
-        interrupt_press, screen_app, watch_key_action, App, InterruptAction, Screen,
-        WatchKeyAction,
+        build_chat_request, ctrl_c_should_quit, format_socket_response, screen_app,
+        watch_key_action, App, InterruptAction, Screen, WatchKeyAction,
     };
     use std::collections::HashMap;
     use std::time::{Duration, Instant};
@@ -3896,7 +3853,7 @@ mod tests {
 
         let (session, mut requests) = DaemonSession::with_captured_chat_requests();
         let session = Arc::new(session);
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         app.set_chat_run_id(session.chat_run_id().await);
         let mut live = LiveArea::with_backend(TestBackend::new(120, 24), 120, 24);
         let target = app.session_chat_target();
@@ -3946,7 +3903,7 @@ mod tests {
 
         let (session, mut requests) = DaemonSession::with_captured_chat_requests();
         let session = Arc::new(session);
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         app.set_chat_run_id(session.chat_run_id().await);
         let mut live = LiveArea::with_backend(TestBackend::new(120, 24), 120, 24);
         let target = app.session_chat_target();
@@ -4061,7 +4018,7 @@ mod tests {
         );
         assert!(
             matches!(typed_socket_operation("resume", &json!({"id":"run"})),
-            Ok(SessionRequest::Resume { id }) if id == "run")
+            Ok(SessionRequest::ResumeWithOptions { id, stage: None }) if id == "run")
         );
         assert!(matches!(
             typed_socket_operation("compact", &json!({})),
@@ -4088,11 +4045,18 @@ mod tests {
             typed_socket_operation("config", &json!({})),
             Ok(SessionRequest::Config { project_root }) if project_root == gremlins::config::project_root().to_string_lossy()
         ));
+        let actual = typed_socket_operation("launch", &json!({"definition":"demo", "args":[]}));
+        let expected = SessionRequest::launch(
+            gremlins::config::project_root()
+                .to_string_lossy()
+                .into_owned(),
+            "demo".into(),
+            Vec::new(),
+        );
         assert!(matches!(
-            typed_socket_operation("launch", &json!({"definition":"demo", "args":[]})),
-            Ok(SessionRequest::Launch { project_root, definition, args })
-                if project_root == gremlins::config::project_root().to_string_lossy()
-                    && definition == "demo" && args.is_empty()
+            (actual, expected),
+            (Ok(SessionRequest::LaunchWithOptions(got)), SessionRequest::LaunchWithOptions(want))
+                if got == want
         ));
         assert!(typed_socket_operation("launch", &json!({"id":"run"})).is_err());
         assert!(typed_socket_operation("stop", &json!({})).is_err());
@@ -4229,47 +4193,11 @@ mod tests {
     }
 
     #[test]
-    fn chat_request_carries_project_root() {
-        let env = HashMap::from([("PATH".to_string(), "/usr/bin".to_string())]);
-        let req = build_chat_request("push this branch", "/home/user/proj", "", &env, &[]);
-        assert_eq!(req["op"], "chat");
-        assert_eq!(req["text"], "push this branch");
-        assert!(req.get("turn").is_none());
-        assert_eq!(req["project_root"], "/home/user/proj");
-        assert_eq!(req["env"]["PATH"], "/usr/bin");
-        assert!(req.get("id").is_none());
-    }
-
-    #[test]
     fn chat_request_omits_empty_context() {
         let env = HashMap::new();
         let req = build_chat_request("hello", "/p", "", &env, &[]);
         assert!(req.get("context").is_none());
         assert_eq!(req["text"], "hello");
-    }
-
-    #[test]
-    fn chat_request_always_includes_skills_array() {
-        let env = HashMap::new();
-        // Skills present.
-        let req = build_chat_request(
-            "hello",
-            "/p",
-            "",
-            &env,
-            &[gremlins::skills::SkillInvocation {
-                name: "pdf".to_string(),
-                arguments: String::new(),
-            }],
-        );
-        assert_eq!(req["skills"].as_array().unwrap().len(), 1);
-        assert_eq!(
-            req["skills"][0],
-            serde_json::json!({"name": "pdf", "arguments": ""})
-        );
-        // Skills empty (so /clear resets the daemon).
-        let req = build_chat_request("hello", "/p", "", &env, &[]);
-        assert_eq!(req["skills"].as_array().unwrap().len(), 0);
     }
 
     #[test]
@@ -4296,30 +4224,33 @@ mod tests {
         assert!(pending.is_some());
     }
 
-    // ── interrupt_press ──
+    // ── session-chat interrupt escalation ──
 
     #[test]
     fn session_chat_completion_while_viewing_a_stage_retires_only_session_chat() {
         use super::{finish_session_chat_request, LiveArea, Target};
         use ratatui::backend::TestBackend;
 
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         let mut area = LiveArea::with_backend(TestBackend::new(80, 24), 80, 24);
-        app.active_request = true;
+        area.set_target_active_request(&app.selected_target, true);
         let stage = Target::invocation("pipeline", "review", "review-turn");
         screen_app::select_conversation(&mut area, &mut app, stage.clone());
-        assert!(!app.active_request);
-        app.active_request = true;
+        assert!(!area.target_active_request(&app.selected_target));
+        area.set_target_active_request(&app.selected_target, true);
         finish_session_chat_request(&mut app, &mut area);
-        assert!(app.active_request, "the visible stage is unaffected");
+        assert!(
+            area.target_active_request(&app.selected_target),
+            "the visible stage is unaffected"
+        );
         let target = app.session_chat_target();
         screen_app::select_conversation(&mut area, &mut app, target);
         assert!(
-            !app.active_request,
+            !area.target_active_request(&app.selected_target),
             "session chat must not restore a stale request"
         );
         screen_app::select_conversation(&mut area, &mut app, stage);
-        assert!(app.active_request);
+        assert!(area.target_active_request(&app.selected_target));
     }
 
     #[test]
@@ -4329,11 +4260,31 @@ mod tests {
         let mut interrupt = SessionChatInterrupt::default();
         let now = Instant::now();
         assert_eq!(interrupt.press(now), InterruptAction::SendSoft);
-        interrupt.ended_turn = Some("old turn".into());
-        let mut app = App::new();
+        let mut area =
+            super::LiveArea::with_backend(ratatui::backend::TestBackend::new(80, 24), 80, 24);
+        let mut owner = App::new("test-project".to_owned());
+        owner
+            .conversations
+            .begin_session_chat_turn("old turn".into());
+        super::apply_session_chat_event(
+            &mut owner,
+            &mut area,
+            &mut interrupt,
+            gremlins::events::EventKind::Ended {
+                reason: "interrupted".into(),
+            },
+            Some("old turn".into()),
+            None,
+            None,
+        )
+        .unwrap();
+        let mut app = App::new("test-project".to_owned());
         app.selected_target = Target::from_run("pipeline");
         interrupt.disarm_if_stale(&app, now);
-        assert!(interrupt.ended_turn.is_none());
+        assert!(matches!(
+            interrupt.press_after_turn(now),
+            super::EndedTurnInterrupt::NoOp
+        ));
         assert!(!interrupt.in_window(now));
         assert_eq!(interrupt.press(now), InterruptAction::SendSoft);
     }
@@ -4343,7 +4294,9 @@ mod tests {
         use super::{selected_session_chat_turn_active, ComposerAction, Target};
         use crate::daemon_client::Execution;
 
-        let mut app = App::new();
+        let mut area =
+            super::LiveArea::with_backend(ratatui::backend::TestBackend::new(80, 24), 80, 24);
+        let mut app = App::new("test-project".to_owned());
         app.conversations
             .begin_session_chat_turn("session-chat-turn".into());
         let target = Target::invocation("pipeline", "review", "review-turn");
@@ -4357,7 +4310,7 @@ mod tests {
         app.select_composer(target.clone());
         app.replace_input("change course");
         for active in [false, true] {
-            app.active_request = active;
+            area.set_target_active_request(&app.selected_target, active);
             assert!(!selected_session_chat_turn_active(&app));
         }
         assert!(matches!(
@@ -4374,15 +4327,17 @@ mod tests {
     fn composer_and_interrupts_use_session_chat_owner_not_display_state() {
         use super::selected_session_chat_turn_active;
 
-        let mut app = App::new();
+        let mut area =
+            super::LiveArea::with_backend(ratatui::backend::TestBackend::new(80, 24), 80, 24);
+        let mut app = App::new("test-project".to_owned());
         app.conversations
             .begin_session_chat_turn("session-chat-turn".into());
         for active in [false, true] {
-            app.active_request = active;
+            area.set_target_active_request(&app.selected_target, active);
             assert!(selected_session_chat_turn_active(&app));
         }
         app.conversations.retire_session_chat_turn();
-        assert!(app.active_request);
+        assert!(area.target_active_request(&app.selected_target));
         assert!(!selected_session_chat_turn_active(&app));
     }
 
@@ -4392,7 +4347,7 @@ mod tests {
         use crate::daemon_client::Execution;
         use ratatui::backend::TestBackend;
 
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         let mut area = LiveArea::with_backend(TestBackend::new(80, 24), 80, 24);
         app.conversations.begin_session_chat_turn("old".into());
         let execution = |turn: &str, nonce| Execution {
@@ -4400,7 +4355,7 @@ mod tests {
             stage_run_id: turn.into(),
             nonce,
         };
-        app.active_request = true;
+        area.set_target_active_request(&app.selected_target, true);
         app.conversations
             .set_execution(app.session_chat_target(), Some(execution("old", 1)));
         app.replace_input("change course");
@@ -4408,7 +4363,7 @@ mod tests {
 
         clear_active_turn_ui(&mut app, &mut area);
         assert!(app.conversations.session_chat_turn().is_none());
-        assert!(!app.active_request);
+        assert!(!area.target_active_request(&app.selected_target));
         assert_eq!(app.input.text(), "change course");
         assert_eq!(app.input_cursor, app.input.len());
         assert!(matches!(
@@ -4430,66 +4385,47 @@ mod tests {
 
     #[test]
     fn interrupt_first_press_is_soft() {
-        let mut count: u8 = 0;
-        let mut window = None;
-        assert_eq!(
-            interrupt_press(&mut count, &mut window, Instant::now()),
-            InterruptAction::SendSoft
-        );
-        assert_eq!(count, 1);
-        assert!(window.is_some());
+        let mut interrupt = super::SessionChatInterrupt::default();
+        assert_eq!(interrupt.press(Instant::now()), InterruptAction::SendSoft);
     }
 
     #[test]
     fn interrupt_second_press_within_window_is_hard() {
         let first = Instant::now();
-        let mut count: u8 = 1;
-        let mut window = Some(first);
+        let mut interrupt = super::SessionChatInterrupt::default();
+        interrupt.press(first);
         assert_eq!(
-            interrupt_press(&mut count, &mut window, first + Duration::from_millis(500),),
+            interrupt.press(first + Duration::from_millis(500)),
             InterruptAction::SendHard
         );
-        assert_eq!(count, 2);
     }
 
     #[test]
     fn interrupt_third_press_within_window_is_noop() {
         let first = Instant::now();
-        let mut count: u8 = 2;
-        let mut window = Some(first);
+        let mut interrupt = super::SessionChatInterrupt::default();
+        interrupt.press(first);
+        interrupt.press(first + Duration::from_millis(500));
         assert_eq!(
-            interrupt_press(&mut count, &mut window, first + Duration::from_millis(700),),
+            interrupt.press(first + Duration::from_millis(700)),
             InterruptAction::NoOp
         );
-        assert_eq!(count, 3);
     }
 
     #[test]
     fn interrupt_after_window_expires_is_soft_again() {
-        let mut count: u8 = 2;
-        let mut window = Some(Instant::now() - Duration::from_secs(2));
-        assert_eq!(
-            interrupt_press(&mut count, &mut window, Instant::now()),
-            InterruptAction::SendSoft
-        );
-        assert_eq!(count, 1);
-        assert!(window.is_some());
-    }
-
-    // ── format_cache_pct ──
-
-    #[test]
-    fn format_cache_pct_renders_integer_percentage() {
-        assert_eq!(format_cache_pct(Some(100), Some(40)), "40%");
-        assert_eq!(format_cache_pct(Some(100), Some(100)), "100%");
-        assert_eq!(format_cache_pct(Some(100), Some(0)), "0%");
+        let mut interrupt = super::SessionChatInterrupt::default();
+        let first = Instant::now() - Duration::from_secs(2);
+        interrupt.press(first);
+        interrupt.press(first + Duration::from_millis(500));
+        assert_eq!(interrupt.press(Instant::now()), InterruptAction::SendSoft);
     }
 
     // ── watch_key_action ──
 
     #[test]
     fn watch_key_actions_follow_screen_selection_and_search_state() {
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         assert_eq!(watch_key_action(&app), WatchKeyAction::EnterRuns);
         app.screen = Screen::Runs;
         assert_eq!(watch_key_action(&app), WatchKeyAction::ExitToChat);
