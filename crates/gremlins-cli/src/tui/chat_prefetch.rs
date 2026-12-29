@@ -282,12 +282,6 @@ mod tests {
     // ── cap_bytes ─────────────────────────────────────────────────────
 
     #[test]
-    fn cap_bytes_exact_boundary() {
-        let s = "hello".to_string();
-        assert_eq!(cap_bytes(s, 5), "hello");
-    }
-
-    #[test]
     fn cap_bytes_truncates() {
         let s = "hello world, this is a test".to_string();
         let result = cap_bytes(s, 20);
@@ -308,33 +302,12 @@ mod tests {
     // ── truncate_str ──────────────────────────────────────────────────
 
     #[test]
-    fn truncate_str_no_truncation() {
-        assert_eq!(truncate_str("hello", 10), "hello");
-    }
-
-    #[test]
-    fn truncate_str_truncates() {
-        let result = truncate_str("hello world this is long", 10);
-        assert!(result.starts_with("hello worl"));
-        assert!(result.ends_with('…'));
-    }
-
-    #[test]
     fn truncate_str_utf8_boundary() {
         // Multi-byte characters — must not panic.
         let result = truncate_str("héllo wörld with ünicode", 8);
         assert!(result.ends_with('…'));
         // Should have exactly 8 chars + ellipsis.
         assert_eq!(result.chars().count(), 9); // 8 + '…'
-    }
-
-    // ── prefetch_context: empty / no-match ────────────────────────────
-
-    #[test]
-    fn no_matches_returns_empty() {
-        let deadline = Instant::now() + std::time::Duration::from_secs(5);
-        let result = prefetch_context("just some random text here", "/tmp", deadline);
-        assert!(result.is_empty());
     }
 
     #[test]

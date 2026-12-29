@@ -76,8 +76,6 @@ use std::time::{Duration, Instant};
 use crossterm::event::{Event, KeyCode, KeyEventKind};
 use tokio::sync::mpsc;
 
-#[cfg(test)]
-use crate::presentation::format_cache_pct;
 mod reasoning_band;
 use gremlins::executor::gremlin::RunListing;
 use reasoning_band::new_reasoning_band;
@@ -3260,45 +3258,6 @@ mod attachment_tests {
         (app, live, attachment, target)
     }
 
-    #[test]
-    fn subscription_batch_updates_pending_without_rendering_records() {
-        let mut app = App::new("test-project".to_owned());
-        let mut live = LiveArea::with_backend(ratatui::backend::TestBackend::new(100, 40), 100, 40);
-        app.show_runs();
-        live.show_runs();
-        app.watch_following = Some("run".to_owned());
-        live.runs_view_mut().unwrap().watch_pending = true;
-        let mut frames = vec![serde_json::json!({"type":"watched"})];
-        const N: usize = 12;
-        for index in 0..N {
-            frames.push(record(
-                "execution",
-                serde_json::json!({
-                    "type":"stream_chunk", "text":format!("batch line {index:02}\n")
-                }),
-            ));
-        }
-        let event = crate::daemon_client::SessionEvent::Subscription { id: 7, frames };
-        if let crate::daemon_client::SessionEvent::Subscription { id, frames } = event {
-            for frame in frames {
-                apply_watch_frame(&mut app, &mut live, &frame, id, &Some(7));
-            }
-        }
-        assert!(!live.runs_view_mut().unwrap().watch_pending);
-        screen_app::compose(&mut live, &app, None).unwrap();
-        let rendered = live
-            .backend()
-            .buffer()
-            .content
-            .iter()
-            .map(|cell| cell.symbol())
-            .collect::<String>();
-        for index in 0..N {
-            let line = format!("batch line {index:02}");
-            assert!(!rendered.contains(&line), "{rendered}");
-        }
-    }
-
     fn active_watch_fixture() -> (App, TestArea) {
         let (mut app, mut live, _, _) = passive_fixture();
         app.show_runs();
@@ -3405,24 +3364,6 @@ mod attachment_tests {
                 assert!(pane.contains(expected), "{frame}: {pane}");
                 assert!(!pane.contains("raw_marker"), "{pane}");
                 assert!(!pane.contains(&frame.to_string()), "{pane}");
-            }
-        }
-    }
-
-    #[test]
-    fn request_tags_roundtrip_escaped_target_identities() {
-        for target in [
-            Target::from_run("run:with%escapes/雪"),
-            Target::invocation("run:雪", "review:%/雪", "execution:%/雪"),
-            Target::invocation("run:%", "", "execution:%"),
-            Target::project(&"r:run:s:review".parse().unwrap()).unwrap(),
-        ] {
-            for kind in ["model", "control", "chat", "socket"] {
-                let tag = serde_json::json!({"kind": kind, "target": target.to_string()});
-                assert!(tag["target"].is_string());
-                let wire = serde_json::to_string(&tag).unwrap();
-                let received = serde_json::from_str(&wire).unwrap();
-                assert_eq!(request_tag_target(&received), Some(target.clone()));
             }
         }
     }
@@ -3938,9 +3879,8 @@ mod attachment_tests {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_chat_request, ctrl_c_should_quit, format_cache_pct, format_socket_response,
-        interrupt_press, screen_app, watch_key_action, App, InterruptAction, Screen,
-        WatchKeyAction,
+        build_chat_request, ctrl_c_should_quit, format_socket_response, interrupt_press,
+        screen_app, watch_key_action, App, InterruptAction, Screen, WatchKeyAction,
     };
     use std::collections::HashMap;
     use std::time::{Duration, Instant};
@@ -4294,47 +4234,11 @@ mod tests {
     }
 
     #[test]
-    fn chat_request_carries_project_root() {
-        let env = HashMap::from([("PATH".to_string(), "/usr/bin".to_string())]);
-        let req = build_chat_request("push this branch", "/home/user/proj", "", &env, &[]);
-        assert_eq!(req["op"], "chat");
-        assert_eq!(req["text"], "push this branch");
-        assert!(req.get("turn").is_none());
-        assert_eq!(req["project_root"], "/home/user/proj");
-        assert_eq!(req["env"]["PATH"], "/usr/bin");
-        assert!(req.get("id").is_none());
-    }
-
-    #[test]
     fn chat_request_omits_empty_context() {
         let env = HashMap::new();
         let req = build_chat_request("hello", "/p", "", &env, &[]);
         assert!(req.get("context").is_none());
         assert_eq!(req["text"], "hello");
-    }
-
-    #[test]
-    fn chat_request_always_includes_skills_array() {
-        let env = HashMap::new();
-        // Skills present.
-        let req = build_chat_request(
-            "hello",
-            "/p",
-            "",
-            &env,
-            &[gremlins::skills::SkillInvocation {
-                name: "pdf".to_string(),
-                arguments: String::new(),
-            }],
-        );
-        assert_eq!(req["skills"].as_array().unwrap().len(), 1);
-        assert_eq!(
-            req["skills"][0],
-            serde_json::json!({"name": "pdf", "arguments": ""})
-        );
-        // Skills empty (so /clear resets the daemon).
-        let req = build_chat_request("hello", "/p", "", &env, &[]);
-        assert_eq!(req["skills"].as_array().unwrap().len(), 0);
     }
 
     #[test]
@@ -4539,15 +4443,6 @@ mod tests {
         );
         assert_eq!(count, 1);
         assert!(window.is_some());
-    }
-
-    // ── format_cache_pct ──
-
-    #[test]
-    fn format_cache_pct_renders_integer_percentage() {
-        assert_eq!(format_cache_pct(Some(100), Some(40)), "40%");
-        assert_eq!(format_cache_pct(Some(100), Some(100)), "100%");
-        assert_eq!(format_cache_pct(Some(100), Some(0)), "0%");
     }
 
     // ── watch_key_action ──

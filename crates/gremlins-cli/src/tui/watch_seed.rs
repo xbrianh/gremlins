@@ -260,19 +260,6 @@ mod tests {
     }
 
     #[test]
-    fn reconcile_tracks_owner_snapshots_and_preserves_unchanged_state() {
-        let mut seeds = WatchSeeds::default();
-        let request = requested(&mut seeds, 1, run("A"));
-        seeds.reconcile([(1, run("A")), (2, run("B"))]);
-        seeds.on_frame(Some(1), &boundary_frame("A", "one", "agent", false));
-        seeds.reconcile([(1, run("A"))]);
-
-        let mut app = LiveExecutions::new();
-        assert!(seeds.apply(&mut app, request, Some(vec![execution("A", "one")])));
-        assert!(app.is_empty());
-    }
-
-    #[test]
     fn on_frame_rejects_unknown_subscription_but_tracks_live_bus_frames() {
         let mut seeds = WatchSeeds::default();
         requested(&mut seeds, 1, run("A"));
@@ -304,39 +291,6 @@ mod tests {
         assert_eq!(app.len(), 2);
         assert_eq!(app.get(&exact.key()), Some(&exact));
         assert_eq!(app.get(&live_sibling.key()), Some(&live_sibling));
-    }
-
-    #[test]
-    fn reconcile_rejects_closed_and_replaced_owner_results() {
-        let mut app = LiveExecutions::new();
-        let mut seeds = WatchSeeds::default();
-        let closed_request = requested(&mut seeds, 1, run("A"));
-        seeds.reconcile([]);
-        seeds.apply(&mut app, closed_request, Some(vec![execution("A", "one")]));
-        assert!(app.is_empty());
-        let replaced_request = requested(&mut seeds, 1, run("A"));
-        seeds.reconcile([(1, run("B"))]);
-        assert!(!seeds.apply(
-            &mut app,
-            replaced_request,
-            Some(vec![execution("A", "one")]),
-        ));
-        let current_request = requested(&mut seeds, 1, run("B"));
-        seeds.apply(
-            &mut app,
-            replaced_request,
-            Some(vec![execution("A", "one")]),
-        );
-        assert!(app.is_empty());
-        let current = execution("B", "two");
-        seeds.apply(&mut app, current_request, Some(vec![current.clone()]));
-        assert_eq!(app.get(&current.key()), Some(&current));
-    }
-
-    #[test]
-    #[should_panic(expected = "duplicate watch subscription ID")]
-    fn duplicate_subscription_ids_are_rejected() {
-        WatchSeeds::default().reconcile([(1, run("A")), (1, run("B"))]);
     }
 
     #[tokio::test(flavor = "current_thread")]

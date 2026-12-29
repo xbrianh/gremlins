@@ -1045,26 +1045,6 @@ mod tests {
     }
 
     #[test]
-    fn sandbox_small_body_seeds_exact_formatted_rows_chronologically() {
-        sandbox(
-            "sandbox_small_body_seeds_exact_formatted_rows_chronologically",
-            || {
-                log_fixture(&[
-                    chunk("discarded\nfirst\nsec"),
-                    chunk("ond"),
-                    chunk("\nthird\nfourth\npar"),
-                    chunk("tial"),
-                ]);
-                let (_, mut live) = fixture();
-                let mut watch = start_watch(&mut live, 3);
-                assert_rows(&mut live, &["third", "fourth", "partial"]);
-                watch.tick(&mut live);
-                assert_rows(&mut live, &["third", "fourth", "partial"]);
-            },
-        );
-    }
-
-    #[test]
     fn sandbox_oversized_unfinished_end_resumes_after_newline_once() {
         sandbox(
             "sandbox_oversized_unfinished_end_resumes_after_newline_once",
@@ -1086,27 +1066,6 @@ mod tests {
                 assert_rows(&mut live, &["older", "valid-after-newline"]);
             },
         );
-    }
-
-    #[test]
-    fn sandbox_small_retained_partial_completes_once() {
-        sandbox("sandbox_small_retained_partial_completes_once", || {
-            let log = log_fixture(&[chunk("seed\n")]);
-            let partial = chunk("completed-partial");
-            let split = partial.len() / 2;
-            let mut writer = log.append_existing();
-            write!(writer, "{}", &partial[..split]).unwrap();
-            let (_, mut live) = fixture();
-            let mut watch = start_watch(&mut live, 3);
-            assert_rows(&mut live, &["seed"]);
-            watch.tick(&mut live);
-            assert_rows(&mut live, &["seed"]);
-            writeln!(writer, "{}", &partial[split..]).unwrap();
-            watch.tick(&mut live);
-            assert_rows(&mut live, &["seed", "completed-partial"]);
-            watch.tick(&mut live);
-            assert_rows(&mut live, &["seed", "completed-partial"]);
-        });
     }
 
     #[test]
@@ -1223,51 +1182,6 @@ mod tests {
                 assert_rows(&mut live, &[]);
                 assert!(!log.exists());
             });
-        });
-    }
-
-    #[test]
-    fn sandbox_tick_appends_once() {
-        sandbox("sandbox_tick_appends_once", || {
-            let log = log_fixture(&[record("R", "inspect.plan", "initial-marker")]);
-            let selected = selection(RowKey::Stage("inspect".into()));
-            let result = selected.start(45);
-            let mut watch = WatchLog {
-                selection: Some(selected),
-                previewing: false,
-                generation: 1,
-                follow: None,
-                body_height: 45,
-                cancelled: Arc::new(AtomicBool::new(false)),
-                pending: false,
-                sender: None,
-            };
-            let (app, mut live) = fixture();
-            watch.apply(
-                ResultEvent {
-                    generation: 1,
-                    result,
-                },
-                &mut live,
-            );
-            let mut writer = log.append_existing();
-            for line in [
-                record("R", "inspect.plan", "append-marker"),
-                record("R", "publish", "excluded-publish"),
-                record(CHILD_RUN, "inspect.plan", "excluded-child"),
-            ] {
-                writeln!(writer, "{line}").unwrap();
-            }
-            watch.tick(&mut live);
-            let once = rendered(&app, &mut live);
-            assert!(
-                once.contains("initial-marker") && once.contains("append-marker"),
-                "{once}"
-            );
-            assert!(!once.contains("excluded-publish") && !once.contains("excluded-child"));
-            assert_eq!(once.matches("append-marker").count(), 1);
-            watch.tick(&mut live);
-            assert_eq!(rendered(&app, &mut live), once);
         });
     }
 

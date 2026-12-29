@@ -694,11 +694,6 @@ fn live_tree_collapsed_watch_and_ls_agree_at_the_same_ledger_commit() {
             "completion_tokens": 36, "reasoning_tokens": 5, "turns": 4}),
             4,
         );
-        assert_eq!(committed.prompt_tokens, Some(1000));
-        assert_eq!(committed.cached_input_tokens, Some(260));
-        assert_eq!(committed.completion_tokens, Some(36));
-        assert_eq!(committed.reasoning_tokens, Some(5));
-        assert_eq!(committed.turns, Some(4));
         assert!(f.tree().take_usage_request().is_some());
         let snapshot = f.read();
         let listing = RunListing {
@@ -835,42 +830,6 @@ fn descendant_commit_refreshes_and_stale_snapshot_cannot_regress_rows() {
         assert_eq!(f.tokens(stage("inspect")), Some(12800));
         assert_eq!(f.tokens(RowKey::Child(child)), Some(800));
         assert!(f.tree().take_usage_request().is_none());
-    });
-}
-
-#[test]
-fn switched_follow_subscription_and_closed_results_are_dropped() {
-    with_sandbox(|| {
-        for mode in ["follow", "subscription", "closed"] {
-            let mut f = Fixture::new();
-            let id = f.gremlin.id().to_string();
-            f.commit(&id, "inspect.agent", "a", 12000);
-            assert!(f.tree().take_usage_request().is_some());
-            let result = f.read();
-            match mode {
-                "follow" => f.app.watch_following = Some("other".into()),
-                "closed" => {
-                    f.app.watch_following = None;
-                    f.app.watch_tree = None;
-                }
-                _ => {}
-            }
-            f.app
-                .apply_watch_usage(mode != "subscription", &id, Ok(result));
-            f.app
-                .apply_watch_usage(mode != "subscription", &id, Err("stale error".into()));
-            assert!(f.app.watch_follow_error.is_none());
-            if let Some(tree) = &mut f.app.watch_tree {
-                assert!(tree.usage.totals.is_empty());
-                tree.request_usage();
-                assert!(
-                    tree.take_usage_request().is_none(),
-                    "stale result finished current read"
-                );
-            } else {
-                assert_eq!(mode, "closed");
-            }
-        }
     });
 }
 

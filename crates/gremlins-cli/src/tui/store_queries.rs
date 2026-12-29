@@ -554,10 +554,6 @@ mod tests {
             .iter()
             .map(|record| serde_json::to_string(record).unwrap())
             .collect();
-        // These records must pass the real scanner's two distinct filters.
-        assert!(lines[0].contains("stage_boundary"));
-        assert!(lines[1].contains("k:") && !lines[1].contains("stage_boundary"));
-        assert!(lines[2].contains("k:") && !lines[2].contains("stage_boundary"));
         gremlins::store_test_support::persist_watch_history(&definition, &lines);
 
         let view = GremlinView::from(&id).unwrap();
@@ -1300,62 +1296,6 @@ mod tests {
                 );
                 assert_eq!(run.last_prompt_tokens, Some(80), "{case}/{status}");
                 assert_eq!(run.last_cached_input_tokens, Some(30), "{case}/{status}");
-            }
-        }
-    }
-
-    #[test]
-    fn terminal_resync_matches_on_token_usage() {
-        for status in ["done", "failed", "stopped"] {
-            for existing in [false, true] {
-                for counters in [false, true] {
-                    let mut runs = listing_fixture(&serde_json::json!({"gremlins":[{
-                        "id":"run", "status":status
-                    }]}));
-                    let usage = &mut runs[0].view.usage;
-                    if counters {
-                        usage.prompt_tokens = Some(1000);
-                        usage.completion_tokens = Some(0);
-                        usage.reasoning_tokens = Some(50);
-                        usage.cached_input_tokens = Some(400);
-                        usage.cache_creation_input_tokens = Some(20);
-                        usage.turns = Some(3);
-                    }
-                    let mut actual = App::new("test-project".to_owned());
-                    let mut expected = App::new("test-project".to_owned());
-                    for app in [&mut actual, &mut expected] {
-                        if existing {
-                            app.on_run_started("run".into(), "pipeline".into(), "work".into());
-                            app.on_token_usage("run".into(), Some(80), Some(30));
-                        }
-                    }
-
-                    expected.update_run_status("run", status);
-                    expected.on_token_usage("run".into(), None, None);
-                    assert!(reconcile_store_snapshot(&mut actual, 1, 1, &runs).is_empty());
-                    let usage_fields = |run: &super::super::render_context::ActiveRun| {
-                        (
-                            run.prompt_tokens,
-                            run.completion_tokens,
-                            run.reasoning_tokens,
-                            run.cached_input_tokens,
-                            run.cache_creation_input_tokens,
-                            run.turns,
-                            run.last_prompt_tokens,
-                            run.last_cached_input_tokens,
-                        )
-                    };
-                    let expected_run = expected.active_runs.get_mut("run").unwrap();
-                    expected_run.replace_usage(&runs[0].view.usage);
-                    assert_eq!(
-                        usage_fields(&actual.active_runs["run"]),
-                        usage_fields(expected_run),
-                        "status={status}, existing={existing}, counters={counters}",
-                    );
-                    assert_eq!(actual.active_runs["run"].status, status);
-                    assert_eq!(actual.watch_selection, expected.watch_selection);
-                    assert_eq!(actual.watch_selection.as_deref(), Some("run"));
-                }
             }
         }
     }

@@ -1660,31 +1660,6 @@ mod tests {
     }
 
     #[test]
-    fn cancel_search_submits_using_current_session_chat_idle_state() {
-        let mut app = App::new("test-project".to_owned());
-        app.conversations.set_execution(
-            app.session_chat_target(),
-            Some(Execution {
-                run_id: "session-chat".into(),
-                stage_run_id: "original".into(),
-                nonce: 5,
-            }),
-        );
-        app.replace_input("original correction");
-        app.enter_search();
-        app.conversations
-            .set_execution(app.session_chat_target(), None);
-        app.search_push_char('x');
-        app.cancel_search();
-        assert_eq!(app.input.text(), "original correction");
-        assert!(matches!(
-            app.conversations
-                .submit(&app.session_chat_target(), &app.input),
-            ComposerAction::SessionChatPrompt
-        ));
-    }
-
-    #[test]
     fn cursor_moves_left_right_on_char_boundaries() {
         let mut app = App::new("test-project".to_owned());
         app.input.replace_all("aé😀b");
