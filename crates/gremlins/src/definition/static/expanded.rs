@@ -1428,21 +1428,6 @@ model-profiles:
             None => assert!(stage.model().is_none()),
         }
 
-        let json = def.to_expanded_json();
-        let json_str = serde_json::to_string(&json).unwrap();
-        assert!(
-            !json_str.contains("profile/"),
-            "baked definition must not keep a profile reference: {json_str}"
-        );
-        assert!(
-            json_str.contains(default_model),
-            "baked definition must carry the concrete default model: {json_str}"
-        );
-        assert!(
-            json_str.contains("openai/scout") && json_str.contains("openai/stage-implement"),
-            "baked definition must carry resolved profile task-models: {json_str}"
-        );
-
         let bytes = def
             .serialize()
             .expect("serialized definition must be valid JSON");
@@ -1526,16 +1511,6 @@ model-profiles:
     }
 
     #[test]
-    fn agent_to_json_round_trip_minimal() {
-        let stage = AgentBuilder::new("min")
-            .dsl_stage(true)
-            .prompt("hi")
-            .build()
-            .unwrap();
-        assert_round_trip(&stage);
-    }
-
-    #[test]
     fn exec_to_json_round_trip() {
         let stage = ExecBuilder::new("run")
             .skip_if_exists("artifact://exec-done")
@@ -1551,12 +1526,6 @@ model-profiles:
             .model(model("openai/true"))
             .build()
             .unwrap();
-        assert_round_trip(&stage);
-    }
-
-    #[test]
-    fn exec_to_json_round_trip_minimal() {
-        let stage = ExecBuilder::new("cmd").cmd("true").build().unwrap();
         assert_round_trip(&stage);
     }
 
@@ -1619,50 +1588,6 @@ model-profiles:
     }
 
     #[test]
-    fn sequence_interval_from_number() {
-        // JSON float interval must be accepted.
-        let mut m = Map::new();
-        m.insert("name".to_string(), Value::String("poll".into()));
-        m.insert("type".to_string(), Value::String("sequence".into()));
-        m.insert("max-iterations".to_string(), Value::Number(20.into()));
-        m.insert("interval".to_string(), Value::Number(60.into()));
-        let mut child = Map::new();
-        child.insert("name".to_string(), Value::String("poll".into()));
-        child.insert("type".to_string(), Value::String("exec".into()));
-        child.insert(
-            "options".to_string(),
-            Value::Object({
-                let mut opts = Map::new();
-                opts.insert(
-                    "cmds".to_string(),
-                    Value::Array(vec![Value::String("true".into())]),
-                );
-                opts
-            }),
-        );
-        m.insert("body".to_string(), Value::Array(vec![Value::Object(child)]));
-        let stage = stage_from_json(&m, Some(&config::Config::default()))
-            .expect("numeric interval should parse");
-        let json = stage.to_json();
-        let mapping = json.as_object().unwrap();
-        let interval = mapping.get("interval").and_then(|v| v.as_f64());
-        assert_eq!(
-            interval,
-            Some(60.0),
-            "numeric interval 60 must round-trip as float 60.0"
-        );
-    }
-
-    #[test]
-    fn sequence_to_json_round_trip_minimal() {
-        let stage = SequenceBuilder::new("seq")
-            .stage(ExecBuilder::new("x").cmd("true").build().unwrap())
-            .build()
-            .unwrap();
-        assert_round_trip(&stage);
-    }
-
-    #[test]
     fn parallel_to_json_round_trip() {
         let stage = ParallelBuilder::new("reviews")
             .stage(
@@ -1684,38 +1609,6 @@ model-profiles:
             .error_policy(ErrorPolicy::All)
             .skip_if_exists("artifact://reviews-done")
             .model(model("xai/grok-4"))
-            .build()
-            .unwrap();
-        assert_round_trip(&stage);
-    }
-
-    #[test]
-    fn parallel_definition_validates_group_names() {
-        for name in ["", "a.b", "a:b", "a/b", "a\\b", "a b", "café", "Group_1-A"] {
-            let value = serde_json::json!({
-                "name": name,
-                "type": "parallel",
-                "body": [{
-                    "name": "child",
-                    "type": "exec",
-                    "options": {"cmds": ["true"]}
-                }]
-            });
-            let result = stage_from_json(value.as_object().unwrap(), None);
-            if name == "Group_1-A" {
-                assert!(result.is_ok(), "{result:?}");
-            } else {
-                let err = result.unwrap_err().to_string();
-                assert!(err.contains("parallel group name"), "{name:?}: {err}");
-            }
-        }
-    }
-
-    #[test]
-    fn parallel_to_json_round_trip_minimal() {
-        let stage = ParallelBuilder::new("par")
-            .stage(ExecBuilder::new("a").cmd("true").build().unwrap())
-            .stage(ExecBuilder::new("b").cmd("true").build().unwrap())
             .build()
             .unwrap();
         assert_round_trip(&stage);

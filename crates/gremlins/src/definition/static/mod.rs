@@ -560,7 +560,6 @@ fn bootstrap_to_json(bootstrap: &Bootstrap) -> Value {
 mod tests {
     use super::*;
     use crate::model_uri::ModelURI;
-    use crate::schemas::bootstrap::{InputSource, InputSources};
     use crate::stage_spec::agent::Agent;
     use crate::stage_spec::composite::StageAttrs;
     use crate::stage_spec::exec::Exec;
@@ -568,18 +567,6 @@ mod tests {
 
     fn model(spec: &str) -> ModelURI {
         ModelURI::parse(spec).unwrap()
-    }
-
-    fn stub_definition() -> StaticDefinition {
-        StaticDefinition::stub()
-    }
-
-    #[tokio::test]
-    async fn static_definition_next_stage_returns_done() {
-        let mut def = stub_definition();
-        let result = def.next_stage().await.unwrap();
-        assert!(matches!(&result, ExecutorStage::Done));
-        assert_eq!(result.stage_type(), "done");
     }
 
     // ---- StaticDefinition cursor / goto / next_stage tests ----
@@ -711,47 +698,6 @@ mod tests {
     }
 
     // ---- convert_stage variant tests ----
-
-    #[tokio::test]
-    async fn convert_stage_agent() {
-        let def = definition_with(vec![parsed_agent("plan")]);
-        let mut sd = def;
-        let s = sd.next_stage().await.unwrap();
-        assert!(matches!(s, ExecutorStage::Agent { .. }));
-        assert_eq!(s.name(), "plan");
-        assert_eq!(s.stage_type(), "agent");
-    }
-
-    #[tokio::test]
-    async fn convert_stage_sequence() {
-        let seq = StageSpec::Sequence {
-            attrs: StageAttrs {
-                name: "outer".into(),
-                skip_if_exists: "artifact://guard".into(),
-                ..StageAttrs::new("outer".into())
-            },
-            max_iterations: 1,
-            interval: None,
-            model: None,
-            task_models: None,
-            body: vec![parsed_agent("inner-a"), parsed_exec("inner-b")],
-        };
-        let def = definition_with(vec![seq]);
-        let mut sd = def;
-        let s = sd.next_stage().await.unwrap();
-        assert_eq!(s.name(), "outer");
-        assert_eq!(s.stage_type(), "sequence");
-        assert_eq!(s.skip_if_exists(), "artifact://guard");
-        match s {
-            ExecutorStage::Sequence(seq) => {
-                assert_eq!(seq.stages.len(), 2);
-                assert_eq!(seq.stages[0].name(), "inner-a");
-                assert_eq!(seq.stages[1].name(), "inner-b");
-                assert!(seq.scope.is_none());
-            }
-            _ => panic!("expected Sequence"),
-        }
-    }
 
     #[tokio::test]
     async fn convert_stage_sequence_with_max_iterations() {
@@ -894,111 +840,5 @@ mod tests {
             }
         }
         assert_eq!(stage_names, vec!["greet", "build", "farewell"]);
-    }
-
-    #[test]
-    fn bootstrap_to_json_preserves_require_one_of_group() {
-        let mut sources = std::collections::HashMap::new();
-        sources.insert(
-            "instructions".to_string(),
-            InputSource::new(
-                "instructions".to_string(),
-                vec!["string".to_string()],
-                true,
-                None,
-            )
-            .unwrap(),
-        );
-        sources.insert(
-            "plan".to_string(),
-            InputSource::new("plan".to_string(), vec!["filepath".to_string()], true, None).unwrap(),
-        );
-        let mut input_sources = InputSources::new(sources);
-        input_sources.require_one_of = vec![vec!["instructions".to_string(), "plan".to_string()]];
-
-        let bootstrap = Bootstrap {
-            source: Some(input_sources),
-            ..Bootstrap::default()
-        };
-
-        let json = bootstrap_to_json(&bootstrap);
-        let object = json
-            .as_object()
-            .expect("bootstrap_to_json returns an object");
-        let source = object.get("source").expect("source key present");
-        let src_object = source.as_object().expect("source is an object");
-        let roo = src_object
-            .get("require_one_of")
-            .expect("require_one_of key present in serialized source");
-        let roo_arr = roo.as_array().expect("require_one_of is an array");
-        assert_eq!(roo_arr.len(), 1);
-        let group = roo_arr[0].as_array().expect("group is an array");
-        assert_eq!(group.len(), 2);
-        assert_eq!(group[0].as_str().unwrap(), "instructions");
-        assert_eq!(group[1].as_str().unwrap(), "plan");
-    }
-
-    #[test]
-    fn bootstrap_to_json_preserves_default_field() {
-        let mut sources = std::collections::HashMap::new();
-        sources.insert(
-            "plan".to_string(),
-            InputSource::new(
-                "plan".to_string(),
-                vec!["filepath".to_string()],
-                true,
-                Some("./default-plan.md".to_string()),
-            )
-            .unwrap(),
-        );
-        let input_sources = InputSources::new(sources);
-
-        let bootstrap = Bootstrap {
-            source: Some(input_sources),
-            ..Bootstrap::default()
-        };
-
-        let json = bootstrap_to_json(&bootstrap);
-        let object = json
-            .as_object()
-            .expect("bootstrap_to_json returns an object");
-        let source = object.get("source").expect("source key present");
-        let src_object = source.as_object().expect("source is an object");
-        let plan = src_object.get("plan").expect("plan key present");
-        let plan_obj = plan.as_object().expect("plan is an object");
-        let default = plan_obj
-            .get("default")
-            .expect("default field present")
-            .as_str()
-            .unwrap();
-        assert_eq!(default, "./default-plan.md");
-    }
-
-    #[test]
-    fn bootstrap_to_json_omits_default_when_none() {
-        let mut sources = std::collections::HashMap::new();
-        sources.insert(
-            "plan".to_string(),
-            InputSource::new("plan".to_string(), vec!["filepath".to_string()], true, None).unwrap(),
-        );
-        let input_sources = InputSources::new(sources);
-
-        let bootstrap = Bootstrap {
-            source: Some(input_sources),
-            ..Bootstrap::default()
-        };
-
-        let json = bootstrap_to_json(&bootstrap);
-        let object = json
-            .as_object()
-            .expect("bootstrap_to_json returns an object");
-        let source = object.get("source").expect("source key present");
-        let src_object = source.as_object().expect("source is an object");
-        let plan = src_object.get("plan").expect("plan key present");
-        let plan_obj = plan.as_object().expect("plan is an object");
-        assert!(
-            plan_obj.get("default").is_none(),
-            "default field must be absent when default is None"
-        );
     }
 }

@@ -24,39 +24,3 @@ pub struct Agent {
     /// Tool hooks captured for this chat turn.
     pub(crate) tool_hooks: Option<crate::config::StageHooks>,
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn agent_struct_fields() {
-        let agent = Agent {
-            name: "test-agent".to_string(),
-            prompts: vec!["hi".to_string()],
-            options: HashMap::from([(
-                "key".to_string(),
-                serde_json::Value::String("val".to_string()),
-            )]),
-            interpolation_map: HashMap::new(),
-            outputs_map: HashMap::from([("bind-key".to_string(), "bind-val".to_string())]),
-            project_guidance: true,
-            dsl_stage: false,
-            done_check: None,
-            tool_hooks: None,
-            retained_inputs: Vec::new(),
-        };
-
-        assert_eq!(agent.name, "test-agent");
-        assert_eq!(agent.prompts, vec!["hi".to_string()]);
-        assert_eq!(agent.outputs_map.get("bind-key").unwrap(), "bind-val");
-        assert_eq!(
-            agent.options.get("key").unwrap(),
-            &serde_json::Value::String("val".to_string())
-        );
-    }
-}

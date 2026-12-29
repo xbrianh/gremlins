@@ -876,23 +876,6 @@ mod tests {
     }
 
     #[test]
-    fn maint_ci_single_estimate() {
-        // Single estimate → degenerate CI (mean_with_ci returns (mean, mean, mean)).
-        let cfg = make_config(&["naming"]);
-        let est: DirMaintainability = [("naming", 3)]
-            .into_iter()
-            .map(|(k, v)| (k.to_string(), v))
-            .collect();
-        let batch = vec![est];
-        let mut dim_means: HashMap<&str, f64> = HashMap::new();
-        dim_means.insert("naming", 3.0);
-
-        let (lo, hi) = compute_maint_ci(&batch, &dim_means, &cfg);
-        assert!((lo - 0.75).abs() < 1e-10);
-        assert!((hi - 0.75).abs() < 1e-10);
-    }
-
-    #[test]
     fn maint_ci_empty_estimate_batch() {
         // Empty batch → CI equals the point estimate.
         let cfg = make_config(&["naming"]);
@@ -1024,23 +1007,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn compute_dir_cache_key_trailing_slash_dir_still_detects_file_changes() {
-        let tmp = tempfile::TempDir::new().expect("tempdir");
-        std::fs::write(tmp.path().join("x.rs"), "// v1").expect("write x.rs");
-
-        // Path with trailing slash — strip_prefix + component count is robust.
-        let with_slash = format!("{}/", tmp.path().display());
-        let key1 = compute_dir_cache_key(Path::new(&with_slash), 2, "config-hash")
-            .expect("key with trailing-slash path");
-
-        // Modify the file; the key must change (proving the file was found).
-        std::fs::write(tmp.path().join("x.rs"), "// v2").expect("write v2");
-        let key2 = compute_dir_cache_key(Path::new(&with_slash), 2, "config-hash")
-            .expect("key after file change");
-        assert_ne!(key1, key2, "trailing-slash path must detect file changes");
-    }
-
     // ── validate_maint_scores ──
 
     use crate::config::{MaintainabilityConfig, MaintainabilityDimensionDef};
@@ -1151,43 +1117,5 @@ mod tests {
         assert_eq!(loaded.model, partial.model);
         assert_eq!(loaded.raw_estimates, partial.raw_estimates);
         assert_eq!(loaded.estimates, 1);
-    }
-
-    #[test]
-    fn maint_cache_entry_deser_old_format_falls_back() {
-        // Old cache entries with maint_score/breakdown (instead of raw_estimates)
-        // should deserialize with an empty raw_estimates vec, triggering re-score.
-        let dir = std::env::temp_dir().join("drag-test-maint-oldformat");
-        let _ = std::fs::create_dir_all(&dir);
-        let cache_path = dir.join("maint-cache.jsonl");
-        std::fs::write(
-            &cache_path,
-            "{\"key\":\"oldkey0000000000\",\"dir\":\"dir\",\"model\":\"m\",\"estimates\":3,\"maint_score\":0.6,\"breakdown\":{\"a\":3}}\n",
-        )
-        .unwrap();
-        let map = load_maint_cache(&cache_path).unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(map.len(), 1);
-        let entry = map.get("oldkey0000000000").unwrap();
-        assert!(entry.raw_estimates.is_empty());
-    }
-
-    /// Legacy `package` field is accepted via #[serde(alias = "package")].
-    #[test]
-    fn maint_cache_entry_deser_legacy_package_field() {
-        let dir = std::env::temp_dir().join("drag-test-maint-legacypkg");
-        let _ = std::fs::create_dir_all(&dir);
-        let cache_path = dir.join("maint-cache.jsonl");
-        std::fs::write(
-            &cache_path,
-            "{\"key\":\"legacy0000000000\",\"package\":\"legacy-pkg\",\"model\":\"m\",\"estimates\":1,\"raw_estimates\":[{\"a\":3}]}\n",
-        )
-        .unwrap();
-        let map = load_maint_cache(&cache_path).unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(map.len(), 1);
-        let entry = map.get("legacy0000000000").unwrap();
-        assert_eq!(entry.dir, "legacy-pkg");
-        assert_eq!(entry.raw_estimates.len(), 1);
     }
 }

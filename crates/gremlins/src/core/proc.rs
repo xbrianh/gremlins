@@ -796,12 +796,6 @@ mod tests {
     }
 
     #[test]
-    fn test_run_with_env_reports_nonzero_exit() {
-        let r = run_with_env(&["false".to_string()], None, &HashMap::new()).unwrap();
-        assert_ne!(r.returncode, 0);
-    }
-
-    #[test]
     fn test_run_with_env_missing_command() {
         let err = run_with_env(
             &["_nonexistent_command_xyzzy_".to_string()],

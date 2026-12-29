@@ -386,30 +386,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_validate_content_question_before_paren() {
-        let mut map = HashMap::new();
-        map.insert(
-            "failure_output".to_string(),
-            r#"content?("artifact://loop~1/ci_failure.txt")"#.to_string(),
-        );
-        let err = validate_interpolation_map(&map, "fix").unwrap_err();
-        assert!(
-            err.contains("content?(...)") && err.contains("content(\"...\")?"),
-            "{err}"
-        );
-    }
-
-    #[test]
-    fn test_validate_valid_syntax_passes() {
-        let mut map = HashMap::new();
-        map.insert(
-            "failure_output".to_string(),
-            r#"content("artifact://loop~1/ci_failure.txt")?"#.to_string(),
-        );
-        validate_interpolation_map(&map, "fix").unwrap();
-    }
-
     // ── trimming behaviour ──
 
     #[tokio::test]

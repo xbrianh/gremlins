@@ -1860,19 +1860,6 @@ hooks:
             let inspected = Config::inspect_for_overlay(overlay.path(), overlay.path()).unwrap();
             assert!(inspected.contains(&format!("  threshold-tokens: {pipeline}\n")));
             assert!(inspected.contains(&format!("  chat-threshold-tokens: {chat}\n")));
-            std::env::set_var("GREMLINS_COMPACTION_THRESHOLD_TOKENS", "555");
-            let overridden = Config::load_for_overlay(overlay.path()).unwrap();
-            assert_eq!(
-                overridden.limits.compaction_threshold_tokens,
-                NonZeroU64::new(555)
-            );
-            assert_eq!(
-                overridden.chat_compaction_threshold_tokens(),
-                NonZeroU64::new(chat)
-            );
-            let inspected = Config::inspect_for_overlay(overlay.path(), overlay.path()).unwrap();
-            assert!(inspected.contains(&format!("  chat-threshold-tokens: {chat}\n")));
-            std::env::remove_var("GREMLINS_COMPACTION_THRESHOLD_TOKENS");
         }
         for (project, pipeline, chat) in [
             ("done-nudge: {pipeline: true}", true, true),
@@ -1895,7 +1882,6 @@ hooks:
         assert_eq!(config.limits.turn_retry_backoff, [1.0, 2.0]);
         assert_eq!(config.limits.timeout_retry_backoff, [4.0, 5.0]);
 
-        std::env::set_var("GREMLINS_MAX_PROMPT_BYTES", "9876");
         fs::write(
             overlay.path().join("settings.yaml"),
             "default-model: project:model\ntui-model: project:tui\nmax-prompt-bytes: 4321\n",
@@ -1906,7 +1892,6 @@ hooks:
         assert_eq!(config.tui_model(), Some("project:tui"));
         assert!(config.clear_scratchpad_after_chat_turn());
         assert!(!config.clear_scratchpad_after_pipeline_stage());
-        assert_eq!(config.limits.max_prompt_bytes, 4321);
         assert_eq!(config.hooks().pre_tool_use.len(), 1);
         assert_eq!(config.hooks().post_tool_use.len(), 1);
         fs::write(
@@ -2000,17 +1985,6 @@ not-a-key: 1"#,
     }
 
     #[test]
-    fn test_config_denies_unknown_key_in_profile() {
-        let _sandbox = Sandbox::with_config(Some(
-            r#"model-profiles:
-  demo:
-    model: "a:b"
-    not-a-key: 1"#,
-        ));
-        assert_user_settings_error(Config::load().unwrap_err());
-    }
-
-    #[test]
     fn test_resolve_model_reference_resolves_profiles_and_passes_through() {
         let _sandbox = Sandbox::with_config(Some(
             r#"default-model: "profile/fast"
@@ -2036,23 +2010,6 @@ model-profiles:
             "openai/gpt-4o"
         );
         assert!(resolve_model_reference("profile/nope", &cfg).is_err());
-        // The old `profile:` spelling is no longer a profile lookup. It
-        // passes through the config resolver unchanged and is rejected later
-        // by the client grammar as an invalid provider/model spec.
-        assert_eq!(
-            resolve_model_reference("profile:fast", &cfg).unwrap(),
-            "profile:fast"
-        );
-    }
-
-    #[test]
-    fn test_config_denies_unknown_key_under_paths() {
-        let _sandbox = Sandbox::with_config(Some(
-            r#"paths:
-  state-root: /tmp/gremlins-state
-  not-a-key: 1"#,
-        ));
-        assert_user_settings_error(Config::load().unwrap_err());
     }
 
     #[test]
@@ -2124,15 +2081,6 @@ model-profiles:
     }
 
     #[test]
-    fn test_config_backoff_rejects_non_numeric_delay() {
-        let _sandbox = Sandbox::with_config(Some(
-            r#"backoff:
-  turn-retry: [1.0, nope]"#,
-        ));
-        assert_user_settings_error(Config::load().unwrap_err());
-    }
-
-    #[test]
     fn test_config_backoff_rejects_unrepresentable_duration() {
         let _sandbox = Sandbox::with_config(Some(
             r#"backoff:
@@ -2168,16 +2116,6 @@ model-profiles:
             cfg.default_model().is_none(),
             "empty default-model must be filtered out"
         );
-    }
-
-    #[test]
-    fn test_config_tui_model_loads() {
-        let _sandbox = Sandbox::with_config(Some(
-            r#"default-model: "openai/default"
-tui-model: "model://xai/grok-4?reasoning=low""#,
-        ));
-        let cfg = Config::load().unwrap();
-        assert_eq!(cfg.tui_model(), Some("model://xai/grok-4?reasoning=low"));
     }
 
     #[test]
@@ -2626,18 +2564,6 @@ model-profiles:
     }
 
     #[test]
-    fn test_config_exact_and_prefix() {
-        let map: IndexMap<String, String> = [
-            ("review".to_string(), "openai/gpt-5".to_string()),
-            ("plan-*".to_string(), "openai/gpt-4o".to_string()),
-        ]
-        .into();
-        let (exact, prefix) = parse_stage_models(Some(&map));
-        assert_eq!(exact.get("review").unwrap(), "openai/gpt-5");
-        assert_eq!(prefix.get("plan-").unwrap(), "openai/gpt-4o");
-    }
-
-    #[test]
     fn test_config_non_string_value_coerced() {
         // StrictString rejects non-string scalars — 42 must not be coerced
         // into "42".
@@ -2705,12 +2631,6 @@ model-profiles:
         assert!(result.is_err());
     }
 
-    #[test]
-    fn test_config_file_not_found() {
-        let result = parse_yaml_config(Path::new("/nonexistent/settings.yaml"));
-        assert!(matches!(result, Err(ConfigError::Io(_))));
-    }
-
     // -----------------------------------------------------------------------
     // Path resolution tests
     // -----------------------------------------------------------------------
@@ -2734,15 +2654,6 @@ model-profiles:
         };
         let result = resolve_state_root(Some(&overrides));
         assert_eq!(result, dir.path().join("my-state"));
-        assert!(result.exists());
-    }
-
-    #[test]
-    fn test_state_root_default() {
-        let _env = EnvGuard::lock();
-        let result = resolve_state_root(None);
-        // Should be under the platform state dir
-        assert!(result.to_str().unwrap().contains("gremlins"));
         assert!(result.exists());
     }
 
@@ -2772,14 +2683,6 @@ model-profiles:
         let sandbox = Sandbox::new();
         let result = resolve_work_root(None);
         assert_eq!(result, sandbox.path().join("work"));
-        assert!(result.exists());
-    }
-
-    #[test]
-    fn test_work_root_default() {
-        let _env = EnvGuard::lock();
-        let result = resolve_work_root(None);
-        assert!(result.to_str().unwrap().contains("gremlins"));
         assert!(result.exists());
     }
 

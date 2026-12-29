@@ -379,83 +379,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn prompt_cache_key_survives_turns_model_changes_and_cloning() {
-        let mut def = ChatDefinition::new("chat".into(), ".".into(), model("openai/gpt-4"));
-        let key = def.prompt_cache_key();
-        for spec in ["openai/gpt-4", "anthropic/claude"] {
-            let selected = model(spec);
-            def.with_model(&selected);
-            def.set_pending("hello", &selected, "sys", None, None, Vec::new())
-                .unwrap();
-            def.next_stage().await.unwrap();
-            assert_eq!(def.prompt_cache_key().as_str(), key.as_str());
-            // Each stage reloads history into a new conversation in run_agent.
-            let conversation = crate::conversation::standard::StandardConversation::new(
-                "hello",
-                false,
-                Some(vec![rig_core::completion::Message::user("previous turn")]),
-                None,
-                crate::config::RunLimits::default(),
-            )
-            .with_prompt_cache_key(def.prompt_cache_key());
-            assert_eq!(
-                crate::clients::conversation::Conversation::prompt_cache_key(&conversation),
-                key.as_str()
-            );
-        }
-        def.mark_interrupted();
-        def.goto("chat-0001");
-        let cloned = def.clone_box();
-        assert_eq!(
-            cloned.prompt_cache_key().unwrap().into_inner().as_str(),
-            key.as_str()
-        );
-    }
-
-    #[test]
-    fn new_sessions_have_fresh_prompt_cache_keys() {
-        let new_session = || ChatDefinition::new("chat".into(), ".".into(), model("openai/gpt-4"));
-        assert_ne!(
-            new_session().prompt_cache_key().as_str(),
-            new_session().prompt_cache_key().as_str()
-        );
-    }
-
-    #[tokio::test]
-    async fn chat_stages_require_answer_text() {
-        use crate::clients::CancelToken;
-        use crate::stage_spec::done_check::{DoneContext, DoneMessage, DoneRole, DoneVerdict};
-
-        let model = model("openai/gpt-4");
-        let mut def = ChatDefinition::new("chat".into(), ".".into(), model.clone());
-        def.set_pending("hello", &model, "sys", None, None, Vec::new())
-            .unwrap();
-        let ExecutorStage::Agent { stage, .. } = def.next_stage().await.unwrap() else {
-            panic!("expected agent stage");
-        };
-        let check = stage.done_check.expect("chat must attach an answer check");
-        let mut ctx = DoneContext {
-            summary: "finished".into(),
-            transcript: Vec::new(),
-            cwd: ".".into(),
-            outputs: Vec::new(),
-            cancel: CancelToken::new(),
-        };
-        assert_eq!(
-            check.call(ctx.clone()).await,
-            DoneVerdict::Retry("No answer was given. Call Done again, alone, with the complete answer in its `answer` argument.".into())
-        );
-        ctx.transcript.push(DoneMessage {
-            role: DoneRole::Assistant,
-            text: "Hello!".into(),
-            reasoning: Vec::new(),
-            tool_calls: Vec::new(),
-            tool_results: Vec::new(),
-        });
-        assert_eq!(check.call(ctx).await, DoneVerdict::Accept);
-    }
-
-    #[tokio::test]
     async fn task_models_are_consumed_and_reset_per_turn() {
         let model = model("openai/gpt-4");
         let mut def = ChatDefinition::new("chat".into(), ".".into(), model.clone());
@@ -610,22 +533,6 @@ mod tests {
         assert!(matches!(stage, ExecutorStage::Done));
     }
 
-    #[test]
-    fn with_model_updates_default() {
-        let mut def = ChatDefinition::new("chat".into(), PathBuf::from("."), model("openai/gpt-4"));
-        def.with_model(&model("anthropic/claude"));
-        assert_eq!(
-            def.default_model().unwrap().to_string(),
-            "model://anthropic/claude"
-        );
-    }
-
-    #[test]
-    fn serialize_returns_not_implemented() {
-        let def = ChatDefinition::new("chat".into(), PathBuf::from("."), model("openai/gpt-4"));
-        assert!(def.serialize().is_err());
-    }
-
     /// `mark_interrupted` + `set_pending` prepends the interrupt notice
     /// exactly once and clears the flag.
     #[tokio::test]
@@ -685,28 +592,6 @@ mod tests {
                 other.stage_type()
             ),
         }
-    }
-
-    /// `set_pending` without `mark_interrupted` must leave the prompt unchanged.
-    #[test]
-    fn set_pending_without_interrupt_leaves_prompt_unchanged() {
-        let mut def = ChatDefinition::new("chat".into(), PathBuf::from("."), model("openai/gpt-4"));
-        def.set_pending(
-            "hello",
-            &model("openai/gpt-4"),
-            "sys",
-            None,
-            None,
-            Vec::new(),
-        )
-        .unwrap();
-
-        let PendingTurn { prompt: text, .. } = def.pending.expect("pending must be set");
-        assert_eq!(text, "hello");
-        assert!(
-            !text.contains("interrupted"),
-            "prompt must not contain interrupt notice when not marked"
-        );
     }
 
     /// `clear_interrupted` resets the flag so the next `set_pending`

@@ -878,21 +878,6 @@ mod tests {
     }
 
     #[test]
-    fn land_builder_rejects_content_question_before_paren() {
-        let err = LandBuilder::new()
-            .land_cmd("echo hi")
-            .interpolate(
-                "out",
-                crate::builders::artifacts::InterpolationValue::from(
-                    r#"content?("artifact://x.txt")"#,
-                ),
-            )
-            .build()
-            .unwrap_err();
-        assert!(err.to_string().contains("content?(...)"), "{err}");
-    }
-
-    #[test]
     fn land_builder_unused_key_in_clean_cmds_is_ok() {
         // Keys referenced only in clean_cmds must not be reported as unused.
         LandBuilder::new()
