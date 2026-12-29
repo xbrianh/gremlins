@@ -6,7 +6,7 @@ use crate::executor::accounting_test_support::{
     read_summary, seeded_ledger as seed, with_ledger_seed, SeededLedger,
 };
 use crate::executor::run_log::RunLog;
-use crate::executor::state::contracts::{AppendSlot, ReservedBlob};
+use crate::executor::run_log::RUN_LOG;
 use serde_json::{json, Value};
 
 fn totals(dir: &SeededLedger) -> Value {
@@ -478,7 +478,7 @@ fn recovery_preserves_usage_after_loss_of_a_flushed_display_tail() {
     store.account_event(&first).unwrap();
     let prefix = dir.log().unwrap();
     fixture_block_on(async {
-        let mut stream = AppendSlot::RUN_LOG.append(store.as_ref()).await.unwrap();
+        let mut stream = store.as_ref().append_stream(RUN_LOG).await.unwrap();
         // This display-only tail is visible, but has not crossed a sync barrier.
         stream
             .write(format!("{}\n", "display".repeat(200)).as_bytes())
@@ -755,7 +755,7 @@ async fn committed_notification_follows_durable_projection_and_not_recovery() {
 }
 
 #[tokio::test]
-async fn accounting_write_failure_is_visible_and_sticky_at_flush() {
+async fn accounting_projection_recovers_at_flush() {
     let (dir, store) = seed(json!({}));
     let collector = AccountingCollector::start(
         "accounting-write-failure",
@@ -771,17 +771,89 @@ async fn accounting_write_failure_is_visible_and_sticky_at_flush() {
         &event.corr_id,
         EventKind::ModelCallUsage { usage: event.usage },
     );
-    let first = collector.flush().await.unwrap_err();
-    drop(blocked);
-    let second = collector.flush().await.unwrap_err();
-    let (AccountingError::Shared(first), AccountingError::Shared(second)) = (first, second) else {
-        panic!("failed barriers must retain a shared accounting cause");
-    };
-    assert!(Arc::ptr_eq(&first, &second));
-    assert!(matches!(first.as_ref(), AccountingError::Storage(_)));
+    assert!(collector.flush().await.is_err());
+    let second = record("accounting-write-failure", "second-execution", "second", 7);
+    emit_corr_event(
+        &second.corr_id,
+        EventKind::ModelCallUsage {
+            usage: second.usage,
+        },
+    );
+    assert!(collector.flush().await.is_err());
+    let requests: Vec<_> = dir
+        .log()
+        .unwrap()
+        .split_inclusive(|byte| *byte == b'\n')
+        .filter_map(|line| crate::log_record::decode_usage_line(line).unwrap())
+        .map(|parts| parts.usage.request_id)
+        .collect();
+    assert_eq!(requests, ["request", "second"]);
     while let Ok(event) = receiver.try_recv() {
         assert!(!matches!(event.kind(), EventKind::UsageCommitted { .. }));
     }
+    drop(blocked);
+    collector.flush().await.unwrap();
+    assert_eq!(totals(&dir), json!({"prompt_tokens": 12, "turns": 2}));
+    assert_eq!(read_summary(dir.store())["usage_revision"], 2);
+    assert_eq!(checkpoint_records(&dir), 2);
+    let notifications: Vec<_> = std::iter::from_fn(|| receiver.try_recv().ok())
+        .filter(|event| matches!(event.kind(), EventKind::UsageCommitted { .. }))
+        .collect();
+    assert_eq!(notifications.len(), 2);
+    for notification in notifications {
+        assert_committed_snapshot(notification.kind(), &dir);
+    }
+    collector.flush().await.unwrap();
+    assert!(receiver.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn accounting_append_recovers_before_new_usage_at_flush() {
+    let run = "accounting-append-recovery";
+    let (dir, store) = seed(json!({}));
+    let blocked = dir.block_log();
+    let collector = AccountingCollector::start(
+        run,
+        store.clone(),
+        RunLog::start(store, run.to_string(), None),
+    );
+    let (_subscriber, mut receiver) = crate::events::subscribe_run(run);
+    let first = record(run, "first-execution", "first", 5);
+    emit_corr_event(
+        &first.corr_id,
+        EventKind::ModelCallUsage { usage: first.usage },
+    );
+    assert!(collector.flush().await.is_err());
+    while let Ok(event) = receiver.try_recv() {
+        assert!(!matches!(event.kind(), EventKind::UsageCommitted { .. }));
+    }
+    drop(blocked);
+    let second = record(run, "second-execution", "second", 7);
+    emit_corr_event(
+        &second.corr_id,
+        EventKind::ModelCallUsage {
+            usage: second.usage,
+        },
+    );
+    collector.flush().await.unwrap();
+    assert_eq!(read_summary(dir.store())["usage_revision"], 2);
+    let projected = rows(&dir);
+    assert_eq!(projected.len(), 2);
+    for (execution, tokens) in [("first-execution", 5), ("second-execution", 7)] {
+        let row = projected
+            .iter()
+            .find(|row| row["stage_run_id"] == execution)
+            .unwrap();
+        assert_eq!(row["prompt_tokens"], tokens);
+        assert_eq!(row["turns"], 1);
+    }
+    assert_eq!(totals(&dir), json!({"prompt_tokens": 12, "turns": 2}));
+    let notifications = std::iter::from_fn(|| receiver.try_recv().ok())
+        .filter(|event| matches!(event.kind(), EventKind::UsageCommitted { .. }))
+        .count();
+    assert_eq!(notifications, 2);
+    collector.flush().await.unwrap();
+    assert!(receiver.try_recv().is_err());
 }
 
 #[tokio::test]
@@ -855,24 +927,23 @@ async fn interleaved_executions_keep_paths_and_preserve_cmd_state() {
         .count();
     assert_eq!(notifications, 5);
     let log = String::from_utf8(
-        AppendSlot::RUN_LOG
-            .read(store.as_ref(), 0..u64::MAX)
+        store
+            .as_ref()
+            .read_stream(RUN_LOG, 0..u64::MAX)
             .unwrap()
             .bytes,
     )
     .unwrap();
     assert_eq!(log.lines().count(), 5);
     let journal: Value =
-        serde_json::from_slice(&ReservedBlob::USAGE_CHECKPOINT.read(store.as_ref()).unwrap())
-            .unwrap();
+        serde_json::from_slice(&store.as_ref().read_blob(USAGE_CHECKPOINT).unwrap()).unwrap();
     let records = journal["records"].as_array().unwrap();
     assert_eq!(records.len(), 5);
-    let projected: Vec<Value> =
-        String::from_utf8(ReservedBlob::USAGE_ROWS.read(store.as_ref()).unwrap())
-            .unwrap()
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
+    let projected: Vec<Value> = String::from_utf8(store.as_ref().read_blob(USAGE_ROWS).unwrap())
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
     assert_eq!(projected.len(), 4);
     for (execution, stage, tokens, turns) in [
         ("left", "parallel.left.agent", 7, 2),
@@ -932,10 +1003,9 @@ async fn compaction_then_agent_turn_persists_one_turn_and_both_requests() {
         assert_eq!(summary["cached_input_tokens"], 40);
         assert_eq!(summary["cache_creation_input_tokens"], 10);
     }
-    let journal = serde_json::from_slice::<Value>(
-        &ReservedBlob::USAGE_CHECKPOINT.read(store.as_ref()).unwrap(),
-    )
-    .unwrap();
+    let journal =
+        serde_json::from_slice::<Value>(&store.as_ref().read_blob(USAGE_CHECKPOINT).unwrap())
+            .unwrap();
     let records = journal["records"].as_array().unwrap();
     assert_eq!(records.len(), 2);
     assert_ne!(

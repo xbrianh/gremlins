@@ -1230,7 +1230,7 @@ async fn load_skill_unknown_name() {
     let c = ctx(&tmp());
     let result = load_skill_invoke(
         &c,
-        &crate::clients::conversation::ConversationStub::new(""),
+        &*crate::conversation::new_blank_conversation("", false, None),
         &serde_json::json!({"name": "nonexistent"}),
     )
     .await
@@ -1262,7 +1262,7 @@ async fn load_skill_rejects_disable_model_invocation() {
         crate::clients::tools::runtime::SessionAccess::Session(Arc::new(vec![loaded]));
     let result = load_skill_invoke(
         &c,
-        &crate::clients::conversation::ConversationStub::new(""),
+        &*crate::conversation::new_blank_conversation("", false, None),
         &serde_json::json!({"name": "secret-ops"}),
     )
     .await
@@ -1316,9 +1316,9 @@ async fn load_skill_returns_and_retains_full_content() {
         };
         c.policy.session =
             crate::clients::tools::runtime::SessionAccess::Session(Arc::new(vec![loaded]));
-        let conversation = crate::clients::conversation::ConversationStub::new("");
+        let conversation = crate::conversation::new_blank_conversation("", false, None);
         let args = serde_json::json!({"name": "pdf", "arguments": "report.pdf"});
-        let result = load_skill_invoke(&c, &conversation, &args).await.unwrap();
+        let result = load_skill_invoke(&c, &*conversation, &args).await.unwrap();
         assert_eq!(result.status, ToolStatus::Succeeded);
         for expected in [
             rendered_body,
@@ -1353,13 +1353,13 @@ async fn load_skill_returns_and_retains_full_content() {
             files: vec![],
         },
     ]));
-    let conversation = crate::clients::conversation::ConversationStub::new("");
+    let conversation = crate::conversation::new_blank_conversation("", false, None);
     let result = invoke_with_conversation(
         "skill-failure",
         "LoadSkill",
         &c,
         r#"{"name":"failing"}"#,
-        &conversation,
+        &*conversation,
     )
     .await
     .unwrap();
@@ -1587,13 +1587,13 @@ async fn load_skill_commands_obey_bash_authorization() {
                 },
             });
         }
-        let conv = crate::clients::conversation::ConversationStub::new("");
+        let conv = crate::conversation::new_blank_conversation("", false, None);
         let outcome = invoke_with_conversation(
             "skill",
             "LoadSkill",
             &runtime,
             r#"{"name":"instructions"}"#,
-            &conv,
+            &*conv,
         )
         .await
         .unwrap();
@@ -1630,9 +1630,9 @@ async fn load_skill_quoted_arguments_are_literal_data() {
     let argument = "spaces ' quotes \" ; $(touch marker) & * $HOME";
     let args =
         serde_json::json!({"name": "literal", "arguments": shlex::try_quote(argument).unwrap()});
-    let conv = crate::clients::conversation::ConversationStub::new("");
+    let conv = crate::conversation::new_blank_conversation("", false, None);
     let outcome =
-        invoke_with_conversation("skill", "LoadSkill", &runtime, &args.to_string(), &conv)
+        invoke_with_conversation("skill", "LoadSkill", &runtime, &args.to_string(), &*conv)
             .await
             .unwrap();
     assert_eq!(outcome.status, ToolStatus::Succeeded, "{}", outcome.text);
@@ -3381,13 +3381,13 @@ async fn invoke_read_budget_policy_table() {
         if let Some(limit) = case.limit {
             args["limit"] = limit.into();
         }
-        let conversation = crate::clients::conversation::ConversationStub::new("");
+        let conversation = crate::conversation::new_blank_conversation("", false, None);
         let outcome = invoke_with_conversation(
             "read-budget-test",
             "Read",
             &c,
             &args.to_string(),
-            &conversation,
+            &*conversation,
         )
         .await
         .unwrap();
@@ -3470,7 +3470,7 @@ async fn invoke_read_budget_policy_table() {
             "Read",
             &c,
             &args.to_string(),
-            &conversation,
+            &*conversation,
         )
         .await
         .unwrap();
@@ -3500,7 +3500,7 @@ async fn invoke_read_budget_policy_table() {
             "Read",
             &c,
             &args.to_string(),
-            &conversation,
+            &*conversation,
         )
         .await
         .unwrap();
@@ -3647,8 +3647,8 @@ async fn allow_all_permits_out_of_roots_bash() {
     let c = allow_all_ctx(&dir);
     // /etc/passwd is outside every root; bash_check must not deny it.
     let args = serde_json::json!({"command": "cat /etc/passwd"}).to_string();
-    let conversation = crate::clients::conversation::ConversationStub::new("");
-    let outcome = invoke_with_conversation("tool-test-id", "Bash", &c, &args, &conversation)
+    let conversation = crate::conversation::new_blank_conversation("", false, None);
+    let outcome = invoke_with_conversation("tool-test-id", "Bash", &c, &args, &*conversation)
         .await
         .unwrap();
     assert_eq!(outcome.status, ToolStatus::Succeeded);
@@ -3765,13 +3765,13 @@ async fn hook_dispatch_outcomes() {
             "echo executed > marker; echo tool-output"
         };
         let (_sub, mut rx) = subscribe_run(&run);
-        let conversation = crate::clients::conversation::ConversationStub::new("");
+        let conversation = crate::conversation::new_blank_conversation("", false, None);
         let outcome = invoke_with_conversation(
             label,
             "Bash",
             &runtime,
             &serde_json::json!({"command": tool_command}).to_string(),
-            &conversation,
+            &*conversation,
         )
         .await
         .unwrap();
@@ -3862,13 +3862,13 @@ async fn posthook_receives_documented_json_and_environment() {
         },
     });
     let input = serde_json::json!({"command": "echo executed > marker; echo tool-output"});
-    let conversation = crate::clients::conversation::ConversationStub::new("");
+    let conversation = crate::conversation::new_blank_conversation("", false, None);
     let outcome = invoke_with_conversation(
         "hook-json",
         "Bash",
         &runtime,
         &input.to_string(),
-        &conversation,
+        &*conversation,
     )
     .await
     .unwrap();
@@ -3913,7 +3913,6 @@ async fn posthook_receives_documented_json_and_environment() {
 
 #[tokio::test]
 async fn statuses() {
-    use crate::clients::conversation::ConversationStub;
     use serde_json::json;
     use ToolStatus::*;
 
@@ -3923,7 +3922,7 @@ async fn statuses() {
     runtime.task_fn = Some(Arc::new(|_, _| {
         Box::pin(async { Ok(Err("worker failed".to_string()).into()) })
     }));
-    let conversation = ConversationStub::new("");
+    let conversation = crate::conversation::new_blank_conversation("", false, None);
     let cases = [
         (
             "file read",
@@ -3972,7 +3971,7 @@ async fn statuses() {
                 Some(BackgroundCommands::for_run("statuses"));
         }
         let outcome =
-            invoke_with_conversation(label, name, &runtime, &args.to_string(), &conversation)
+            invoke_with_conversation(label, name, &runtime, &args.to_string(), &*conversation)
                 .await
                 .unwrap();
         if let Some(commands) = &runtime.command_context.background_commands {

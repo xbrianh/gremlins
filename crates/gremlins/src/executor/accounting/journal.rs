@@ -6,12 +6,15 @@ use serde_json::Value;
 
 use super::projection::{add, counters, validate_identity};
 use super::{AccountingError, AccountingEvent, UsageLedger};
+use crate::executor::run_log::RUN_LOG;
 use crate::executor::state::contracts::{
-    AppendSlot, CheckpointReplacement, CheckpointSnapshot, CheckpointWrite, ReservedBlob,
-    StateError, StateStore,
+    CheckpointReplacement, CheckpointSnapshot, CheckpointWrite, StateError, StateStore,
 };
 use crate::usage::RunUsage;
 use crate::usage_record::UsageRecord;
+
+pub(in crate::executor) const USAGE_CHECKPOINT: &str = "usage_checkpoint.json";
+pub(in crate::executor) const USAGE_ROWS: &str = "token_usage.jsonl";
 
 type Store = Arc<dyn StateStore + Send + Sync>;
 
@@ -29,6 +32,20 @@ pub(crate) struct NativeJournal {
     totals: BTreeMap<String, u64>,
     #[serde(skip)]
     stages: BTreeMap<(String, String, String), BTreeMap<String, u64>>,
+}
+
+#[derive(Debug)]
+pub(super) enum ProjectionError {
+    Fold(AccountingError),
+    Publish(AccountingError),
+}
+
+impl From<ProjectionError> for AccountingError {
+    fn from(error: ProjectionError) -> Self {
+        match error {
+            ProjectionError::Fold(error) | ProjectionError::Publish(error) => error,
+        }
+    }
 }
 
 struct PreparedProjection {
@@ -104,7 +121,7 @@ impl NativeJournal {
 
     /// Read checkpoint and complete log records without updating projections.
     pub(crate) fn snapshot(store: &dyn StateStore) -> Result<Self, AccountingError> {
-        let bytes = match ReservedBlob::USAGE_CHECKPOINT.read(store) {
+        let bytes = match store.read_blob(USAGE_CHECKPOINT) {
             Ok(bytes) => Some(bytes),
             Err(StateError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(error.into()),
@@ -130,7 +147,7 @@ impl NativeJournal {
         durable_request: Option<&str>,
     ) -> Result<(), AccountingError> {
         let offset = self.scan_offset;
-        let chunk = match AppendSlot::RUN_LOG.read(store, offset..u64::MAX) {
+        let chunk = match store.read_stream(RUN_LOG, offset..u64::MAX) {
             Ok(chunk) => chunk,
             Err(StateError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(())
@@ -195,13 +212,24 @@ impl NativeJournal {
         result
     }
 
-    /// Fold visible records, acknowledging only the newly synced usage prefix.
     pub(crate) async fn project(
         &mut self,
         store: Store,
         checkpoint: bool,
         durable_request: Option<&str>,
     ) -> Result<RunUsage, AccountingError> {
+        self.project_with_outcome(store, checkpoint, durable_request)
+            .await
+            .map_err(AccountingError::from)
+    }
+
+    /// Fold visible records, acknowledging only the newly synced usage prefix.
+    pub(super) async fn project_with_outcome(
+        &mut self,
+        store: Store,
+        checkpoint: bool,
+        durable_request: Option<&str>,
+    ) -> Result<RunUsage, ProjectionError> {
         let durable_request = durable_request.map(str::to_owned);
         let folding_store = store.clone();
         let mut journal = std::mem::take(self);
@@ -213,10 +241,12 @@ impl NativeJournal {
             (journal, result)
         })
         .await
-        .map_err(join_error)?;
+        .map_err(|error| ProjectionError::Fold(join_error(error)))?;
         *self = journal;
-        let prepared = result?;
-        let usage = Self::publish(&store, prepared).await?;
+        let prepared = result.map_err(ProjectionError::Fold)?;
+        let usage = Self::publish(&store, prepared)
+            .await
+            .map_err(ProjectionError::Publish)?;
         self.checkpoint_exists = true;
         Ok(usage)
     }
@@ -227,18 +257,14 @@ impl NativeJournal {
     ) -> Result<RunUsage, AccountingError> {
         let mut replacements = Vec::new();
         if let Some(checkpoint) = prepared.checkpoint {
-            replacements.push(CheckpointReplacement::new(
-                ReservedBlob::USAGE_CHECKPOINT,
-                checkpoint,
-            ));
+            replacements.push(CheckpointReplacement::new(USAGE_CHECKPOINT, checkpoint));
         }
-        replacements.push(CheckpointReplacement::new(
-            ReservedBlob::USAGE_ROWS,
-            prepared.rows,
-        ));
+        replacements.push(CheckpointReplacement::new(USAGE_ROWS, prepared.rows));
         loop {
             let snapshot = Self::read_checkpoint(store).await?;
-            let mut candidate = snapshot.decode_object()?;
+            let mut candidate = snapshot
+                .decode_object()
+                .map_err(|error| AccountingError::Other(error.to_string()))?;
             candidate.insert("token_usage".into(), prepared.totals.clone());
             candidate.insert("usage_revision".into(), Value::from(prepared.revision));
             let bytes = serde_json::to_vec(&candidate)?;

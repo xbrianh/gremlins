@@ -352,7 +352,16 @@ not suppress lifecycle or streaming events. Turning on debug partway through a
 run only captures future debug lines; use the launch flag to capture them from
 the start. Raising verbosity cannot recover filtered history.
 `gremlins log RUN --corr PREFIX` selects already recorded history, not what gets
-recorded. For a temporary diagnostic change, query first, then restore the
+recorded or how records render.
+
+Use `gremlins log RUN` for human-readable progress. Both text history and terminal
+follow omit standalone accounting events by kind: `TokenUsage`, `ModelCallUsage`,
+and `UsageCommitted` produce no text lines. An ordinary output line that mentions
+usage is still output. To inspect the recorded accounting events, use
+`gremlins log RUN --json`, or `gremlins log RUN --json --corr PREFIX` with the same
+prefix to keep the correlation scope unchanged.
+
+For a temporary diagnostic change, query first, then restore the
 previous level on the same target afterward. For a run that inherited its level,
 restoring that effective value saves an explicit override; it does not restore
 inheritance. Avoid overriding the run level if inheritance must be preserved.

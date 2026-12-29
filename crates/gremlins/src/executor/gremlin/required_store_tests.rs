@@ -1,8 +1,8 @@
 //! Required opens and their logical storage consumers stay with Gremlin.
 
 use super::{discovery, stage_errors};
+use crate::executor::state;
 use crate::executor::state::contracts::{CheckpointWrite, StateStore};
-use crate::executor::state::{self, DiagnosticSlot};
 use crate::test_support::with_sandbox;
 use serde_json::{Map, Value};
 
@@ -24,17 +24,19 @@ fn assert_checkpoint_replaced(
 
 fn seed_test() {
     let initial = serde_json::from_str(SEED).unwrap();
-    state::create("gr-test", &initial, false).unwrap();
+    state::Namespace::capture()
+        .create("gr-test-0001", &initial)
+        .unwrap();
 }
 
 fn a1_exists(store: &dyn StateStore) -> bool {
-    DiagnosticSlot::new("a1").read(store).is_ok()
+    store.read_blob(&stage_errors::name("a1")).is_ok()
 }
 
 fn replace_diagnostic(store: &dyn StateStore, suffix: &str, bytes: &[u8]) {
-    let slot = DiagnosticSlot::new(suffix);
-    slot.delete(store).unwrap();
-    assert!(slot.publish_if_absent(store, bytes).unwrap());
+    let name = stage_errors::name(suffix);
+    store.delete_blob(&name).unwrap();
+    assert!(store.publish_blob_if_absent(&name, bytes).unwrap());
 }
 
 #[test]
@@ -106,8 +108,8 @@ fn stage_error_selection_and_strict_read_contracts() {
         assert!(stage_errors::current(store.as_ref()).is_none());
     }
     assert!(stage_errors::read(store.as_ref(), "../invalid").is_err());
-    DiagnosticSlot::new("old")
-        .publish_if_absent(store.as_ref(), br#"{"detail":"historical"}"#)
+    store
+        .publish_blob_if_absent(&stage_errors::name("old"), br#"{"detail":"historical"}"#)
         .unwrap();
     state::delete_checkpoint(store.as_ref()).unwrap();
     assert_eq!(

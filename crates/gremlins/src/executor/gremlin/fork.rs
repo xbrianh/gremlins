@@ -99,6 +99,7 @@ impl Gremlin {
         );
         let child_gremlin_id = Self::validate_fork_id(child_id, parent_id)?;
 
+        let destination_key = super::discovery::first_key(child_id);
         let scratchpad = super::scratchpad(
             &child_gremlin_id,
             matches!(&self.scratchpad, WorkDir::Temp(_)),
@@ -110,6 +111,7 @@ impl Gremlin {
         let child_state = match self
             .write_fork_state(
                 &child_gremlin_id,
+                &destination_key,
                 parent_id,
                 group_name,
                 child_key,
@@ -121,7 +123,12 @@ impl Gremlin {
         {
             Ok(store) => store,
             Err(failure) => {
-                Self::cleanup_failed_fork(&child_gremlin_id, &child_workdir, failure.backing);
+                self.cleanup_failed_fork(
+                    &child_gremlin_id,
+                    &destination_key,
+                    &child_workdir,
+                    failure.backing,
+                );
                 return Err(failure.error);
             }
         };
@@ -138,6 +145,10 @@ impl Gremlin {
             workdir: Some(child_workdir),
             project_root: self.project_root.clone(),
             state: child_state,
+            location: self
+                .location
+                .as_ref()
+                .map(|(namespace, _)| (namespace.clone(), destination_key)),
             env: self.env.clone(),
             scripts: self.scripts.clone(),
             loop_iter: self.loop_iter.clone(),
@@ -160,10 +171,16 @@ impl Gremlin {
         Ok(child)
     }
 
-    fn cleanup_failed_fork(id: &GremlinId, workdir: &WorkDir, backing: Option<FailedForkBacking>) {
+    fn cleanup_failed_fork(
+        &self,
+        id: &GremlinId,
+        destination_key: &str,
+        workdir: &WorkDir,
+        backing: Option<FailedForkBacking>,
+    ) {
         workdir.remove_workspace();
-        if let Some((store, proposed)) = backing {
-            super::discard_failed_initial_checkpoint(id, store.as_ref(), &proposed);
+        if let (Some((namespace, _)), Some(proposed)) = (&self.location, backing) {
+            super::discovery::remove_exact(namespace, destination_key, id, Some(&proposed));
         }
     }
 
@@ -218,6 +235,7 @@ impl Gremlin {
     async fn write_fork_state(
         &self,
         child_gremlin_id: &GremlinId,
+        destination_key: &str,
         parent_id: &str,
         group_name: &str,
         child_key: &str,
@@ -304,7 +322,7 @@ impl Gremlin {
         let bytes = serde_json::to_vec(&child).map_err(|e| failed(&e))?;
         let forked_store = crate::executor::gremlin::prepare_binding_namespace(
             self.state.as_ref(),
-            child_gremlin_id.as_str(),
+            destination_key,
         )
         .await
         .map_err(|error| RunError::Message(error.to_string()))?;
@@ -335,7 +353,7 @@ impl Gremlin {
                 Err(error) => {
                     return Err(ForkStateError {
                         error: failed(&error),
-                        backing: Some((forked_store, child)),
+                        backing: Some(child),
                     });
                 }
                 Ok(CheckpointWrite::Applied) => {}
@@ -344,7 +362,7 @@ impl Gremlin {
                 if let Err(error) = super::snapshot::recreate(forked_store.as_ref(), definition) {
                     return Err(ForkStateError {
                         error: error.into(),
-                        backing: Some((forked_store, child)),
+                        backing: Some(child),
                     });
                 }
             }
@@ -375,7 +393,7 @@ impl Gremlin {
     }
 }
 
-type FailedForkBacking = (Box<dyn StateStore + Send + Sync>, Map<String, Value>);
+type FailedForkBacking = Map<String, Value>;
 
 struct ForkStateError {
     error: RunError,

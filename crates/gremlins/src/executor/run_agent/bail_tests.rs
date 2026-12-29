@@ -41,7 +41,9 @@ impl Backend for BailBackend {
             // Start succeeded; make the subsequent durable write fail, not setup.
             *self.blocked.lock().unwrap() = Some(crate::executor::gremlin::obstruct(
                 id,
-                crate::executor::state::StoredObject::UsageCheckpoint,
+                crate::executor::state::StoredObject::Blob(
+                    crate::executor::accounting::USAGE_CHECKPOINT,
+                ),
             ));
         }
         emit_corr_event(

@@ -79,14 +79,15 @@ pub(in crate::executor) fn prepare_rewind_destination(
 const RESUME_CONFLICT: &str = "resume conflict: state changed since planning";
 
 /// The successor carries the run log, token usage and definition snapshot.
-const SUCCESSOR_COPIES: [state::contracts::NamespaceCopySlot; 3] = [
-    state::contracts::NamespaceCopySlot::RUN_LOG,
-    state::contracts::NamespaceCopySlot::USAGE_ROWS,
-    state::contracts::NamespaceCopySlot::DEFINITION,
+const SUCCESSOR_COPIES: [&str; 3] = [
+    crate::executor::run_log::RUN_LOG,
+    crate::executor::accounting::USAGE_ROWS,
+    super::snapshot::DEFINITION,
 ];
 
 pub(in crate::executor) async fn publish_rewind(
     source: &dyn state::contracts::StateStore,
+    destination_key: &str,
     expected: &serde_json::Map<String, Value>,
     keys: &[String],
     checkpoint: &[u8],
@@ -95,8 +96,19 @@ pub(in crate::executor) async fn publish_rewind(
     if &observed != expected {
         return Err(RESUME_CONFLICT.into());
     }
+    let scripts = super::scripts::saved_script_names(source)?;
+    let copies: Vec<_> = SUCCESSOR_COPIES
+        .into_iter()
+        .chain(scripts.iter().map(String::as_str))
+        .collect();
     match source
-        .publish_successor(snapshot.version(), keys, checkpoint, &SUCCESSOR_COPIES)
+        .publish_successor(
+            destination_key,
+            snapshot.version(),
+            keys,
+            checkpoint,
+            &copies,
+        )
         .await?
     {
         SuccessorWrite::Published(successor) => Ok(successor),
@@ -120,8 +132,8 @@ pub(super) fn publish_resume(
     let mut destination = snapshot.decode_object().map_err(|e| e.to_string())?;
     destination.extend(fields.clone());
     let bytes = serde_json::to_vec(&destination).map_err(|e| e.to_string())?;
-    super::MarkerSlot::FINISHED
-        .delete(store)
+    store
+        .delete_blob(crate::executor::gremlin::FINISHED)
         .map_err(|error| error.to_string())?;
     match store
         .replace_checkpoint(snapshot.version(), &bytes)
@@ -180,7 +192,24 @@ impl Gremlin {
             Ok(destination) => destination,
             Err(error) => return Err((Box::new(self), error)),
         };
-        let backing = match publish_rewind(self.state.as_ref(), expected, keys, &destination).await
+        let next_location = match self
+            .location
+            .as_ref()
+            .ok_or_else(|| "rewind requires persisted state".to_owned())
+            .and_then(|(namespace, key)| {
+                super::discovery::next_key(key).map(|key| (namespace.clone(), key))
+            }) {
+            Ok(location) => location,
+            Err(error) => return Err((Box::new(self), error.to_owned())),
+        };
+        let backing = match publish_rewind(
+            self.state.as_ref(),
+            &next_location.1,
+            expected,
+            keys,
+            &destination,
+        )
+        .await
         {
             Ok(backing) => backing,
             Err(error) => return Err((Box::new(self), error.to_string())),
@@ -193,6 +222,7 @@ impl Gremlin {
             scratchpad,
             project_root,
             state: predecessor,
+            location: _,
             env,
             scripts,
             loop_iter,
@@ -220,6 +250,7 @@ impl Gremlin {
             scratchpad,
             project_root,
             state: Arc::from(backing),
+            location: Some(next_location),
             env,
             scripts,
             loop_iter,
@@ -474,8 +505,8 @@ mod snapshot_tests {
     #[test]
     fn snapshot_bail_lookup_distinguishes_missing_corrupt_and_unreadable() {
         let id = format!("gr-test-{}", uuid::Uuid::new_v4().simple());
-        let (store, _registration) = state::registered_temporary_store(&id);
-        let snapshot = serde_json::json!({"attempt": 1})
+        let store = state::persistent_fixture(&id, &serde_json::Map::new());
+        let snapshot = serde_json::json!({"id": id, "attempt": 1})
             .as_object()
             .unwrap()
             .clone();
@@ -484,7 +515,10 @@ mod snapshot_tests {
             .replace_checkpoint(empty.version(), &serde_json::to_vec(&snapshot).unwrap())
             .unwrap();
         assert!(!snapshot_has_bail(store.as_ref(), &snapshot).unwrap());
-        let _obstruction = super::super::obstruct(&id, state::StoredObject::Diagnostic("1"));
+        let _obstruction = super::super::obstruct(
+            &id,
+            state::StoredObject::Blob(&super::super::stage_errors::name("1")),
+        );
         assert!(snapshot_has_bail(store.as_ref(), &snapshot).is_err());
     }
 
@@ -551,7 +585,7 @@ mod snapshot_tests {
             .clone();
         assert!(publish_resume(store.as_ref(), &expected, &fields).is_err());
         let destination = prepare_rewind_destination(&expected, &[]).unwrap();
-        let error = publish_rewind(store.as_ref(), &expected, &[], &destination)
+        let error = publish_rewind(store.as_ref(), "rewind-0002", &expected, &[], &destination)
             .await
             .unwrap_err();
         assert_eq!(error.to_string(), RESUME_CONFLICT);

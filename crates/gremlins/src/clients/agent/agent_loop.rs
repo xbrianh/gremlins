@@ -1563,7 +1563,7 @@ pub(crate) fn test_ctx(cwd: Option<std::path::PathBuf>) -> RunContext {
     use crate::executor::state::temporary_tool_streams;
 
     let conv: Box<dyn crate::clients::conversation::Conversation> =
-        Box::new(crate::clients::conversation::ConversationStub::new("hi"));
+        crate::conversation::new_blank_conversation("hi", false, None);
     RunContext {
         params: crate::clients::backend::RunParams {
             prompt: "hi".into(),
@@ -1641,7 +1641,6 @@ mod tests {
         request_tool_results, scripted_turn, task_call, task_selector, write_call, ContextProbe,
         LoopFixture, PendingTransport, Scripted, ScriptedModel,
     };
-    use crate::clients::conversation::ConversationStub;
     use crate::conversation::new_blank_conversation;
     use http::StatusCode;
     use rig_core::completion::message::AssistantContent;
@@ -2023,12 +2022,18 @@ mod tests {
     async fn loop_idle_timeout_without_retries_returns_timeout() {
         let mut fixture = LoopFixture::new();
         fixture.idle_timeout(0.05);
-        fixture.conversation(Box::new(ConversationStub::new("hi").with_limits(
-            crate::config::RunLimits {
-                timeout_retry_backoff: vec![],
-                ..Default::default()
-            },
-        )));
+        fixture.conversation(Box::new(
+            crate::conversation::standard::StandardConversation::new(
+                "hi",
+                false,
+                None,
+                None,
+                crate::config::RunLimits {
+                    timeout_retry_backoff: vec![],
+                    ..Default::default()
+                },
+            ),
+        ));
         let model = rig_core::driver::Model::new(
             rig_core::test_utils::MockScript::default(),
             PendingTransport,
@@ -3701,7 +3706,7 @@ mod tests {
     #[tokio::test]
     async fn loop_done_emits_event_and_ledger() {
         let (_subscription, mut rx) = subscribe_run("done_test");
-        let run = run_history_loop("done_test", Box::new(ConversationStub::new("hi"))).await;
+        let run = run_history_loop("done_test", new_blank_conversation("hi", false, None)).await;
         let events = drain_kinds(&mut rx);
         first_matching!(events,
             EventKind::TurnComplete { tool_calls, .. }

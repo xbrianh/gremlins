@@ -1,7 +1,9 @@
 //! The run's definition snapshot, saved at creation.
 //! Only a retried fork recreating its child replaces it; ordinary resume never does.
 use crate::definition::{DefinitionError, StaticDefinition};
-use crate::executor::state::contracts::{StateError, StateStore, DEFINITION_BLOB};
+use crate::executor::state::contracts::{StateError, StateStore};
+
+pub(in crate::executor) const DEFINITION: &str = "definition.json";
 
 /// Failure to read or parse a run's definition snapshot.
 #[derive(Debug)]
@@ -30,7 +32,7 @@ impl std::error::Error for DefinitionSnapshotError {
 
 /// Write the run's snapshot; a run that already has one is an error.
 pub(in crate::executor) fn save(store: &dyn StateStore, bytes: &[u8]) -> Result<(), StateError> {
-    if store.publish_blob_if_absent(DEFINITION_BLOB, bytes)? {
+    if store.publish_blob_if_absent(DEFINITION, bytes)? {
         Ok(())
     } else {
         Err(StateError::Other(
@@ -40,7 +42,7 @@ pub(in crate::executor) fn save(store: &dyn StateStore, bytes: &[u8]) -> Result<
 }
 
 pub(crate) fn read(store: &dyn StateStore) -> Result<Vec<u8>, StateError> {
-    store.read_blob(DEFINITION_BLOB)
+    store.read_blob(DEFINITION)
 }
 
 /// Replace the snapshot of a child that a retried fork creates again.
@@ -48,7 +50,7 @@ pub(in crate::executor) fn recreate(
     store: &dyn StateStore,
     bytes: &[u8],
 ) -> Result<(), StateError> {
-    store.delete_blob(DEFINITION_BLOB)?;
+    store.delete_blob(DEFINITION)?;
     save(store, bytes)
 }
 

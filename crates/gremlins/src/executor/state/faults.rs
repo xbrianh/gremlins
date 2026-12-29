@@ -1,18 +1,12 @@
 //! Test-only obstruction of one stored object of a run's selected backing.
-use super::blob_names::DiagnosticSlot;
-use super::contracts::{ReservedBlob, StateError, RUN_LOG_BLOB};
-use super::filesystem::FileSystemStateStore;
+use super::contracts::StateError;
 use std::path::PathBuf;
 
 /// A stored object a test can make unreadable and unwritable.
 #[derive(Clone, Copy, Debug)]
-pub(in crate::executor) enum StoredObject {
+pub(in crate::executor) enum StoredObject<'a> {
     Checkpoint,
-    Diagnostic(&'static str),
-    UsageCheckpoint,
-    UsageRows,
-    Log,
-    CommandLogs,
+    Blob(&'a str),
 }
 
 /// Fails every read and write of the object until dropped, then restores it
@@ -32,15 +26,22 @@ impl Drop for Obstruction {
     }
 }
 
-/// Obstruct `object` of run `id`'s registered store, or else of attempt `key`,
-/// until the guard drops. The
+/// Obstruct `object` of attempt `key` until the guard drops. The
 /// backend chooses how; callers name only the attempt and the object.
-pub(in crate::executor) fn obstruct(
-    id: &str,
-    key: Option<&str>,
-    object: StoredObject,
-) -> Obstruction {
-    let path = selected(id, key).root.path().join(name(object).unwrap());
+pub(in crate::executor) fn obstruct(key: &str, object: StoredObject<'_>) -> Obstruction {
+    let blob_name = name(object).unwrap();
+    let path = super::attempt_fixture::location(key).join(blob_name);
+    let mut missing = path.clone();
+    while !missing.parent().unwrap().try_exists().unwrap() {
+        missing = missing.parent().unwrap().to_path_buf();
+    }
+    if missing != path {
+        std::fs::write(&missing, b"obstruction").unwrap();
+        return Obstruction {
+            path: missing,
+            saved: None,
+        };
+    }
     let saved = match std::fs::read(&path) {
         Ok(bytes) => Some(bytes),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -49,18 +50,14 @@ pub(in crate::executor) fn obstruct(
     if saved.is_some() {
         std::fs::remove_file(&path).unwrap();
     }
-    if matches!(object, StoredObject::CommandLogs) {
-        std::fs::write(&path, b"obstruction").unwrap();
-    } else {
-        std::fs::create_dir(&path).unwrap();
-    }
+    std::fs::create_dir(&path).unwrap();
     Obstruction { path, saved }
 }
 
-/// Fail every checkpoint write of run `id`'s registered store, or else of attempt
-/// `key`, while reads still succeed, until the guard drops. Tolerates the run
+/// Fail every checkpoint write of attempt `key`, while reads still succeed,
+/// until the guard drops. Tolerates the run
 /// being removed meanwhile.
-pub(in crate::executor) fn block_checkpoint_writes(id: &str, key: Option<&str>) -> impl Drop {
+pub(in crate::executor) fn block_checkpoint_writes(key: &str) -> impl Drop {
     struct Blocked(PathBuf);
     impl Drop for Blocked {
         fn drop(&mut self) {
@@ -75,7 +72,9 @@ pub(in crate::executor) fn block_checkpoint_writes(id: &str, key: Option<&str>) 
             }
         }
     }
-    let lock = super::durable::lock_path(&selected(id, key).state_file());
+    let checkpoint =
+        super::attempt_fixture::location(key).join(name(StoredObject::Checkpoint).unwrap());
+    let lock = super::durable::lock_path(&checkpoint);
     match std::fs::remove_file(&lock) {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => panic!("{error}"),
         _ => {}
@@ -84,31 +83,13 @@ pub(in crate::executor) fn block_checkpoint_writes(id: &str, key: Option<&str>) 
     Blocked(lock)
 }
 
-fn name(object: StoredObject) -> Result<String, StateError> {
+fn name(object: StoredObject<'_>) -> Result<String, StateError> {
     Ok(match object {
-        StoredObject::Diagnostic(suffix) => {
-            return Ok(DiagnosticSlot::new(suffix).blob_name().into())
+        StoredObject::Checkpoint => super::blob_names::CHECKPOINT,
+        StoredObject::Blob(name) => {
+            super::blob_names::validate_blob_name(name)?;
+            name
         }
-        StoredObject::Checkpoint => "state.json",
-        StoredObject::UsageCheckpoint => {
-            super::blob_names::replacement_blob_name(ReservedBlob::USAGE_CHECKPOINT)?
-        }
-        StoredObject::UsageRows => {
-            super::blob_names::replacement_blob_name(ReservedBlob::USAGE_ROWS)?
-        }
-        StoredObject::Log => RUN_LOG_BLOB,
-        StoredObject::CommandLogs => "command_logs",
     }
     .into())
-}
-
-/// A registered test store, or else persisted attempt `key`.
-fn selected(id: &str, key: Option<&str>) -> FileSystemStateStore {
-    if let Some(registered) = super::backend::open_registered(id) {
-        return registered
-            .unwrap()
-            .expect("registered test store has a checkpoint");
-    }
-    let key = key.expect("Gremlin selects a persisted attempt");
-    super::attempt_fixture::location(id, key).into_managed_store()
 }

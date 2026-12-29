@@ -57,10 +57,10 @@ fn publish_key(store: &dyn StateStore, uri: &Uri) -> Result<(), StateError> {
 
 pub(in crate::executor) async fn prepare_binding_namespace(
     source: &dyn StateStore,
-    name: &str,
+    destination_key: &str,
 ) -> Result<Box<dyn StateStore>, Box<dyn std::error::Error>> {
-    super::check_gremlin_id(name)?;
-    super::MarkerSlot::FINISHED
-        .stage_binding_namespace(source, name)
+    super::check_gremlin_id(destination_key)?;
+    source
+        .stage_binding_namespace(destination_key, crate::executor::gremlin::FINISHED)
         .await
 }

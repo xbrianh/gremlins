@@ -1,9 +1,7 @@
 //! Persisted fixtures for cross-crate query tests. Serialization details stay here.
 use crate::definition::StaticDefinition;
 use crate::executor::gremlin::RunUsage;
-use crate::executor::state::{
-    cli_fixture, write_first_entry_finished_marker, write_first_entry_record,
-};
+use crate::executor::state::{cli_fixture, write_first_entry_record};
 use crate::executor::{gremlin::Gremlin, state::watch_fixture};
 use crate::log_record::LogRecord;
 use serde_json::{json, Map, Value};
@@ -13,14 +11,14 @@ use tempfile::TempDir;
 /// Append one serialized usage line to the initialized worker's log.
 pub fn append_watch_usage(gremlin: &Gremlin, bytes: &[u8]) {
     let status = gremlin.status_view();
-    watch_fixture::append_worker_log(&status.id, bytes);
+    Gremlin::append_watch_fixture_log(&status.id, bytes);
 }
 
 /// Replace the worker's history with the ordered observations made by the test.
 pub fn replace_watch_usage_history(gremlin: &Gremlin, records: &[String]) {
     let status = gremlin.status_view();
     let history = format!("{}\n", records.join("\n"));
-    watch_fixture::overwrite_worker_history(&status.id, history.as_bytes());
+    Gremlin::overwrite_watch_fixture_history(&status.id, history.as_bytes());
 }
 
 /// Replace only the summary, leaving ledger accounting independent.
@@ -36,7 +34,7 @@ pub fn replace_watch_usage_summary(gremlin: &Gremlin, token_usage: Value, revisi
 /// Damage only the accounting companion after a successful usage read.
 pub fn corrupt_watch_usage_companion(gremlin: &Gremlin) {
     let status = gremlin.status_view();
-    watch_fixture::corrupt_worker_companion(&status.id, b"corrupt");
+    Gremlin::corrupt_watch_fixture_companion(&status.id, b"corrupt");
 }
 
 /// Replace one of the fixed active-invocation discovery snapshots.
@@ -106,24 +104,24 @@ pub fn seed_tui_replay() -> ReplayLog {
 
 /// Capture the existing reconnect fixture without touching its checkpoint or log.
 pub fn capture_reconnect_log() -> ReplayLog {
-    crate::executor::state::capture_reconnect()
+    Gremlin::capture_reconnect_fixture()
 }
 
 /// Seed the identity-only fixture used to observe deletion during replay.
 pub fn seed_deleted_replay() -> (ReplayLog, ReplayCleanup) {
-    crate::executor::state::seed_deleted(&serde_json::to_vec(&json!({"id":"gr-deleted"})).unwrap())
+    Gremlin::seed_deleted_fixture(&serde_json::to_vec(&json!({"id":"gr-deleted"})).unwrap())
 }
 
 /// Seed the unfinished replay checkpoint, retaining an explicit null exit code.
 pub fn seed_unfinished_replay() -> (ReplayLog, ReplayCleanup) {
-    crate::executor::state::seed_replay_run(
+    Gremlin::seed_replay_run_fixture(
         &serde_json::to_vec(&json!({"id":"gr-replay-test","exit_code":null})).unwrap(),
     )
 }
 
 /// Seed the completed replay checkpoint, leaving completion evidence untouched.
 pub fn seed_completed_replay() -> (ReplayLog, ReplayCleanup) {
-    crate::executor::state::seed_replay_run(
+    Gremlin::seed_replay_run_fixture(
         &serde_json::to_vec(&json!({"id":"gr-replay-test","exit_code":0})).unwrap(),
     )
 }
@@ -149,12 +147,12 @@ pub fn reserve_replay_failure() -> (String, ReplayCleanup) {
 /// Capture only the existing run's operational log, without changing the run.
 pub fn capture_run_replay_log(gremlin: &crate::executor::gremlin::Gremlin) -> RunReplayLog {
     let status = gremlin.status_view();
-    crate::executor::state::capture_run(&status.id)
+    Gremlin::capture_run_fixture(&status.id)
 }
 
 fn seed_replay_checkpoint(id: &str, checkpoint: Value) -> ReplayLog {
     let bytes = serde_json::to_vec(&checkpoint).unwrap();
-    crate::executor::state::seed_replay(id, &bytes)
+    Gremlin::seed_replay_fixture(id, &bytes)
 }
 
 /// Persist saved Watch history for `watch-abcd` in the configured sandbox.
@@ -164,7 +162,7 @@ pub fn persist_watch_history(definition: &StaticDefinition, lines: &[String]) {
     let id = "watch-abcd";
     let checkpoint = json!({"id": id});
     let history = format!("{}\n", lines.join("\n"));
-    watch_fixture::install_fresh(
+    Gremlin::install_watch_fixture(
         id,
         &bytes,
         Some(history.as_bytes()),
@@ -180,7 +178,7 @@ pub fn persist_saved_watch_tree(definition: &StaticDefinition) {
         .expect("encode saved Watch tree definition");
     let id = "gr-tree";
     let checkpoint = json!({"id": id});
-    watch_fixture::install_fresh(
+    Gremlin::install_watch_fixture(
         id,
         &bytes,
         None,
@@ -192,7 +190,7 @@ pub fn persist_saved_watch_tree(definition: &StaticDefinition) {
 
 /// Corrupt the saved Watch tree's definition snapshot.
 pub fn corrupt_saved_watch_tree() {
-    watch_fixture::corrupt_saved_watch_tree(b"corrupt definition");
+    Gremlin::corrupt_watch_fixture_tree(b"corrupt definition");
 }
 
 /// Seed completed Chat prefetch observations without a selected stage attempt.
@@ -234,12 +232,7 @@ pub fn seed_chat_prefetch_degraded_by_bad_entry() {
         "error": "", "attempt": "0003"
     }))
     .expect("encode mismatched Chat prefetch checkpoint");
-    crate::executor::state::prefetch_fixture::seed_chat_prefetch_degraded_by_bad_entry(
-        &checkpoint,
-        &diagnostic,
-        &lower,
-        &mismatched,
-    );
+    Gremlin::seed_degraded_prefetch_fixture(&checkpoint, &diagnostic, &lower, &mismatched);
 }
 
 /// Persist the compact-usage listing observation without completion evidence.
@@ -299,7 +292,7 @@ fn listing_record(id: &str, status: &str, date: &str, usage: RunUsage) -> Map<St
 fn write_listing(id: &str, status: &str, state: &Map<String, Value>) {
     write_first_entry_record(id, state);
     if status == "done" {
-        write_first_entry_finished_marker(id);
+        Gremlin::write_listing_fixture_finished(id);
     }
 }
 
@@ -335,12 +328,11 @@ pub fn assert_info_active_entries_saved() {
 
 /// Seed the finished persisted CLI query observation.
 pub fn seed_cli_query(root: &TempDir) {
-    seed_cli_checkpoint(
+    Gremlin::finish_cli_fixture(seed_cli_checkpoint(
         root,
         "gr-query-fixture",
         json!({"exit_code": 7, "pid": 123, "ended_at": "end"}),
-    )
-    .finish();
+    ));
 }
 
 /// Seed the running persisted CLI query observation without a PID.
@@ -413,14 +405,14 @@ pub fn seed_cli_listing(root: &TempDir) {
             "token_usage": {"prompt_tokens": 0, "completion_tokens": 0, "reasoning_tokens": 0, "cached_input_tokens": 0, "cache_creation_input_tokens": 0, "turns": 0}
         }),
     );
-    seed_cli_checkpoint(root, "gr-closed-fixture", json!({})).close();
+    Gremlin::close_cli_fixture(seed_cli_checkpoint(root, "gr-closed-fixture", json!({})));
 }
 
 /// Seed a finished run whose definition has a Land command.
 pub fn seed_cli_land(root: &TempDir) {
     let location = seed_cli_checkpoint(root, "gr-land-fixture", json!({}));
     let definition = json!({"default_model": "openai/true", "stages": [], "land": {"land_cmds": ["printf landed"]}});
-    location.install_definition(definition.to_string().as_bytes());
+    Gremlin::install_cli_fixture_definition(location, definition.to_string().as_bytes());
 }
 
 fn seed_cli_checkpoint<'a>(root: &'a TempDir, id: &str, extra: Value) -> cli_fixture::Seeded<'a> {
@@ -453,11 +445,11 @@ pub fn capture_cli_chat<'a>(root: &'a TempDir, id: &str) -> CliChatObservation<'
 
 impl CliChatObservation<'_> {
     pub fn log(&self) -> io::Result<String> {
-        self.location.log()
+        Gremlin::cli_fixture_log(&self.location)
     }
 
     pub fn finished(&self) -> bool {
-        self.location.finished()
+        Gremlin::cli_fixture_finished(&self.location)
     }
 
     pub fn checkpoint_diagnostic(&self) -> CheckpointDiagnostic {
@@ -487,11 +479,11 @@ pub fn capture_cli_level<'a>(root: &'a TempDir, id: &str) -> CliLevelObservation
 
 impl CliLevelObservation<'_> {
     pub fn finished(&self) -> bool {
-        self.location.finished()
+        Gremlin::cli_fixture_finished(&self.location)
     }
 
     pub fn log(&self) -> io::Result<String> {
-        self.location.log()
+        Gremlin::cli_fixture_log(&self.location)
     }
 }
 
@@ -501,7 +493,7 @@ pub struct CliFinishedLog<'a> {
 }
 
 pub fn poll_cli_finished_log(root: &TempDir) -> Option<CliFinishedLog<'_>> {
-    cli_fixture::poll_finished_log(root).map(|location| CliFinishedLog { location })
+    Gremlin::poll_cli_fixture_finished_log(root).map(|location| CliFinishedLog { location })
 }
 
 impl<'a> CliFinishedLog<'a> {
@@ -512,7 +504,7 @@ impl<'a> CliFinishedLog<'a> {
 
     /// Append the scenario's structured stream record, then surrender write access.
     pub fn append(self, record: &LogRecord) -> CliLogObservation<'a> {
-        let (location, mut log) = self.location.append_log();
+        let (location, mut log) = Gremlin::append_cli_fixture_log(self.location);
         writeln!(log, "{}", serde_json::to_string(record).unwrap()).unwrap();
         drop(log);
         CliLogObservation { location }
@@ -526,12 +518,12 @@ pub struct CliLogObservation<'a> {
 
 impl CliLogObservation<'_> {
     pub fn log(&self) -> String {
-        self.location.log().unwrap()
+        Gremlin::cli_fixture_log(&self.location).unwrap()
     }
 }
 
 pub fn poll_cli_startup_log(root: &TempDir) -> Option<CliLogObservation<'_>> {
-    cli_fixture::poll_finished_log(root).map(|log| CliLogObservation {
+    Gremlin::poll_cli_fixture_finished_log(root).map(|log| CliLogObservation {
         location: log.into_location(),
     })
 }

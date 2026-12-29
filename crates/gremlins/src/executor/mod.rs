@@ -1,11 +1,10 @@
 //! The executor runtime layer.
 //!
-//! A private `ownership` parent confines writable backing acquisition to its
-//! two children, publicly available as `executor::gremlin` and `executor::state`.
-//! [`state`] owns physical construction, observations, resolver selection and
-//! handoff; [`gremlin`] owns logical run selection and retains backing authority.
-//! Mutating a run requires a writable [`gremlin::Gremlin`], opened or created only
-//! while holding that run ID's lock in the run registry; views and projections
+//! Gremlin alone accesses physical namespaces inside the private ownership module.
+//! [`state::contracts::StateStore`] supplies operations on an exact selected backing.
+//! [`gremlin`] owns logical run and backing-key selection and retains the store.
+//! Callers open, create or delete runs only through [`gremlin::Gremlin`] while
+//! holding that run ID's lock in the run registry; views and projections
 //! remain read-only. See "Run-ID exclusion" in `executor/AGENTS.md`.
 //!
 //! [`gremlin`] owns the [`gremlin::Gremlin`] handle — id validation, environment resolution,

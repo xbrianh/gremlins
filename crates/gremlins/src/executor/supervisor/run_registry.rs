@@ -20,7 +20,6 @@ use crate::executor::gremlin::{
     ChildResult, Gremlin, GremlinStatus, GremlinView, PersistedStop, ReadyPipeline, TerminalOwner,
 };
 use crate::executor::run::RunCompletion;
-use crate::executor::state;
 use crate::executor::RunError;
 
 use super::lifecycle::reap_client_for;
@@ -459,7 +458,7 @@ impl RunRegistry {
     /// The monotonic sequence reserves identity only; no run or disk state is
     /// created. Sessions own the returned ID through their `chat_ids`.
     pub(super) async fn reserve_chat_id(&self) -> Result<String, String> {
-        let persisted = tokio::task::spawn_blocking(|| state::occupied_families("chat-"))
+        let persisted = tokio::task::spawn_blocking(Gremlin::occupied_chat_ids)
             .await
             .map_err(|error| format!("chat ID scan task failed: {error}"))?
             .map_err(|error| format!("chat ID scan failed: {error}"))?;
@@ -1217,7 +1216,10 @@ mod lifecycle_event_tests {
                 handle.state_tx.subscribe()
             };
             let _fault = close_fails.then(|| {
-                crate::executor::gremlin::obstruct(&id, crate::executor::state::StoredObject::Log)
+                crate::executor::gremlin::obstruct(
+                    &id,
+                    crate::executor::state::StoredObject::Blob(crate::executor::run_log::RUN_LOG),
+                )
             });
             if close_fails {
                 emit_corr_event(&corr_id, EventKind::info("pending display record"));

@@ -1098,14 +1098,6 @@ mod tests {
         assert_eq!(script.next_user_prompt, Message::User { content });
     }
 
-    // Override test_ctx to use StandardConversation (context-aware) instead of
-    // the ConversationStub that agent_loop tests use.
-    fn test_ctx(cwd: Option<std::path::PathBuf>) -> crate::clients::agent::agent_loop::RunContext {
-        let mut ctx = crate::clients::agent::agent_loop::test_ctx(cwd);
-        ctx.prepopulated_conversation = new_blank_conversation("hi", false, None);
-        ctx
-    }
-
     #[tokio::test]
     async fn tool_round_requests_and_transcript_contain_only_ordered_results() {
         use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};

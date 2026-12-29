@@ -21,7 +21,7 @@ pub struct LandPreparation {
 
 impl LandPreparation {
     pub fn open(id: &str) -> Result<Self, RunError> {
-        let (id, store, tree) = view::open_run_state(id)?;
+        let (id, store, _, tree) = view::open_run_state(id)?;
         let status = view::persisted_status(id.as_str(), store.as_ref(), &tree);
         Ok(Self { store, status })
     }

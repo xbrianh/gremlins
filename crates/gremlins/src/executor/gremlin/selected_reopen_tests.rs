@@ -1,7 +1,7 @@
 //! Logical scenarios independently reopening selected disk successors.
 use serde_json::{Map, Value};
 
-use super::{discovery, materialize_history, ArtifactReader, MarkerSlot, ACTIVE_INVOCATIONS};
+use super::{discovery, materialize_history, ArtifactReader, ACTIVE_INVOCATIONS};
 use crate::artifacts::uri::Uri;
 use crate::executor::state;
 use crate::executor::state::contracts::{self, ArtifactRead, CheckpointWrite, StateStore};
@@ -20,7 +20,7 @@ fn blob_image(store: &dyn StateStore) -> Vec<(String, Vec<u8>)> {
 }
 
 fn selected_attempt(id: &str) -> Box<dyn StateStore + Send + Sync> {
-    state::open_attempt(id, &discovery::fixture_attempt_key(id))
+    state::open_attempt(&discovery::fixture_attempt_key(id))
 }
 
 #[test]
@@ -50,13 +50,14 @@ fn failed_self_copy_preserves_source_through_state_store() {
                     .expect("seed terminal checkpoint"),
                 CheckpointWrite::Applied
             );
-            assert!(MarkerSlot::FINISHED
-                .publish_if_absent(store.as_ref(), b"")
+            assert!(store
+                .as_ref()
+                .publish_blob_if_absent(crate::executor::gremlin::FINISHED, b"")
                 .unwrap());
             let before = materialize_history(store.as_ref()).unwrap();
             let blobs = blob_image(store.as_ref());
 
-            super::prepare_binding_namespace(store.as_ref(), id)
+            super::prepare_binding_namespace(store.as_ref(), &discovery::first_key(id))
                 .await
                 .unwrap_err();
             assert_eq!(materialize_history(store.as_ref()).unwrap(), before);
@@ -101,7 +102,9 @@ fn successor_success_cases() {
                 serde_json::json!({"name": initial_stage, "type": "agent", "done": false}),
             );
             initial.insert("status".into(), Value::String("stopped".into()));
-            let store = state::create(id, &initial, false).unwrap();
+            let store = state::Namespace::capture()
+                .create(&format!("{id}-0001"), &initial)
+                .unwrap();
 
             let snapshot = store.read_checkpoint().expect("read fork checkpoint");
             let mut candidate = snapshot.decode_object().expect("decode fork checkpoint");
@@ -152,9 +155,15 @@ fn successor_success_cases() {
         prepared = [b" \n\t".as_slice(), &prepared, b"\r\n "].concat();
 
         rt.block_on(async {
-            let forked = super::publish_rewind(store.as_ref(), &source, &keys, &prepared)
-                .await
-                .unwrap();
+            let forked = super::publish_rewind(
+                store.as_ref(),
+                &format!("{id}-0002"),
+                &source,
+                &keys,
+                &prepared,
+            )
+            .await
+            .unwrap();
 
             let child = forked
                 .read_checkpoint()

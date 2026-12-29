@@ -1,4 +1,7 @@
-//! Backend-neutral storage contracts, backend selection and private persistence.
+//! Storage through an ownership-private Namespace and public StateStore.
+//! Only Gremlin can acquire namespace handles. Gremlin owns attempt-key conventions
+//! and selection; other executor modules acquire attempts only through Gremlin
+//! under the run's ID lock.
 //!
 //! Consumers use the [`contracts`] types; filesystem roots, locks and file I/O stay
 //! within state. State admits literal physical keys from a nonempty ASCII
@@ -7,39 +10,33 @@
 //! creates stores; run selection and every checkpoint field's meaning belong to
 //! Gremlin.
 //!
-//! `backend` resolves registrations and composes physical handoffs. `filesystem`
+//! `namespace` lists, opens, creates and deletes attempts. `filesystem`
 //! implements [`contracts::StateStore`] over `durable` persistence primitives and
-//! `artifacts` key-addressed payload operations. Private `history` maps reserved
-//! stream slots to physical names.
-//! Only state knows the physical names behind marker, append and replacement
-//! slots.
+//! `artifacts` key-addressed payload operations. Domain owners supply ordinary
+//! blob and stream names; state owns checkpoint and reserved history storage.
 
 #[cfg(test)]
 use std::path::{Path, PathBuf};
 
-#[cfg(test)]
+#[cfg(any(test, feature = "store-test-support"))]
 use serde_json::{Map, Value};
 
-mod backend;
-#[cfg(test)]
-use backend::FamilyObservation;
-pub(in crate::executor) use backend::{catalogue_observations, SummaryRoot};
-pub(super) use backend::{create, resolve_store, StoreResolution};
+mod namespace;
+pub(in crate::executor::ownership) use namespace::{CreateError, Namespace};
 mod blob_names;
 mod command_storage;
+pub(in crate::executor) use blob_names::checkpoint_entry_present;
 #[cfg(test)]
 pub(in crate::executor) use blob_names::delete_checkpoint;
-pub(in crate::executor) use blob_names::{checkpoint_entry_present, DiagnosticSlot};
 pub(crate) use command_storage::ToolStreams;
 #[cfg(test)]
 pub(crate) use command_storage::{
     handler_tool_streams, running_bash_tool_streams, temporary_tool_streams, ProcessStreamFixture,
 };
-pub(in crate::executor) use command_storage::{SavedEntry, WorkspaceAppend};
 pub mod contracts;
 #[cfg(any(test, feature = "store-test-support"))]
 mod marker_fixture;
-#[cfg(test)]
+#[cfg(any(test, feature = "store-test-support"))]
 use contracts::StateStore;
 
 mod artifacts;
@@ -75,7 +72,7 @@ pub(crate) mod watch_fixture;
 use durable::attempt_dir_path;
 #[cfg(feature = "store-test-support")]
 use durable::write_state;
-pub(in crate::executor) use durable::{create_first_entry, occupied_families};
+
 #[cfg(test)]
 pub(in crate::executor) use durable::{seed_checkpoint_attempt, seed_empty_attempt};
 #[cfg(feature = "store-test-support")]
@@ -85,11 +82,12 @@ use filesystem::FileSystemStateStore;
 #[cfg(test)]
 pub(in crate::executor) fn assert_definition_mirror_present(
     state: &dyn StateStore,
+    name: &str,
     expected: bool,
 ) {
     assert_eq!(
         state
-            .try_exists("definition.json")
+            .try_exists(name)
             .expect("look up editable definition mirror entry"),
         expected
     );
@@ -97,7 +95,6 @@ pub(in crate::executor) fn assert_definition_mirror_present(
 
 #[cfg(test)]
 mod faults;
-mod history;
 #[cfg(test)]
 pub(in crate::executor) use faults::{
     block_checkpoint_writes, obstruct, Obstruction, StoredObject,
@@ -120,7 +117,7 @@ pub(in crate::executor) use terminal_fixture::{
 mod attempt_fixture;
 #[cfg(test)]
 pub(in crate::executor) use attempt_fixture::{
-    attempt_keys, copy_attempt, open_attempt, overwrite_checkpoint, seed_attempt,
+    copy_attempt, open_attempt, overwrite_checkpoint, seed_attempt,
 };
 
 fn validate_namespace_key(key: &str) -> Result<(), contracts::StateError> {
@@ -137,45 +134,21 @@ fn validate_namespace_key(key: &str) -> Result<(), contracts::StateError> {
     Ok(())
 }
 
-#[cfg(test)]
-pub(in crate::executor::ownership) fn fixture_family_observations(
-    id: &str,
-) -> Box<dyn Iterator<Item = FamilyObservation>> {
-    backend::family_observations(id).expect("enumerate persisted fixture attempts")
-}
-
 /// Private temporary backing for tests, without exposing its concrete type.
 #[cfg(test)]
 pub(crate) fn temporary_store() -> impl StateStore + Clone + 'static {
     FileSystemStateStore::temporary()
 }
 
-/// Keeps a registered test store discoverable by its run ID until dropped.
-#[cfg(test)]
-pub(in crate::executor) struct TestRegistration {
-    _registration: backend::Registration,
-}
-
 /// A persisted first attempt for `id`, selected by ID like a real run's.
-#[cfg(test)]
+#[cfg(any(test, feature = "store-test-support"))]
 pub(in crate::executor) fn persistent_fixture(
     id: &str,
     initial: &Map<String, Value>,
 ) -> Box<dyn StateStore + Send + Sync> {
-    create(id, initial, false).unwrap()
-}
-
-/// A temporary backing that run discovery opens under `id` while the
-/// registration lives, as if a run with that ID existed.
-#[cfg(test)]
-pub(in crate::executor) fn registered_temporary_store(
-    id: &str,
-) -> (std::sync::Arc<dyn StateStore>, TestRegistration) {
-    let store = FileSystemStateStore::temporary();
-    let registration = TestRegistration {
-        _registration: backend::register_store(id, &store),
-    };
-    (std::sync::Arc::new(store), registration)
+    Namespace::capture()
+        .create(&format!("{id}-0001"), initial)
+        .unwrap()
 }
 
 #[cfg(test)]
@@ -200,11 +173,13 @@ mod view_fixtures {
             InvalidStateCase::EmptyObject => "{}",
         };
         std::fs::write(root.join("state.json"), bytes).unwrap();
-        // Discovery cannot select malformed checkpoints; use the explicit private root.
-        backend::register("view-invalid-state", move |id| {
-            (id == "gr-invalid-state")
-                .then(|| Ok(Some(FileSystemStateStore::from_path(root.clone()))))
-        })
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        Cleanup(root)
     }
 }
 
@@ -397,28 +372,36 @@ mod replacement_tests;
 
 #[cfg(test)]
 mod native_storage_tests {
-    use super::contracts::{CheckpointReplacement, ReservedBlob};
+    use super::contracts::CheckpointReplacement;
     use super::*;
+
+    const SUMMARY: &str = "summary.json";
+    const ROWS: &str = "rows.jsonl";
 
     #[tokio::test]
     async fn accounting_cleanup_only_removes_owned_random_temps() {
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path().join("state.json");
         std::fs::write(&state, b"{}").unwrap();
-        std::fs::write(dir.path().join("usage_checkpoint.json"), b"checkpoint").unwrap();
-        std::fs::write(dir.path().join("token_usage.jsonl"), b"old rows").unwrap();
-        let orphans = ["state", "usage_checkpoint", "token_usage"].map(|stem| {
-            let path = dir
-                .path()
-                .join(format!("{stem}.0123456789abcdef01234567.tmp"));
+        std::fs::write(dir.path().join(SUMMARY), b"checkpoint").unwrap();
+        std::fs::write(dir.path().join(ROWS), b"old rows").unwrap();
+        let orphans = ["state.json", SUMMARY, ROWS].map(|name| {
+            let path = dir.path().join(format!(
+                ".blob_..replace.{name}.0123456789abcdef01234567.tmp"
+            ));
             std::fs::write(&path, b"orphan").unwrap();
             path
         });
+        let other_extension = dir
+            .path()
+            .join(".blob_..replace.state.jsonl.0123456789abcdef01234567.tmp");
+        std::fs::write(&other_extension, b"keep private orphan").unwrap();
         let lookalikes = [
+            "state.0123456789abcdef01234567.tmp",
             "state.manual.tmp",
             "state.0123456789abcdef0123456g.tmp",
             "state.extra.0123456789abcdef01234567.tmp",
-            "token_usage.0123456789abcdef0123456.tmp",
+            "rows.0123456789abcdef0123456.tmp",
             "notes.0123456789abcdef01234567.tmp",
         ];
         for name in lookalikes {
@@ -432,21 +415,15 @@ mod native_storage_tests {
                 .replace_checkpoint_with_replacements(
                     stale.version().clone(),
                     b"{}".to_vec(),
-                    vec![CheckpointReplacement::new(
-                        ReservedBlob::USAGE_ROWS,
-                        b"rows".to_vec()
-                    )],
+                    vec![CheckpointReplacement::new(ROWS, b"rows".to_vec())],
                 )
                 .await
                 .unwrap(),
             contracts::CheckpointWrite::Conflict
         );
         assert_eq!(std::fs::read(&state).unwrap(), br#"{"new":true}"#);
-        assert_eq!(
-            store.read_blob("usage_checkpoint.json").unwrap(),
-            b"checkpoint"
-        );
-        assert_eq!(store.read_blob("token_usage.jsonl").unwrap(), b"old rows");
+        assert_eq!(store.read_blob(SUMMARY).unwrap(), b"checkpoint");
+        assert_eq!(store.read_blob(ROWS).unwrap(), b"old rows");
         for orphan in &orphans {
             assert_eq!(std::fs::read(orphan).unwrap(), b"orphan");
         }
@@ -456,24 +433,24 @@ mod native_storage_tests {
                 .replace_checkpoint_with_replacements(
                     current.version().clone(),
                     b"{}".to_vec(),
-                    vec![CheckpointReplacement::new(
-                        ReservedBlob::USAGE_ROWS,
-                        b"rows".to_vec()
-                    )],
+                    vec![CheckpointReplacement::new(ROWS, b"rows".to_vec())],
                 )
                 .await
                 .unwrap(),
             contracts::CheckpointWrite::Applied
         );
         assert_eq!(std::fs::read(&state).unwrap(), b"{}");
-        assert_eq!(store.read_blob("token_usage.jsonl").unwrap(), b"rows");
+        assert_eq!(store.read_blob(ROWS).unwrap(), b"rows");
+        assert_eq!(store.read_blob(SUMMARY).unwrap(), b"checkpoint");
+        assert!(!orphans[0].exists());
+        assert_eq!(std::fs::read(&orphans[1]).unwrap(), b"orphan");
+        assert!(!orphans[2].exists());
         assert_eq!(
-            store.read_blob("usage_checkpoint.json").unwrap(),
-            b"checkpoint"
+            std::fs::read(other_extension).unwrap(),
+            b"keep private orphan"
         );
-        assert!(orphans.iter().all(|path| !path.exists()));
         for name in lookalikes {
-            assert_eq!(std::fs::read(dir.path().join(name)).unwrap(), b"keep");
+            assert_eq!(store.read_blob(name).unwrap(), b"keep");
         }
     }
 }

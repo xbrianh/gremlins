@@ -4,10 +4,10 @@ use std::{fmt, fs, path::Path};
 
 use serde_json::{json, Map, Value};
 
-use super::{Gremlin, MarkerSlot, ACTIVE_INVOCATIONS};
+use super::{Gremlin, ACTIVE_INVOCATIONS};
 use crate::executor::state::{
     self,
-    contracts::{AppendSlot, CheckpointWrite, StateStore},
+    contracts::{CheckpointWrite, StateStore},
     TerminalObservation,
 };
 
@@ -99,7 +99,7 @@ impl Attempt {
         let key = super::discovery::fixture_attempt_key(id);
         let attempt = Self {
             id: id.to_owned(),
-            store: state::open_attempt(id, &key),
+            store: state::open_attempt(&key),
             key,
         };
         let record = attempt.strict_checkpoint_object();
@@ -138,20 +138,29 @@ impl Attempt {
     }
 
     pub(in crate::executor) fn overwrite_checkpoint(&self, bytes: Option<&[u8]>) {
-        state::overwrite_checkpoint(&self.id, &self.key, bytes);
+        state::overwrite_checkpoint(&self.key, bytes);
     }
 
     /// Persist run `child` as a copy of this attempt holding `checkpoint`.
     pub(in crate::executor) fn copy_to_run(&self, child: &str, checkpoint: &Map<String, Value>) {
-        state::copy_attempt(&self.id, &self.key, child, checkpoint);
+        state::copy_attempt(&self.key, child, checkpoint);
     }
 
     pub(in crate::executor) fn assert_first_attempt(&self) {
-        assert_eq!(state::attempt_keys(&self.id).first(), Some(&self.key));
+        assert_eq!(
+            super::discovery::attempt_keys(&state::Namespace::capture(), &self.id)
+                .expect("enumerate persisted fixture attempts")
+                .first(),
+            Some(&self.key)
+        );
     }
 
     pub(in crate::executor) fn assert_removed(self) {
-        assert!(!state::attempt_keys(&self.id).contains(&self.key));
+        assert!(
+            !super::discovery::attempt_keys(&state::Namespace::capture(), &self.id)
+                .expect("enumerate persisted fixture attempts")
+                .contains(&self.key)
+        );
     }
 
     pub(in crate::executor) fn assert_worker_backing(&self, worker: &dyn StateStore) {
@@ -168,7 +177,7 @@ impl Attempt {
 
     pub(in crate::executor) fn read_definition(&self) -> Vec<u8> {
         self.store
-            .read_blob("definition.json")
+            .read_blob(super::snapshot::DEFINITION)
             .expect("read definition")
     }
 
@@ -179,10 +188,11 @@ impl Attempt {
     /// Every attempt of the run, so a rejected request can be shown to add none.
     pub(in crate::executor) fn root_snapshot(&self) -> BlobImage {
         BlobImage(
-            state::attempt_keys(&self.id)
+            super::discovery::attempt_keys(&state::Namespace::capture(), &self.id)
+                .expect("enumerate persisted fixture attempts")
                 .into_iter()
                 .flat_map(|key| {
-                    let store = state::open_attempt(&self.id, &key);
+                    let store = state::open_attempt(&key);
                     blob_image(&format!("{key}/"), store.as_ref())
                 })
                 .collect(),
@@ -211,8 +221,9 @@ impl Attempt {
 
     pub(in crate::executor) fn assert_chat_bytes(&self, log: &[u8], conversation: &[u8]) {
         assert_eq!(
-            AppendSlot::RUN_LOG
-                .read(self.store.as_ref(), 0..u64::MAX)
+            self.store
+                .as_ref()
+                .read_stream(crate::executor::run_log::RUN_LOG, 0..u64::MAX)
                 .unwrap()
                 .bytes,
             log
@@ -236,15 +247,18 @@ impl Attempt {
     }
 
     pub(in crate::executor) fn has_finished_marker(&self) -> bool {
-        MarkerSlot::FINISHED
-            .try_exists(self.store.as_ref())
+        self.store
+            .as_ref()
+            .try_exists(crate::executor::gremlin::FINISHED)
             .expect("look up finished marker")
     }
 
     pub(in crate::executor) fn assert_closed_checkpoint(&self) {
         self.strict_checkpoint_object();
-        assert!(MarkerSlot::CLOSED
-            .try_exists(self.store.as_ref())
+        assert!(self
+            .store
+            .as_ref()
+            .try_exists(crate::executor::gremlin::CLOSED)
             .expect("look up closed marker"));
     }
 
@@ -264,11 +278,11 @@ impl Attempt {
     }
 
     pub(in crate::executor) fn observe_terminal(&self) -> TerminalObservation {
-        state::observe_terminal(&self.id, &self.key)
+        state::observe_terminal(&self.key, super::FINISHED)
     }
 
     pub(in crate::executor) fn gate_command_close(&self) -> TerminalObservation {
-        state::gate_command_close(&self.id, &self.key)
+        state::gate_command_close(&self.key, super::FINISHED)
     }
 
     pub(in crate::executor) fn assert_terminal(&self, status: &str, exit: i64) {

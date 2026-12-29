@@ -1,5 +1,4 @@
 use super::*;
-use crate::clients::conversation::ConversationStub;
 use crate::clients::tools::background_commands::BackgroundCommands;
 use crate::clients::tools::dispatch::{invoke, invoke_with_conversation};
 use crate::clients::tools::runtime::SandboxMode;
@@ -79,13 +78,13 @@ async fn background_survives_dropping_turn_future() {
     let turn_ctx = ctx.clone();
     let (sender, receiver) = oneshot::channel();
     let mut turn = Box::pin(async move {
-        let conv = ConversationStub::new("");
+        let conv = crate::conversation::new_blank_conversation("", false, None);
         let result = invoke_with_conversation(
             "turn-bash",
             "Bash",
             &turn_ctx,
             &serde_json::json!({"command": GATED_COMMAND, "run_in_background": true}).to_string(),
-            &conv,
+            &*conv,
         )
         .await
         .unwrap();
@@ -167,11 +166,11 @@ async fn chat_timeout_includes_first_output_and_stream_contains_all_output_once(
     let commands = BackgroundCommands::for_run("bash-running-test");
     let mut ctx = runtime(Some(commands.clone()));
     ctx.command_context.cwd = Some(dir.path().to_path_buf());
-    let conv = ConversationStub::new("");
+    let conv = crate::conversation::new_blank_conversation("", false, None);
     let args = serde_json::json!({"command": GATED_COMMAND, "timeout": 1}).to_string();
     let result = tokio::time::timeout(
         Duration::from_secs(10),
-        invoke_with_conversation("chat-timeout", "Bash", &ctx, &args, &conv),
+        invoke_with_conversation("chat-timeout", "Bash", &ctx, &args, &*conv),
     )
     .await
     .expect("chat timeout should hand off without waiting for release")

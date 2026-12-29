@@ -1294,7 +1294,10 @@ async fn accounting_failure_after_done_keeps_completed_turn() {
     let blocked = obstruction.clone();
     let obstructed_id = id.clone();
     runner.before_accounting_flush = Some(Box::new(move || {
-        *blocked.lock().unwrap() = Some(obstruct(&obstructed_id, StoredObject::UsageCheckpoint));
+        *blocked.lock().unwrap() = Some(obstruct(
+            &obstructed_id,
+            StoredObject::Blob(crate::executor::accounting::USAGE_CHECKPOINT),
+        ));
     }));
     let (_subscription, mut events) = subscribe_run(&id);
     tokio::time::timeout(

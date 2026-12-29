@@ -1,23 +1,184 @@
 //! Durable request accounting attributed by run-scoped CorrIds.
 //! Start before backend execution, then await `flush` after it returns (including errors).
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use futures::FutureExt;
 
 use crate::events::{CorrId, DispatchEvent, EventKind, Recv, Subscriber};
 
-use self::journal::NativeJournal;
 use super::run_log::RunLog;
 use super::state::contracts::{StateError, StateStore};
 
 pub(super) mod journal;
+#[cfg(any(test, feature = "store-test-support"))]
+pub(in crate::executor) use journal::USAGE_CHECKPOINT;
+pub(in crate::executor) use journal::USAGE_ROWS;
 mod ledger;
 pub(super) mod projection;
 pub use ledger::UsageLedger;
 
 pub use crate::usage_record::UsageRecord;
 
+use self::journal::NativeJournal;
+
 type AccountingEvent = DispatchEvent<EventKind>;
+type Store = Arc<dyn StateStore + Send + Sync>;
+
+enum Pending {
+    Prepare(Box<AccountingEvent>),
+    Append { line: Vec<u8>, request: String },
+}
+
+struct Accounting {
+    run: String,
+    store: Store,
+    log: RunLog,
+    journal: Option<NativeJournal>,
+    kept: VecDeque<Pending>,
+    notifications: usize,
+    failure: Option<Arc<AccountingError>>,
+}
+
+impl Accounting {
+    fn new(run: String, store: Store, log: RunLog) -> Self {
+        Self {
+            run,
+            store,
+            log,
+            journal: None,
+            kept: VecDeque::new(),
+            notifications: 0,
+            failure: None,
+        }
+    }
+
+    fn fail(
+        &mut self,
+        error: AccountingError,
+        pending: Option<Pending>,
+    ) -> Result<(), AccountingError> {
+        self.journal = None;
+        if matches!(error, AccountingError::Storage(_)) {
+            if let Some(pending) = pending {
+                self.kept.push_front(pending);
+            }
+            Err(error)
+        } else {
+            self.failure.get_or_insert_with(|| Arc::new(error));
+            Ok(())
+        }
+    }
+
+    fn result(&self, result: Result<(), AccountingError>) -> Result<(), AccountingError> {
+        self.failure
+            .as_ref()
+            .map_or(result, |error| Err(AccountingError::Shared(error.clone())))
+    }
+
+    async fn receive(&mut self, event: AccountingEvent) -> Result<(), AccountingError> {
+        if event.kind().model_call_usage().is_none()
+            || !event
+                .corr_id()
+                .run()
+                .is_some_and(|source| CorrId::is_self_or_descendant(source, &self.run))
+        {
+            return Ok(());
+        }
+        let pending = Pending::Prepare(Box::new(event));
+        if !self.kept.is_empty() {
+            self.kept.push_back(pending);
+            return Ok(());
+        }
+        self.capture(pending).await
+    }
+
+    async fn retry(&mut self) -> Result<(), AccountingError> {
+        while let Some(pending) = self.kept.pop_front() {
+            self.capture(pending).await?;
+        }
+        Ok(())
+    }
+
+    async fn journal(&mut self) -> Result<&mut NativeJournal, AccountingError> {
+        if self.journal.is_none() {
+            self.journal = Some(NativeJournal::load(self.store.clone()).await?);
+        }
+        Ok(self.journal.as_mut().unwrap())
+    }
+
+    async fn checkpoint(&mut self) -> Result<(), AccountingError> {
+        self.project(true, None).await
+    }
+
+    async fn project(
+        &mut self,
+        checkpoint: bool,
+        request: Option<&str>,
+    ) -> Result<(), AccountingError> {
+        let store = self.store.clone();
+        let result = self.journal().await;
+        let result = match result {
+            Ok(journal) => {
+                journal
+                    .project_with_outcome(store, checkpoint, request)
+                    .await
+            }
+            Err(error) => return self.fail(error, None),
+        };
+        match result {
+            Ok(usage) => {
+                for _ in 0..std::mem::take(&mut self.notifications) {
+                    crate::events::emit_usage_committed(&CorrId::new().with_run(&self.run), usage);
+                }
+                Ok(())
+            }
+            Err(journal::ProjectionError::Fold(error)) => self.fail(error, None),
+            Err(journal::ProjectionError::Publish(error)) => {
+                if matches!(error, AccountingError::Storage(_)) {
+                    Err(error)
+                } else {
+                    self.failure.get_or_insert_with(|| Arc::new(error));
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    async fn capture(&mut self, mut pending: Pending) -> Result<(), AccountingError> {
+        match self.advance(&mut pending).await {
+            Ok(request) => {
+                self.notifications += 1;
+                // Derived writes must never hold up the durable append queue.
+                let _ = self.project(false, request.as_deref()).await;
+                Ok(())
+            }
+            Err(error) => self.fail(error, Some(pending)),
+        }
+    }
+
+    async fn advance(&mut self, pending: &mut Pending) -> Result<Option<String>, AccountingError> {
+        let store = self.store.clone();
+        loop {
+            match &mut *pending {
+                Pending::Prepare(event) => {
+                    let (record, line) =
+                        self.journal().await?.prepare(store.clone(), event).await?;
+                    let Some(line) = line else { return Ok(None) };
+                    *pending = Pending::Append {
+                        line,
+                        request: record.usage.request_id,
+                    };
+                }
+                Pending::Append { line, request } => {
+                    // Retry the exact prepared bytes even after an uncertain append.
+                    self.log.durable_append(line.clone()).await?;
+                    return Ok(Some(std::mem::take(request)));
+                }
+            }
+        }
+    }
+}
 
 /// Native usage validation, codec, and retained storage failures.
 #[derive(Debug, thiserror::Error)]
@@ -66,42 +227,38 @@ impl AccountingCollector {
         let (commands, mut requests) = tokio::sync::mpsc::unbounded_channel();
         let run_id = run_id.to_owned();
         let task = tokio::spawn(async move {
-            let mut failure: Option<Arc<AccountingError>> = None;
-            let mut journal = None;
+            let mut accounting = Accounting::new(run_id, store, log);
             let mut subscribed = true;
-            // Readable failed bytes are not durable until a later append syncs the log.
-            let mut unresolved_append = false;
             loop {
                 tokio::select! {
                     request = requests.recv() => {
                         let Some(Command::Flush(reply)) = request else { break };
+                        let _ = accounting.retry().await;
                         // Producers have returned before this barrier. Drain everything
                         // already queued, not just events selected before the command.
                         // A cooperative yield is not proof that the queue is empty.
                         while subscribed {
                             match tokio::task::unconstrained(receiver.recv()).now_or_never() {
                                 Some(Recv::Event(event)) => {
-                                    let result = capture(&run_id, &store, &log, &event, &mut journal, &mut unresolved_append).await;
-                                    remember_failure(result, &mut journal, &mut failure);
+                                    let _ = accounting.receive(event).await;
                                 }
                                 None => break,
-                                Some(_) => subscription_failed(&mut subscribed, &mut failure),
+                                Some(_) => subscription_failed(&mut subscribed, &mut accounting),
                             }
                         }
-                        if subscribed && !unresolved_append {
-                            let result = checkpoint(&store, &mut journal).await;
-                            remember_failure(result, &mut journal, &mut failure);
+                        let mut result = accounting.retry().await;
+                        if result.is_ok() {
+                            result = accounting.checkpoint().await;
                         }
-                        let result = failure.as_ref().map_or(Ok(()), |e| Err(AccountingError::Shared(e.clone())));
+                        let result = accounting.result(result);
                         let _ = reply.send(result);
                     }
                     event = receiver.recv(), if subscribed => {
                         match event {
                             Recv::Event(event) => {
-                                let result = capture(&run_id, &store, &log, &event, &mut journal, &mut unresolved_append).await;
-                                remember_failure(result, &mut journal, &mut failure);
+                                let _ = accounting.receive(event).await;
                             }
-                            _ => subscription_failed(&mut subscribed, &mut failure),
+                            _ => subscription_failed(&mut subscribed, &mut accounting),
                         }
                     }
                 }
@@ -136,86 +293,12 @@ impl AccountingCollector {
     }
 }
 
-fn subscription_failed(subscribed: &mut bool, failure: &mut Option<Arc<AccountingError>>) {
+fn subscription_failed(subscribed: &mut bool, accounting: &mut Accounting) {
     *subscribed = false;
-    failure.get_or_insert_with(|| {
-        Arc::new(AccountingError::Other(
-            "native accounting subscription closed or lagged".into(),
-        ))
-    });
-}
-
-fn remember_failure(
-    result: Result<(), AccountingError>,
-    journal: &mut Option<NativeJournal>,
-    failure: &mut Option<Arc<AccountingError>>,
-) {
-    if let Err(error) = result {
-        *journal = None;
-        failure.get_or_insert_with(|| Arc::new(error));
-    }
-}
-
-async fn load_journal<'a>(
-    store: &Arc<dyn StateStore + Send + Sync>,
-    journal: &'a mut Option<NativeJournal>,
-) -> Result<&'a mut NativeJournal, AccountingError> {
-    if journal.is_none() {
-        *journal = Some(NativeJournal::load(store.clone()).await?);
-    }
-    Ok(journal.as_mut().unwrap())
-}
-
-async fn checkpoint(
-    store: &Arc<dyn StateStore + Send + Sync>,
-    journal: &mut Option<NativeJournal>,
-) -> Result<(), AccountingError> {
-    load_journal(store, journal)
-        .await?
-        .project(store.clone(), true, None)
-        .await?;
-    Ok(())
-}
-
-async fn capture(
-    run: &str,
-    store: &Arc<dyn StateStore + Send + Sync>,
-    log: &RunLog,
-    event: &AccountingEvent,
-    journal: &mut Option<NativeJournal>,
-    unresolved_append: &mut bool,
-) -> Result<(), AccountingError> {
-    if !event
-        .corr_id()
-        .run()
-        .is_some_and(|source| CorrId::is_self_or_descendant(source, run))
-    {
-        return Ok(());
-    }
-    if event.kind().model_call_usage().is_none() {
-        return Ok(());
-    }
-    let journal = load_journal(store, journal).await?;
-    let (record, line) = journal.prepare(store.clone(), event).await?;
-    let accepted = line.is_some();
-    if let Some(line) = line {
-        if let Err(error) = log.durable_append(line).await {
-            *unresolved_append = true;
-            return Err(error.into());
-        }
-        *unresolved_append = false;
-    } else if *unresolved_append {
-        return Ok(());
-    }
-    let usage = journal
-        .project(
-            store.clone(),
-            false,
-            accepted.then_some(record.usage.request_id.as_str()),
-        )
-        .await?;
-    crate::events::emit_usage_committed(&CorrId::new().with_run(run), usage);
-    Ok(())
+    let _ = accounting.fail(
+        AccountingError::Other("native accounting subscription closed or lagged".into()),
+        None,
+    );
 }
 
 #[cfg(test)]

@@ -20,68 +20,8 @@ use crate::artifacts::uri::Uri;
 /// Shared execution cancellation used by transactional publication.
 pub type CancellationToken = Arc<crate::clients::CancelToken>;
 
-/// Physical completion entry shared by live and durable storage operations.
-pub(in crate::executor::ownership::state) const FINISHED_MARKER: &str = "finished";
-pub(in crate::executor::ownership::state) const RUN_LOG_BLOB: &str = "log";
-/// The run's definition, written once when the run is created.
-pub(in crate::executor) const DEFINITION_BLOB: &str = "definition.json";
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MarkerAddress {
-    Finished,
-    Closed,
-}
-
-/// An opaque address for a fixed marker entry on a supplied backing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::executor) struct MarkerSlot(MarkerAddress);
-
-impl MarkerSlot {
-    pub(in crate::executor) const FINISHED: Self = Self(MarkerAddress::Finished);
-    pub(in crate::executor) const CLOSED: Self = Self(MarkerAddress::Closed);
-
-    pub(in crate::executor::ownership::state) fn blob_name(self) -> &'static str {
-        match self.0 {
-            MarkerAddress::Finished => FINISHED_MARKER,
-            MarkerAddress::Closed => "closed",
-        }
-    }
-
-    pub(in crate::executor) fn try_exists(
-        self,
-        store: &dyn StateStore,
-    ) -> Result<bool, StateError> {
-        store.try_exists(self.blob_name())
-    }
-
-    pub(in crate::executor) fn exists(self, store: &dyn StateStore) -> bool {
-        store.exists(self.blob_name())
-    }
-
-    pub(in crate::executor) fn read(self, store: &dyn StateStore) -> Result<Vec<u8>, StateError> {
-        store.read_blob(self.blob_name())
-    }
-
-    pub(in crate::executor) fn publish_if_absent(
-        self,
-        store: &dyn StateStore,
-        bytes: &[u8],
-    ) -> Result<bool, StateError> {
-        store.publish_blob_if_absent(self.blob_name(), bytes)
-    }
-
-    pub(in crate::executor) fn delete(self, store: &dyn StateStore) -> Result<(), StateError> {
-        store.delete_blob(self.blob_name())
-    }
-
-    pub(in crate::executor) async fn stage_binding_namespace(
-        self,
-        store: &dyn StateStore,
-        name: &str,
-    ) -> Result<Box<dyn StateStore>, Box<dyn std::error::Error>> {
-        store.stage_binding_namespace(name, self.blob_name()).await
-    }
-}
+/// The history stream appended only through checkpoint publication.
+pub(in crate::executor) const HISTORY_STREAM: &str = "progress-history.jsonl";
 
 // ---------------------------------------------------------------------------
 // Error types
@@ -151,155 +91,23 @@ impl CheckpointVersion {
     }
 }
 
-/// Opaque copy-source identity, not append or replacement authority.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct NamespaceCopySlot(u8);
-
-impl NamespaceCopySlot {
-    pub(in crate::executor) const RUN_LOG: Self = Self(0);
-    pub(in crate::executor) const USAGE_ROWS: Self = Self(1);
-    pub(in crate::executor) const DEFINITION: Self = Self(2);
-
-    pub(super) fn blob_name(self) -> &'static str {
-        match self {
-            Self::RUN_LOG => RUN_LOG_BLOB,
-            Self::USAGE_ROWS => TOKEN_USAGE_JSONL,
-            Self::DEFINITION => DEFINITION_BLOB,
-            _ => unreachable!("closed namespace copy slot"),
-        }
-    }
-}
-
-/// Executor-only append selection; names and representation stay inside state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::executor) struct AppendSlot(u8);
-
-impl AppendSlot {
-    pub(in crate::executor) const RUN_LOG: Self = Self(0);
-
-    fn blob_name(self) -> &'static str {
-        match self {
-            Self::RUN_LOG => RUN_LOG_BLOB,
-            _ => unreachable!("closed append slot"),
-        }
-    }
-
-    pub(in crate::executor) async fn append(
-        self,
-        store: &dyn StateStore,
-    ) -> Result<Box<dyn StreamWriter>, StateError> {
-        store.append_stream(self.blob_name()).await
-    }
-
-    pub(in crate::executor) fn read(
-        self,
-        store: &dyn StateStore,
-        range: Range<u64>,
-    ) -> Result<StreamChunk, StateError> {
-        store.read_stream(self.blob_name(), range)
-    }
-
-    pub(in crate::executor) fn reader(
-        self,
-        store: Arc<dyn StateStore>,
-    ) -> Result<StreamReader, StateError> {
-        StreamReader::new(store, self.blob_name())
-    }
-
-    pub(in crate::executor) fn display(self, store: &dyn StateStore) -> String {
-        store.blob_uri_display(self.blob_name())
-    }
-}
-
-/// Opaque identity for an executor-reserved append stream, not a path.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ReservedStream(u8);
-
-impl ReservedStream {
-    pub const JOURNAL: Self = Self(0);
-
-    /// Read at most `[0, end)`; a committed prefix is stable under the append protocol.
-    pub(in crate::executor) fn read_prefix(
-        self,
-        store: &dyn StateStore,
-        end: u64,
-    ) -> Result<Vec<u8>, StateError> {
-        let name = super::history::journal_name(self)?;
-        if end == 0 {
-            return Ok(Vec::new());
-        }
-        Ok(store.read_stream(name, 0..end)?.bytes)
-    }
-}
-
-/// Opaque identity for an executor-reserved replacement blob, not a path.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ReservedBlob(u8);
-
-impl ReservedBlob {
-    pub const USAGE_CHECKPOINT: Self = Self(0);
-    pub const USAGE_ROWS: Self = Self(1);
-
-    pub(in crate::executor) fn read(self, store: &dyn StateStore) -> Result<Vec<u8>, StateError> {
-        store.read_blob(super::blob_names::replacement_blob_name(self)?)
-    }
-}
-
-/// Test-only whole-object edits through ordinary blob operations, for damage and
-/// loss scenarios. Callers see only the slot, never its name or representation.
-#[cfg(test)]
-impl ReservedBlob {
-    pub(in crate::executor) fn overwrite(
-        self,
-        store: &dyn StateStore,
-        bytes: &[u8],
-    ) -> Result<(), StateError> {
-        self.delete(store)?;
-        let name = super::blob_names::replacement_blob_name(self)?;
-        super::blob_names::damaging(|| store.publish_blob_if_absent(name, bytes)).map(drop)
-    }
-
-    pub(in crate::executor) fn delete(self, store: &dyn StateStore) -> Result<(), StateError> {
-        let name = super::blob_names::replacement_blob_name(self)?;
-        super::blob_names::damaging(|| store.delete_blob(name))
-    }
-}
-
-#[cfg(test)]
-impl AppendSlot {
-    pub(in crate::executor) fn overwrite(
-        self,
-        store: &dyn StateStore,
-        bytes: &[u8],
-    ) -> Result<(), StateError> {
-        self.delete(store)?;
-        store
-            .publish_blob_if_absent(self.blob_name(), bytes)
-            .map(drop)
-    }
-
-    pub(in crate::executor) fn delete(self, store: &dyn StateStore) -> Result<(), StateError> {
-        store.delete_blob(self.blob_name())
-    }
-}
-
-/// Executor-prepared complete bytes for one reserved companion blob.
+/// Executor-prepared complete bytes for one named companion blob.
 #[derive(Debug, Clone)]
 pub struct CheckpointReplacement {
-    blob: ReservedBlob,
+    name: String,
     bytes: Arc<Vec<u8>>,
 }
 
 impl CheckpointReplacement {
-    pub(in crate::executor) fn new(blob: ReservedBlob, bytes: Vec<u8>) -> Self {
+    pub(in crate::executor) fn new(name: impl Into<String>, bytes: Vec<u8>) -> Self {
         Self {
-            blob,
+            name: name.into(),
             bytes: Arc::new(bytes),
         }
     }
 
-    pub fn blob(&self) -> ReservedBlob {
-        self.blob
+    pub fn name(&self) -> &str {
+        &self.name
     }
 
     pub fn bytes(&self) -> &[u8] {
@@ -310,21 +118,20 @@ impl CheckpointReplacement {
 pub(super) fn validate_replacements(
     replacements: &[CheckpointReplacement],
 ) -> Result<(), StateError> {
-    for (index, replacement) in replacements.iter().enumerate() {
-        if replacement.blob() != ReservedBlob::USAGE_CHECKPOINT
-            && replacement.blob() != ReservedBlob::USAGE_ROWS
+    let mut names = HashSet::new();
+    for replacement in replacements {
+        super::blob_names::validate_blob_write_name(replacement.name())?;
+        if replacement
+            .name()
+            .split('/')
+            .any(|segment| segment.is_empty() || segment == ".")
         {
             return Err(StateError::Other(
-                "unknown reserved replacement blob".into(),
+                "noncanonical replacement blob name".into(),
             ));
         }
-        if replacements[..index]
-            .iter()
-            .any(|prior| prior.blob() == replacement.blob())
-        {
-            return Err(StateError::Other(
-                "duplicate reserved replacement blob".into(),
-            ));
+        if !names.insert(replacement.name()) {
+            return Err(StateError::Other("duplicate replacement blob name".into()));
         }
     }
     Ok(())
@@ -332,34 +139,25 @@ pub(super) fn validate_replacements(
 
 /// Prepared nonempty stream suffix published atomically with a checkpoint boundary.
 /// Construction is executor-owned; backends consume the accessors without decoding
-/// history entries or deriving storage paths from the opaque slot identity.
+/// history entries. Appends always target [`HISTORY_STREAM`].
 #[derive(Debug, Clone)]
 pub struct CheckpointAppend {
-    stream: ReservedStream,
     committed_bytes: u64,
     suffix: Vec<u8>,
 }
 
 impl CheckpointAppend {
-    pub(in crate::executor) fn new(
-        stream: ReservedStream,
-        committed_bytes: u64,
-        suffix: Vec<u8>,
-    ) -> Self {
+    pub(in crate::executor) fn new(committed_bytes: u64, suffix: Vec<u8>) -> Self {
         assert!(
             !suffix.is_empty(),
             "checkpoint append suffix must be nonempty"
         );
         Self {
-            stream,
             committed_bytes,
             suffix,
         }
     }
 
-    pub fn stream(&self) -> ReservedStream {
-        self.stream
-    }
     pub fn committed_bytes(&self) -> u64 {
         self.committed_bytes
     }
@@ -477,9 +275,6 @@ pub struct StreamChunk {
     pub len: u64,
 }
 
-/// Name of the replaced JSONL companion that records per-stage token usage.
-pub(in crate::executor::ownership::state) const TOKEN_USAGE_JSONL: &str = "token_usage.jsonl";
-
 // ---------------------------------------------------------------------------
 // Artifact reads
 // ---------------------------------------------------------------------------
@@ -508,22 +303,17 @@ pub trait ArtifactRead: Send + Sync {
 // StateStore trait — the unified storage backend seam
 // ---------------------------------------------------------------------------
 
-/// One observed attempt and its checkpoint; removal deletes it, dropping has no effect.
-pub trait DeletionCandidate: Send {
-    fn checkpoint(&self) -> &CheckpointSnapshot;
-    fn remove(self: Box<Self>) -> Result<(), StateError>;
-}
-
 /// Physical operations on a selected backing: a versioned object checkpoint,
 /// a reserved stream, blobs and key-addressed artifact payloads. Reads stay on that exact
 /// backing without reselection, journal replay or checkpoint field interpretation.
 ///
 /// Generic mutations (`publish_blob_if_absent`, `delete_blob`, `append_stream`)
-/// reject the reserved stream, the checkpoint and its companions
+/// reject the reserved history stream and checkpoint
 /// before any side effects, even when absent. Generic reads and the dedicated
 /// operations for those entries remain available.
 ///
-/// This is the whole storage seam. Every operation must stay implementable by an
+/// Together with `state::Namespace`, this is the storage seam. Every operation
+/// must stay implementable by an
 /// object store such as S3: keyed blobs, conditional whole-object replacement,
 /// append streams and prefix listing. Callers must not assume paths, directories,
 /// renames, links, locks or file modes behind it; a caller that needs more gets a
@@ -573,8 +363,7 @@ pub trait StateStore: Send + Sync + Debug {
     /// checkpoint; they are never conflicts and do not promise rollback.
     /// Generic blob/stream reads expose raw bytes, including uncommitted suffixes;
     /// callers using checkpoint-bounded reads restrict visibility to their supplied boundary.
-    /// Generic mutation of reserved streams must be rejected. Backends map known
-    /// [`ReservedStream`] constants by equality, not by inspecting opaque values.
+    /// Generic mutation of the history stream must be rejected.
     fn replace_checkpoint_with_append(
         &self,
         expected: &CheckpointVersion,
@@ -628,14 +417,14 @@ pub trait StateStore: Send + Sync + Debug {
 
     /// Conditionally publish complete companion blobs, then the complete checkpoint.
     /// Exclusive of other checkpoint writers, validate replacement/current object checkpoints
-    /// and reject duplicate or unknown blob identities before any cleanup or writes.
+    /// and reject duplicate names or names forbidden to generic writes before cleanup or writes.
     /// Compare the current exact bytes with the version from the caller's read;
     /// never create a missing checkpoint, merge fields or interpret their meaning.
     /// A stale version returns `Conflict` without cleanup or publication. Missing,
     /// unreadable or malformed checkpoints and invalid requests are errors, not conflicts.
     /// On a match, replace companions durably in vector order, then durably replace
     /// the checkpoint. Omitted companions remain unchanged; empty vectors and empty
-    /// companion bytes are valid. Known slots are mapped by equality, not opaque values.
+    /// companion bytes are valid. Names are ordinary store-relative blob names.
     /// On a persistent backing, success means each value is durable.
     /// This is ordered publication, not a multi-file atomic transaction: readers can
     /// observe intermediate values. Errors may leave any completed companions or a
@@ -688,7 +477,8 @@ pub trait StateStore: Send + Sync + Debug {
 
     /// Copy this backing's artifact payloads to an independent child namespace.
     /// Validate the literal physical destination key and removable blob name before
-    /// effects. The child has no checkpoint; callers own inherited publication keys.
+    /// effects. Persisted destinations are siblings in the source backing’s parent;
+    /// private sources receive private copies. The child has no checkpoint; callers own inherited publication keys.
     async fn stage_binding_namespace(
         &self,
         name: &str,
@@ -696,22 +486,19 @@ pub trait StateStore: Send + Sync + Debug {
     ) -> Result<Box<dyn StateStore>, Box<dyn std::error::Error>>;
 
     /// Publish an independent successor, copying exactly the requested keys.
-    /// A missing payload is an error. Each copy slot is carried unchanged if present.
+    /// A missing payload is an error. Each named blob is carried unchanged if present.
+    /// Validate the literal destination key and all copy names before any effects.
+    /// The source must be persisted; the destination is its sibling, independent of config.
     /// Return Conflict without publication if the source checkpoint no longer
     /// matches `expected` when the successor is ready. Checkpoint fields are opaque.
     async fn publish_successor(
         &self,
+        destination_key: &str,
         expected: &CheckpointVersion,
         keys: &[String],
         checkpoint: &[u8],
-        copies: &[NamespaceCopySlot],
+        copies: &[&str],
     ) -> Result<SuccessorWrite, Box<dyn std::error::Error>>;
-
-    /// Observe removable physical namespaces retained by this backing.
-    /// Each entry is independent; observing or dropping it never mutates storage.
-    fn deletion_candidates(
-        &self,
-    ) -> Box<dyn Iterator<Item = Result<Box<dyn DeletionCandidate>, StateError>> + '_>;
 
     // --- locality ---
 
