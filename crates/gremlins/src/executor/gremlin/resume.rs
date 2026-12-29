@@ -134,11 +134,11 @@ pub(super) fn publish_resume(
 
 impl Gremlin {
     pub(super) async fn plan_start_cursor(
-        definition: &StaticDefinition,
+        stages: &[StageSpec],
         state: &serde_json::Map<String, Value>,
         target: &str,
     ) -> Result<Value, RunError> {
-        crate::executor::rewind::start_cursor(definition.stages(), state, target)
+        crate::executor::rewind::start_cursor(stages, state, target)
             .await
             .map_err(RunError::Message)
     }

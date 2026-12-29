@@ -6,7 +6,7 @@ use serde_json::{Map, Value};
 
 use super::{
     project_root_for, validate_gremlin_id, Gremlin, GremlinConfig, GremlinId, RuntimeConfig,
-    RuntimeDefinition, WorkDir,
+    WorkDir,
 };
 use crate::clients::client::Client as ModelClient;
 use crate::clients::execution_input::InputRegistry;
@@ -161,11 +161,11 @@ impl Gremlin {
         Ok(Gremlin {
             id: gremlin_id,
             definition_path: None,
-            definition: RuntimeDefinition::Provider(Box::new(ChatDefinition::new(
+            definition: Box::new(ChatDefinition::new(
                 "chat".to_string(),
                 PathBuf::from("."),
                 default_model.clone(),
-            ))),
+            )),
             workdir: None,
             scratchpad,
             project_root,
@@ -305,7 +305,7 @@ impl Gremlin {
             scratchpad,
             id: gremlin_id,
             definition_path: Some(definition_path),
-            definition: RuntimeDefinition::Pipeline(Box::new(stub)),
+            definition: Box::new(stub),
             workdir: Some(workdir),
             project_root: project_root.to_path_buf(),
             state,

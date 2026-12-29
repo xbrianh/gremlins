@@ -383,41 +383,6 @@ impl RuntimeConfig {
     }
 }
 
-/// Retain concrete pipelines while exposing a shared provider view.
-enum RuntimeDefinition {
-    Pipeline(Box<StaticDefinition>),
-    Provider(Box<dyn GremlinDefinition>),
-}
-
-impl std::ops::Deref for RuntimeDefinition {
-    type Target = dyn GremlinDefinition;
-
-    fn deref(&self) -> &Self::Target {
-        match self {
-            Self::Pipeline(definition) => definition.as_ref(),
-            Self::Provider(definition) => definition.as_ref(),
-        }
-    }
-}
-
-impl std::ops::DerefMut for RuntimeDefinition {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        match self {
-            Self::Pipeline(definition) => definition.as_mut(),
-            Self::Provider(definition) => definition.as_mut(),
-        }
-    }
-}
-
-impl Clone for RuntimeDefinition {
-    fn clone(&self) -> Self {
-        match self {
-            Self::Pipeline(definition) => Self::Pipeline(definition.clone()),
-            Self::Provider(definition) => Self::Provider(definition.clone_box()),
-        }
-    }
-}
-
 /// The writable runtime handle for one gremlin run.
 pub struct Gremlin {
     id: GremlinId,
@@ -425,7 +390,7 @@ pub struct Gremlin {
     /// read until [`Gremlin::init_runtime`]. `None` means no definition could be
     /// located — a handle that reaches `init_runtime` without one is an error.
     pub(in crate::executor) definition_path: Option<PathBuf>,
-    definition: RuntimeDefinition,
+    definition: Box<dyn GremlinDefinition>,
     workdir: Option<WorkDir>,
     scratchpad: WorkDir,
     pub(in crate::executor) project_root: PathBuf,
@@ -1376,8 +1341,7 @@ impl Gremlin {
                 Ok(scripts) => gremlin.scripts = Some(scripts),
                 Err(error) => {
                     log::warn!("gremlin {requested}: could not load cleanup scripts: {error}");
-                    gremlin.definition =
-                        RuntimeDefinition::Pipeline(Box::new(StaticDefinition::stub()));
+                    gremlin.definition = Box::new(StaticDefinition::stub());
                 }
             }
         }
@@ -1423,7 +1387,7 @@ impl Gremlin {
         if let Some(path) = &definition_path {
             stub.path = path.clone();
         }
-        let definition = RuntimeDefinition::Pipeline(Box::new(stub));
+        let definition = Box::new(stub);
 
         let runtime_config = RuntimeConfig {
             base_process_env: std::env::vars().collect(),
@@ -1496,9 +1460,7 @@ impl Gremlin {
                 .definition_path
                 .clone()
                 .unwrap_or_else(|| self.path().to_path_buf());
-            self.definition = RuntimeDefinition::Pipeline(Box::new(
-                StaticDefinition::with_clean_cmds(display_path, clean_cmds),
-            ));
+            self.definition = Box::new(StaticDefinition::with_clean_cmds(display_path, clean_cmds));
         }
 
         Ok(())

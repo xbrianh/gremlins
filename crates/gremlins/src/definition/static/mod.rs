@@ -429,6 +429,10 @@ impl GremlinDefinition for StaticDefinition {
         self.stages.first().map(|s| s.name()).unwrap_or(&self.name)
     }
 
+    fn stages(&self) -> &[StageSpec] {
+        &self.stages
+    }
+
     fn stage_names(&self) -> &[String] {
         &self.stage_names
     }

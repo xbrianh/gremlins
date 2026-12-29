@@ -9,7 +9,7 @@ use std::{
 
 use crate::events::{emit_corr_event, CorrId, EventKind};
 use crate::{
-    definition::{DefinitionError, ExecutorStage, GremlinDefinition},
+    definition::{DefinitionError, ExecutorStage, GremlinDefinition, StageSpec},
     executor::{gremlin::Attempt, gremlin::GremlinView},
     model_uri::ModelURI,
     schemas::bootstrap::Bootstrap,
@@ -61,6 +61,9 @@ impl GremlinDefinition for WritingDefinition {
             stop: self.stop,
             accepted: self.accepted.clone(),
         })
+    }
+    fn stages(&self) -> &[StageSpec] {
+        &[]
     }
     fn path(&self) -> &Path {
         self.inner.path()

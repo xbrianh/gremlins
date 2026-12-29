@@ -1,5 +1,5 @@
 //! Shared seeded executor fixtures.
-use super::{validate_gremlin_id, Gremlin, RuntimeConfig, RuntimeDefinition, WorkDir};
+use super::{validate_gremlin_id, Gremlin, RuntimeConfig, WorkDir};
 use crate::executor::{
     state::{
         self,
@@ -184,7 +184,7 @@ impl GremlinBuilder {
         Gremlin {
             scratchpad: super::scratchpad(&validate_gremlin_id(&self.id).unwrap(), false).unwrap(),
             id: validate_gremlin_id(&self.id).unwrap(),
-            definition: RuntimeDefinition::Pipeline(Box::new(definition)),
+            definition: Box::new(definition),
             definition_path: None,
             workdir,
             project_root,

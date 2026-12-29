@@ -5,9 +5,7 @@ use std::sync::Arc;
 use serde_json::{Map, Value};
 
 use super::str_field;
-use super::{
-    inherit, validate_gremlin_id, Gremlin, GremlinId, RewindSeed, RuntimeDefinition, WorkDir,
-};
+use super::{inherit, validate_gremlin_id, Gremlin, GremlinId, RewindSeed, WorkDir};
 use crate::config;
 use crate::definition::GremlinDefinition;
 use crate::executor::state::contracts::{CheckpointWrite, StateStore};
@@ -136,7 +134,7 @@ impl Gremlin {
             definition_path: child_definition_path
                 .map(Path::to_path_buf)
                 .or_else(|| self.definition_path.clone()),
-            definition: RuntimeDefinition::Provider(child_provider),
+            definition: child_provider,
             workdir: Some(child_workdir),
             project_root: self.project_root.clone(),
             state: child_state,

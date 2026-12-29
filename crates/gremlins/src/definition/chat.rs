@@ -26,7 +26,7 @@ use crate::stage_spec::done_check::require_answer_text;
 
 use super::{
     DefinitionError, ExecutorStage, GremlinDefinition, SessionCacheKey, SessionCompaction,
-    TurnExtras,
+    StageSpec, TurnExtras,
 };
 
 #[derive(Debug, Clone)]
@@ -297,6 +297,10 @@ impl GremlinDefinition for ChatDefinition {
         // name is the definition name itself.  This is only used for parallel
         // child identification, which chat definitions never participate in.
         &self.name
+    }
+
+    fn stages(&self) -> &[StageSpec] {
+        &[]
     }
 
     fn path(&self) -> &Path {

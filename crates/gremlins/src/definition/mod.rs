@@ -244,6 +244,9 @@ pub trait GremlinDefinition: Send + Sync {
         self.name()
     }
 
+    /// The expanded stage tree in declaration order; empty for chat definitions.
+    fn stages(&self) -> &[StageSpec];
+
     /// The ordered list of stage names in this definition.
     ///
     /// Returns an empty slice when the definition cannot enumerate its
@@ -366,6 +369,10 @@ impl GremlinDefinition for Box<dyn GremlinDefinition> {
 
     fn first_stage_name(&self) -> &str {
         self.as_ref().first_stage_name()
+    }
+
+    fn stages(&self) -> &[StageSpec] {
+        self.as_ref().stages()
     }
 
     fn stage_names(&self) -> &[String] {

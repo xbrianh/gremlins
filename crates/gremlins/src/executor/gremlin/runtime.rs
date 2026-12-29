@@ -1,8 +1,7 @@
 use crate::executor::state::contracts::ArtifactRead;
 use serde_json::Value;
 
-use super::{Gremlin, RuntimeDefinition};
-use crate::definition::GremlinDefinition;
+use super::Gremlin;
 use crate::executor::RunError;
 
 impl Gremlin {
@@ -99,14 +98,10 @@ impl Gremlin {
         let register_inputs = resume_cursor.is_none();
         if !self.is_stub() {
             if let Some(path) = resume_from {
+                resume_cursor =
+                    Some(Self::plan_start_cursor(self.definition.stages(), &state, path).await?);
                 self.goto(path)
                     .map_err(|error| RunError::Message(error.to_string()))?;
-                let RuntimeDefinition::Pipeline(definition) = &self.definition else {
-                    return Err(RunError::Message(
-                        "explicit stage start requires a pipeline tree; opaque provider accepted goto but exposes no tree".into(),
-                    ));
-                };
-                resume_cursor = Some(Self::plan_start_cursor(definition, &state, path).await?);
             }
             if let Some(cursor) = &resume_cursor {
                 self.validate_resume_cursor(cursor)
@@ -119,10 +114,10 @@ impl Gremlin {
 
         let mut definition = self.load_runtime_definition(resume_cursor.as_ref())?;
         if let Some(path) = resume_from {
+            let cursor = Self::plan_start_cursor(definition.stages(), &state, path).await?;
             definition
                 .goto(path)
                 .map_err(|error| RunError::Message(error.to_string()))?;
-            let cursor = Self::plan_start_cursor(&definition, &state, path).await?;
             definition
                 .validate_resume_cursor(&cursor)
                 .map_err(RunError::Message)?;

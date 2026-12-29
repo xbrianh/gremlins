@@ -2,9 +2,8 @@ use std::path::Path;
 
 use indexmap::IndexMap;
 
-use super::{Gremlin, RuntimeDefinition};
+use super::Gremlin;
 use crate::clients::conversation::{CompactionState, PromptCacheKey, RetainedContent};
-#[cfg(test)]
 use crate::definition::GremlinDefinition;
 use crate::definition::{
     DefinitionError, ExecutorStage, SessionCacheKey, SessionCompaction, TurnExtras,
@@ -13,7 +12,7 @@ use crate::model_uri::ModelURI;
 use crate::schemas::bootstrap::Bootstrap;
 
 /// A saved turn position whose definition remains owned by Gremlin.
-pub(in crate::executor) struct TurnCheckpoint(RuntimeDefinition);
+pub(in crate::executor) struct TurnCheckpoint(Box<dyn GremlinDefinition>);
 
 impl Gremlin {
     #[cfg(test)]
@@ -66,7 +65,7 @@ impl Gremlin {
     }
 
     pub(in crate::executor) fn turn_checkpoint(&self) -> TurnCheckpoint {
-        TurnCheckpoint(self.definition.clone())
+        TurnCheckpoint(self.definition.clone_box())
     }
 
     pub(in crate::executor) fn restore_turn_checkpoint(&mut self, checkpoint: TurnCheckpoint) {
@@ -144,6 +143,6 @@ impl Gremlin {
         &mut self,
         definition: Box<dyn GremlinDefinition>,
     ) {
-        self.definition = RuntimeDefinition::Provider(definition);
+        self.definition = definition;
     }
 }
