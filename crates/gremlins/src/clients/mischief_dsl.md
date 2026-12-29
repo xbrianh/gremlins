@@ -464,6 +464,28 @@ exchange and the worktree for disposable installs.
 Model references are `provider/model` (for example `openai/gpt-4o`), concrete
 model URIs, or `profile/name` settings profiles, resolved at launch. Header
 `model` supplies the default; stage `model` overrides a stage and its children.
-`task-models.Scout` and `task-models.Implement` select Task worker models;
-`Fork` always inherits its parent's model. Environment controls include
+`task-models.Scout` and `task-models.Implement` select Task worker kind defaults
+(lowercase keys `scout` and `implement` are also accepted). Other nonempty keys
+are exact, case-sensitive names selected by the Task tool's optional `model`
+argument. An explicit name takes precedence over the kind default; unknown names
+are errors. The argument is a configured name, not a model URI or profile.
+Without it, Scout/Implement use the kind default or inherit the parent's model.
+Kind names are reserved case-insensitively: `SCOUT`, `iMpLeMeNt`, and all spellings
+of `Fork` are invalid keys. `Fork` always inherits its parent's model and rejects
+an explicit `model` argument.
+
+For example, settings can declare:
+
+```yaml
+default-task-models:
+  opus: model://anthropic/claude-opus-5-5
+  sonnet: profile/fast-review
+```
+
+With a `fast-review` profile defined in settings, a Task call with
+`kind: "Implement"` and `model: "sonnet"` uses that named entry. Names also work in
+stage and recipe-call `task-models` and model profiles' `task-models`; launch
+resolves the values but preserves the names in the run snapshot.
+
+Environment controls include
 `GREMLINS_AGENT_MAX_TURNS` and `GREMLINS_STREAM_IDLE_TIMEOUT`.

@@ -9,10 +9,17 @@ use super::tool_specs::{MAX_CONCURRENT_TOOLS, TASK_MAX_PER_TURN};
 /// Field names, descriptions and the `required` set all come from the table;
 /// Edit's nested `edits` item schema and Task's `kind` enum are bespoke;
 /// Bash's background flag is advertised only with a session command table.
-fn tool_parameters(spec: &ToolSpec, background_available: bool) -> serde_json::Value {
+fn tool_parameters(
+    spec: &ToolSpec,
+    background_available: bool,
+    named_task_models: bool,
+) -> serde_json::Value {
     let mut properties = serde_json::Map::new();
     for field in spec.fields {
         if spec.name == "Bash" && field.name == "run_in_background" && !background_available {
+            continue;
+        }
+        if spec.name == "Task" && field.name == "model" && !named_task_models {
             continue;
         }
         let value = match (spec.name, field.name) {
@@ -74,6 +81,7 @@ fn tool_parameters(spec: &ToolSpec, background_available: bool) -> serde_json::V
 pub(crate) fn definitions_for_policy(
     policy: &super::runtime::ToolPolicy,
     background_available: bool,
+    named_task_models: bool,
 ) -> Vec<ToolDefinition> {
     let mut all = Vec::new();
     for spec in TOOL_SPECS {
@@ -87,7 +95,7 @@ pub(crate) fn definitions_for_policy(
         all.push(ToolDefinition {
             name: ToolName::new(spec.name.to_string()).expect("tool name must not be empty"),
             description,
-            parameters: tool_parameters(spec, background_available),
+            parameters: tool_parameters(spec, background_available, named_task_models),
             annotations: Default::default(),
         });
     }

@@ -25,7 +25,7 @@ use crate::executor::gremlin::Gremlin;
 use crate::executor::{BailClass, RunError};
 #[cfg(test)]
 use crate::model_uri::ModelURI;
-use crate::task_kind::TaskKind;
+use crate::task_kind::TaskModelKey;
 use indexmap::IndexMap;
 #[cfg(test)]
 use rig_core::completion::Message;
@@ -34,10 +34,10 @@ use rig_core::completion::Message;
 // Agent
 // ---------------------------------------------------------------------------
 
-/// Merge task-model layers into a kind-keyed map.
+/// Parse task-model overrides into a unified kind/name map.
 pub(crate) fn resolve_task_models(
     stage: Option<&IndexMap<String, String>>,
-) -> Result<HashMap<TaskKind, String>, config::ConfigError> {
+) -> Result<HashMap<TaskModelKey, String>, config::ConfigError> {
     config::parse_task_models_map(stage)
 }
 
@@ -70,7 +70,7 @@ pub(crate) async fn run_agent_with_client(
     let mut conversation_scope = gremlin.begin_agent_conversation(&agent.name).await?;
     let is_chat = conversation_scope.is_chat();
 
-    let task_models_by_kind = resolve_task_models(stage_task_models.as_ref())
+    let task_model_overrides = resolve_task_models(stage_task_models.as_ref())
         .map_err(|error| RunError::stage_failed(&agent.name, error))?;
 
     let client = client?;
@@ -126,7 +126,7 @@ pub(crate) async fn run_agent_with_client(
             Box::pin(async move { crate::clients::client::resolve_model(&spec).await })
         });
     let task_models =
-        crate::clients::agent::task::build_task_selector(task_model_factory, &task_models_by_kind);
+        crate::clients::agent::task::build_task_selector(task_model_factory, &task_model_overrides);
 
     let (verbatim_history, mut initial_retained_content) = gremlin
         .restore_agent_conversation(&mut conversation_scope, &agent.name)

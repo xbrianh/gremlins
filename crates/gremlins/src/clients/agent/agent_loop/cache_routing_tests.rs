@@ -7,7 +7,7 @@ use crate::clients::agent::task_models::{sync_factory, TaskModelSelector};
 use crate::clients::backend::Backend;
 use crate::clients::conversation::Conversation;
 use crate::conversation::standard::StandardConversation;
-use crate::task_kind::TaskKind;
+use crate::task_kind::{TaskKind, TaskModelKey};
 use rig_core::completion::CompletionRequest;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -103,8 +103,8 @@ async fn sibling_tasks_and_fork_have_distinct_stable_keys_and_parent_restores_it
     ]);
     fixture.task_models(TaskModelSelector::new(
         HashMap::from([
-            (TaskKind::Scout, "scout".into()),
-            (TaskKind::Implement, "implement".into()),
+            (TaskModelKey::Kind(TaskKind::Scout), "scout".into()),
+            (TaskModelKey::Kind(TaskKind::Implement), "implement".into()),
         ]),
         sync_factory(move |spec| Ok(selections[spec].clone())),
     ));
@@ -198,7 +198,7 @@ async fn selected_backend_provider_replaces_fallback_for_child_and_its_fork() {
     );
     // The backend's effective provider takes precedence over both spec and parent.
     fixture.task_models(TaskModelSelector::new(
-        HashMap::from([(TaskKind::Scout, "openai/child".into())]),
+        HashMap::from([(TaskModelKey::Kind(TaskKind::Scout), "openai/child".into())]),
         sync_factory({
             let child = child.clone();
             move |_| Ok(task_model(&child, Some(backend("anthropic")), None))
@@ -241,7 +241,7 @@ async fn assert_backendless_spec_override(
         ],
     );
     fixture.task_models(TaskModelSelector::new(
-        HashMap::from([(TaskKind::Scout, spec.to_owned())]),
+        HashMap::from([(TaskModelKey::Kind(TaskKind::Scout), spec.to_owned())]),
         sync_factory({
             let child = child.clone();
             move |_| Ok(task_model(&child, None, None))

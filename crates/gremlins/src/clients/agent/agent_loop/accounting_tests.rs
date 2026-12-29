@@ -32,7 +32,7 @@ use super::*;
 use crate::clients::agent::scripted::usage_events;
 use crate::clients::agent::task_models::{sync_factory, TaskModel, TaskModelSelector};
 use crate::executor::state::contracts::StateStore;
-use crate::task_kind::TaskKind;
+use crate::task_kind::{TaskKind, TaskModelKey};
 use rig_core::test_utils::MockStreamEvent as Event;
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
@@ -54,7 +54,7 @@ fn task(id: &str, kind: &str) -> Event {
 
 fn child_selector(spec: &str, child: DynModel<Completion>) -> Option<TaskModelSelector> {
     TaskModelSelector::new(
-        HashMap::from([(TaskKind::Scout, spec.into())]),
+        HashMap::from([(TaskModelKey::Kind(TaskKind::Scout), spec.into())]),
         sync_factory(move |_| Ok(selected(child.clone()))),
     )
 }
@@ -359,8 +359,8 @@ async fn delegated_run(
     let scouts = std::sync::atomic::AtomicUsize::new(0);
     let selector = TaskModelSelector::new(
         HashMap::from([
-            (TaskKind::Scout, "scout".into()),
-            (TaskKind::Implement, "implement".into()),
+            (TaskModelKey::Kind(TaskKind::Scout), "scout".into()),
+            (TaskModelKey::Kind(TaskKind::Implement), "implement".into()),
         ]),
         sync_factory(move |spec| {
             Ok(selected(if spec == "scout" {

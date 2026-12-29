@@ -57,6 +57,22 @@ impl ToolHandler for TaskTool {
             ))));
         };
 
+        let model = match args.get("model") {
+            None => None,
+            Some(serde_json::Value::String(model)) => Some(model.clone()),
+            Some(_) => {
+                return Ok(ToolOutcome::from(Err(
+                    "Error: Task model must be a string".into()
+                )));
+            }
+        };
+        if kind == TaskKind::Fork && model.is_some() {
+            return Ok(ToolOutcome::from(Err(
+                "Error: model is not available for Fork because a fork continues the parent's conversation"
+                    .into(),
+            )));
+        }
+
         // Seed the child conversation here so the task runner does not
         // need to clone again. Fork inherits parent history (via fork());
         // Scout/Implement get a fresh conversation (via spawn()).
@@ -70,6 +86,7 @@ impl ToolHandler for TaskTool {
         let child_outcome = f(
             TaskLaunch {
                 kind,
+                model,
                 prompt: prompt.to_string(),
                 raw_tool_call_id: id.to_string(),
                 turn: ctx.turn,

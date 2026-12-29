@@ -1289,6 +1289,7 @@ mod tests {
     async fn scout_read_observations_ride_the_task_tool_result() {
         use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
 
+        use crate::task_kind::{TaskKind, TaskModelKey};
         use std::collections::HashMap;
 
         let dir = tempfile::tempdir().unwrap();
@@ -1353,7 +1354,10 @@ mod tests {
                 })
             });
         let selector = crate::clients::agent::task::TaskModelSelector::new(
-            HashMap::from([(crate::task_kind::TaskKind::Scout, "openai/mini".to_string())]),
+            HashMap::from([(
+                TaskModelKey::Kind(TaskKind::Scout),
+                "openai/mini".to_string(),
+            )]),
             factory,
         )
         .expect("configured");

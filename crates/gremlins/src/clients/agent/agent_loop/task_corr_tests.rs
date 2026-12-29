@@ -3,7 +3,7 @@ use crate::clients::agent::scripted::{
     finished_turn, named_mock, read_call, scripted_turn, task_call, LoopFixture,
 };
 use crate::clients::agent::task_models::{sync_factory, TaskModel, TaskModelSelector};
-use crate::task_kind::TaskKind;
+use crate::task_kind::{TaskKind, TaskModelKey};
 use rig_core::test_utils::MockStreamEvent as Event;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -66,6 +66,7 @@ async fn task_terminal_facts_survive_info_suppression_once_with_result_correlati
             false,
             crate::conversation::new_blank_conversation("hi", false, None),
             None,
+            false,
         )
         .await;
         match expected {
@@ -156,6 +157,7 @@ async fn dropped_nested_loop_reports_cancellation_only_when_parent_cancelled() {
             false,
             crate::conversation::new_blank_conversation("hi", false, None),
             None,
+            false,
         ));
         assert!(futures::poll!(future.as_mut()).is_pending());
         tokio::time::timeout(Duration::from_secs(5), started.notified())
@@ -252,8 +254,11 @@ async fn nested_tasks_preserve_stage_correlation_and_route_by_launching_turn() {
     let grandchild_model = grandchild.clone().erase();
     let selector = TaskModelSelector::new(
         HashMap::from([
-            (TaskKind::Scout, "test/child".into()),
-            (TaskKind::Implement, "test/grandchild".into()),
+            (TaskModelKey::Kind(TaskKind::Scout), "test/child".into()),
+            (
+                TaskModelKey::Kind(TaskKind::Implement),
+                "test/grandchild".into(),
+            ),
         ]),
         sync_factory(move |spec| {
             Ok(TaskModel {

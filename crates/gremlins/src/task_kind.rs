@@ -1,9 +1,6 @@
 //! The fixed set of task kinds a `Task` tool invocation can name.
 //!
-//! `TaskKind` is the single source of truth for the three allowed spellings.
-//! Tool dispatch, `task-models` config parsing, and task-model
-//! selection all validate through this one enum — none of them keep an
-//! independent string list.
+//! `TaskKind` defines tool-call kinds; `TaskModelKey` also supports named models.
 
 /// The canonical labels a `Task` tool call can carry as its `kind`.
 ///
@@ -16,6 +13,22 @@ pub(crate) enum TaskKind {
     Fork,
     Scout,
     Implement,
+}
+
+/// A task-model override for a built-in kind or an exact, case-sensitive name.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum TaskModelKey {
+    Kind(TaskKind),
+    Name(String),
+}
+
+impl std::fmt::Display for TaskModelKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Kind(kind) => kind.fmt(f),
+            Self::Name(name) => f.write_str(name),
+        }
+    }
 }
 
 impl TaskKind {
@@ -46,21 +59,24 @@ impl TaskKind {
     /// and is rejected as a configuration key.
     const CONFIGURABLE: [TaskKind; 2] = [TaskKind::Scout, TaskKind::Implement];
 
-    /// Parse a task-model key: `Scout` or `scout`, `Implement` or `implement`.
-    pub(crate) fn parse_configurable(key: &str) -> Result<TaskKind, String> {
-        Self::CONFIGURABLE
+    /// Parse a built-in override or a nonempty, exact named-model key.
+    pub(crate) fn parse_configurable(key: &str) -> Result<TaskModelKey, String> {
+        if let Some(kind) = Self::CONFIGURABLE
             .into_iter()
             .find(|kind| key == kind.as_str() || key == kind.as_str().to_ascii_lowercase())
-            .ok_or_else(|| {
-                format!(
-                    "invalid task-models key {key:?}: expected one of {}",
-                    Self::CONFIGURABLE
-                        .iter()
-                        .map(|kind| kind.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )
-            })
+        {
+            return Ok(TaskModelKey::Kind(kind));
+        }
+        if key.is_empty()
+            || Self::ALL
+                .iter()
+                .any(|kind| key.eq_ignore_ascii_case(kind.as_str()))
+        {
+            return Err(format!(
+                "invalid task-models key {key:?}: expected Scout, Implement, or a nonempty name; kind names are reserved (Fork always inherits)"
+            ));
+        }
+        Ok(TaskModelKey::Name(key.to_string()))
     }
 
     /// The three canonical spellings, in declaration order.
@@ -87,15 +103,32 @@ mod tests {
     #[test]
     fn parse_configurable_keys() {
         for (key, expected) in [
-            ("scout", Some(TaskKind::Scout)),
-            ("Scout", Some(TaskKind::Scout)),
-            ("implement", Some(TaskKind::Implement)),
-            ("Implement", Some(TaskKind::Implement)),
+            ("scout", Some(TaskModelKey::Kind(TaskKind::Scout))),
+            ("Scout", Some(TaskModelKey::Kind(TaskKind::Scout))),
+            ("implement", Some(TaskModelKey::Kind(TaskKind::Implement))),
+            ("Implement", Some(TaskModelKey::Kind(TaskKind::Implement))),
             ("fork", None),
             ("Fork", None),
-            ("nonsense", None),
+            ("FORK", None),
+            ("SCOUT", None),
+            ("IMPLEMENT", None),
+            ("", None),
+            ("opus", Some(TaskModelKey::Name("opus".into()))),
+            (
+                "fast-review",
+                Some(TaskModelKey::Name("fast-review".into())),
+            ),
         ] {
-            assert_eq!(TaskKind::parse_configurable(key).ok(), expected, "{key}");
+            let parsed = TaskKind::parse_configurable(key).ok();
+            assert_eq!(parsed, expected, "{key}");
+            if let Some(parsed) = parsed {
+                let canonical = match key {
+                    "scout" => "Scout",
+                    "implement" => "Implement",
+                    _ => key,
+                };
+                assert_eq!(parsed.to_string(), canonical);
+            }
         }
     }
 

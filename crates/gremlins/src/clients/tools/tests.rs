@@ -1023,6 +1023,7 @@ fn tool_definitions_filter() {
             allowed_tools: None,
         },
         false,
+        false,
     );
     let all_names: Vec<_> = all.iter().map(|t| t.name.as_str()).collect();
     assert!(all_names.contains(&"Landscape"), "got: {all_names:?}");
@@ -1033,6 +1034,7 @@ fn tool_definitions_filter() {
             allowed_tools: Some(&["Read".into(), "Bash".into()]).map(|names| names.to_vec()),
         },
         false,
+        false,
     );
     let names: Vec<_> = filtered.iter().map(|t| t.name.as_str()).collect();
     // Task and Done are always available regardless of the filter.
@@ -1040,6 +1042,24 @@ fn tool_definitions_filter() {
     assert_eq!(names, ["Read", "Bash", "Done", "Task"]);
     assert!(!names.contains(&"WebSearch"), "got: {names:?}");
     assert!(!names.contains(&"Mischief"), "got: {names:?}");
+
+    let policy = crate::clients::tools::runtime::ToolPolicy::default();
+    for named_task_models in [false, true] {
+        let definitions = definitions_for_policy(&policy, false, named_task_models);
+        let task = definitions
+            .iter()
+            .find(|tool| tool.name.as_str() == "Task")
+            .unwrap();
+        let properties = task.parameters["properties"].as_object().unwrap();
+        assert_eq!(properties.contains_key("model"), named_task_models);
+        assert_eq!(
+            task.parameters["required"],
+            serde_json::json!(["kind", "prompt"])
+        );
+        if named_task_models {
+            assert!(properties["model"].get("enum").is_none());
+        }
+    }
 }
 
 #[test]
@@ -1050,6 +1070,7 @@ fn task_and_done_always_available() {
             mode: ToolMode::Full,
             allowed_tools: Some(&["Read".to_string()]).map(|names| names.to_vec()),
         },
+        false,
         false,
     );
     let names: Vec<_> = filtered.iter().map(|t| t.name.as_str()).collect();
@@ -1069,6 +1090,7 @@ fn mischief_passes_filter_in_chat() {
             mode: ToolMode::Full,
             allowed_tools: Some(&["Read".into(), "Bash".into()]).map(|names| names.to_vec()),
         },
+        false,
         false,
     );
     let names: Vec<_> = filtered.iter().map(|t| t.name.as_str()).collect();
@@ -1176,6 +1198,7 @@ fn load_skill_in_tool_definitions_in_chat() {
             allowed_tools: None,
         },
         false,
+        false,
     );
     let names: Vec<_> = defs.iter().map(|t| t.name.as_str()).collect();
     assert!(names.contains(&"LoadSkill"), "got: {names:?}");
@@ -1190,6 +1213,7 @@ fn load_skill_not_in_tool_definitions_outside_chat() {
             mode: ToolMode::Full,
             allowed_tools: None,
         },
+        false,
         false,
     );
     let names: Vec<_> = defs.iter().map(|t| t.name.as_str()).collect();
@@ -1206,6 +1230,7 @@ fn load_skill_passes_filter_in_chat() {
             mode: ToolMode::Full,
             allowed_tools: Some(&["Read".into(), "Bash".into()]).map(|names| names.to_vec()),
         },
+        false,
         false,
     );
     let names: Vec<_> = filtered.iter().map(|t| t.name.as_str()).collect();
@@ -1806,6 +1831,7 @@ fn validate_tool_args_task_missing_prompt() {
     let err = validate_tool_args("Task", &serde_json::json!({"kind": "Scout"})).unwrap();
     assert!(err.contains("missing 'prompt'"));
     assert!(err.contains("Task"));
+    assert!(!err.contains("model"));
 }
 
 #[test]

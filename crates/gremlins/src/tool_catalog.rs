@@ -130,6 +130,7 @@ pub(crate) static TOOL_SPECS: &[ToolSpec] = &[
         description: "Delegate a self-contained task to a worker. Non-Fork kinds start with a clean conversation context; the Fork kind inherits the parent conversation history. Group independent tasks; if one needs another's result, call them in sequence. Multiple Task calls in the same message run concurrently, up to {TASK_MAX_PER_TURN} per message (the harness supports up to {MAX_CONCURRENT_TOOLS} total concurrent tool calls). Parallel Tasks launched in the same message share one working directory — each worker can see the other workers' in-progress changes. Give each parallel Task disjoint files or read-only work to avoid edit conflicts. Returns the worker's final text output.",
         fields: &[
             FieldSpec { name: "kind", description: "The kind of task to delegate.", ty: "string", required: true, validated: true },
+            FieldSpec { name: "model", description: "Name of a task model to run this worker on. Use only a name your instructions give you; otherwise omit it.", ty: "string", required: false, validated: false },
             FieldSpec { name: "prompt", description: "Full task briefing for the worker. Non-Fork kinds start with a clean conversation context and see nothing from your conversation — include all relevant file contents, diffs, plans, and instructions the worker needs directly in this field. The Fork kind inherits the parent conversation history before this prompt.", ty: "string", required: true, validated: true },
         ],
         chat_only: false,

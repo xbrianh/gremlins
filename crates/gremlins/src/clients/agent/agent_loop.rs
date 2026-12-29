@@ -859,6 +859,10 @@ pub(crate) async fn run_agent_loop(
     let tool_defs = tools::definitions_for_policy(
         &tool_ctx.policy,
         tool_ctx.command_context.background_commands.is_some(),
+        ctx.params
+            .task_models
+            .as_ref()
+            .is_some_and(|selector| selector.has_names()),
     );
 
     let done = ctx
@@ -1094,6 +1098,7 @@ pub(crate) async fn run_agent_loop_nested(
     preserve_reasoning_in_history: bool,
     prepopulated_conversation: Box<dyn Conversation>,
     done: Option<DoneAssessment>,
+    named_task_models: bool,
 ) -> Result<CompletedRun, ClientError> {
     struct TaskTerminal<'a> {
         route: Option<crate::events::EventRoute>,
@@ -1133,7 +1138,7 @@ pub(crate) async fn run_agent_loop_nested(
         compaction: false,
     };
     // child_runtime has already restricted the policy for both admission and schemas.
-    let tool_defs = tools::definitions_for_policy(&tool_ctx.policy, false);
+    let tool_defs = tools::definitions_for_policy(&tool_ctx.policy, false, named_task_models);
     let mut nested_tool_ctx = tool_ctx.clone();
     // Prefix tool call IDs with the task id so two tasks that reuse a
     // raw provider ID (e.g. `call_0`) don't collide on the parent TUI's per-ID
@@ -3565,7 +3570,7 @@ mod tests {
         let selected = super::super::scripted::task_model(&child, None, None);
         fixture.task_models(super::super::task_models::TaskModelSelector::new(
             std::collections::HashMap::from([(
-                crate::task_kind::TaskKind::Scout,
+                crate::task_kind::TaskModelKey::Kind(crate::task_kind::TaskKind::Scout),
                 "openai/mini".to_string(),
             )]),
             super::super::task_models::sync_factory(move |spec| {

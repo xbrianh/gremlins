@@ -7,7 +7,7 @@ use indexmap::IndexMap;
 use log::warn;
 use serde::{Deserialize, Serialize};
 
-use crate::task_kind::TaskKind;
+use crate::task_kind::{TaskKind, TaskModelKey};
 
 mod inspect;
 
@@ -1067,12 +1067,12 @@ pub(crate) fn parse_stage_models(
     (exact, prefix)
 }
 
-/// Parse an already-resolved stage-level `task-models` map into the kind-keyed
-/// lookup form used by task runners. Keys must be configurable `TaskKind`
-/// spellings, matching load-time validation.
+/// Parse an already-resolved stage-level `task-models` map into the keyed
+/// lookup form used by task runners. Keys are built-in kinds or exact names,
+/// matching load-time validation.
 pub(crate) fn parse_task_models_map(
     map: Option<&IndexMap<String, String>>,
-) -> Result<HashMap<TaskKind, String>, ConfigError> {
+) -> Result<HashMap<TaskModelKey, String>, ConfigError> {
     let Some(obj) = map else {
         return Ok(HashMap::new());
     };
@@ -2606,12 +2606,27 @@ model-profiles:
         let map: IndexMap<String, String> = [
             ("Scout".to_string(), "openai/gpt-4o-mini".to_string()),
             ("Implement".to_string(), "openai/gpt-4o".to_string()),
+            ("fast".to_string(), "openai/fast".to_string()),
+            ("Fast".to_string(), "openai/distinct".to_string()),
         ]
         .into();
         let by_kind = parse_task_models_map(Some(&map)).unwrap();
-        assert_eq!(by_kind.len(), 2);
-        assert_eq!(by_kind.get(&TaskKind::Scout).unwrap(), "openai/gpt-4o-mini");
-        assert_eq!(by_kind.get(&TaskKind::Implement).unwrap(), "openai/gpt-4o");
+        assert_eq!(by_kind.len(), 4);
+        assert_eq!(by_kind[&TaskModelKey::Name("fast".into())], "openai/fast");
+        assert_eq!(
+            by_kind[&TaskModelKey::Name("Fast".into())],
+            "openai/distinct"
+        );
+        assert_eq!(
+            by_kind.get(&TaskModelKey::Kind(TaskKind::Scout)).unwrap(),
+            "openai/gpt-4o-mini"
+        );
+        assert_eq!(
+            by_kind
+                .get(&TaskModelKey::Kind(TaskKind::Implement))
+                .unwrap(),
+            "openai/gpt-4o"
+        );
 
         // Non-configurable kinds are rejected, even in a merged runtime map.
         let map: IndexMap<String, String> = [

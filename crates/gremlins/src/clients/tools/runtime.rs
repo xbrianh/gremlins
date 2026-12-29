@@ -39,6 +39,7 @@ impl From<Result<String, String>> for ToolOutcome {
 
 pub(crate) struct TaskLaunch {
     pub(crate) kind: TaskKind,
+    pub(crate) model: Option<String>,
     pub(crate) prompt: String,
     /// Original provider tool-call ID, without the display prefix.
     pub(crate) raw_tool_call_id: String,

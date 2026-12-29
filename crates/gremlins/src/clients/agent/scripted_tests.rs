@@ -477,7 +477,10 @@ pub(crate) fn task_selector(
     use super::task_models::{sync_factory, TaskModelSelector};
     let selected = task_model(child, backend, max_tokens);
     TaskModelSelector::new(
-        HashMap::from([(kind, "test/model".into())]),
+        HashMap::from([(
+            crate::task_kind::TaskModelKey::Kind(kind),
+            "test/model".into(),
+        )]),
         sync_factory(move |_spec| Ok(selected.clone())),
     )
 }
