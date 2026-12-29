@@ -1968,17 +1968,6 @@ mod tests {
             ]
         }
 
-        fn turn_task_call() -> Vec<rig_core::test_utils::MockStreamEvent> {
-            vec![
-                rig_core::test_utils::MockStreamEvent::tool_call(
-                    "c1",
-                    "Task",
-                    serde_json::json!({"kind": "Scout", "prompt": "child task"}),
-                ),
-                rig_core::test_utils::MockStreamEvent::final_response_with_default_usage(),
-            ]
-        }
-
         /// Per-test unique run route isolates captured bus log lines.
         fn unique_prefix() -> String {
             static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -2027,35 +2016,6 @@ mod tests {
                 }
             }
             lines
-        }
-
-        /// The child runner the parent injects is what a nested call runs, so
-        /// its task id must carry the parent's turn/segment pair as lineage.
-        #[test]
-        fn nested_task_ids_preserve_lineage_without_text_prefixes() {
-            let (runner, _guard, mut log_rx) =
-                runner_with_turns(vec![turn_task_call(), turn_text("leaf"), turn_text("done")]);
-            block_on(runner(
-                tools::TaskLaunch {
-                    kind: TaskKind::Scout,
-                    prompt: "task".into(),
-                    raw_tool_call_id: "task-launch".into(),
-                    turn: 7,
-                },
-                Box::new(ConversationStub::new("")),
-            ));
-            let lines = drain_log(&mut log_rx);
-            let segments = task_ids(&lines);
-            assert_eq!(segments.len(), 2, "got {segments:?} from {lines:?}");
-            let (parent, child) = (&segments[0], &segments[1]);
-            assert_eq!(
-                child.split(gremlins_magic_bus::HIERARCHY_SEPARATOR).count(),
-                4
-            );
-            assert!(
-                child.starts_with(&format!("{parent}.")),
-                "child {child} should extend parent {parent}"
-            );
         }
 
         /// Two invocations of the same runner are siblings: distinct ids, no

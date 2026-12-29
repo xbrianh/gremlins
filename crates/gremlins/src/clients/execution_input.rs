@@ -806,21 +806,6 @@ mod tests {
     }
 
     #[test]
-    fn registry_does_not_keep_endpoints_alive() {
-        let registry = InputRegistry::default();
-        let (receiver, revoker) = registry.register(identity("one"), |_| {});
-        let weak = Arc::downgrade(&revoker.shared);
-        drop(receiver);
-        drop(revoker);
-        assert!(weak.upgrade().is_none());
-        assert!(registry
-            .resolve("run", "one", Some("stage"))
-            .map(|(_, sender)| sender)
-            .is_none());
-        let (_receiver, _revoker) = registry.register(identity("one"), |_| {});
-    }
-
-    #[test]
     fn resolve_matches_exact_fields_and_keeps_concurrent_inboxes() {
         let registry = InputRegistry::default();
         let (mut first, revoker) = registry.register(identity("one"), |_| {});

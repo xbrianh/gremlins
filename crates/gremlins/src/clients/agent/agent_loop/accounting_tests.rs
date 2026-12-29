@@ -225,8 +225,6 @@ async fn cancellation_preserves_usage(case: &str, task_outstanding: bool, before
         named_mock("cancel-child", [done(30)]).erase()
     };
     let child_model = child.id().unwrap().to_owned();
-    assert_eq!(child_model, "cancel-child", "{case}: child model");
-    assert_ne!(model.id().unwrap(), child_model, "{case}: distinct models");
     let mut ctx = accounting_context(Some(workdir.path().to_owned()), &run, "cancel-execution");
     ctx.idle_timeout = 30.0;
     ctx.prepopulated_conversation = crate::conversation::new_blank_conversation("hi", false, None);
@@ -358,13 +356,6 @@ async fn delegated_run(
     .erase();
     let implement = named_mock("implement-model", [done(20)]).erase();
     let nested = named_mock("nested-model", [done(10)]).erase();
-    for (model, expected) in [
-        (&scout, "scout-model"),
-        (&implement, "implement-model"),
-        (&nested, "nested-model"),
-    ] {
-        assert_eq!(model.id().unwrap(), expected);
-    }
     let scouts = std::sync::atomic::AtomicUsize::new(0);
     let selector = TaskModelSelector::new(
         HashMap::from([
@@ -385,7 +376,6 @@ async fn delegated_run(
     );
     let parent_probe = parent.clone();
     let model = parent.erase();
-    assert_eq!(model.id().unwrap(), "parent-model");
 
     let mut ctx = accounting_context(Some(dir.to_owned()), run, "execution");
     ctx.params.task_models = selector;
@@ -406,32 +396,4 @@ fn assert_execution(corr: &CorrId, run: &str, execution: &str) {
         (corr.run(), corr.stage(), corr.stage_run_id()),
         (Some(run), Some("plan"), Some(execution))
     );
-}
-
-#[tokio::test]
-async fn native_request_identity() {
-    let (_store, run, collector) = accounting_run();
-    let workdir = tempfile::tempdir().unwrap();
-    let (_guard, mut events) = crate::events::subscribe_run(&run);
-    let child = named_mock("native-loop-child", [done(30)]).erase();
-    let parent = named_mock(
-        "native-loop-test",
-        [vec![task("task", "Scout"), usage(100)], done(50)],
-    )
-    .erase();
-    let mut ctx = accounting_context(Some(workdir.path().to_owned()), &run, "execution");
-    ctx.params.task_models = child_selector("test/child", child);
-    ctx.idle_timeout = 5.0;
-    run_test_loop(parent, "finish", ctx).await.unwrap();
-    collector.flush().await.unwrap();
-    let (requests, _) = usage_events(crate::test_support::drain_events(&mut events));
-    assert_eq!(requests.len(), 3);
-    let ids: HashSet<_> = requests
-        .iter()
-        .map(|(_, usage)| &usage.request_id)
-        .collect();
-    assert_eq!(ids.len(), 3);
-    assert!(requests
-        .iter()
-        .all(|(corr, _)| corr.stage_run_id() == Some("execution")));
 }

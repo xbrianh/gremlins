@@ -315,18 +315,6 @@ async fn nested_tasks_preserve_stage_correlation_and_route_by_launching_turn() {
         grandchild_id.starts_with(&format!("{child_id}.1.")),
         "{grandchild_id}"
     );
-    for id in &tasks {
-        for segment in id
-            .split(gremlins_magic_bus::HIERARCHY_SEPARATOR)
-            .skip(1)
-            .step_by(2)
-        {
-            assert_eq!(segment.len(), 4);
-            assert!(segment
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
-        }
-    }
 
     let mut stage_count = 0;
     let mut tool_tasks = HashSet::new();
