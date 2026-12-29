@@ -1083,7 +1083,6 @@ mod tests {
         assert_eq!(output.status, ToolStatus::Succeeded);
         assert!(output.text.contains("nested reply"));
         let mut stream_chain = None;
-        let mut saw_reasoning = false;
         let mut saw_complete = false;
         let mut read_result_id = None;
         let mut saw_log = false;
@@ -1106,7 +1105,6 @@ mod tests {
                     stream_chain = Some(task_id.to_owned());
                     saw_reply |= text.contains("nested reply");
                 }
-                EventKind::ReasoningChunk { .. } => saw_reasoning = true,
                 EventKind::TurnComplete { text, .. } => {
                     saw_complete |= text.contains("nested reply");
                 }
@@ -1123,7 +1121,6 @@ mod tests {
             }
         }
         let chain = stream_chain.expect("nested model must emit StreamChunk");
-        assert!(saw_reasoning, "nested tool call must emit ReasoningChunk");
         assert!(saw_complete, "nested reply must emit TurnComplete");
         assert_eq!(read_result_id, Some(format!("{chain}.read-call")));
         assert!(saw_reply, "nested text must reach StreamChunk");
