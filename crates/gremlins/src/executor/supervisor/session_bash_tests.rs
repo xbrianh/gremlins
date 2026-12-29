@@ -71,7 +71,7 @@ async fn session_background_lifecycle() {
             &Default::default(),
          std::sync::Arc::new(crate::config::Config::default()))
         .unwrap();
-        let commands = gremlin.background_commands.clone().unwrap();
+        let commands = gremlin.command_context(None).background_commands.unwrap();
         let streams = gremlin.command_context(None).command_streams;
         let handle = super::super::chat::spawn_chat_gremlin(
             gremlin,

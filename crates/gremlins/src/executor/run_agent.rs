@@ -763,7 +763,7 @@ mod tests {
         async fn cancel_chat(&mut self, backend: &ChatCancellationBackend) -> Result<(), RunError> {
             let (node, invocation) = self.stage(2, CHAT_B).await;
             let token = crate::clients::cancel::CancelToken::new();
-            self.gremlin.cancel_token = Some(token.clone());
+            self.gremlin.attach_cancel_token(token.clone());
             let (result, ()) = within(10, "backend must start and observe cancellation", async {
                 tokio::join!(self.execute(&node, &invocation), async {
                     backend.started.notified().await;
@@ -771,7 +771,7 @@ mod tests {
                 })
             })
             .await;
-            self.gremlin.cancel_token = None;
+            self.gremlin.detach_cancel_token();
             result
         }
     }

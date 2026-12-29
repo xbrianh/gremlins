@@ -570,17 +570,22 @@ async fn no_outputs_and_no_command_complete_without_executables() {
         .stage(AgentBuilder::new("inner").prompt("go").build().unwrap())
         .build()
         .unwrap();
+    let empty = tempfile::tempdir().unwrap();
     let definition = reload(
         &DefinitionBuilder::new("nested", crate::model_uri::ModelURI::parse(model).unwrap())
+            .bootstrap(
+                crate::builders::BootstrapBuilder::new()
+                    .env(format!(
+                        "env() {{ /usr/bin/env \"$@\"; }}\nexport PATH='{}'",
+                        empty.path().display()
+                    ))
+                    .build(),
+            )
             .stage(seq)
             .build()
             .unwrap(),
     );
-    let mut gremlin = init_gremlin(&fx, "gr-bare", &definition);
-    let empty = tempfile::tempdir().unwrap();
-    gremlin
-        .env
-        .insert("PATH".into(), empty.path().display().to_string());
+    let gremlin = init_gremlin(&fx, "gr-bare", &definition);
     let http = SequencedHttpClient::new([proposed_done("finished", 1)]);
     let (result, completions) = drive(gremlin, model, DynHttpClient::new(http.clone())).await;
     assert_eq!(result, Ok(0));

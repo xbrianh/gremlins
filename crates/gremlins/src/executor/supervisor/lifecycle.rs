@@ -11,8 +11,7 @@ use crate::executor::run_log::RunLog;
 /// Set up interactive channels and the run-owned log.
 pub(crate) fn setup_gremlin_channels(gremlin: &mut Gremlin) -> (InteractiveHandle, RunLog) {
     let (sessions, interactive_handle) = InteractiveSessionFactory::new();
-    interactive_handle.set_input_registry(gremlin.execution_inputs.clone());
-    gremlin.interactive_sessions = Some(sessions);
+    gremlin.attach_interactive_sessions(sessions);
 
     let log = gremlin.install_registered_run_log();
     (interactive_handle, log)

@@ -126,6 +126,10 @@ impl Drop for InteractiveSessionFactory {
 }
 
 impl InteractiveSessionFactory {
+    pub(crate) fn bind_inputs(&self, registry: InputRegistry) {
+        self.handle.set_input_registry(registry);
+    }
+
     pub(crate) fn new() -> (Self, InteractiveHandle) {
         let handle = InteractiveHandle::default();
         (

@@ -457,52 +457,52 @@ pub struct Gremlin {
     /// Where the definition source lives, resolved at construction time but not
     /// read until [`Gremlin::init_runtime`]. `None` means no definition could be
     /// located — a handle that reaches `init_runtime` without one is an error.
-    pub definition_path: Option<PathBuf>,
+    pub(in crate::executor) definition_path: Option<PathBuf>,
     definition: Box<dyn GremlinDefinition>,
     workdir: Option<WorkDir>,
     scratchpad: WorkDir,
-    pub project_root: PathBuf,
+    pub(in crate::executor) project_root: PathBuf,
     state: Arc<dyn StateStore + Send + Sync>,
-    pub env: HashMap<String, String>,
-    pub(crate) scripts: Option<Arc<tempfile::TempDir>>,
-    pub loop_iter: String,
+    pub(in crate::executor) env: HashMap<String, String>,
+    pub(in crate::executor) scripts: Option<Arc<tempfile::TempDir>>,
+    pub(in crate::executor) loop_iter: String,
     /// The CLI/source values this run was launched with, keyed by source name.
     ///
     /// Bootstrap's argument bindings read from here: a source key that is
     /// absent or empty is an optional source with nothing to bind.
-    pub stage_inputs: HashMap<String, String>,
-    pub(crate) runtime_config: RuntimeConfig,
+    pub(in crate::executor) stage_inputs: HashMap<String, String>,
+    pub(in crate::executor) runtime_config: RuntimeConfig,
     /// Dispatch mirror of the durable cursor, loaded by `init_runtime` on ordinary
     /// resume (or seeded by tests). Consumed when advancing to fresh children or
     /// completing stages; retained on errors. The state store remains authoritative.
-    pub(crate) resume_cursor: Option<serde_json::Value>,
+    pub(in crate::executor) resume_cursor: Option<serde_json::Value>,
     /// Supervisor-owned cancel token. When set, the run loop passes it to the
     /// backend so `gremlins stop` cancels in-flight agent loops.
-    pub(crate) cancel_token: Option<Arc<CancelToken>>,
-    pub(crate) background_commands: Option<crate::clients::tools::BackgroundCommands>,
+    pub(in crate::executor) cancel_token: Option<Arc<CancelToken>>,
+    background_commands: Option<crate::clients::tools::BackgroundCommands>,
     /// Installed by the supervisor for this run only (never inherited by forks).
-    pub(crate) interactive_sessions: Option<InteractiveSessionFactory>,
+    pub(in crate::executor) interactive_sessions: Option<InteractiveSessionFactory>,
     /// Terminal authority has been transferred to registered membership.
-    pub(crate) is_daemon_run: bool,
+    pub(in crate::executor) is_daemon_run: bool,
     /// Execution-scoped input endpoints shared with parallel children.
-    pub(crate) execution_inputs: InputRegistry,
+    pub(in crate::executor) execution_inputs: InputRegistry,
     /// Clean commands inherited from the pipeline definition. Forked children
     /// carry a copy so that workspace teardown (e.g. git worktree remove)
     /// runs even though the child's own definition (a StageSpec) has none.
-    pub(crate) clean_cmds: Vec<String>,
-    pub(crate) session_access: crate::clients::tools::SessionAccess,
+    pub(in crate::executor) clean_cmds: Vec<String>,
+    pub(in crate::executor) session_access: crate::clients::tools::SessionAccess,
     /// Additional sandbox roots carried forward from [`GremlinConfig`].
     /// Threaded through [`Gremlin::cwd_extra_sandbox_roots`] →
     /// [`crate::clients::backend::RunParams::extra_sandbox_roots`] →
     /// the agent-loop sandbox assembly.
-    pub(crate) extra_sandbox_roots: Vec<PathBuf>,
+    pub(in crate::executor) extra_sandbox_roots: Vec<PathBuf>,
     /// A definition holding native (non-serializable) stage functions, kept
     /// alive in process until [`Gremlin::init_runtime`] installs it.
-    pub(crate) native_definition: Option<StaticDefinition>,
+    pub(in crate::executor) native_definition: Option<StaticDefinition>,
     /// Shared with registered completion so abort cannot drop queued native usage.
-    pub(crate) accounting:
+    pub(in crate::executor) accounting:
         Arc<std::sync::OnceLock<Arc<crate::executor::accounting::AccountingCollector>>>,
-    pub(crate) run_log: Option<crate::executor::run_log::RunLog>,
+    pub(in crate::executor) run_log: Option<crate::executor::run_log::RunLog>,
 }
 
 /// Completed direct execution, retaining its exact backing and temporary resources.
@@ -767,6 +767,7 @@ pub(in crate::executor) struct TerminalOwner {
     store: Arc<dyn StateStore + Send + Sync>,
     accounting: Arc<std::sync::OnceLock<Arc<crate::executor::accounting::AccountingCollector>>>,
     mode: TerminalMode,
+    background_commands: Option<crate::clients::tools::BackgroundCommands>,
 }
 
 fn recorded_model_label(store: &dyn StateStore) -> Result<Option<String>, StateError> {
@@ -790,6 +791,37 @@ fn terminal_error(step: &str, error: StateError) -> StateError {
 }
 
 impl TerminalOwner {
+    pub(in crate::executor) async fn stop_background_commands(&self) {
+        if let Some(commands) = &self.background_commands {
+            commands.stop_all().await;
+        }
+    }
+
+    pub(in crate::executor) fn list_background_commands(&self) -> Vec<Value> {
+        self.background_commands
+            .as_ref()
+            .map(|commands| commands.list())
+            .unwrap_or_default()
+    }
+
+    pub(in crate::executor) fn background_output(
+        &self,
+        prefix: &str,
+    ) -> Option<impl std::future::Future<Output = Result<String, String>> + Send + 'static> {
+        let commands = self.background_commands.clone()?;
+        let prefix = prefix.to_owned();
+        Some(async move { commands.output(&prefix).await })
+    }
+
+    pub(in crate::executor) fn stop_background_command(
+        &self,
+        prefix: &str,
+    ) -> Option<impl std::future::Future<Output = Result<String, String>> + Send + 'static> {
+        let commands = self.background_commands.clone()?;
+        let prefix = prefix.to_owned();
+        Some(async move { commands.stop(&prefix).await })
+    }
+
     /// Retain the exact registered attempt without accessing its backing.
     pub(in crate::executor) fn capture(&self) -> view::RegisteredObservation {
         view::RegisteredObservation::capture(self.id.clone(), Arc::clone(&self.store))
@@ -926,6 +958,7 @@ impl Gremlin {
             store: self.state.clone(),
             accounting: Arc::clone(&self.accounting),
             mode: TerminalMode::Registered(run_log),
+            background_commands: self.background_commands.clone(),
         }
     }
 
@@ -972,6 +1005,7 @@ impl Gremlin {
             id: self.id.clone(),
             store: self.state.clone(),
             accounting: std::mem::take(&mut self.accounting),
+            background_commands: None,
             mode: TerminalMode::Direct {
                 run_log: self.run_log.take(),
                 accounting_result,
@@ -1127,6 +1161,63 @@ impl Gremlin {
 
     pub(crate) fn clear_scratchpad(&self) -> std::io::Result<()> {
         scratchpad::clear(&self.scratchpad)
+    }
+
+    pub(in crate::executor) fn configure_chat_turn(
+        &mut self,
+        project_root: PathBuf,
+        env: HashMap<String, String>,
+        session_access: crate::clients::tools::SessionAccess,
+        limits: config::RunLimits,
+        clear_scratchpad: bool,
+    ) {
+        self.project_root = project_root;
+        self.env = env;
+        self.session_access = session_access;
+        self.runtime_config.limits = limits;
+        self.runtime_config.clear_scratchpad = clear_scratchpad;
+    }
+
+    pub(in crate::executor) fn attach_cancel_token(&mut self, token: Arc<CancelToken>) {
+        self.cancel_token = Some(token);
+    }
+
+    pub(in crate::executor) fn detach_cancel_token(&mut self) {
+        self.cancel_token = None;
+    }
+
+    pub(in crate::executor) fn bind_registry(
+        &mut self,
+        registry: Arc<crate::executor::supervisor::run_registry::RunRegistry>,
+    ) {
+        self.runtime_config.registry = Some(registry);
+    }
+
+    pub(in crate::executor) fn registration_cancel_token(&self) -> Arc<CancelToken> {
+        self.cancel_token.clone().unwrap_or_else(CancelToken::new)
+    }
+
+    pub(in crate::executor) fn collect_chat_notices(
+        &self,
+    ) -> (String, Option<crate::clients::tools::NoticeReceipt>) {
+        self.background_commands
+            .as_ref()
+            .map(|commands| commands.notices())
+            .unwrap_or_default()
+    }
+
+    pub(in crate::executor) fn attach_interactive_sessions(
+        &mut self,
+        sessions: InteractiveSessionFactory,
+    ) {
+        sessions.bind_inputs(self.execution_inputs.clone());
+        self.interactive_sessions = Some(sessions);
+    }
+
+    pub(in crate::executor) fn chat_command_context(
+        &self,
+    ) -> crate::clients::tools::CommandContext {
+        self.command_context(Some(self.env.clone()))
     }
 
     /// Build command resources at the executor boundary, before entering client code.

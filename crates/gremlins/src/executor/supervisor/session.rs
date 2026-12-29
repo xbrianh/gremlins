@@ -353,28 +353,25 @@ async fn handle_session_background_action(
     }
 
     // Never accept a request-supplied run id as authority over a command table.
-    let commands = match run_id {
-        Some(run_id) => registry.get_run_background_commands(run_id).await,
-        None => None,
-    };
     if action == "list" {
-        return ok_response(serde_json::json!({
-            "commands": commands.map(|commands| commands.list()).unwrap_or_default()
-        }));
+        let commands = match run_id {
+            Some(run_id) => registry.list_background_commands(run_id).await,
+            None => Vec::new(),
+        };
+        return ok_response(serde_json::json!({"commands": commands}));
     }
-    let Some(commands) = commands else {
-        return error_response(&format!("unknown command: {id}"));
+    let result = match (run_id, action) {
+        (Some(run_id), "output") => registry.background_output(run_id, id).await,
+        (Some(run_id), "stop") => registry.stop_background_command(run_id, id).await,
+        _ => None,
     };
-    match action {
-        "output" => match commands.output(id).await {
-            Ok(output) => ok_response(serde_json::json!({"output": output})),
-            Err(error) => error_response(&error),
-        },
-        "stop" => match commands.stop(id).await {
-            Ok(message) => ok_response(serde_json::json!({"message": message})),
-            Err(error) => error_response(&error),
-        },
-        _ => unreachable!(),
+    match result {
+        Some(Ok(output)) if action == "output" => {
+            ok_response(serde_json::json!({"output": output}))
+        }
+        Some(Ok(message)) => ok_response(serde_json::json!({"message": message})),
+        Some(Err(error)) => error_response(&error),
+        None => error_response(&format!("unknown command: {id}")),
     }
 }
 

@@ -950,8 +950,9 @@ async fn chat_launch_seeds_environment() {
     .unwrap();
 
     assert_eq!(
-        gremlin.env, env,
-        "gremlin.env must be seeded from the resolved environment map"
+        gremlin.chat_command_context().base_env,
+        Some(env),
+        "commands must use the resolved environment map"
     );
 }
 

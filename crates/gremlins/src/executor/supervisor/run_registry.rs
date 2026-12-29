@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
+use serde_json::Value;
 use tokio::sync::{oneshot, watch, RwLock};
 
 use crate::clients::cancel::CancelToken;
@@ -66,7 +67,6 @@ pub(crate) struct RunHandle {
     /// First launch outcome only; never transferred to a resumed attempt.
     launch_outcome: Option<oneshot::Sender<LaunchOutcome>>,
     pub cancel: Arc<CancelToken>,
-    pub background_commands: Option<crate::clients::tools::BackgroundCommands>,
     pub task: Option<tokio::task::JoinHandle<()>>,
     pub aborted: Arc<AtomicBool>,
     producer_done: Vec<oneshot::Receiver<()>>,
@@ -329,15 +329,35 @@ impl RunRegistry {
         Some(observation.project())
     }
 
-    pub(crate) async fn get_run_background_commands(
+    pub(super) async fn list_background_commands(&self, id: &str) -> Vec<Value> {
+        let runs = self.runs.read().await;
+        runs.get(id)
+            .map(|run| run.owner.list_background_commands())
+            .unwrap_or_default()
+    }
+
+    pub(super) async fn background_output(
         &self,
         id: &str,
-    ) -> Option<crate::clients::tools::BackgroundCommands> {
-        self.runs
-            .read()
-            .await
-            .get(id)
-            .and_then(|run| run.background_commands.clone())
+        prefix: &str,
+    ) -> Option<Result<String, String>> {
+        let output = {
+            let runs = self.runs.read().await;
+            runs.get(id)?.owner.background_output(prefix)
+        }?;
+        Some(output.await)
+    }
+
+    pub(super) async fn stop_background_command(
+        &self,
+        id: &str,
+        prefix: &str,
+    ) -> Option<Result<String, String>> {
+        let stop = {
+            let runs = self.runs.read().await;
+            runs.get(id)?.owner.stop_background_command(prefix)
+        }?;
+        Some(stop.await)
     }
 
     pub(super) async fn get_live_input(&self, id: &str) -> Option<LiveInput> {
@@ -626,9 +646,7 @@ impl RunRegistry {
         for producer in handle.producer_done.drain(..) {
             let _ = producer.await;
         }
-        if let Some(commands) = &handle.background_commands {
-            commands.stop_all().await;
-        }
+        handle.owner.stop_background_commands().await;
         handle.owner.flush_accounting().await;
         let model = handle.owner.recorded_model();
         let publication = handle.owner.finish(1).await.publication.map(|_| ());
@@ -721,8 +739,7 @@ impl RunRegistry {
         }
         let corr_id = CorrId::new().with_run(&id);
         let common = launch_common(self, &mut gremlin);
-        let cancel = common.cancel.clone().unwrap_or_else(CancelToken::new);
-        gremlin.cancel_token = Some(Arc::clone(&cancel));
+        gremlin.attach_cancel_token(Arc::clone(&common.cancel));
 
         let (go_tx, go_rx) = oneshot::channel::<()>();
         let task = spawn_run_task(
@@ -745,12 +762,11 @@ impl RunRegistry {
         insert_run_entry_inner(
             &mut runs,
             id.clone(),
-            cancel,
+            common.cancel,
             Some(task),
             common.aborted,
             common.interactive,
             common.owner,
-            common.background_commands,
             RunKind::NonChat,
             initial,
         );
@@ -787,7 +803,6 @@ impl RunRegistry {
             id: id.clone(),
             identity: Arc::clone(&common.aborted),
         };
-        let cancel = common.cancel.clone().unwrap_or_else(CancelToken::new);
         let definition_name = common.owner.definition_name();
 
         let (go_tx, go_rx) = oneshot::channel::<()>();
@@ -813,12 +828,11 @@ impl RunRegistry {
         let state_rx = insert_run_entry_inner(
             &mut runs,
             id.clone(),
-            cancel,
+            common.cancel,
             Some(task),
             common.aborted,
             common.interactive,
             common.owner,
-            common.background_commands,
             RunKind::NonChat,
             initial,
         );
@@ -893,7 +907,6 @@ impl RunRegistry {
             common.aborted,
             common.interactive,
             common.owner,
-            common.background_commands,
             RunKind::Chat,
             RunState {
                 id: id.to_owned(),
@@ -945,7 +958,6 @@ impl RunRegistry {
             common.aborted,
             common.interactive,
             common.owner,
-            common.background_commands,
             RunKind::NonChat,
             RunState {
                 id,
@@ -1045,11 +1057,10 @@ impl ChildStop {
 /// Extracted from the three launch methods
 /// (`launch_locked`, `launch_child`, `register_chat`).
 struct LaunchCommon {
-    cancel: Option<Arc<CancelToken>>,
+    cancel: Arc<CancelToken>,
     aborted: Arc<AtomicBool>,
     interactive: InteractiveHandle,
     owner: TerminalOwner,
-    background_commands: Option<crate::clients::tools::BackgroundCommands>,
 }
 
 fn terminal_publication_failure(id: &str, error: &impl std::fmt::Display) -> String {
@@ -1085,17 +1096,16 @@ fn apply_persisted_log_level(gremlin: &Gremlin) {
 
 fn launch_common(registry: &Arc<RunRegistry>, gremlin: &mut Gremlin) -> LaunchCommon {
     apply_persisted_log_level(gremlin);
-    gremlin.runtime_config.registry = Some(Arc::clone(registry));
+    gremlin.bind_registry(Arc::clone(registry));
+    let cancel = gremlin.registration_cancel_token();
     let (interactive, _) = setup_gremlin_channels(gremlin);
     let owner = gremlin.transfer_registered_completion();
-    let cancel = gremlin.cancel_token.clone();
     let aborted = Arc::new(AtomicBool::new(false));
     LaunchCommon {
         cancel,
         aborted,
         interactive,
         owner,
-        background_commands: gremlin.background_commands.clone(),
     }
 }
 
@@ -1169,7 +1179,6 @@ fn insert_run_entry_inner(
     aborted: Arc<AtomicBool>,
     interactive: InteractiveHandle,
     owner: TerminalOwner,
-    background_commands: Option<crate::clients::tools::BackgroundCommands>,
     kind: RunKind,
     initial_state: RunState,
 ) -> watch::Receiver<RunState> {
@@ -1186,7 +1195,6 @@ fn insert_run_entry_inner(
             interactive,
             owner,
             producer_done: Vec::new(),
-            background_commands,
         },
     );
     state_rx
@@ -1404,7 +1412,8 @@ mod accounting_barrier_tests {
 
         let (sandbox_a, worker_a) = GremlinBuilder::new([]).random_id().build();
         let id = worker_a.id().to_string();
-        let registry = worker_a.runtime_config.registry.clone().unwrap();
+        let (shutdown, _) = watch::channel(false);
+        let registry = Arc::new(RunRegistry::new(shutdown));
         let lock = registry.lock_inactive(&id).await.unwrap();
         let (launched_a, stop_a) = registry.launch_child(Arc::new(lock), worker_a).await;
         let (status, child) = tokio::time::timeout(Duration::from_secs(10), launched_a.wait())

@@ -197,7 +197,7 @@ async fn background_notices_follow_chat_turn_delivery_and_discard() {
         std::sync::Arc::new(crate::config::Config::default()),
     )
     .unwrap();
-    let commands: BackgroundCommands = gremlin.background_commands.clone().unwrap();
+    let commands: BackgroundCommands = gremlin.command_context(None).background_commands.unwrap();
     let runtime = AgentLoopRuntime {
         max_read_tokens: crate::config::RunLimits::default().max_read_tokens,
         max_landscape_tool_tokens: None,
@@ -363,7 +363,7 @@ async fn background_notices_follow_wake_delivery() {
         std::sync::Arc::new(crate::config::Config::default()),
     )
     .unwrap();
-    let commands: BackgroundCommands = gremlin.background_commands.clone().unwrap();
+    let commands: BackgroundCommands = gremlin.command_context(None).background_commands.unwrap();
     let runtime = AgentLoopRuntime {
         max_read_tokens: crate::config::RunLimits::default().max_read_tokens,
         max_landscape_tool_tokens: None,
@@ -1347,7 +1347,7 @@ async fn accounting_failure_after_done_keeps_completed_turn() {
     );
     assert!(session.seed_existing_chat_id(&id).await);
     let turn_cancel = CancelToken::new();
-    gremlin.cancel_token = Some(turn_cancel.clone());
+    gremlin.attach_cancel_token(turn_cancel.clone());
     let producer = registry
         .admit_chat_turn(&id, &persistent, turn_cancel.clone())
         .await

@@ -211,7 +211,7 @@ async fn stop_joins_background_command_before_drain_and_finished_marker() {
         let pin = Arc::new(Attempt::select(&id));
         gremlin.assert_attempt(&pin);
         let observation = pin.gate_command_close();
-        let commands = gremlin.background_commands.clone().unwrap();
+        let commands = gremlin.command_context(None).background_commands.unwrap();
         let view = GremlinView::from(&id).unwrap();
         let streams = gremlin.command_context(None).command_streams.unwrap();
         let runtime = AgentLoopRuntime {

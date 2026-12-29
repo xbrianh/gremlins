@@ -235,11 +235,7 @@ async fn run_turn(
         return;
     };
 
-    let (background_notices, notice_receipt) = gremlin
-        .background_commands
-        .as_ref()
-        .map(|commands| commands.notices())
-        .unwrap_or_default();
+    let (background_notices, notice_receipt) = gremlin.collect_chat_notices();
     if wake && notice_receipt.is_none() {
         session_task.reinsert_gremlin(id, gremlin).await;
         if let Some(decision) = wake_decision {
@@ -306,7 +302,7 @@ async fn run_turn(
         }),
         Err(error) => Err(error.clone()),
     };
-    gremlin.cancel_token = Some(turn_cancel.clone());
+    gremlin.attach_cancel_token(turn_cancel.clone());
 
     // Announce the in-flight turn so cancel / stop / compact can find it.
     if !session_task
@@ -372,17 +368,19 @@ async fn run_turn(
     gremlin.with_model(&chat_model);
     // Refresh per-turn fields: the chat gremlin is persistent and reused, so a
     // later turn's environment / project root must replace the earlier ones.
-    gremlin.project_root = project_root;
-    gremlin.env = env;
-    gremlin.session_access = crate::clients::tools::SessionAccess::Session(Arc::clone(&all_skills));
+    gremlin.configure_chat_turn(
+        project_root.clone(),
+        env,
+        crate::clients::tools::SessionAccess::Session(Arc::clone(&all_skills)),
+        limits,
+        clear_scratchpad,
+    );
     // Checkpoint before set_pending consumes a prior interruption notice.
     // Restore it if cancellation wins before stage execution, including after
     // next_stage has advanced the conversation artifact slot.
     let definition_checkpoint = gremlin.turn_checkpoint();
-    gremlin.runtime_config.limits = limits;
-    gremlin.runtime_config.clear_scratchpad = clear_scratchpad;
     if !wake {
-        let command_context = gremlin.command_context(Some(gremlin.env.clone()));
+        let command_context = gremlin.chat_command_context();
         for requested in &requested_skills {
             let Some(loaded) = crate::skills::find_skill(&all_skills, &requested.name, false)
             else {
@@ -394,7 +392,7 @@ async fn run_turn(
                 _ = persistent.cancelled() => None,
                 _ = runner.turn_cancel.cancelled() => None,
                 result = crate::clients::tools::render_skill(
-                    &command_context, loaded, &requested.arguments, &gremlin.project_root, id,
+                    &command_context, loaded, &requested.arguments, &project_root, id,
                 ) => Some(result),
             };
             match rendered {

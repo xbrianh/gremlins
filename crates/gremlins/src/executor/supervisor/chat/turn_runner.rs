@@ -341,7 +341,7 @@ impl TurnRunner {
     }
 
     async fn reinsert(&self, mut gremlin: Gremlin) {
-        gremlin.cancel_token = None;
+        gremlin.detach_cancel_token();
         if !self.restore_run_cancel().await {
             self.persistent.cancel();
             return;
