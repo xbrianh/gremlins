@@ -9,7 +9,9 @@ use crate::executor::run_log::{RunLog, RUN_LOG};
 use crate::executor::state::contracts::{CheckpointWrite, StateStore};
 use crate::executor::state::{Obstruction, StoredObject};
 use crate::executor::test_harness::GremlinBuilder;
+use crate::test_support::Sandbox;
 use serde_json::{json, Value};
+use std::rc::Rc;
 use std::sync::Arc;
 
 fn log_bytes(
@@ -408,21 +410,42 @@ pub(in crate::executor) fn with_ledger_seed(initial: Value, body: impl FnOnce(Le
 pub(crate) struct SeededLedger {
     key: String,
     store: Arc<dyn StateStore>,
+    // Drop stores before releasing the root and its process-state lock.
+    sandbox: Rc<Sandbox>,
 }
 
 pub(crate) fn seeded_ledger(initial: Value) -> (SeededLedger, Arc<dyn StateStore + Send + Sync>) {
+    seed_in_sandbox(initial, Rc::new(Sandbox::new()))
+}
+
+fn seed_in_sandbox(
+    initial: Value,
+    sandbox: Rc<Sandbox>,
+) -> (SeededLedger, Arc<dyn StateStore + Send + Sync>) {
     let id = format!("gr-test-{}", uuid::Uuid::new_v4().simple());
     let store: Arc<dyn StateStore + Send + Sync> = Arc::from(
         crate::executor::state::persistent_fixture(&id, json!({"id": id}).as_object().unwrap()),
     );
     let key = crate::executor::gremlin::discovery::fixture_attempt_key(&id);
-    let ledger = SeededLedger { key, store };
+    let ledger = SeededLedger {
+        key,
+        store,
+        sandbox,
+    };
     ledger.overwrite_summary(initial.to_string().as_bytes());
     let opened = ledger.reopen();
     (ledger, opened)
 }
 
 impl SeededLedger {
+    /// Another ledger in the same root, without reacquiring the sandbox lock.
+    pub(crate) fn seed_sibling(
+        &self,
+        initial: Value,
+    ) -> (SeededLedger, Arc<dyn StateStore + Send + Sync>) {
+        seed_in_sandbox(initial, self.sandbox.clone())
+    }
+
     pub(crate) fn store(&self) -> &dyn StateStore {
         self.store.as_ref()
     }

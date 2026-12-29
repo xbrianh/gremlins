@@ -9,6 +9,7 @@ async fn recorded_rewind_retains_published_child_artifact() {
     use crate::executor::test_harness::exec;
     use serde_json::json;
 
+    let _sandbox = crate::test_support::Sandbox::new();
     let id = format!(
         "rewind-registered-{}",
         crate::core::entropy::secure_token_hex(8).unwrap()

@@ -16,6 +16,7 @@ async fn request(client: &mut BufReader<UnixStream>, request: Value) -> Value {
 
 #[tokio::test]
 async fn idle_shutdown_serves_backlogged_clients_then_exits() {
+    let _sandbox = crate::test_support::Sandbox::new();
     tokio::time::timeout(Duration::from_secs(5), async {
         let root = tempfile::tempdir().unwrap();
         let state_root = root.path().to_path_buf();

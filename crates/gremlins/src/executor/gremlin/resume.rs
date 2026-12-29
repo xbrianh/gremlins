@@ -504,6 +504,7 @@ mod snapshot_tests {
 
     #[test]
     fn snapshot_bail_lookup_distinguishes_missing_corrupt_and_unreadable() {
+        let _sandbox = crate::test_support::Sandbox::new();
         let id = format!("gr-test-{}", uuid::Uuid::new_v4().simple());
         let store = state::persistent_fixture(&id, &serde_json::Map::new());
         let snapshot = serde_json::json!({"id": id, "attempt": 1})

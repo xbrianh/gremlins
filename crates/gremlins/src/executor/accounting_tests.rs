@@ -325,7 +325,7 @@ async fn descendant_capture_is_live_isolated_and_resume_stable() {
     let child = "gr-a.group.1.scout";
     let nested = "gr-a.group.1.scout.inner.1.worker";
     let (dir, store) = seed(json!({}));
-    let (child_dir, child_store) = seed(json!({}));
+    let (child_dir, child_store) = dir.seed_sibling(json!({}));
     let collector = AccountingCollector::start(
         run,
         store.clone(),
