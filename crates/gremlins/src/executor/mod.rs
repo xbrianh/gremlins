@@ -17,20 +17,11 @@
 #[cfg(test)]
 pub(crate) use gremlin::accounting_test_support;
 
-use serde_json::{Map, Value};
 use thiserror::Error;
 
 use self::accounting::AccountingError;
 use crate::clients::backend::ClientError;
 use crate::executor::state::contracts::StateError;
-
-/// Read a string field from a JSON object, defaulting to `""`.
-pub(crate) fn str_field(map: &Map<String, Value>, field: &str) -> String {
-    map.get(field)
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string()
-}
 
 /// Byte-stable classification stored in a stage's bail record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -183,10 +174,6 @@ impl RunError {
             source: None,
         }
     }
-}
-
-pub(crate) fn stage_failed(stage: &str, error: impl ToString) -> RunError {
-    RunError::stage_failed(stage, error)
 }
 
 #[cfg(test)]

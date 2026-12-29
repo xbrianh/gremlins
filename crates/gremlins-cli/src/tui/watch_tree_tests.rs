@@ -584,10 +584,26 @@ async fn failed_tries_refresh() {
     )
     .unwrap();
     let (mut app, mut live) = fixture();
-    app.apply_watch_definition(true, "run", Ok(Box::new(definition)), store_queries::WatchHistory {
-            tries: Some(json!({"a/fork":{"group":"fork", "ordinal":1}, "b/fork":{"group":"fork", "ordinal":2}})),
+    app.apply_watch_definition(
+        true,
+        "run",
+        Ok(Box::new(definition)),
+        store_queries::WatchHistory {
+            tries: Some(vec![
+                gremlins::executor::gremlin::ParallelTry {
+                    path: vec!["a".into(), "fork".into()],
+                    group: "fork".into(),
+                    ordinal: 1,
+                },
+                gremlins::executor::gremlin::ParallelTry {
+                    path: vec!["b".into(), "fork".into()],
+                    group: "fork".into(),
+                    ordinal: 2,
+                },
+            ]),
             ..Default::default()
-        });
+        },
+    );
     let boundary = |run: &str| {
         json!({"ts":1,"seq":1,
             "corr_id":format!("r:{run}:s:x:x:inv:y:exec"),

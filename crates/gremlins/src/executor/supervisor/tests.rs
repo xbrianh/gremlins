@@ -680,8 +680,12 @@ async fn removal_waits_for_id_lock_runs_cleanup_and_publishes_once() {
     let workspace = sandbox.join("remove-workspace");
     std::fs::create_dir_all(&workspace).unwrap();
     let marker = sandbox.join("cleanup-observed-workspace");
-    let observation =
-        crate::executor::gremlin::Gremlin::arrange_serialized_removal(id, &workspace, &marker);
+    let observation = crate::executor::gremlin::Gremlin::arrange_serialized_removal(
+        id,
+        sandbox.path(),
+        &workspace,
+        &marker,
+    );
     let (subscription, mut events) = crate::events::subscribe_run(id);
     let lock = registry.acquire_id_lock(id).await;
     let request = serde_json::json!({"id": id, "purge": false});

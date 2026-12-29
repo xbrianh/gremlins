@@ -504,37 +504,6 @@ pub trait ArtifactRead: Send + Sync {
     ) -> Result<String, Box<dyn std::error::Error>>;
 }
 
-/// Shared text decoding for storage and executor-local artifact readers.
-pub(in crate::executor) fn decode_artifact_content(
-    bytes: Vec<u8>,
-    uri: &str,
-    json_path: Option<&str>,
-) -> Result<String, Box<dyn std::error::Error>> {
-    let text = String::from_utf8(bytes)
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-    log::debug!("content({:?}) read {} bytes", uri, text.len());
-    if let Some(jp) = json_path {
-        let mut data: serde_json::Value = serde_json::from_str(&text)?;
-        for segment in jp.split('.') {
-            data = data
-                .get(segment)
-                .ok_or_else(|| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::NotFound,
-                        format!("json path segment {segment:?} not found"),
-                    )
-                })?
-                .clone();
-        }
-        Ok(match data {
-            serde_json::Value::String(s) => s,
-            other => other.to_string(),
-        })
-    } else {
-        Ok(text)
-    }
-}
-
 // ---------------------------------------------------------------------------
 // StateStore trait — the unified storage backend seam
 // ---------------------------------------------------------------------------

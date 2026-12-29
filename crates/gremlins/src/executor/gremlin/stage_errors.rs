@@ -22,6 +22,29 @@ pub(super) fn suffix(checkpoint: &Map<String, Value>) -> Option<String> {
     }
 }
 
+pub(super) fn observe_detail<E>(
+    checkpoint: &Map<String, Value>,
+    diagnostic: impl FnOnce(&state::DiagnosticSlot) -> Result<Vec<u8>, E>,
+) -> Option<String> {
+    observe(checkpoint, diagnostic)?
+        .get("detail")?
+        .as_str()
+        .map(str::to_owned)
+}
+
+pub(super) fn observe<E>(
+    checkpoint: &Map<String, Value>,
+    diagnostic: impl FnOnce(&state::DiagnosticSlot) -> Result<Vec<u8>, E>,
+) -> Option<Map<String, Value>> {
+    let suffix = suffix(checkpoint)?;
+    let bytes = diagnostic(&state::DiagnosticSlot::new(&suffix)).ok()?;
+    decode(&bytes).ok()
+}
+
+fn decode(bytes: &[u8]) -> Result<Map<String, Value>, String> {
+    serde_json::from_slice(bytes).map_err(|error| error.to_string())
+}
+
 pub(in crate::executor) fn current(store: &dyn StateStore) -> Option<Map<String, Value>> {
     let suffix = current_suffix(store)?;
     read(store, &suffix).ok().flatten()
@@ -38,9 +61,7 @@ pub(in crate::executor) fn read(
         }
         Err(error) => return Err(error.to_string()),
     };
-    serde_json::from_slice(&bytes)
-        .map(Some)
-        .map_err(|error| error.to_string())
+    decode(&bytes).map(Some)
 }
 
 pub(in crate::executor) fn record(store: &dyn StateStore, class: &str, detail: &str) {

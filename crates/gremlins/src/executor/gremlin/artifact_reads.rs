@@ -1,8 +1,6 @@
 //! Published artifact selection on one retained backing.
 
-use crate::executor::state::contracts::{
-    decode_artifact_content, ArtifactRead, MissingArtifact, StateError, StateStore,
-};
+use crate::executor::state::contracts::{ArtifactRead, MissingArtifact, StateError, StateStore};
 use serde_json::{Map, Value};
 use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
@@ -34,17 +32,12 @@ pub(super) fn set_listed_keys(state: &mut Map<String, Value>, keys: BTreeSet<Str
     );
 }
 
-pub(crate) struct ArtifactReader<'a> {
+pub(in crate::executor) struct ArtifactReader<'a> {
     store: &'a dyn StateStore,
 }
 
 impl<'a> ArtifactReader<'a> {
-    #[cfg(not(test))]
     pub(in crate::executor) fn new(store: &'a dyn StateStore) -> Self {
-        Self { store }
-    }
-    #[cfg(test)]
-    pub(crate) fn new(store: &'a dyn StateStore) -> Self {
         Self { store }
     }
 
@@ -147,5 +140,36 @@ pub(in crate::executor) async fn optional_content(
         Ok(content) => Ok(Some(content)),
         Err(error) if error.is::<MissingArtifact>() => Ok(None),
         Err(error) => Err(error),
+    }
+}
+
+/// Decode artifact text and select optional dotted JSON content.
+pub(in crate::executor) fn decode_artifact_content(
+    bytes: Vec<u8>,
+    uri: &str,
+    json_path: Option<&str>,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let text = String::from_utf8(bytes)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    log::debug!("content({:?}) read {} bytes", uri, text.len());
+    if let Some(jp) = json_path {
+        let mut data: serde_json::Value = serde_json::from_str(&text)?;
+        for segment in jp.split('.') {
+            data = data
+                .get(segment)
+                .ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        format!("json path segment {segment:?} not found"),
+                    )
+                })?
+                .clone();
+        }
+        Ok(match data {
+            serde_json::Value::String(s) => s,
+            other => other.to_string(),
+        })
+    } else {
+        Ok(text)
     }
 }

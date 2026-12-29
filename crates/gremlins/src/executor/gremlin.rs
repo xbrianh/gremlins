@@ -31,17 +31,11 @@ const ACTIVE_INVOCATIONS: &str = "active_invocations";
 mod artifact_contract_tests;
 mod artifact_reads;
 pub(in crate::executor) use artifact_reads::optional_content;
-#[cfg(not(test))]
-pub(in crate::executor) use artifact_reads::ArtifactReader;
-#[cfg(test)]
-pub(crate) use artifact_reads::ArtifactReader;
+pub(in crate::executor) use artifact_reads::{decode_artifact_content, ArtifactReader};
 mod binding_edits;
 #[cfg(test)]
 use binding_edits::prepare_binding_namespace;
-#[cfg(not(test))]
 pub(in crate::executor) use binding_edits::publish_bytes;
-#[cfg(test)]
-pub(crate) use binding_edits::publish_bytes;
 #[cfg(test)]
 use binding_edits::publish_file;
 #[cfg(not(test))]
@@ -77,10 +71,7 @@ mod selected_history_tests;
 #[cfg(test)]
 mod selected_reopen_tests;
 #[cfg(test)]
-pub(in crate::executor) use parallel_run_fixtures::{
-    assert_saved_child_index, assert_saved_loop, assert_terminal_cursor, inner_done_published,
-    outer_done_published, stopped_parallel_frame, write_invalid_checkpoint_json,
-};
+pub(in crate::executor) use parallel_run_fixtures::write_invalid_checkpoint_json;
 #[cfg(test)]
 mod attempt_fixtures;
 #[cfg(test)]
@@ -115,6 +106,7 @@ pub(in crate::executor) use launch::{PreparedPipeline, ReadyPipeline};
 mod orphan_stop;
 pub(in crate::executor) use orphan_stop::PersistedStop;
 mod progress;
+pub use progress::ParallelTry;
 mod projection;
 #[cfg(test)]
 mod supervisor_fixtures;
@@ -153,7 +145,7 @@ pub(in crate::executor) use resume::RewindSeed;
 pub use snapshot::DefinitionSnapshotError;
 pub use status::{list_runs, ActiveInvocation, GremlinStatus, RunListing};
 pub use view::GremlinView;
-pub(in crate::executor) use workspace::{ChildResult, TerminalCursorObservation};
+pub(in crate::executor) use workspace::ChildResult;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -173,11 +165,11 @@ use crate::executor::chat_conversation::{
     chat_turn_from_stage_name, clear_chat_turn_artifact, finalize_chat_conversation_turn,
 };
 use crate::executor::run::RunCompletion;
+#[cfg(test)]
 use crate::executor::state;
 use crate::executor::state::contracts::{
-    ArtifactRead, CheckpointSnapshot, CheckpointWrite, MarkerSlot, StateError, StateStore,
+    ArtifactRead, CheckpointWrite, MarkerSlot, StateError, StateStore,
 };
-use crate::executor::str_field;
 use crate::executor::RunError;
 use crate::model_uri::ModelURI;
 use crate::schemas::bootstrap::Bootstrap;
@@ -189,42 +181,6 @@ fn strict_checkpoint(store: &dyn StateStore) -> Result<Map<String, Value>, State
 /// Read for status display, returning an empty map when the checkpoint can't be read.
 fn status_checkpoint(store: &dyn StateStore) -> Map<String, Value> {
     strict_checkpoint(store).unwrap_or_default()
-}
-
-fn confirmed_checkpoint(
-    id: &GremlinId,
-    snapshot: &CheckpointSnapshot,
-) -> Result<Map<String, Value>, String> {
-    struct Object;
-    impl<'de> serde::de::Visitor<'de> for Object {
-        type Value = Map<String, Value>;
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("a checkpoint object with one identity field")
-        }
-        fn visit_map<A: serde::de::MapAccess<'de>>(
-            self,
-            mut source: A,
-        ) -> Result<Self::Value, A::Error> {
-            let mut object = Map::new();
-            while let Some((key, value)) = source.next_entry::<String, Value>()? {
-                if key == "id" && object.contains_key(&key) {
-                    return Err(serde::de::Error::custom("duplicate checkpoint identity"));
-                }
-                object.insert(key, value);
-            }
-            Ok(object)
-        }
-    }
-    use serde::de::Deserializer;
-    let mut decoder = serde_json::Deserializer::from_slice(snapshot.bytes());
-    let object = (&mut decoder)
-        .deserialize_map(Object)
-        .map_err(|e| e.to_string())?;
-    decoder.end().map_err(|e| e.to_string())?;
-    match object.get("id").and_then(Value::as_str) {
-        Some(recorded) if !recorded.is_empty() && recorded == id.as_str() => Ok(object),
-        _ => Err("checkpoint does not unambiguously identify the requested gremlin".into()),
-    }
 }
 
 fn discard_failed_initial_checkpoint(
@@ -241,7 +197,7 @@ fn discard_failed_initial_checkpoint(
                 continue;
             }
         };
-        match confirmed_checkpoint(id, candidate.checkpoint()) {
+        match discovery::confirmed_checkpoint(id, candidate.checkpoint()) {
             Ok(object) if &object == initial => matches.push(candidate),
             Ok(_) => {}
             Err(error) => log::warn!("gremlin {id}: retained unconfirmed creation: {error}"),
@@ -256,30 +212,11 @@ fn discard_failed_initial_checkpoint(
     }
 }
 
-type ConfirmedStore = (Box<dyn StateStore + Send + Sync>, Map<String, Value>);
-
-fn confirmed_store(id: &GremlinId) -> Result<ConfirmedStore, RunError> {
-    for candidate in state::open_candidates(id.as_str()) {
-        let candidate = match candidate {
-            Ok(candidate) => candidate,
-            Err(error) => {
-                log::warn!("gremlin {id}: unsafe purge observation: {error}");
-                continue;
-            }
-        };
-        match confirmed_checkpoint(id, candidate.checkpoint()) {
-            Ok(raw) => {
-                let store = candidate.into_store();
-                return Ok((store, raw));
-            }
-            Err(error) => log::warn!("gremlin {id}: retained ambiguous namespace: {error}"),
-        }
-    }
-    log::warn!("gremlin {id}: no confirmed namespace for purge");
-    Err(RunError::Message(format!(
-        "no state directory for {:?}",
-        id.as_str()
-    )))
+fn str_field(map: &Map<String, Value>, field: &str) -> String {
+    map.get(field)
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned()
 }
 
 fn scalar_string(value: Option<&Value>) -> String {
@@ -395,11 +332,6 @@ fn check_gremlin_id(id: &str) -> Result<(), StateError> {
     } else {
         Err(StateError::Other(format!("invalid gremlin id {id:?}")))
     }
-}
-
-#[cfg(feature = "store-test-support")]
-pub(crate) fn check_fixture_gremlin_id(id: &str) -> Result<(), StateError> {
-    check_gremlin_id(id)
 }
 
 /// Run-owned settings and environment needed by the run loop.
@@ -619,18 +551,6 @@ impl Gremlin {
 
     pub(in crate::executor) fn assert_materialized_unchanged(&self) -> impl Fn(&Self) + 'static {
         materialized_equality(history::materialize(self.state.as_ref()).unwrap())
-    }
-
-    pub(in crate::executor) fn assert_materialized_recovery_unchanged(
-        &self,
-    ) -> impl Fn(&Self) + 'static {
-        let mut baseline = history::materialize(self.state.as_ref()).unwrap();
-        baseline.remove("progress_history");
-        move |worker| {
-            let mut recovered = history::materialize(worker.state.as_ref()).unwrap();
-            recovered.remove("progress_history");
-            assert_eq!(recovered, baseline);
-        }
     }
 
     pub(in crate::executor) async fn assert_artifact_registered(&self, key: &str, expected: bool) {
@@ -1271,14 +1191,11 @@ impl Gremlin {
 
     /// Read metadata without loading the definition or initializing the runtime.
     pub fn status_view(&self) -> GremlinStatus {
-        let mut view = GremlinStatus::persisted(
+        GremlinStatus::persisted(
             self.id.as_str(),
             &status_checkpoint(self.state.as_ref()),
             self.state.as_ref(),
-        );
-        view.workdir = self.workdir().map(Path::to_path_buf).unwrap_or_default();
-        view.bail_info = stage_errors::current(self.state.as_ref());
-        view
+        )
     }
 
     pub(in crate::executor) fn observed_usage(&self) -> RunUsage {
@@ -1405,7 +1322,7 @@ impl Gremlin {
 
     fn open_confirmed(id: &str) -> Result<Gremlin, RunError> {
         let requested = validate_gremlin_id(id).map_err(RunError::Message)?;
-        let (store, raw) = confirmed_store(&requested)?;
+        let (store, raw) = discovery::confirmed_store(&requested)?;
         let stage_inputs = raw.get("stage_inputs").cloned();
         let mut gremlin = Self::assemble_reopened(id, store, raw.clone(), stage_inputs)?;
         let attachment = snapshot::read(gremlin.state.as_ref())
@@ -1417,7 +1334,10 @@ impl Gremlin {
             );
         }
         if !gremlin.clean_cmds().is_empty() {
-            match scripts::materialize_confirmed_scripts(gremlin.state.as_ref()) {
+            match scripts::materialize_scripts_with(gremlin.state.as_ref(), |parent| {
+                let id = validate_gremlin_id(parent).map_err(RunError::Message)?;
+                discovery::confirmed_store(&id).map(|(store, _)| store)
+            }) {
                 Ok(scripts) => gremlin.scripts = Some(scripts),
                 Err(error) => {
                     log::warn!("gremlin {requested}: could not load cleanup scripts: {error}");
@@ -2412,7 +2332,12 @@ mod tests {
         let attempt = super::Attempt::select(&id);
         attempt.assert_worker_backing(created.state.as_ref());
         let checkpoint = attempt.record_bytes();
-        let repeated_requested = format!(r#"{{"id":"foreign","id":"{id}"}}"#);
+        let repeated_requested = format!(
+            r#"{{"id":"foreign",{}"#,
+            String::from_utf8(checkpoint.clone())
+                .unwrap()
+                .trim_start_matches('{')
+        );
         let confirmed = [2, 3].map(|number| state::seed_attempt(&id, number, &checkpoint));
         let ambiguous: [(u32, &[u8]); 4] = [
             (4, b"{malformed"),
@@ -2438,6 +2363,7 @@ mod tests {
         let registry = Arc::new(RunRegistry::new(shutdown_tx));
         registry.remove_run(&id, true).await.unwrap();
 
+        assert!(GremlinView::from(&id).is_err());
         attempt.assert_removed();
         let remaining = state::attempt_keys(&id);
         assert!(confirmed.iter().all(|key| !remaining.contains(key)));

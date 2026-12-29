@@ -1455,12 +1455,40 @@ async fn compacted_skills_remain_recallable_after_restore() {
     )
     .await
     .unwrap();
-    let (history, _, retained) = restore_chat_snapshot(
-        &crate::executor::gremlin::ArtifactReader::new(store.as_ref()),
-        2,
-    )
-    .await
-    .unwrap();
+    struct ConversationReader<'a>(&'a dyn crate::executor::state::contracts::StateStore);
+
+    #[async_trait::async_trait]
+    impl crate::executor::state::contracts::ArtifactRead for ConversationReader<'_> {
+        async fn contains(
+            &self,
+            key: &str,
+        ) -> Result<bool, crate::executor::state::contracts::StateError> {
+            Ok(self
+                .0
+                .regular_artifacts(&[key.to_owned()])
+                .await
+                .map_err(|error| {
+                    crate::executor::state::contracts::StateError::Other(error.to_string())
+                })?
+                .contains(key))
+        }
+
+        async fn content(
+            &self,
+            uri: &str,
+            json_path: Option<&str>,
+        ) -> Result<String, Box<dyn std::error::Error>> {
+            assert!(
+                json_path.is_none(),
+                "conversation reads do not select JSON paths"
+            );
+            Ok(String::from_utf8(self.0.read_artifact(uri).await?)?)
+        }
+    }
+
+    let (history, _, retained) = restore_chat_snapshot(&ConversationReader(store.as_ref()), 2)
+        .await
+        .unwrap();
     let mut restored =
         StandardConversation::new("Continue the work", false, Some(history), None, limits);
     for item in retained {

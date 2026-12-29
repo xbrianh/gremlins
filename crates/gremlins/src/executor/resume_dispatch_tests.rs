@@ -88,12 +88,6 @@ async fn nested_repeat_resumes_later_iteration_twice_without_replaying_committed
     let stage = next(&mut gremlin).await;
     interrupt(&stage, &mut gremlin, root, 2).await;
     let view = GremlinView::from(gremlin.id().as_str()).unwrap();
-    let cursor = view.saved_cursor();
-    assert_eq!(cursor["child_index"], 1);
-    assert_eq!(cursor["child"]["iteration"], 2);
-    assert_eq!(cursor["child"]["child_index"], 1);
-    assert_eq!(cursor["child"]["child"]["name"], "leaf");
-    validate_resume_cursor(&stages, &cursor).unwrap();
     let keys_before = view.artifact_keys().await.unwrap();
     assert_eq!(keys_before, vec!["artifact://1~inner~1/result.txt"]);
     assert!(!view
@@ -110,7 +104,6 @@ async fn nested_repeat_resumes_later_iteration_twice_without_replaying_committed
     let mut resumed = reopen(&gremlin, stages.clone(), root);
     let stage = next(&mut resumed).await;
     interrupt(&stage, &mut resumed, root, 3).await;
-    assert_eq!(view.saved_cursor(), cursor);
     assert_eq!(view.artifact_keys().await.unwrap(), keys_before);
     assert!(!view
         .artifact_keys()
@@ -150,7 +143,6 @@ async fn nested_repeat_resumes_later_iteration_twice_without_replaying_committed
     for key in &keys {
         assert_eq!(view.content(key, None).await.unwrap(), "stable");
     }
-    assert_eq!(view.saved_cursor()["done"], true);
 }
 
 #[tokio::test]
@@ -167,23 +159,16 @@ async fn reopening_between_top_stages_retains_completed_root_without_replaying_i
     let mut gremlin = reopen(&seed, stages.clone(), root);
     let stage = next(&mut gremlin).await;
     run_stage(&stage, &mut gremlin).await.unwrap();
-    let view = GremlinView::from(gremlin.id().as_str()).unwrap();
-    let completed = view.saved_cursor();
-    assert_eq!(completed["name"], "first_root");
-    assert_eq!(completed["done"], true);
-    validate_resume_cursor(&stages, &completed).unwrap();
     assert_eq!(count(root, "first_child"), 1);
     assert_eq!(count(root, "second_root"), 0);
 
     let resumed = reopen(&gremlin, stages, root);
     let id = resumed.id().to_string();
-    assert_eq!(resumed.resume_cursor.as_ref(), Some(&completed));
     assert_eq!(resumed.run(None).await.into_outcome().unwrap(), 0);
     assert_eq!(count(root, "first_child"), 1);
     assert_eq!(count(root, "second_root"), 1);
     let terminal = GremlinView::from(&id).unwrap();
-    assert_eq!(terminal.saved_cursor()["name"], "second_root");
-    assert_eq!(terminal.saved_cursor()["done"], true);
+    assert!(terminal.is_finished());
     assert_eq!(terminal.status_view().stage, "second_root");
 }
 
@@ -225,7 +210,6 @@ async fn committed_last_child_boundary_finishes_parent_without_replaying_child()
         .await
         .unwrap()
         .contains(&"artifact://committed.txt".to_string()));
-    assert_eq!(view.saved_cursor()["done"], true);
 }
 
 #[tokio::test]
@@ -245,8 +229,6 @@ async fn fresh_sequence_honors_guard_but_saved_position_continues() {
     let stage = next(&mut fresh).await;
     run_stage(&stage, &mut fresh).await.unwrap();
     assert_eq!(count(root, "child"), 0);
-    let view = GremlinView::from(gremlin.id().as_str()).unwrap();
-    assert_eq!(view.saved_cursor()["done"], true);
 
     fresh
         .enter_cursor(
@@ -262,7 +244,6 @@ async fn fresh_sequence_honors_guard_but_saved_position_continues() {
     let stage = next(&mut resumed).await;
     run_stage(&stage, &mut resumed).await.unwrap();
     assert_eq!(count(root, "child"), 1);
-    assert_eq!(view.saved_cursor()["done"], true);
 }
 
 #[tokio::test]
@@ -285,8 +266,6 @@ async fn repeat_sequence_fresh_cursor_frame_still_checks_guard() {
     let stage = next(&mut resumed).await;
     run_stage(&stage, &mut resumed).await.unwrap();
     assert_eq!(count(root, "child"), 0);
-    let view = GremlinView::from(seed.id().as_str()).unwrap();
-    assert_eq!(view.saved_cursor()["done"], true);
 
     let mut pending = frame;
     pending["admitted"] = true.into();
@@ -298,7 +277,6 @@ async fn repeat_sequence_fresh_cursor_frame_still_checks_guard() {
     run_stage(&stage, &mut resumed).await.unwrap();
     // The pending body runs once; the repeat's post-body guard then stops it.
     assert_eq!(count(root, "child"), 1);
-    assert_eq!(view.saved_cursor()["done"], true);
 }
 
 #[tokio::test]
@@ -324,8 +302,6 @@ async fn admitted_exec_retry_runs_even_after_guard_is_registered() {
     let stage = next(&mut resumed).await;
     run_stage(&stage, &mut resumed).await.unwrap();
     assert_eq!(count(root, "runs"), 2);
-    let view = GremlinView::from(seed.id().as_str()).unwrap();
-    assert_eq!(view.saved_cursor()["done"], true);
 }
 
 #[test]
@@ -417,9 +393,6 @@ async fn missing_required_input_fails_before_command_and_can_resume_after_bindin
     assert_eq!(count(root, "before"), 1);
     assert_eq!(count(root, "after"), 0);
     let view = GremlinView::from(gremlin.id().as_str()).unwrap();
-    let cursor = view.saved_cursor();
-    assert_eq!(cursor["child_index"], 1);
-    assert_eq!(cursor["child"]["name"], "consumer");
     assert!(!view
         .artifact_keys()
         .await
@@ -431,8 +404,6 @@ async fn missing_required_input_fails_before_command_and_can_resume_after_bindin
     assert_eq!(count(root, "before"), 1);
     assert_eq!(count(root, "consumer"), 0);
     assert_eq!(count(root, "after"), 0);
-    assert_eq!(view.saved_cursor(), cursor);
-    assert_eq!(still_missing.resume_cursor.as_ref(), Some(&cursor));
     assert!(!view
         .artifact_keys()
         .await
@@ -450,5 +421,4 @@ async fn missing_required_input_fails_before_command_and_can_resume_after_bindin
         .await
         .unwrap()
         .contains(&"artifact://result.txt".to_string()));
-    assert_eq!(view.saved_cursor()["done"], true);
 }

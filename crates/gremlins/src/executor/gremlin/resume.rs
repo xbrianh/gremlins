@@ -4,13 +4,14 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
+use super::str_field;
 use super::{history, stage_errors, validate_gremlin_id, Gremlin};
 use crate::config;
 use crate::definition::StaticDefinition;
 use crate::executor::checkout::Checkout;
 use crate::executor::state;
 use crate::executor::state::contracts::{ArtifactRead, SuccessorWrite};
-use crate::executor::{str_field, RunError};
+use crate::executor::RunError;
 use crate::stage_spec::node::StageSpec;
 
 /// A validated branch seed. Only the resume owner interprets its payload.
@@ -451,14 +452,8 @@ fn snapshot_has_bail(
 }
 
 fn load_definition_snapshot(gremlin: &Gremlin) -> Result<StaticDefinition, String> {
-    let bytes = super::snapshot::read(gremlin.state.as_ref()).map_err(|e| {
-        format!(
-            "gremlin {}: failed to read definition snapshot: {e}",
-            gremlin.id()
-        )
-    })?;
-    StaticDefinition::from_expanded_bytes(&bytes)
-        .map_err(|e| format!("gremlin {}: invalid definition snapshot: {e}", gremlin.id()))
+    super::snapshot::load(gremlin.state.as_ref())
+        .map_err(|error| format!("gremlin {}: {error}", gremlin.id()))
 }
 
 #[cfg(test)]

@@ -749,7 +749,7 @@ impl App {
         &mut self,
         subscription_ok: bool,
         id: &str,
-        result: Result<Option<serde_json::Value>, String>,
+        result: Result<Option<Vec<gremlins::executor::gremlin::ParallelTry>>, String>,
     ) {
         if !subscription_ok || self.watch_following.as_deref() != Some(id) {
             return;

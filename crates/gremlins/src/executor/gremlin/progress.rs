@@ -10,6 +10,30 @@ use crate::executor::state::contracts::{
 };
 use futures::future::Either;
 
+/// A recorded parallel-group occurrence at its structural stage path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParallelTry {
+    pub path: Vec<String>,
+    pub group: String,
+    pub ordinal: u64,
+}
+
+pub(super) fn parallel_tries(state: &Map<String, Value>) -> Option<Vec<ParallelTry>> {
+    let entries = state.get("parallel_tries")?.as_object()?;
+    Some(
+        entries
+            .iter()
+            .filter_map(|(path, entry)| {
+                Some(ParallelTry {
+                    path: path.split('/').map(str::to_owned).collect(),
+                    group: entry.get("group")?.as_str()?.to_owned(),
+                    ordinal: entry.get("ordinal")?.as_u64()?,
+                })
+            })
+            .collect(),
+    )
+}
+
 pub(in crate::executor) enum PublicationBatch {
     Primitive {
         outputs: Vec<(String, PathBuf)>,
@@ -198,122 +222,6 @@ impl Gremlin {
 
     pub(in crate::executor) fn complete_cursor(&self, path: &[String]) -> Result<(), StateError> {
         self.commit_cursor_change(|current| Ok(((), plan_completion(current, path, Vec::new())?)))
-    }
-
-    #[cfg(test)]
-    fn observe_cursor_completion(
-        &self,
-    ) -> Result<(CheckpointSnapshot, Map<String, Value>), StateError> {
-        let snapshot = self.state.as_ref().read_checkpoint()?;
-        let tree = snapshot.decode_object()?;
-        Ok((snapshot, tree))
-    }
-
-    #[cfg(test)]
-    pub(in crate::executor) fn saved_cursor(&self) -> Option<Value> {
-        let (_, mut state) = self
-            .observe_cursor_completion()
-            .expect("read and decode worker checkpoint");
-        state.remove("cursor").filter(|cursor| !cursor.is_null())
-    }
-
-    #[cfg(test)]
-    pub(in crate::executor) fn assert_saved_parallel_tries(&self, expected: Value) {
-        let (_, mut state) = self
-            .observe_cursor_completion()
-            .expect("read and decode worker checkpoint");
-        let tries = state
-            .remove("parallel_tries")
-            .expect("worker checkpoint must contain parallel tries");
-        assert_eq!(tries, expected);
-    }
-
-    #[cfg(test)]
-    pub(in crate::executor) fn recorded_branch_child_id(&self, name: &str) -> String {
-        let (_, state) = self
-            .observe_cursor_completion()
-            .expect("read and decode worker checkpoint");
-        Self::branch_child_id(Self::recorded_root_branch(&state, name))
-    }
-
-    #[cfg(test)]
-    fn recorded_root_branch<'a>(
-        state: &'a Map<String, Value>,
-        name: &str,
-    ) -> &'a Map<String, Value> {
-        state
-            .get("cursor")
-            .and_then(Value::as_object)
-            .and_then(|cursor| cursor.get("branches"))
-            .and_then(Value::as_object)
-            .and_then(|branches| branches.get(name))
-            .and_then(Value::as_object)
-            .expect("missing or malformed root branch")
-    }
-
-    #[cfg(test)]
-    fn branch_child_id(branch: &Map<String, Value>) -> String {
-        branch
-            .get("cursor_run_id")
-            .and_then(Value::as_str)
-            .expect("root branch must record a string child ID")
-            .to_owned()
-    }
-
-    #[cfg(test)]
-    pub(in crate::executor) fn assert_recorded_parallel_try_ordinal(
-        &self,
-        scope: &str,
-        expected: u64,
-    ) {
-        let (_, state) = self
-            .observe_cursor_completion()
-            .expect("read and decode worker checkpoint");
-        let ordinal = state
-            .get("parallel_tries")
-            .and_then(Value::as_object)
-            .and_then(|tries| tries.get(scope))
-            .and_then(Value::as_object)
-            .and_then(|record| record.get("ordinal"))
-            .expect("missing or malformed scoped parallel try ordinal");
-        assert_eq!(ordinal, &Value::from(expected));
-    }
-
-    #[cfg(test)]
-    pub(in crate::executor) fn recorded_branch_preservation(
-        &self,
-        name: &str,
-    ) -> (String, impl FnOnce(&Gremlin) + 'static) {
-        let (_, state) = self
-            .observe_cursor_completion()
-            .expect("read and decode worker checkpoint");
-        let branch = Self::recorded_root_branch(&state, name).clone();
-        let id = Self::branch_child_id(&branch);
-        let name = name.to_owned();
-        (id, move |gremlin| {
-            let (_, state) = gremlin
-                .observe_cursor_completion()
-                .expect("read and decode worker checkpoint");
-            assert_eq!(Self::recorded_root_branch(&state, &name), &branch);
-        })
-    }
-
-    #[cfg(test)]
-    pub(in crate::executor) fn assert_branch_unfinished(&self, name: &str) {
-        let (_, state) = self
-            .observe_cursor_completion()
-            .expect("read and decode worker checkpoint");
-        let branch = state
-            .get("cursor")
-            .and_then(|cursor| cursor.get("branches"))
-            .and_then(|branches| branches.get(name))
-            .and_then(Value::as_object)
-            .expect("missing or malformed root branch");
-        assert_eq!(
-            branch.get("done"),
-            Some(&Value::Bool(false)),
-            "parent accounting must flush before publishing the branch as done"
-        );
     }
 
     pub(in crate::executor) fn enter_cursor(

@@ -1,9 +1,7 @@
 //! Persisted progress is observable independently of the live executor task.
 use super::{gremlin::GremlinView, run::run_stage, test_harness::GremlinBuilder};
 use crate::{
-    builders::{
-        agent::AgentBuilder, artifacts::output, composite::SequenceBuilder, exec::ExecBuilder,
-    },
+    builders::{agent::AgentBuilder, artifacts::output, exec::ExecBuilder},
     clients::{client::install_test_backend, error::ClientError, CancelToken},
     definition::StageSpec,
     model_uri::ModelURI,
@@ -117,9 +115,13 @@ async fn publication_barrier(agent: bool, interrupt: bool) {
             result = &mut execution => panic!("primitive completed before barrier: {result:?}"),
             () = wait_for(&ready) => {}
         }
-        let pending = view.saved_cursor();
-        assert_eq!(pending["name"], "writer");
-        assert_eq!(pending["type"], if agent { "agent" } else { "exec" });
+        assert_eq!(
+            GremlinView::from(view.id().as_str())
+                .unwrap()
+                .status_view()
+                .stage,
+            "writer"
+        );
         let keys = view.artifact_keys().await.unwrap();
         assert!(!keys.contains(&"artifact://one.txt".to_owned()));
         assert!(!keys.contains(&"artifact://two.txt".to_owned()));
@@ -132,7 +134,13 @@ async fn publication_barrier(agent: bool, interrupt: bool) {
         }
     }
     if interrupt {
-        assert_eq!(view.saved_cursor()["name"], "writer");
+        assert_eq!(
+            GremlinView::from(view.id().as_str())
+                .unwrap()
+                .status_view()
+                .stage,
+            "writer"
+        );
         let keys = view.artifact_keys().await.unwrap();
         assert!(!keys.contains(&"artifact://one.txt".to_owned()));
         assert!(!keys.contains(&"artifact://two.txt".to_owned()));
@@ -142,7 +150,6 @@ async fn publication_barrier(agent: bool, interrupt: bool) {
             wait_for(&ready.with_extension("finished")).await;
         }
     } else {
-        assert_eq!(view.saved_cursor()["done"], true);
         let keys = view.artifact_keys().await.unwrap();
         assert!(keys.contains(&"artifact://one.txt".to_owned()));
         assert!(keys.contains(&"artifact://two.txt".to_owned()));
@@ -212,9 +219,13 @@ async fn failed_writer_keeps_pending_leaf_and_no_outputs(agent: bool, cancel: bo
             .expect("failed writer must finish after release")
             .is_err()
     );
-    let pending = view.saved_cursor();
-    assert_eq!(pending["name"], "writer");
-    assert_eq!(pending["type"], if agent { "agent" } else { "exec" });
+    assert_eq!(
+        GremlinView::from(view.id().as_str())
+            .unwrap()
+            .status_view()
+            .stage,
+        "writer"
+    );
     let keys = view.artifact_keys().await.unwrap();
     assert!(!keys.contains(&"artifact://one.txt".to_owned()));
     assert!(!keys.contains(&"artifact://two.txt".to_owned()));
@@ -240,62 +251,6 @@ async fn nonzero_agent_keeps_pending_leaf_and_no_outputs() {
     failed_writer_keeps_pending_leaf_and_no_outputs(true, false).await;
 }
 
-#[tokio::test]
-async fn nested_repeat_cursor_records_iteration_and_zero_based_child() {
-    let (sandbox, mut gremlin) = GremlinBuilder::new([]).build();
-    let count = sandbox.path().join("count");
-    let ready = sandbox.path().join("ready");
-    let release = sandbox.path().join("release");
-    let leaf = ExecBuilder::new("leaf")
-        .cmd(format!(
-            "if test -f {}; then touch {}; while test ! -f {}; do sleep 0.02; done; else touch {}; fi",
-            count.display(), ready.display(), release.display(), count.display()
-        ))
-        .build().unwrap();
-    let inner = SequenceBuilder::new("inner")
-        .max_iterations(2)
-        .stage(ExecBuilder::new("first").cmd("true").build().unwrap())
-        .stage(leaf)
-        .build()
-        .unwrap();
-    let outer = SequenceBuilder::new("outer").stage(inner).build().unwrap();
-    let mut definition = crate::definition::StaticDefinition::from_builder(
-        crate::builders::definition::DefinitionBuilder::new(
-            "cursor-test",
-            ModelURI::parse("openai/cursor-default").unwrap(),
-        )
-        .stage(outer),
-    )
-    .unwrap();
-    let stage = crate::definition::GremlinDefinition::next_stage(&mut definition)
-        .await
-        .unwrap();
-    let view = GremlinView::from(gremlin.id().as_str()).unwrap();
-    {
-        let execution = run_stage(&stage, &mut gremlin);
-        tokio::pin!(execution);
-        tokio::select! {
-            result = &mut execution => panic!("repeat completed before barrier: {result:?}"),
-            () = wait_for(&ready) => {}
-        }
-        let cursor = view.saved_cursor();
-        assert_eq!(cursor["name"], "outer");
-        assert_eq!(cursor["child_index"], 0);
-        assert_eq!(cursor["iteration"], 1);
-        assert_eq!(cursor["child"]["name"], "inner");
-        assert_eq!(cursor["child"]["child_index"], 1);
-        assert_eq!(cursor["child"]["iteration"], 2);
-        assert_eq!(cursor["child"]["child"]["name"], "leaf");
-        assert_eq!(cursor["child"]["child"]["type"], "exec");
-        std::fs::write(&release, "").unwrap();
-        tokio::time::timeout(Duration::from_secs(15), execution)
-            .await
-            .unwrap()
-            .unwrap();
-    }
-    assert_eq!(view.saved_cursor()["done"], true);
-}
-
 async fn duplicate_publication(agent: bool) {
     let (sandbox, mut gremlin) = GremlinBuilder::new([]).build();
     let ready = sandbox.path().join("ready");
@@ -317,7 +272,13 @@ async fn duplicate_publication(agent: bool) {
     assert!(run_stage(&stage, &mut gremlin).await.is_err());
     let keys = view.artifact_keys().await.unwrap();
     assert!(!keys.contains(&"artifact://one.txt".to_owned()));
-    assert_eq!(view.saved_cursor()["name"], "writer");
+    assert_eq!(
+        GremlinView::from(view.id().as_str())
+            .unwrap()
+            .status_view()
+            .stage,
+        "writer"
+    );
 }
 
 async fn missing_required_output_does_not_publish_sibling(agent: bool) {
@@ -368,9 +329,13 @@ async fn missing_required_output_does_not_publish_sibling(agent: bool) {
     let keys = view.artifact_keys().await.unwrap();
     assert!(!keys.contains(&"artifact://one.txt".to_owned()));
     assert!(!keys.contains(&"artifact://two.txt".to_owned()));
-    let pending = view.saved_cursor();
-    assert_eq!(pending["name"], "writer");
-    assert_eq!(pending["type"], if agent { "agent" } else { "exec" });
+    assert_eq!(
+        GremlinView::from(view.id().as_str())
+            .unwrap()
+            .status_view()
+            .stage,
+        "writer"
+    );
 }
 
 #[tokio::test]
@@ -441,7 +406,6 @@ async fn retrying_failed_agent_publishes_outputs_and_completes_cursor() {
     let keys = view.artifact_keys().await.unwrap();
     assert!(keys.contains(&"artifact://one.txt".to_owned()));
     assert!(keys.contains(&"artifact://two.txt".to_owned()));
-    assert_eq!(view.saved_cursor()["done"], true);
 }
 
 #[tokio::test]

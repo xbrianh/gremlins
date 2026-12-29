@@ -8,6 +8,7 @@ mod models;
 mod refresh;
 mod tasks;
 mod usage;
+use gremlins::executor::gremlin::ParallelTry;
 use tasks::{Task, Tasks};
 pub(crate) mod view;
 
@@ -477,17 +478,16 @@ impl StageTree {
     }
 
     /// Install persisted parallel-group metadata and retry unresolved children.
-    pub(crate) fn set_tries(&mut self, tries: Option<&Value>) {
+    pub(crate) fn set_tries(&mut self, tries: Option<&Vec<ParallelTry>>) {
         self.tries = tries
-            .and_then(Value::as_object)
             .into_iter()
             .flatten()
-            .filter_map(|(usage, entry)| {
-                Some((
-                    usage.replace('/', &HIERARCHY_SEPARATOR.to_string()),
-                    entry.get("group")?.as_str()?.to_owned(),
-                    entry.get("ordinal")?.as_u64()?,
-                ))
+            .map(|entry| {
+                (
+                    entry.path.join(&HIERARCHY_SEPARATOR.to_string()),
+                    entry.group.clone(),
+                    entry.ordinal,
+                )
             })
             .collect();
         self.wants_tries = false;
@@ -498,7 +498,7 @@ impl StageTree {
 
     pub(crate) fn refresh_tries(
         &mut self,
-        result: Result<Option<Value>, String>,
+        result: Result<Option<Vec<ParallelTry>>, String>,
     ) -> Result<(), String> {
         match result {
             Ok(tries) => self.set_tries(tries.as_ref()),
@@ -2666,10 +2666,18 @@ mod tests {
         tree.observe(&boundary("A.fork.2.x", "x", true));
         assert!(!tree.rows.iter().any(|row| row.kind == RowKind::Child));
         assert!(tree.take_tries_request());
-        tree.set_tries(Some(&json!({
-            "a/fork": {"scope":"s","attempt":"t","group":"fork","ordinal":1},
-            "b/fork": {"scope":"s","attempt":"t","group":"fork","ordinal":2},
-        })));
+        tree.set_tries(Some(&vec![
+            ParallelTry {
+                path: vec!["a".into(), "fork".into()],
+                group: "fork".into(),
+                ordinal: 1,
+            },
+            ParallelTry {
+                path: vec!["b".into(), "fork".into()],
+                group: "fork".into(),
+                ordinal: 2,
+            },
+        ]));
         let paths: Vec<_> = tree.rows.iter().map(|row| row.path.as_str()).collect();
         assert_eq!(paths, ["", "a", "a.fork", "b", "b.fork", "A.fork.2.x"]);
         tree.observe(&boundary("A.fork.1.y", "x", true));

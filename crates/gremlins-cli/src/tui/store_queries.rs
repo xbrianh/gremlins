@@ -4,7 +4,7 @@ use std::{
     panic::{catch_unwind, UnwindSafe},
 };
 
-use gremlins::executor::gremlin::{list_runs, GremlinView, RunListing, RunUsage};
+use gremlins::executor::gremlin::{list_runs, GremlinView, ParallelTry, RunListing, RunUsage};
 use serde_json::Value;
 use tokio::sync::mpsc;
 
@@ -56,7 +56,7 @@ pub(super) enum ResultEvent {
     WatchTries {
         subscription: u64,
         id: String,
-        result: Result<Option<Value>, String>,
+        result: Result<Option<Vec<ParallelTry>>, String>,
     },
     Output {
         target: Target,
@@ -117,7 +117,7 @@ pub(super) fn read_watch_usage(
 
 #[derive(Debug, Default)]
 pub(crate) struct WatchHistory {
-    pub tries: Option<Value>,
+    pub tries: Option<Vec<ParallelTry>>,
     pub statuses: super::stage_tree::TreeStatuses,
 }
 

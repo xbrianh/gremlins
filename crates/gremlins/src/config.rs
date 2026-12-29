@@ -1653,12 +1653,6 @@ fn resolve_project_overlay_dir(overrides: Option<&PathOverrides>, project_root: 
 // Public entry points — use the process-global config's overrides
 // ---------------------------------------------------------------------------
 
-/// Return the configured state root without creating it.
-pub(crate) fn state_root_path() -> PathBuf {
-    let overrides = get_global().map(|c| c.path_overrides().clone());
-    resolve_state_root_path(overrides.as_ref())
-}
-
 pub fn state_root() -> PathBuf {
     let overrides = get_global().map(|c| c.path_overrides().clone());
     resolve_state_root(overrides.as_ref())
@@ -2724,8 +2718,7 @@ model-profiles:
     #[test]
     fn test_state_root_env_override() {
         let sandbox = Sandbox::new();
-        assert_eq!(state_root_path(), sandbox.path().join("state"));
-        assert!(!state_root_path().exists());
+        assert!(!sandbox.path().join("state").exists());
         let result = state_root();
         assert_eq!(result, sandbox.path().join("state"));
         assert!(result.exists());

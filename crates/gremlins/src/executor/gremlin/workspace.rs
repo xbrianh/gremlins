@@ -48,32 +48,10 @@ struct WorkspaceTeardown {
     clean_cmds: Vec<String>,
 }
 
-pub(in crate::executor) trait TerminalCursorObservation {
-    fn terminal_cursor_done(&self) -> bool;
-}
-
-fn terminal_cursor_done(store: &dyn StateStore) -> bool {
-    store
-        .read_checkpoint()
-        .and_then(|snapshot| snapshot.decode_object())
-        .is_ok_and(|checkpoint| {
-            checkpoint
-                .get("cursor")
-                .and_then(|cursor| cursor.get("done"))
-                .and_then(Value::as_bool)
-                == Some(true)
-        })
-}
-
-impl TerminalCursorObservation for Gremlin {
-    fn terminal_cursor_done(&self) -> bool {
-        terminal_cursor_done(self.state.as_ref())
-    }
-}
-
-impl TerminalCursorObservation for ChildResult {
-    fn terminal_cursor_done(&self) -> bool {
-        terminal_cursor_done(self.teardown.store.as_ref())
+impl Gremlin {
+    pub(in crate::executor) fn terminal_cursor_done(&self) -> bool {
+        super::strict_checkpoint(self.state.as_ref())
+            .is_ok_and(|checkpoint| super::progress::cursor_done(&checkpoint, &[]))
     }
 }
 
@@ -489,7 +467,7 @@ fn purge_confirmed(id: &GremlinId, store: &dyn StateStore) {
                 continue;
             }
         };
-        if let Err(error) = super::confirmed_checkpoint(id, candidate.checkpoint()) {
+        if let Err(error) = super::discovery::confirmed_checkpoint(id, candidate.checkpoint()) {
             log::warn!("gremlin {id}: retained ambiguous namespace: {error}");
             continue;
         }

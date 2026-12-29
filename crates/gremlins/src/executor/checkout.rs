@@ -4,8 +4,8 @@ use std::error::Error;
 use std::io::{Error as IoError, ErrorKind};
 use std::path::{Component, Path, PathBuf};
 
-use super::gremlin::ArtifactReader;
-use super::state::contracts::{decode_artifact_content, ArtifactRead, MissingArtifact, StateError};
+use super::gremlin::{decode_artifact_content, ArtifactReader};
+use super::state::contracts::{ArtifactRead, MissingArtifact, StateError};
 use crate::artifacts::uri::Uri;
 
 #[derive(Debug)]

@@ -5,7 +5,7 @@ use crate::artifacts::uri::Uri;
 use crate::executor::state::contracts::{ArtifactSource, StateError, StateStore};
 use std::path::Path;
 
-pub(crate) async fn publish_bytes(
+pub(in crate::executor) async fn publish_bytes(
     store: &dyn StateStore,
     uri: &Uri,
     bytes: &[u8],

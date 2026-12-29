@@ -66,6 +66,13 @@ impl Gremlin {
 pub(super) fn materialize_scripts(
     state: &dyn StateStore,
 ) -> Result<Arc<tempfile::TempDir>, RunError> {
+    materialize_scripts_with(state, |id| Ok(super::discovery::required(id)?))
+}
+
+pub(super) fn materialize_scripts_with(
+    state: &dyn StateStore,
+    open: impl Fn(&str) -> Result<Box<dyn StateStore + Send + Sync>, RunError>,
+) -> Result<Arc<tempfile::TempDir>, RunError> {
     let mut ancestor = None;
     let mut parent = super::recorded_parent_id(state)?;
     let mut seen = std::collections::HashSet::new();
@@ -73,35 +80,11 @@ pub(super) fn materialize_scripts(
         if !seen.insert(parent.clone()) {
             return Err(RunError::Message("cyclic script ancestry".into()));
         }
-        let state = super::discovery::required(&parent)?;
-        parent = super::recorded_parent_id(state.as_ref())?;
-        ancestor = Some(state);
-    }
-    let store = ancestor.as_ref().map_or(state, |store| store.as_ref());
-    write_scripts(store)
-}
-
-pub(super) fn materialize_confirmed_scripts(
-    state: &dyn StateStore,
-) -> Result<Arc<tempfile::TempDir>, RunError> {
-    let mut ancestor = None;
-    let mut parent = fresh_parent(state)?;
-    let mut seen = std::collections::HashSet::new();
-    while !parent.is_empty() {
-        if !seen.insert(parent.clone()) {
-            return Err(RunError::Message("cyclic script ancestry".into()));
-        }
-        let id = super::validate_gremlin_id(&parent).map_err(RunError::Message)?;
-        let (store, _) = super::confirmed_store(&id)?;
-        parent = fresh_parent(store.as_ref())?;
+        let store = open(&parent)?;
+        parent = super::recorded_parent_id(store.as_ref())?;
         ancestor = Some(store);
     }
     write_scripts(ancestor.as_ref().map_or(state, |store| store.as_ref()))
-}
-
-fn fresh_parent(state: &dyn StateStore) -> Result<String, RunError> {
-    let raw = state.read_checkpoint()?.decode_object()?;
-    Ok(super::scalar_string(raw.get("parent_id")))
 }
 
 fn write_scripts(store: &dyn StateStore) -> Result<Arc<tempfile::TempDir>, RunError> {

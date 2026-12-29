@@ -109,13 +109,13 @@ fn group(children: impl IntoIterator<Item = StageSpec>) -> StageSpec {
 async fn fixture(stage: StageSpec) -> (crate::test_support::Sandbox, Gremlin, ExecutorStage) {
     let (sandbox, mut gremlin) = GremlinBuilder::new([stage]).random_id().build();
     let stage = gremlin.next_stage().await.unwrap();
+    gremlin
+        .enter_cursor(&[], crate::executor::gremlin::cursor_frame(&stage))
+        .unwrap();
     (sandbox, gremlin, stage)
 }
 
 async fn run(stage: &ExecutorStage, gremlin: &mut Gremlin) -> Result<(), RunError> {
-    if gremlin.saved_cursor().is_none() {
-        gremlin.enter_cursor(&[], crate::executor::gremlin::cursor_frame(stage))?;
-    }
     tokio::time::timeout(
         std::time::Duration::from_secs(20),
         run_parallel(stage, gremlin, "", &[]),
@@ -426,5 +426,8 @@ async fn parent_journal_write_failure_is_returned_before_done_marker() {
         !join_marker.exists(),
         "join must not run after accounting failure"
     );
-    gremlin.assert_branch_unfinished("a");
+    let branch_id = child_id(gremlin.id().as_str(), "group", 1, "a");
+    let child = crate::executor::gremlin::GremlinView::from(&branch_id).unwrap();
+    assert!(child.is_finished());
+    assert_eq!(child.exit_code(), Some(0));
 }

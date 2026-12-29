@@ -918,43 +918,6 @@ impl FileSystemStateStore {
             Ok(Box::new(DirectoryCandidate::observe(path)?) as Box<dyn DeletionCandidate>)
         }))
     }
-
-    pub(super) fn opening_candidate(self) -> Result<OpeningCandidate, StateError> {
-        let checkpoint = CheckpointSnapshot::from_bytes(
-            std::fs::read(self.state_file())
-                .map_err(|error| physical_error("read state entry", error))?,
-        );
-        Ok(OpeningCandidate {
-            store: self,
-            checkpoint,
-        })
-    }
-}
-
-pub(super) struct OpeningCandidate {
-    store: FileSystemStateStore,
-    checkpoint: CheckpointSnapshot,
-}
-
-impl OpeningCandidate {
-    pub(super) fn checkpoint(&self) -> &CheckpointSnapshot {
-        &self.checkpoint
-    }
-    pub(super) fn into_store(self) -> Box<dyn StateStore + Send + Sync> {
-        Box::new(self.store)
-    }
-}
-
-pub(super) fn open_candidates(
-    id: &str,
-) -> Box<dyn Iterator<Item = Result<OpeningCandidate, StateError>>> {
-    let root = crate::config::state_root_path();
-    let mut paths: Vec<_> = super::durable::physical_family_at(&root, id).collect();
-    paths.sort_by(|left, right| right.0.cmp(&left.0));
-    let id = id.to_owned();
-    Box::new(paths.into_iter().map(move |(_, path)| {
-        FileSystemStateStore::selected(path, Some(id.clone())).opening_candidate()
-    }))
 }
 
 #[cfg(test)]

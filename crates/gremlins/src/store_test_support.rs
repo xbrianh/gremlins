@@ -95,7 +95,7 @@ pub use crate::executor::state::replay_types::{ReplayCleanup, ReplayLog, RunRepl
 /// Overwrite only the requested identity checkpoint in the configured sandbox.
 pub fn seed_replay_log(id: &str) -> ReplayLog {
     crate::executor::state::require_replay_sandbox();
-    crate::executor::gremlin::check_fixture_gremlin_id(id).unwrap();
+    crate::executor::gremlin::validate_gremlin_id(id).unwrap();
     seed_replay_checkpoint(id, json!({"id": id}))
 }
 
@@ -131,7 +131,7 @@ pub fn seed_completed_replay() -> (ReplayLog, ReplayCleanup) {
 /// Reserve a unique arrival scenario and seed its unfinished checkpoint.
 pub fn reserve_replay_arrival() -> (String, ReplayCleanup) {
     let (id, reservation) = crate::executor::state::reserve_arrival();
-    crate::executor::gremlin::check_fixture_gremlin_id(&id).unwrap();
+    crate::executor::gremlin::validate_gremlin_id(&id).unwrap();
     let cleanup =
         reservation.seed(&serde_json::to_vec(&json!({"id":id,"exit_code":null})).unwrap());
     (id, cleanup)
@@ -140,7 +140,7 @@ pub fn reserve_replay_arrival() -> (String, ReplayCleanup) {
 /// Reserve a unique read-failure scenario and seed its unfinished checkpoint.
 pub fn reserve_replay_failure() -> (String, ReplayCleanup) {
     let (id, reservation) = crate::executor::state::reserve_failure();
-    crate::executor::gremlin::check_fixture_gremlin_id(&id).unwrap();
+    crate::executor::gremlin::validate_gremlin_id(&id).unwrap();
     let cleanup =
         reservation.seed(&serde_json::to_vec(&json!({"id":id,"exit_code":null})).unwrap());
     (id, cleanup)
@@ -195,26 +195,21 @@ pub fn corrupt_saved_watch_tree() {
     watch_fixture::corrupt_saved_watch_tree(b"corrupt definition");
 }
 
-/// Seed the fixed completed Chat prefetch observation with a numeric attempt.
+/// Seed completed Chat prefetch observations without a selected stage attempt.
 pub fn seed_chat_prefetch_deduplicates_and_caps() {
     let checkpoint = serde_json::to_vec(&json!({
         "id": "local-abc1", "status": "done", "stage": "implement",
-        "error": "", "attempt": 1
+        "error": "", "attempt": null
     }))
     .expect("encode completed Chat prefetch checkpoint");
-    let diagnostic = serde_json::to_vec(&json!({
-        "class": "Bail", "detail": "must be ignored", "ts": "2025-01-01T00:00:00Z"
-    }))
-    .expect("encode ignored Chat prefetch diagnostic");
     let hyphenated = serde_json::to_vec(&json!({
         "id": "drag-optimizer-ab12", "status": "done", "stage": "implement",
-        "error": "", "attempt": 1
+        "error": "", "attempt": null
     }))
     .expect("encode hyphenated Chat prefetch checkpoint");
     crate::executor::state::prefetch_fixture::seed_chat_prefetch_deduplicates_and_caps(
         &checkpoint,
         &hyphenated,
-        &diagnostic,
     );
 }
 
@@ -450,7 +445,7 @@ pub struct CliChatObservation<'a> {
 }
 
 pub fn capture_cli_chat<'a>(root: &'a TempDir, id: &str) -> CliChatObservation<'a> {
-    crate::executor::gremlin::check_fixture_gremlin_id(id).unwrap();
+    crate::executor::gremlin::validate_gremlin_id(id).unwrap();
     CliChatObservation {
         location: cli_fixture::Location::first(root, id),
     }
@@ -484,7 +479,7 @@ pub struct CliLevelObservation<'a> {
 }
 
 pub fn capture_cli_level<'a>(root: &'a TempDir, id: &str) -> CliLevelObservation<'a> {
-    crate::executor::gremlin::check_fixture_gremlin_id(id).unwrap();
+    crate::executor::gremlin::validate_gremlin_id(id).unwrap();
     CliLevelObservation {
         location: cli_fixture::Location::first(root, id),
     }

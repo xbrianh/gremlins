@@ -102,7 +102,10 @@ async fn nonhistorical_rewind_retains_only_selected_binary_artifact() {
     // The retained checkout has been dropped when preparation returns.
     child.assert_registered_inputs(&[keep]).await;
     child.assert_rewind_binary_checkout_retained().await;
-    assert_eq!(child.saved_cursor().unwrap(), seeded_cursor);
+    assert_eq!(
+        GremlinView::from(&child_id).unwrap().status_view().stage,
+        "target"
+    );
     drop(child);
     std::mem::drop(lock);
 }
@@ -170,7 +173,10 @@ async fn retains_only_selected_source_artifacts_without_mutating_source() {
         .assert_rewind_inline_successor_retained(&child_id)
         .await;
     child.assert_artifact_text(keep, "source").await;
-    assert_eq!(child.saved_cursor().unwrap(), seeded_cursor);
+    assert_eq!(
+        GremlinView::from(&child_id).unwrap().status_view().stage,
+        "target"
+    );
     child.mutate_selected_rewind_child().await;
     let selected = GremlinView::from(&child_id).unwrap();
     assert_eq!(selected.content(keep, None).await.unwrap(), "changed");

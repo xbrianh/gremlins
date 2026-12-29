@@ -22,7 +22,7 @@ use crate::executor::agent_runner::{agent_commit_err, commit_agent};
 #[cfg(test)]
 use crate::executor::chat_conversation::messages_from_conversation;
 use crate::executor::gremlin::Gremlin;
-use crate::executor::{stage_failed, BailClass, RunError};
+use crate::executor::{BailClass, RunError};
 #[cfg(test)]
 use crate::model_uri::ModelURI;
 use crate::task_kind::TaskKind;
@@ -71,7 +71,7 @@ pub(crate) async fn run_agent_with_client(
     let is_chat = conversation_scope.is_chat();
 
     let task_models_by_kind = resolve_task_models(stage_task_models.as_ref())
-        .map_err(|error| stage_failed(&agent.name, error))?;
+        .map_err(|error| RunError::stage_failed(&agent.name, error))?;
 
     let client = client?;
     let super::model_resolution::AgentClient {
@@ -81,7 +81,7 @@ pub(crate) async fn run_agent_with_client(
     // Resolve the backend before registering input so lookup failures remain stage failures.
     let backend = client
         .get_or_build_backend()
-        .map_err(|error| stage_failed(&agent.name, error))?;
+        .map_err(|error| RunError::stage_failed(&agent.name, error))?;
     // Input and output share the actual invocation identity.
     let mut interactive = gremlin.next_pipeline_interactive_session(&invocation.stage_run_id);
     interactive.bind_input(
@@ -225,7 +225,7 @@ pub(crate) async fn run_agent_with_client(
     };
     let accounting = gremlin
         .ensure_accounting()
-        .map_err(|error| stage_failed(&agent.name, error))?;
+        .map_err(|error| RunError::stage_failed(&agent.name, error))?;
     let guidance = if agent.project_guidance {
         super::project_guidance::load(
             std::path::Path::new(&prepared.cwd),
@@ -350,7 +350,7 @@ pub(crate) async fn run_agent_with_client(
 
         gremlin
             .publish_primitive_outputs(checkout, &produced_keys, |error| {
-                stage_failed(&prepared.name, error)
+                RunError::stage_failed(&prepared.name, error)
             })
             .await?;
 

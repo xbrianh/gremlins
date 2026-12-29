@@ -14,88 +14,7 @@ pub(in crate::executor) fn write_invalid_checkpoint_json(id: &str) {
     Attempt::select(id).overwrite_checkpoint(Some(b"not json"));
 }
 
-fn saved_cursor(record: &Map<String, Value>) -> Option<&Value> {
-    record.get("cursor").filter(|cursor| !cursor.is_null())
-}
-
-pub(in crate::executor) fn outer_done_published(id: &str) -> bool {
-    let record = record(id);
-    saved_cursor(&record)
-        .is_some_and(|cursor| cursor["child"]["child"]["branches"]["done"]["done"] == true)
-}
-
-pub(in crate::executor) fn inner_done_published(id: &str) -> bool {
-    let record = record(id);
-    saved_cursor(&record)
-        .is_some_and(|cursor| cursor["child"]["branches"]["inner_done"]["done"] == true)
-}
-
-pub(in crate::executor) struct StoppedParallelFrame(Value);
-
-pub(in crate::executor) fn stopped_parallel_frame(id: &str) -> StoppedParallelFrame {
-    let record = record(id);
-    StoppedParallelFrame(saved_cursor(&record).expect("saved parent cursor").clone())
-}
-
-impl StoppedParallelFrame {
-    pub(in crate::executor) fn assert_round_children(
-        &self,
-        iteration: u64,
-        slow_id: &str,
-        done_id: &str,
-    ) -> String {
-        assert_eq!(self.0["child"]["iteration"], iteration);
-        let branches = &self.0["child"]["child"]["branches"];
-        assert_eq!(branches["slow"]["cursor_run_id"], slow_id);
-        assert_eq!(branches["done"]["cursor_run_id"], done_id);
-        branches["slow"]["cursor_run_id"]
-            .as_str()
-            .unwrap()
-            .to_owned()
-    }
-
-    pub(in crate::executor) fn assert_queued_unadmitted(&self) {
-        let queued = &self.0["child"]["child"]["branches"]["queued"];
-        assert_eq!(queued["done"], false);
-        assert!(queued
-            .as_object()
-            .expect("queued branch record")
-            .get("cursor_run_id")
-            .is_none());
-    }
-}
-
-pub(in crate::executor) fn assert_saved_child_index(id: &str, expected: u64) {
-    let record = record(id);
-    let cursor = saved_cursor(&record).expect("saved child cursor");
-    assert_eq!(cursor["child_index"], expected);
-}
-
-pub(in crate::executor) fn assert_saved_loop(id: &str, expected: &str) {
-    let record = record(id);
-    assert_eq!(
-        record.get("parallel_loop_iter").and_then(Value::as_str),
-        Some(expected)
-    );
-}
-
-pub(in crate::executor) fn assert_terminal_cursor(id: &str) {
-    let record = record(id);
-    let cursor = saved_cursor(&record).expect("saved terminal child cursor");
-    assert_eq!(cursor["done"], true);
-}
-
 impl Gremlin {
-    pub(in crate::executor) fn assert_stopped_parallel_cursor(&self, frame: &StoppedParallelFrame) {
-        let record = self
-            .state
-            .read_checkpoint()
-            .expect("read supplied worker checkpoint")
-            .decode_object()
-            .expect("decode supplied worker checkpoint");
-        assert_eq!(saved_cursor(&record), Some(&frame.0));
-    }
-
     pub(in crate::executor) fn arrange_parallel_new_attempt(&self) {
         let store = self.state.as_ref();
         let snapshot = store
@@ -116,28 +35,5 @@ impl Gremlin {
                 .unwrap(),
             CheckpointWrite::Applied
         );
-    }
-
-    pub(in crate::executor) fn assert_parallel_cursor_while_leaf_active(
-        &self,
-    ) -> impl FnOnce() + Send + 'static {
-        let store = self.state.clone();
-        move || {
-            let cursor = &super::history::materialize(store.as_ref()).unwrap()["cursor"];
-            let branches = &cursor["branches"];
-            assert_eq!(branches["fast"]["done"], true);
-            let branch = &branches["slow"];
-            assert_eq!(branch["name"], "slow");
-            assert_eq!(branch["type"], "branch");
-            assert_eq!(branch["done"], false);
-            let fork = super::GremlinView::from(branch["cursor_run_id"].as_str().unwrap()).unwrap();
-            let cursor = fork.saved_cursor();
-            assert_eq!(cursor["name"], "slow");
-            assert_eq!(cursor["child"]["name"], "nested");
-            let leaf = &cursor["child"]["child"];
-            assert_eq!(leaf["name"], "actual-leaf");
-            assert_eq!(leaf["type"], "exec");
-            assert_eq!(leaf["done"], false);
-        }
     }
 }

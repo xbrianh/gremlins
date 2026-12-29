@@ -41,11 +41,17 @@ impl Gremlin {
 
     pub(in crate::executor) fn arrange_serialized_removal(
         id: &str,
+        project_root: &Path,
         workspace: &Path,
         marker: &Path,
     ) -> Attempt {
         super::check_gremlin_id(id).unwrap();
-        let initial = json!({"id": id, "status": "stopped", "workdir": workspace});
+        let initial = json!({
+            "id": id,
+            "status": "stopped",
+            "project_root": project_root,
+            "workdir": workspace
+        });
         let state = state::create(id, initial.as_object().unwrap(), false).unwrap();
         let pin = Attempt::select(id);
         pin.assert_worker_backing(state.as_ref());

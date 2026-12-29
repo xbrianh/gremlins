@@ -1,6 +1,7 @@
 //! Filesystem discovery, locking, and atomic persistence primitives.
 use super::contracts::StateError;
 use crate::config;
+#[cfg(any(test, feature = "store-test-support"))]
 use serde_json::{Map, Value};
 use std::collections::HashSet;
 use std::fs::File;
@@ -324,13 +325,13 @@ pub(super) fn physical_family_at(
 }
 
 pub(super) fn physical_catalogue(
-) -> impl Iterator<Item = (String, Option<String>, Map<String, Value>, PathBuf)> {
+) -> impl Iterator<Item = (String, Option<String>, Vec<u8>, PathBuf)> {
     physical_entries(&config::state_root(), |name| {
         !name.starts_with(".fork-to-stage-")
     })
     .map(|(key, path)| {
         let base = strip_attempt_suffix(&key);
-        let raw = read_state_json(&path.join("state.json"));
+        let raw = read_state_bytes(&path.join("state.json"));
         (key, base, raw, path)
     })
 }
@@ -342,11 +343,8 @@ pub(in crate::executor) fn seed_listing_extra_attempt(raw: &Map<String, Value>) 
     write_state(&path, raw).unwrap();
 }
 
-pub(super) fn read_state_json(path: &Path) -> Map<String, Value> {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_default()
+pub(super) fn read_state_bytes(path: &Path) -> Vec<u8> {
+    std::fs::read(path).unwrap_or_default()
 }
 
 #[cfg(any(test, feature = "store-test-support"))]

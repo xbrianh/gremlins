@@ -5,7 +5,7 @@ use crate::executor::chat_conversation::{
     persist_chat_conversation_replacement_with_context,
     persist_chat_conversation_turn_with_context, restore_chat_snapshot, ChatTurnHistory,
 };
-use crate::executor::{stage_failed, RunError};
+use crate::executor::RunError;
 use rig_core::completion::Message;
 
 pub(in crate::executor) fn pipeline_conversation_uri(loop_iter: &str, stage_path: &str) -> String {
@@ -128,13 +128,13 @@ impl Gremlin {
         messages: &[Message],
         stage: &str,
     ) -> Result<(), RunError> {
-        let json =
-            conversation_to_json(messages, None).map_err(|error| stage_failed(stage, error))?;
-        let uri =
-            crate::artifacts::uri::Uri::parse(uri).map_err(|error| stage_failed(stage, error))?;
+        let json = conversation_to_json(messages, None)
+            .map_err(|error| RunError::stage_failed(stage, error))?;
+        let uri = crate::artifacts::uri::Uri::parse(uri)
+            .map_err(|error| RunError::stage_failed(stage, error))?;
         crate::executor::gremlin::publish_bytes(self.state.as_ref(), &uri, json.as_bytes())
             .await
-            .map_err(|error| stage_failed(stage, error))?;
+            .map_err(|error| RunError::stage_failed(stage, error))?;
         Ok(())
     }
 

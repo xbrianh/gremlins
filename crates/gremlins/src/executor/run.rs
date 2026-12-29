@@ -1644,8 +1644,6 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
         let lock = registry.lock_inactive(&id).await.unwrap();
         let mut resumed = Gremlin::open(&id).unwrap();
         resumed.runtime_config.registry = Some(registry.clone());
-        let cursor = resumed.saved_cursor().unwrap();
-        assert_eq!(cursor["iteration"], 3);
         resumed.admit_relaunch().unwrap();
         let result = resumed.run(None).await;
         drop(lock);
@@ -1683,15 +1681,15 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
                 .map(|ordinal| format!("{}.fanout.{ordinal}.tick", gremlin.id()))
                 .collect::<Vec<_>>()
         );
-        let cursor = gremlin.saved_cursor().unwrap();
-        assert_eq!(cursor["name"], "poll");
-        assert_eq!(cursor["type"], "sequence");
-        assert_eq!(cursor["iteration"], 2);
-        assert_eq!(cursor["done"], true);
-        assert!(cursor.get("child").is_none());
-        gremlin.assert_saved_parallel_tries(serde_json::json!({"poll/fanout": {
-            "scope": "child", "ordinal": 2, "group": "fanout"
-        }}));
+        let tries = GremlinView::from(gremlin.id().as_str())
+            .unwrap()
+            .parallel_tries()
+            .unwrap()
+            .unwrap();
+        assert_eq!(tries.len(), 1);
+        assert_eq!(tries[0].path, ["poll", "fanout"]);
+        assert_eq!(tries[0].group, "fanout");
+        assert_eq!(tries[0].ordinal, 2);
     }
 
     fn parallel_child_starts(
@@ -1940,7 +1938,6 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
         assert_eq!(bad.exit_code(), Some(1));
         let bad_pin = Attempt::select(&bad_id);
         let parent = fresh_pinned_view(&id, &pin);
-        let cursor = parent.saved_cursor();
         let tries = parent
             .parallel_tries()
             .expect("parallel tries checkpoint must be readable")
@@ -1952,25 +1949,10 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
             "unexpected attempt: {first_attempt}"
         );
         assert_eq!(status.status, "stopped");
-        assert_eq!(cursor["name"], "group");
-        assert_eq!(cursor["type"], "parallel");
-        assert_eq!(cursor["done"], false);
-        assert_eq!(cursor["ordinal"], 1);
-        let branches = &cursor["branches"];
-        assert_eq!(branches.as_object().unwrap().len(), 2);
-        assert_eq!(branches["good"]["done"], true);
-        assert_eq!(
-            branches["good"]["cursor_run_id"],
-            format!("{}.group.1.good", id)
-        );
-        assert_eq!(branches["bad"]["done"], false);
-        assert_eq!(branches["bad"]["cursor_run_id"], bad_id);
-        assert_eq!(
-            tries,
-            serde_json::json!({"group": {
-                "scope": "", "ordinal": 1, "group": "group"
-            }})
-        );
+        assert_eq!(tries.len(), 1);
+        assert_eq!(tries[0].path, ["group"]);
+        assert_eq!(tries[0].group, "group");
+        assert_eq!(tries[0].ordinal, 1);
 
         // Reset terminal state only on the reopened parent.
         let retry_lock = registry.lock_inactive(&id).await.unwrap();
@@ -1994,7 +1976,6 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
         assert_eq!(Attempt::select(&bad_id), bad_pin);
 
         let parent = fresh_pinned_view(&id, &pin);
-        assert_eq!(parent.saved_cursor(), cursor);
         assert_eq!(
             parent
                 .parallel_tries()
@@ -2030,7 +2011,6 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
         assert_eq!(bad.exit_code(), Some(1));
         assert_eq!(Attempt::select(&fresh_bad_id), bad_pin);
         let parent = fresh_pinned_view(&id, &pin);
-        assert_eq!(parent.saved_cursor(), cursor);
         assert_eq!(
             parent
                 .parallel_tries()

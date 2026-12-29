@@ -4,14 +4,11 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 
-use super::{projection, ACTIVE_INVOCATIONS};
+use super::{projection, str_field, ACTIVE_INVOCATIONS};
 
 use crate::usage::RunUsage;
 
-use crate::executor::{
-    state::contracts::{AppendSlot, StateStore},
-    str_field,
-};
+use crate::executor::state::contracts::{AppendSlot, StateStore};
 
 mod process;
 
@@ -79,6 +76,34 @@ fn parse_entry(id: &str, entry: &Value) -> Option<ActiveInvocation> {
     })
 }
 
+/// An opaque backing location for presentation, never filesystem access.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DisplayLabel(String);
+
+impl DisplayLabel {
+    pub fn display(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<String> for DisplayLabel {
+    fn from(label: String) -> Self {
+        Self(label)
+    }
+}
+
+impl From<&str> for DisplayLabel {
+    fn from(label: &str) -> Self {
+        Self(label.into())
+    }
+}
+
+impl std::fmt::Display for DisplayLabel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 /// A read-only snapshot, reporting abandoned running records as orphan.
 #[derive(Debug, Clone)]
 pub struct GremlinStatus {
@@ -89,7 +114,7 @@ pub struct GremlinStatus {
     pub project_root: PathBuf,
     pub workdir: PathBuf,
     /// Presentation-only location supplied by the selected backing, not an I/O path.
-    pub state_dir: PathBuf,
+    pub state_dir: DisplayLabel,
     pub started_at: String,
     pub model: String,
     pub attempt: String,
@@ -99,8 +124,8 @@ pub struct GremlinStatus {
     pub usage: RunUsage,
     /// Raw recorded usage for JSON/CLI consumers.
     pub token_usage: Option<Value>,
-    artifact_dir: PathBuf,
-    log_file: PathBuf,
+    artifact_dir: DisplayLabel,
+    log_file: DisplayLabel,
     recorded: Map<String, Value>,
 }
 
@@ -112,12 +137,7 @@ pub(super) fn definition_name(tree: &Map<String, Value>) -> String {
 }
 
 pub(super) fn project_root(tree: &Map<String, Value>) -> PathBuf {
-    let project_root = str_field(tree, "project_root");
-    if project_root.is_empty() {
-        crate::config::project_root()
-    } else {
-        project_root.into()
-    }
+    str_field(tree, "project_root").into()
 }
 
 impl GremlinStatus {
@@ -129,16 +149,18 @@ impl GremlinStatus {
             store.artifact_uri_display().into(),
             AppendSlot::RUN_LOG.display(store).into(),
             classify(tree, store),
+            super::stage_errors::current(store),
         )
     }
 
     fn project(
         id: &str,
         tree: &Map<String, Value>,
-        state_dir: PathBuf,
-        artifact_dir: PathBuf,
-        log_file: PathBuf,
+        state_dir: DisplayLabel,
+        artifact_dir: DisplayLabel,
+        log_file: DisplayLabel,
         status: String,
+        bail_info: Option<Map<String, Value>>,
     ) -> Self {
         let mut projected = tree.clone();
         projection::project(&mut projected);
@@ -162,7 +184,7 @@ impl GremlinStatus {
             model: str_field(tree, "model"),
             attempt: str_field(tree, "attempt"),
             kind: str_field(tree, "kind"),
-            bail_info: None,
+            bail_info,
             usage: RunUsage::from_tree(tree),
             token_usage: tree.get("token_usage").cloned(),
             recorded: ["ended_at", "exit_code", "pid"]
@@ -177,33 +199,25 @@ impl GremlinStatus {
         }
     }
 
-    pub(crate) fn live(
-        id: &str,
-        tree: &Map<String, Value>,
-        state_dir: PathBuf,
-        artifact_dir: PathBuf,
-        log_file: PathBuf,
-        bail: Option<Map<String, Value>>,
-    ) -> Self {
-        let mut view = Self::project(
+    pub(super) fn live(id: &str, tree: &Map<String, Value>, store: &dyn StateStore) -> Self {
+        Self::project(
             id,
             tree,
-            state_dir,
-            artifact_dir,
-            log_file,
+            store.state_uri_display().into(),
+            store.artifact_uri_display().into(),
+            AppendSlot::RUN_LOG.display(store).into(),
             "running".into(),
-        );
-        view.bail_info = bail;
-        view
+            super::stage_errors::current(store),
+        )
     }
 
     /// Presentation-only location of this attempt's artifact space.
-    pub fn artifact_dir(&self) -> PathBuf {
+    pub fn artifact_dir(&self) -> DisplayLabel {
         self.artifact_dir.clone()
     }
 
     /// Presentation-only location of this attempt's operational log.
-    pub fn log_file(&self) -> PathBuf {
+    pub fn log_file(&self) -> DisplayLabel {
         self.log_file.clone()
     }
 
@@ -227,8 +241,8 @@ impl GremlinStatus {
         let value = serde_json::json!({
             "id": self.id, "status": self.status, "stage": self.stage,
             "definition": self.definition, "project_root": self.project_root.to_string_lossy(),
-            "workdir": self.workdir.to_string_lossy(), "state_dir": self.state_dir.to_string_lossy(),
-            "artifact_dir": self.artifact_dir().to_string_lossy(),
+            "workdir": self.workdir.to_string_lossy(), "state_dir": self.state_dir.display(),
+            "artifact_dir": self.artifact_dir().display(),
             "started_at": self.started_at, "ended_at": self.recorded["ended_at"],
             "exit_code": self.recorded["exit_code"], "pid": self.recorded["pid"], "model": self.model,
             "attempt": self.attempt, "kind": self.kind, "token_usage": self.token_usage,
@@ -242,10 +256,7 @@ impl GremlinStatus {
     /// Status fields plus operational log location and bail details.
     pub fn info_json(&self) -> Map<String, Value> {
         let mut map = self.common_json();
-        map.insert(
-            "log_file".into(),
-            self.log_file().to_string_lossy().into_owned().into(),
-        );
+        map.insert("log_file".into(), self.log_file().to_string().into());
         map.insert(
             "bail_info".into(),
             self.bail_info
@@ -276,10 +287,11 @@ pub fn list_runs() -> Vec<RunListing> {
         let view = GremlinStatus::project(
             &attempt.id,
             &tree,
-            attempt.display_state_dir,
-            attempt.display_artifact_dir,
-            attempt.display_blob,
+            attempt.display_state_dir.into(),
+            attempt.display_artifact_dir.into(),
+            attempt.display_blob.into(),
             status,
+            attempt.bail_info,
         );
         let launch_cmd = tree
             .get("metadata")

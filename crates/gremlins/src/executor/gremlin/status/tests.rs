@@ -141,28 +141,14 @@ fn active_invocations_filter_terminal_and_orphan_status() {
     assert_ne!(displays[0], displays[1]);
     assert_ne!(displays[0], displays[2]);
     assert_ne!(displays[1], displays[2]);
-    assert_eq!(fresh.state_dir, PathBuf::from(&displays[0]));
-    assert_eq!(fresh.artifact_dir(), PathBuf::from(&displays[1]));
-    assert_eq!(fresh.log_file(), PathBuf::from(&displays[2]));
+    assert_eq!(fresh.state_dir.display(), displays[0]);
+    assert_eq!(fresh.artifact_dir().display(), displays[1]);
+    assert_eq!(fresh.log_file().display(), displays[2]);
     for output in [fresh.common_json(), fresh.info_json()] {
         assert_eq!(output["state_dir"], displays[0]);
         assert_eq!(output["artifact_dir"], displays[1]);
     }
     assert_eq!(fresh.info_json()["log_file"], displays[2]);
-}
-
-#[test]
-fn empty_project_root_defaults_consistently_in_listings_and_persisted_status() {
-    let _sandbox = Sandbox::new();
-    let id = "gr-project-root";
-    let (_store, _evidence) = create(id, json!({"project_root": ""}));
-    let persisted = GremlinView::from(id).unwrap().status_view();
-    let listed = list_runs()
-        .into_iter()
-        .find(|run| run.view.id == id)
-        .unwrap();
-    assert_eq!(persisted.project_root, crate::config::project_root());
-    assert_eq!(listed.view.project_root, persisted.project_root);
 }
 
 #[test]
@@ -175,11 +161,14 @@ fn status_view_is_typed_and_preserves_output_keys() {
     evidence.write_finished();
     let view = GremlinView::from("gr-status").unwrap().status_view();
     assert_eq!(view.definition, "pipeline");
+    assert_eq!(view.project_root, std::path::Path::new("/project"));
+    let listed = list_runs()
+        .into_iter()
+        .find(|run| run.view.id == "gr-status")
+        .unwrap();
+    assert_eq!(listed.view.project_root, view.project_root);
     let log_file = view.log_file();
-    assert_eq!(
-        view.info_json()["log_file"],
-        log_file.to_string_lossy().as_ref()
-    );
+    assert_eq!(view.info_json()["log_file"], log_file.display());
     let common = view.common_json();
     assert!(!common.contains_key("bail_info"));
     assert_eq!(view.info_json()["bail_info"], Value::Null);
@@ -452,6 +441,7 @@ fn optional_fields_echo_recorded_json() {
             "artifacts:fixture".into(),
             "blob:fixture-log".into(),
             "done".into(),
+            None,
         );
         for output in [view.common_json(), view.info_json()] {
             for key in ["pid", "exit_code", "ended_at", "token_usage"] {
@@ -478,6 +468,7 @@ fn optional_display_preserves_recorded_values() {
             "artifacts:fixture".into(),
             "blob:fixture-log".into(),
             "done".into(),
+            None,
         );
         assert_eq!(view.pid_display(), expected);
         assert_eq!(view.exit_code_display(), expected);
@@ -487,34 +478,39 @@ fn optional_display_preserves_recorded_values() {
 
 #[test]
 fn live_forces_running_and_preserves_snapshot_and_bail() {
-    let tree = json!({"status": "done", "stage": "stale", "cursor": {"name":"last","type":"exec","done":true}, "pid": "legacy", "exit_code": 7, "ended_at": "end", "unrelated": {"large": true}});
-    let tree = tree.as_object().unwrap();
-    let bail = json!({"detail": "live bail"}).as_object().unwrap().clone();
-    let view = GremlinStatus::live(
+    let _sandbox = Sandbox::new();
+    let (store, _evidence) = create(
         "gr-live",
-        tree,
-        PathBuf::from("/state"),
-        PathBuf::from("/independent-artifacts"),
-        PathBuf::from("/independent-log"),
-        Some(bail.clone()),
+        json!({"status": "done", "stage": "stale", "cursor": {"name":"last","type":"exec","done":true}, "pid": "legacy", "exit_code": 7, "ended_at": "end", "attempt": "live", "unrelated": {"large": true}}),
     );
+    let tree = store.read_checkpoint().unwrap().decode_object().unwrap();
+    super::super::stage_errors::record(store.as_ref(), "other", "live bail");
+    let view = GremlinStatus::live("gr-live", &tree, store.as_ref());
     assert_eq!(view.status, "running");
     assert_eq!(view.stage, "last");
-    assert_eq!(view.state_dir, PathBuf::from("/state"));
-    assert_eq!(view.bail_info, Some(bail.clone()));
-    assert_eq!(view.info_json()["bail_info"], Value::Object(bail));
+    assert_eq!(view.state_dir.display(), store.state_uri_display());
+    assert_eq!(view.bail_info.as_ref().unwrap()["detail"], "live bail");
+    assert_eq!(view.info_json()["bail_info"]["detail"], "live bail");
     assert_eq!(view.pid_display(), "legacy");
     assert_eq!(view.common_json()["status"], "running");
-    assert_eq!(view.common_json()["artifact_dir"], "/independent-artifacts");
-    assert_eq!(view.info_json()["log_file"], "/independent-log");
-    assert!(GremlinStatus::live(
-        "gr-live",
-        tree,
-        "state:live".into(),
-        "artifacts:live".into(),
-        "blob:live-log".into(),
-        None
-    )
-    .bail_info
-    .is_none());
+    assert_eq!(
+        view.common_json()["artifact_dir"],
+        store.artifact_uri_display()
+    );
+    assert_eq!(
+        view.info_json()["log_file"],
+        AppendSlot::RUN_LOG.display(store.as_ref())
+    );
+    let listed = list_runs()
+        .into_iter()
+        .find(|run| run.view.id == "gr-live")
+        .unwrap();
+    assert_eq!(
+        listed.view.info_json()["bail_info"],
+        view.info_json()["bail_info"]
+    );
+    super::super::stage_errors::clear(store.as_ref(), "live").unwrap();
+    assert!(GremlinStatus::live("gr-live", &tree, store.as_ref())
+        .bail_info
+        .is_none());
 }

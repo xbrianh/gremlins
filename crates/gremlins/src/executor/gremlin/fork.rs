@@ -4,11 +4,12 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value};
 
+use super::str_field;
 use super::{inherit, validate_gremlin_id, Gremlin, GremlinId, RewindSeed, WorkDir};
 use crate::config;
 use crate::definition::GremlinDefinition;
 use crate::executor::state::contracts::{CheckpointWrite, StateStore};
-use crate::executor::{str_field, RunError};
+use crate::executor::RunError;
 
 impl Gremlin {
     /// Compute the complete child model scope before fork commands can run.

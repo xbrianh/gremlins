@@ -95,9 +95,9 @@ impl SummaryRoot {
     pub(in crate::executor) fn observations(
         &self,
         id: &str,
-    ) -> impl Iterator<Item = (String, Map<String, Value>, SummaryLocation)> {
+    ) -> impl Iterator<Item = (String, Vec<u8>, SummaryLocation)> {
         super::durable::physical_family_at(&self.0, id).map(|(key, path)| {
-            let raw = super::durable::read_state_json(&path.join("state.json"));
+            let raw = super::durable::read_state_bytes(&path.join("state.json"));
             (key, raw, SummaryLocation(path))
         })
     }
@@ -124,8 +124,7 @@ pub(in crate::executor::ownership) struct FamilyLocation {
     family: String,
 }
 
-pub(in crate::executor::ownership) type FamilyObservation =
-    (String, Map<String, Value>, FamilyLocation);
+pub(in crate::executor::ownership) type FamilyObservation = (String, Vec<u8>, FamilyLocation);
 
 pub(super) fn family_observations(
     id: &str,
@@ -134,7 +133,7 @@ pub(super) fn family_observations(
     let family = id.to_owned();
     Ok(Box::new(super::durable::physical_family(id).map(
         move |(key, path)| {
-            let raw = super::durable::read_state_json(&path.join("state.json"));
+            let raw = super::durable::read_state_bytes(&path.join("state.json"));
             (
                 key,
                 raw,
@@ -173,23 +172,27 @@ impl CatalogueLocation {
     ) -> std::io::Result<bool> {
         self.0.join(slot.blob_name()).try_exists()
     }
-    pub(in crate::executor) fn display_locations(&self) -> (PathBuf, PathBuf, PathBuf) {
+    pub(in crate::executor) fn diagnostic(
+        &self,
+        slot: &super::blob_names::DiagnosticSlot,
+    ) -> Result<Vec<u8>, StateError> {
+        super::blob_names::validate_blob_name(slot.blob_name())?;
+        Ok(std::fs::read(self.0.join(slot.blob_name()))?)
+    }
+    pub(in crate::executor) fn display_locations(&self) -> (String, String, String) {
         (
-            self.0.clone(),
-            self.0.join("artifacts"),
-            self.0.join(super::contracts::RUN_LOG_BLOB),
+            self.0.to_string_lossy().into_owned(),
+            self.0.join("artifacts").to_string_lossy().into_owned(),
+            self.0
+                .join(super::contracts::RUN_LOG_BLOB)
+                .to_string_lossy()
+                .into_owned(),
         )
     }
 }
 
-pub(in crate::executor) fn catalogue_observations() -> impl Iterator<
-    Item = (
-        String,
-        Option<String>,
-        Map<String, Value>,
-        CatalogueLocation,
-    ),
-> {
+pub(in crate::executor) fn catalogue_observations(
+) -> impl Iterator<Item = (String, Option<String>, Vec<u8>, CatalogueLocation)> {
     super::durable::physical_catalogue()
         .map(|(key, base, raw, path)| (key, base, raw, CatalogueLocation(path)))
 }
@@ -233,36 +236,4 @@ pub(super) fn register_store(id: &str, store: &FileSystemStateStore) -> Registra
     register(id, move |candidate| {
         (candidate == resolver_id).then(|| Ok(store.state_file().is_file().then(|| store.clone())))
     })
-}
-
-/// An observed backing and the checkpoint read from it.
-pub(in crate::executor::ownership) struct OpeningCandidate(super::filesystem::OpeningCandidate);
-
-impl OpeningCandidate {
-    pub(in crate::executor::ownership) fn checkpoint(
-        &self,
-    ) -> &super::contracts::CheckpointSnapshot {
-        self.0.checkpoint()
-    }
-
-    pub(in crate::executor::ownership) fn into_store(self) -> Store {
-        self.0.into_store()
-    }
-}
-
-pub(in crate::executor::ownership) fn open_candidates(
-    id: &str,
-) -> Box<dyn Iterator<Item = Result<OpeningCandidate, StateError>>> {
-    #[cfg(test)]
-    if let Some(owned) = open_registered(id) {
-        return Box::new(
-            owned
-                .transpose()
-                .into_iter()
-                .map(|store| store?.opening_candidate().map(OpeningCandidate)),
-        );
-    }
-    Box::new(
-        super::filesystem::open_candidates(id).map(|candidate| candidate.map(OpeningCandidate)),
-    )
 }

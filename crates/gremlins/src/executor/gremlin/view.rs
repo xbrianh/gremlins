@@ -54,17 +54,8 @@ impl RegisteredObservation {
         let status = super::strict_checkpoint(store.as_ref())
             .map_err(RunError::from)
             .and_then(|tree| {
-                if tree.is_empty() {
-                    return Err(RunError::Message("state is empty".into()));
-                }
-                Ok(GremlinStatus::live(
-                    id.as_str(),
-                    &tree,
-                    store.state_uri_display().into(),
-                    store.artifact_uri_display().into(),
-                    AppendSlot::RUN_LOG.display(store.as_ref()).into(),
-                    super::stage_errors::current(store.as_ref()),
-                ))
+                validate_state_tree(id.as_str(), &tree)?;
+                Ok(GremlinStatus::live(id.as_str(), &tree, store.as_ref()))
             });
         GremlinView { id, store, status }
     }
@@ -123,30 +114,17 @@ impl<S> GremlinView<S> {
         super::exit_code(self.store.as_ref())
     }
 
-    /// Read current persisted parallel-group tries keyed by structural path.
-    pub fn parallel_tries(&self) -> Result<Option<Value>, RunError> {
-        Ok(self
-            .validated_checkpoint()?
-            .remove("parallel_tries")
-            .filter(|tries| !tries.is_null()))
+    /// Read current parallel-group occurrences at their structural stage paths.
+    pub fn parallel_tries(&self) -> Result<Option<Vec<super::ParallelTry>>, RunError> {
+        Ok(super::progress::parallel_tries(
+            &self.validated_checkpoint()?,
+        ))
     }
 
     fn validated_checkpoint(&self) -> Result<Map<String, Value>, RunError> {
         let tree = super::strict_checkpoint(self.store.as_ref())?;
         validate_state_tree(self.id.as_str(), &tree)?;
         Ok(tree)
-    }
-
-    #[cfg(test)]
-    pub(in crate::executor) fn saved_cursor(&self) -> Value {
-        self.store
-            .read_checkpoint()
-            .expect("fixture checkpoint must be readable")
-            .decode_object()
-            .expect("fixture checkpoint must be an object")
-            .remove("cursor")
-            .filter(|cursor| !cursor.is_null())
-            .expect("fixture checkpoint must contain a non-null cursor")
     }
 
     /// Read currently registered produced artifact keys.
@@ -230,9 +208,7 @@ pub(super) fn persisted_status(
     store: &dyn StateStore,
     tree: &Map<String, Value>,
 ) -> GremlinStatus {
-    let mut status = GremlinStatus::persisted(id, tree, store);
-    status.bail_info = super::stage_errors::current(store);
-    status
+    GremlinStatus::persisted(id, tree, store)
 }
 
 type OpenedRunState = (

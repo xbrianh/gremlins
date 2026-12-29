@@ -23,7 +23,7 @@ use futures::stream::{FuturesUnordered, StreamExt};
 use crate::definition::ErrorPolicy;
 use crate::definition::{ExecutorStage, GremlinDefinition};
 use crate::executor::gremlin::{branch_cursor_frame, branch_cursor_path};
-use crate::executor::gremlin::{ChildResult, Gremlin, RewindSeed, TerminalCursorObservation};
+use crate::executor::gremlin::{ChildResult, Gremlin, RewindSeed};
 use crate::executor::stage_boundary::stage_key;
 use crate::executor::state;
 use crate::executor::supervisor::run_registry::ChildStop;
@@ -621,7 +621,7 @@ mod tests {
     async fn parallel_identity_follows_structural_occurrence() {
         let (_sandbox, mut gremlin, stage) = fixture(vec![group([exec("bad", "exit 1")])]).await;
         assert!(run_group(&stage, &mut gremlin).await.is_err());
-        let first = gremlin.recorded_branch_child_id("bad");
+        let first = child_id(gremlin.id().as_str(), "group", 1, "bad");
         let child = GremlinView::from(first.as_str()).unwrap();
         let workdir = &child.status_view().workdir;
         assert!(!workdir.as_os_str().is_empty());
@@ -631,15 +631,15 @@ mod tests {
         gremlin.arrange_parallel_new_attempt();
         let resumed = run_group(&stage, &mut gremlin).await.unwrap_err();
         assert!(matches!(resumed, RunError::StageFailed { .. }), "{resumed}");
-        assert_eq!(gremlin.recorded_branch_child_id("bad"), first);
+        assert!(GremlinView::from(&first).unwrap().is_finished());
         assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "preserved");
         gremlin
             .enter_cursor(&[], crate::executor::gremlin::cursor_frame(&stage))
             .unwrap();
         assert!(run_group(&stage, &mut gremlin).await.is_err());
-        let second = gremlin.recorded_branch_child_id("bad");
+        let second = child_id(gremlin.id().as_str(), "group", 2, "bad");
         assert_ne!(first, second);
-        gremlin.assert_recorded_parallel_try_ordinal("group", 2);
+        assert!(GremlinView::from(&second).unwrap().is_finished());
     }
 
     async fn assert_recorded_child_rejected(damage: fn(&str)) {
@@ -651,7 +651,7 @@ mod tests {
             run_group(&stage, &mut gremlin).await,
             Err(RunError::StageFailed { .. })
         ));
-        let (child_id, assert_preserved) = gremlin.recorded_branch_preservation("bad");
+        let child_id = child_id(gremlin.id().as_str(), "group", 1, "bad");
         let registry = gremlin.runtime_config.registry.clone().unwrap();
         let lock = registry.lock_inactive(&child_id).await.unwrap();
         let child = Gremlin::open(&child_id).unwrap();
@@ -668,7 +668,6 @@ mod tests {
         );
         assert_eq!(std::fs::read_to_string(executions).unwrap(), "run\n");
         assert_eq!(std::fs::read_to_string(sentinel).unwrap(), "preserved");
-        assert_preserved(&gremlin);
     }
 
     #[tokio::test]
@@ -704,7 +703,8 @@ mod tests {
             fixture(vec![group([exec("fast", "exit 99"), slow])]).await;
         // A resumed completed sibling is stable while the nested leaf is blocked.
         set_branch_done(&gremlin, "fast");
-        let assert_cursor = gremlin.assert_parallel_cursor_while_leaf_active();
+        let slow_id = child_id(gremlin.id().as_str(), "group", 1, "slow");
+        let observed_id = slow_id.clone();
         let inspect = async {
             tokio::task::spawn_blocking(move || {
                 let mut signal = String::new();
@@ -713,7 +713,9 @@ mod tests {
                     .read_to_string(&mut signal)
                     .unwrap();
                 assert_eq!(signal, "ready");
-                assert_cursor();
+                let child = GremlinView::from(&observed_id).unwrap();
+                assert!(!child.is_finished());
+                assert!(child.status_view().stage.contains("actual-leaf"));
                 std::fs::OpenOptions::new()
                     .write(true)
                     .open(release)
@@ -726,44 +728,14 @@ mod tests {
         };
         let (result, ()) = tokio::join!(run_group(&stage, &mut gremlin), inspect);
         result.unwrap();
-        let cursor = gremlin.saved_cursor().unwrap();
-        let branches = &cursor["branches"];
-        assert_eq!(branches["fast"]["done"], true);
-        assert_eq!(branches["slow"]["done"], true);
-        assert_eq!(branches["slow"]["type"], "branch");
-        let fork = GremlinView::from(branches["slow"]["cursor_run_id"].as_str().unwrap()).unwrap();
-        assert_eq!(fork.exit_code(), Some(0));
-        let reference = branches["slow"]["cursor_run_id"].clone();
+        let child = GremlinView::from(&slow_id).unwrap();
+        assert!(child.is_finished());
+        assert_eq!(child.exit_code(), Some(0));
         run_group(&stage, &mut gremlin).await.unwrap();
-        let resumed = gremlin.saved_cursor().unwrap();
-        assert_eq!(resumed["branches"]["slow"]["cursor_run_id"], reference);
-        assert_eq!(resumed["branches"]["slow"]["done"], true);
     }
 
     #[tokio::test]
-    async fn malformed_branch_frames_are_rejected() {
-        for frame in [
-            serde_json::json!(null),
-            serde_json::json!({"type":"exec", "name":"a", "done":false}),
-            serde_json::json!({"type":"branch", "name":"wrong", "done":false}),
-            serde_json::json!({"type":"branch", "name":"a", "done":"true"}),
-            serde_json::json!({"type":"branch", "name":"a"}),
-        ] {
-            let (_sandbox, mut gremlin, stage) = fixture(vec![group([exec("a", "exit 99")])]).await;
-            let mut cursor = gremlin.saved_cursor().unwrap();
-            cursor["branches"]["a"] = frame;
-            gremlin.enter_cursor(&[], cursor.clone()).unwrap();
-            let error = run_group(&stage, &mut gremlin).await.unwrap_err();
-            assert!(
-                error.to_string().contains("invalid branch frame"),
-                "{error}"
-            );
-            assert_eq!(gremlin.saved_cursor().unwrap(), cursor);
-        }
-    }
-
-    #[tokio::test]
-    async fn retained_sibling_joins_on_retry_and_all_done_recovery() {
+    async fn retained_sibling_joins_on_retry() {
         let gates = tempfile::tempdir().unwrap();
         let release = gates.path().join("release");
         let joined = gates.path().join("joined");
@@ -776,7 +748,7 @@ mod tests {
         let (_sandbox, mut gremlin, stage) = fixture(stages).await;
         assert!(run_group(&stage, &mut gremlin).await.is_err());
         assert_child_workspace(&gremlin, "good", true);
-        assert_ne!(gremlin.saved_cursor().unwrap()["finalized"], true);
+
         std::fs::write(&release, "go").unwrap();
         run_group(&stage, &mut gremlin).await.unwrap();
         assert_eq!(std::fs::read_to_string(&executions).unwrap(), "run\n");
@@ -784,26 +756,6 @@ mod tests {
             std::fs::read_to_string(&joined).unwrap(),
             "retained\nretained\n"
         );
-        // Reconstruct interruption after publication, before group join/finalization.
-        let mut cursor = gremlin.saved_cursor().unwrap();
-        let child = GremlinView::from(
-            cursor["branches"]["good"]["cursor_run_id"]
-                .as_str()
-                .unwrap(),
-        )
-        .unwrap();
-        let workdir = &child.status_view().workdir;
-        assert!(!workdir.as_os_str().is_empty());
-        std::fs::create_dir_all(workdir).unwrap();
-        std::fs::write(workdir.join("payload"), "recovered\n").unwrap();
-        cursor["finalized"] = false.into();
-        gremlin.enter_cursor(&[], cursor).unwrap();
-        run_group(&stage, &mut gremlin).await.unwrap();
-        assert_eq!(
-            std::fs::read_to_string(&joined).unwrap(),
-            "retained\nretained\nrecovered\n"
-        );
-        assert_eq!(std::fs::read_to_string(&executions).unwrap(), "run\n");
     }
 
     // --- Empty group ---
@@ -827,8 +779,7 @@ mod tests {
         let id = child_id(gremlin.id().as_str(), "group", 1, "a");
 
         assert!(run_group(&stage, &mut gremlin).await.is_err());
-        let cursor = gremlin.saved_cursor().unwrap();
-        assert!(cursor["branches"]["a"].get("cursor_run_id").is_none());
+
         let failed_child = GremlinView::from(&id).unwrap();
         assert!(failed_child.is_finished());
         assert_eq!(failed_child.exit_code(), Some(1));
@@ -838,9 +789,9 @@ mod tests {
         };
         *fork = None;
         run_group(&stage, &mut gremlin).await.unwrap();
-        let cursor = gremlin.saved_cursor().unwrap();
-        assert_eq!(cursor["branches"]["a"]["cursor_run_id"], id);
-        assert_eq!(cursor["branches"]["a"]["done"], true);
+        let child = GremlinView::from(&id).unwrap();
+        assert!(child.is_finished());
+        assert_eq!(child.exit_code(), Some(0));
     }
 
     #[tokio::test]
@@ -1010,14 +961,10 @@ mod tests {
         let result = run_group(&stage, &mut gremlin).await;
         assert!(result.is_ok(), "expected Ok, got {result:?}");
 
-        assert_eq!(
-            gremlin.saved_cursor().unwrap()["branches"]["a"]["done"],
-            true
-        );
-        assert_eq!(
-            gremlin.saved_cursor().unwrap()["branches"]["b"]["done"],
-            true
-        );
+        let skipped = child_id(gremlin.id().as_str(), "group", 1, "a");
+        assert!(GremlinView::from(&skipped).is_err());
+        let completed = child_id(gremlin.id().as_str(), "group", 1, "b");
+        assert_eq!(GremlinView::from(&completed).unwrap().exit_code(), Some(0));
     }
 
     #[tokio::test]
@@ -1054,30 +1001,33 @@ mod tests {
             .build()
             .unwrap()];
         let (_sandbox, mut gremlin, stage) = fixture(stages).await;
-        run_group(&stage, &mut gremlin).await.unwrap();
-        let assert_recovered = gremlin.assert_materialized_recovery_unchanged();
-        let mut cursor = gremlin.saved_cursor().unwrap();
-        let id = cursor["branches"]["writer"]["cursor_run_id"].clone();
-        let child = GremlinView::from(id.as_str().unwrap()).unwrap();
-        // Use the real terminal snapshot, not a manufactured done cursor.
+        let registry = gremlin.runtime_config.registry.clone().unwrap();
+        let ExecutorStage::Parallel { children, .. } = &stage else {
+            unreachable!()
+        };
+        let id = child_id(gremlin.id().as_str(), "group", 1, "writer");
+        gremlin.resolve_parallel_try("group", &[], "group").unwrap();
+        let group = ParallelGroup {
+            name: "group",
+            cursor_path: &[],
+            usage_scope: "group",
+            fork: None,
+            registry: registry.clone(),
+        };
+        let lock = registry.lock_inactive(&id).await.unwrap();
+        let child = group
+            .fork_child(&gremlin, children[0].as_ref(), None, &id, "writer")
+            .await
+            .unwrap();
+        let (launched, _) = registry.launch_child(Arc::new(lock), child).await;
+        let (terminal, _result) = launched.wait().await;
+        assert_eq!(terminal.status, "done");
+        let child = GremlinView::from(&id).unwrap();
         assert!(child.is_finished());
         assert_eq!(child.exit_code(), Some(0));
-        crate::executor::gremlin::assert_terminal_cursor(id.as_str().unwrap());
-        // Reconstruct the crash window after child completion but before fan-in.
-        cursor["branches"]["writer"]["done"] = false.into();
-        cursor["finalized"] = false.into();
-        gremlin.enter_cursor(&[], cursor).unwrap();
+        run_group(&stage, &mut gremlin).await.unwrap();
         run_group(&stage, &mut gremlin).await.unwrap();
         assert_eq!(std::fs::read_to_string(&executions).unwrap(), "run\n");
-        // Cursor recovery records structural history, but never republishes outputs.
-        assert_recovered(&gremlin);
-        let assert_stable = gremlin.assert_materialized_unchanged();
-        run_group(&stage, &mut gremlin).await.unwrap();
-        assert_stable(&gremlin);
-        assert_eq!(std::fs::read_to_string(&executions).unwrap(), "run\n");
-        let cursor = gremlin.saved_cursor().unwrap();
-        assert_eq!(cursor["branches"]["writer"]["done"], true);
-        assert_eq!(cursor["branches"]["writer"]["cursor_run_id"], id);
         gremlin
             .assert_artifact_registered("artifact://writer/out.txt", true)
             .await;

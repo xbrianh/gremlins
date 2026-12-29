@@ -519,7 +519,7 @@ fn create_initial_state(
         .map(Arc::from)
         .inspect_err(|_| {
             if !ephemeral {
-                match super::confirmed_store(id) {
+                match super::discovery::confirmed_store(id) {
                     Ok((store, _)) => {
                         super::discard_failed_initial_checkpoint(id, store.as_ref(), initial);
                     }
