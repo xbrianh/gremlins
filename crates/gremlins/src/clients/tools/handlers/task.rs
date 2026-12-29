@@ -123,7 +123,7 @@ impl ToolHandler for TaskTool {
                 .as_ref()
                 .expect("checked task ownership")
                 .table()
-                .start(job);
+                .start(job, ctx.route.clone());
             return Ok(ToolOutcome {
                 text: format!("[running in background]\ntask://{task_id}\n"),
                 status: crate::events::ToolStatus::Running,

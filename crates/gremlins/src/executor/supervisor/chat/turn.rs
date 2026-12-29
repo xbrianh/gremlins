@@ -37,7 +37,7 @@ use tokio::sync::{mpsc, watch};
 use super::super::rpc::ReplyWriter as SharedWriter;
 use crate::clients::cancel::CancelToken;
 use crate::clients::client::Client as ModelClient;
-use crate::events::{emit_corr_event, CorrId, EventKind};
+use crate::events::{emit_corr_event, CorrId, EventContext, EventKind, EventRoute};
 use crate::executor::gremlin::Gremlin;
 use crate::executor::stage_boundary::{stage_path, StageInvocation};
 
@@ -318,6 +318,15 @@ async fn run_turn(
     }
 
     let corr_id = turn_corr(id, turn.as_deref());
+    // Requested skills render before the agent stage exists, so their shell jobs
+    // belong to the turn itself.
+    let skill_route = EventRoute::new(
+        corr_id.clone(),
+        EventContext {
+            model: Some(chat_model.to_string()),
+            task_kind: None,
+        },
+    );
     let mut runner = TurnRunner::new(TurnRunnerCfg {
         id: id.to_string(),
         turn,
@@ -380,7 +389,7 @@ async fn run_turn(
                 _ = persistent.cancelled() => None,
                 _ = runner.turn_cancel.cancelled() => None,
                 result = crate::clients::tools::render_skill(
-                    &command_context, loaded, &requested.arguments, &project_root, id,
+                    &command_context, &skill_route, loaded, &requested.arguments, &project_root, id,
                 ) => Some(result),
             };
             match rendered {

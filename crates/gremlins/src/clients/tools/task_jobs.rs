@@ -34,8 +34,8 @@ pub(crate) enum TaskJobs {
 }
 
 impl TaskJobs {
-    pub(crate) fn for_stage(run_id: &str) -> Self {
-        Self::Owned(JobTable::for_run(run_id))
+    pub(crate) fn for_stage() -> Self {
+        Self::Owned(JobTable::new())
     }
 
     pub(crate) fn request_notice(&self) -> Result<Option<String>, ClientError> {

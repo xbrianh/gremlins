@@ -3,7 +3,7 @@ pub(super) mod task;
 
 use crate::clients::error::ClientError;
 
-use crate::events::{emit_corr_event, CorrId, EventKind};
+use crate::events::{EventKind, EventRoute};
 use futures::future::{BoxFuture, Shared};
 use futures::FutureExt;
 use std::collections::BTreeMap;
@@ -95,7 +95,6 @@ impl Drop for Table {
 #[derive(Clone)]
 pub(crate) struct JobTable {
     table: Arc<Table>,
-    run_id: String,
 }
 
 impl std::fmt::Debug for JobTable {
@@ -150,10 +149,9 @@ fn resolve(entries: &BTreeMap<String, Entry>, prefix: &str) -> Result<String, St
 }
 
 impl JobTable {
-    pub(crate) fn for_run(run_id: &str) -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             table: Default::default(),
-            run_id: run_id.to_owned(),
         }
     }
 
@@ -257,7 +255,7 @@ impl JobTable {
         ))
     }
 
-    pub(super) fn start(&self, job: JobSpec) -> String {
+    pub(super) fn start(&self, job: JobSpec, route: EventRoute) -> String {
         let JobSpec {
             id,
             started,
@@ -265,16 +263,12 @@ impl JobTable {
             run,
         } = job;
         let weak = Arc::downgrade(&self.table);
-        let run_id = self.run_id.clone();
         let mut entries = self.table.entries.lock().unwrap_or_else(|e| e.into_inner());
-        emit_corr_event(
-            &CorrId::new().with_run(&run_id),
-            EventKind::JobStarted {
-                id: id.clone(),
-                kind: kind.kind().to_owned(),
-                label: kind.description(),
-            },
-        );
+        route.emit(EventKind::JobStarted {
+            id: id.clone(),
+            kind: kind.kind().to_owned(),
+            label: kind.description(),
+        });
         entries.insert(
             id.clone(),
             Entry {
@@ -294,16 +288,13 @@ impl JobTable {
                 let mut entries = table.entries.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(entry) = entries.get_mut(&task_id) {
                     entry.completion = Some(finished);
-                    emit_corr_event(
-                        &CorrId::new().with_run(&run_id),
-                        EventKind::JobExited {
-                            id: task_id.clone(),
-                            kind: entry.kind.kind().to_owned(),
-                            label: entry.kind.description(),
-                            state: entry.state().to_owned(),
-                            duration_secs: entry.duration_secs(),
-                        },
-                    );
+                    route.emit(EventKind::JobExited {
+                        id: task_id.clone(),
+                        kind: entry.kind.kind().to_owned(),
+                        label: entry.kind.description(),
+                        state: entry.state().to_owned(),
+                        duration_secs: entry.duration_secs(),
+                    });
                 }
                 table.changed.notify_waiters();
             }

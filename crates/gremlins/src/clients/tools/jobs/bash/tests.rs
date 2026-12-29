@@ -1,5 +1,6 @@
 use crate::clients::tools::shell_command::run_shell_command;
 use crate::clients::tools::{CommandContext, CommandStreams, JobTable};
+use crate::events::{CorrId, EventContext, EventRoute};
 use std::time::Duration;
 
 fn context(jobs: JobTable) -> CommandContext {
@@ -18,14 +19,15 @@ fn context(jobs: JobTable) -> CommandContext {
 #[tokio::test]
 async fn wait_for_report_observes_completion_without_consuming_it() {
     let (_subscription, mut events) = crate::events::subscribe_run("wait-test");
-    let jobs = JobTable::for_run("wait-test");
+    let jobs = JobTable::new();
+    let route = EventRoute::new(CorrId::new().with_run("wait-test"), EventContext::default());
     assert!(
         !tokio::time::timeout(Duration::from_millis(100), jobs.wait_for_report())
             .await
             .unwrap()
     );
     let ctx = context(jobs.clone());
-    run_shell_command(&ctx, "sleep 0.2", None, 10, true).await;
+    run_shell_command(&ctx, &route, "sleep 0.2", None, 10, true).await;
     let rows = jobs.list();
     assert_eq!(rows[0]["state"], "running");
     assert!(
@@ -40,10 +42,7 @@ async fn wait_for_report_observes_completion_without_consuming_it() {
         let gremlins_magic_bus::Recv::Event(event) = received else {
             panic!("expected job event");
         };
-        assert_eq!(
-            event.corr_id(),
-            &crate::events::CorrId::new().with_run("wait-test")
-        );
+        assert_eq!(event.corr_id(), &route.corr_id);
         let wire = serde_json::to_value(event.kind()).unwrap();
         assert_eq!(wire["type"], expected);
         assert_eq!(wire["kind"], "bash");
@@ -59,9 +58,13 @@ async fn wait_for_report_observes_completion_without_consuming_it() {
 
 #[tokio::test]
 async fn stop_and_report_requires_the_matching_uri_kind() {
-    let jobs = JobTable::for_run("stop-uri-kind-test");
+    let jobs = JobTable::new();
+    let route = EventRoute::new(
+        CorrId::new().with_run("stop-uri-kind-test"),
+        EventContext::default(),
+    );
     let ctx = context(jobs.clone());
-    run_shell_command(&ctx, "exec sleep 60", None, 10, true).await;
+    run_shell_command(&ctx, &route, "exec sleep 60", None, 10, true).await;
     let rows = jobs.list();
     let id = rows[0]["id"].as_str().unwrap();
     let wrong_reference = format!("task://{}", &id[..1]);
@@ -84,9 +87,10 @@ async fn stop_and_report_requires_the_matching_uri_kind() {
 
 #[tokio::test]
 async fn dropping_every_table_handle_stops_the_process_group() {
-    let jobs = JobTable::for_run("drop-test");
+    let jobs = JobTable::new();
+    let route = EventRoute::new(CorrId::new().with_run("drop-test"), EventContext::default());
     let ctx = context(jobs.clone());
-    let result = run_shell_command(&ctx, "exec sleep 60", None, 10, true).await;
+    let result = run_shell_command(&ctx, &route, "exec sleep 60", None, 10, true).await;
     let pgid: i32 = result
         .text
         .split("[process group: ")

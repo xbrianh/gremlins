@@ -196,7 +196,13 @@ async fn chat_background_tasks_outlive_done_and_soft_interrupt_until_run_stop() 
         })
         .expect("completion publishes a task job exit");
     assert_eq!(exited.corr_id().run(), Some(id.as_str()));
-    assert!(exited.corr_id().turn_token().is_none());
+    assert_eq!(exited.corr_id().turn_token(), Some("first"));
+    let started = first_events
+        .iter()
+        .find(|event| matches!(event.kind(), EventKind::JobStarted { kind, .. } if kind == "task"))
+        .expect("launch publishes a task job start");
+    assert_eq!(exited.corr_id(), started.corr_id());
+    assert_eq!(exited.context(), started.context());
     assert!(exited.corr_id().task().is_none());
     assert_eq!(prompt_tokens(&session, &id).await, 730);
     assert_eq!(

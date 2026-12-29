@@ -262,9 +262,7 @@ pub(crate) async fn run_agent_with_client(
         task_jobs: if is_chat {
             gremlin.chat_task_jobs()
         } else {
-            Some(crate::clients::tools::TaskJobs::for_stage(
-                gremlin.id().as_str(),
-            ))
+            Some(crate::clients::tools::TaskJobs::for_stage())
         },
         cancel_token: gremlin.cancel_token.clone(),
         prepopulated_conversation,

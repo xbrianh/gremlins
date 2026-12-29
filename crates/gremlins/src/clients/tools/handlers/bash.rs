@@ -85,7 +85,15 @@ pub(crate) async fn bash_invoke(ctx: &AgentLoopRuntime, args_json: &str, id: &st
         }
     };
     let live = Some(ctx.output_target(id, "Bash", &format_tool_call_parts("Bash", &args)));
-    let result = run_shell_command(&ctx.command_context, &command, live, timeout, explicit).await;
+    let result = run_shell_command(
+        &ctx.command_context,
+        &ctx.route,
+        &command,
+        live,
+        timeout,
+        explicit,
+    )
+    .await;
     ToolOutcome {
         text: result.text,
         status: result.status,
