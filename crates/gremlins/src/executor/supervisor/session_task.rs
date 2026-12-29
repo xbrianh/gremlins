@@ -35,49 +35,49 @@ use crate::executor::socket;
 use super::chat::CurrentTurn;
 use super::chat_handle::{ChatGremlinHandle, ChatSubmission};
 use super::input_rules;
-use super::run_registry::{ControllerClaim, LiveInput, RunRegistry};
+use super::run_registry::{LiveInput, RunRegistry};
 
 use super::SessionRegistry;
 use crate::clients::execution_input::InputSender;
 
-/// Exact input capability whose controller claim can be released by its session.
+/// Exact input capability that can be closed by its session.
 pub(crate) struct BoundInput {
     pub(crate) sender: InputSender,
-    claim: Arc<InputClaim>,
+    binding: Arc<InputBinding>,
 }
 
-struct InputClaim {
-    claim: Mutex<Option<ControllerClaim>>,
+struct InputBinding {
+    open: Mutex<bool>,
     closed: watch::Sender<bool>,
 }
 
-impl InputClaim {
-    fn release(&self) {
-        self.claim.lock().unwrap_or_else(|e| e.into_inner()).take();
+impl InputBinding {
+    fn close(&self) {
+        *self.open.lock().unwrap_or_else(|e| e.into_inner()) = false;
         self.closed.send_replace(true);
     }
 }
 
 impl BoundInput {
-    /// Serialize submission with session release: a retired capability cannot send.
+    /// Serialize submission with session closure: a closed binding cannot send.
     pub(crate) fn enqueue(
         &self,
         send: impl FnOnce(&InputSender) -> Result<crate::clients::execution_input::Receipt, String>,
     ) -> Result<crate::clients::execution_input::Receipt, String> {
-        let claim = self.claim.claim.lock().unwrap_or_else(|e| e.into_inner());
-        if claim.is_none() {
+        let open = self.binding.open.lock().unwrap_or_else(|e| e.into_inner());
+        if !*open {
             return Err("input binding is closed".into());
         }
         send(&self.sender)
     }
 
-    pub(crate) fn release_claim(&self) {
-        self.claim.release();
+    pub(crate) fn close(&self) {
+        self.binding.close();
     }
 
-    /// Completes when ownership is released, including session closure.
+    /// Completes when the binding closes, including session closure.
     pub(crate) async fn closed(&self) {
-        let mut closed = self.claim.closed.subscribe();
+        let mut closed = self.binding.closed.subscribe();
         let _ = closed.wait_for(|closed| *closed).await;
     }
 }
@@ -115,7 +115,7 @@ async fn resolve_input(
         }
         LiveInput::Chat(interactive) | LiveInput::NonChat(interactive) => interactive,
     };
-    let (identity, sender) = interactive
+    let (_, sender) = interactive
         .resolve_input(run_id, stage_run_id, stage)
         .ok_or_else(|| {
             let target = interactive.target();
@@ -134,9 +134,6 @@ async fn resolve_input(
     {
         return Err(error("execution has been replaced; target is stale"));
     }
-    let claim = registry
-        .claim_controller(&identity.run_id, &identity.stage_run_id)
-        .map_err(error)?;
     // Best-effort pre-check only; revocation can still race the subsequent send,
     // whose rejection remains authoritative.
     if sender.is_closed() {
@@ -145,8 +142,8 @@ async fn resolve_input(
     let (closed, _) = watch::channel(false);
     Ok(BoundInput {
         sender,
-        claim: Arc::new(InputClaim {
-            claim: Mutex::new(Some(claim)),
+        binding: Arc::new(InputBinding {
+            open: Mutex::new(true),
             closed,
         }),
     })
@@ -187,7 +184,7 @@ pub(crate) struct SessionState {
     pub closed: bool,
     /// Set when teardown has begun. Makes teardown idempotent.
     pub torn_down: bool,
-    input_claims: Vec<Weak<InputClaim>>,
+    input_bindings: Vec<Weak<InputBinding>>,
     retirement_done: Option<watch::Receiver<bool>>,
     chat_admission: Option<watch::Receiver<()>>,
     queued_chat_admission: Option<watch::Sender<()>>,
@@ -212,7 +209,7 @@ impl SessionState {
             aux_sockets: Vec::new(),
             closed: false,
             torn_down: false,
-            input_claims: Vec::new(),
+            input_bindings: Vec::new(),
             retirement_done: None,
             chat_admission: None,
             queued_chat_admission: None,
@@ -259,13 +256,13 @@ impl SessionState {
         true
     }
 
-    fn release_input_claims(&mut self) {
-        for claim in self
-            .input_claims
+    fn close_input_bindings(&mut self) {
+        for binding in self
+            .input_bindings
             .drain(..)
-            .filter_map(|claim| claim.upgrade())
+            .filter_map(|binding| binding.upgrade())
         {
-            claim.release();
+            binding.close();
         }
     }
 
@@ -425,7 +422,7 @@ impl SessionState {
         }
         self.torn_down = true;
         self.closed = true;
-        self.release_input_claims();
+        self.close_input_bindings();
 
         let retirement = self.take_chat_retirement();
         let aux_sockets = std::mem::take(&mut self.aux_sockets);
@@ -491,7 +488,7 @@ impl SessionState {
 
 impl Drop for SessionState {
     fn drop(&mut self) {
-        self.release_input_claims();
+        self.close_input_bindings();
     }
 }
 
@@ -1370,8 +1367,10 @@ async fn run_session_task(
                     resolve_input(&request, &registry, Some(&state.chat_ids)).await
                 };
                 if let Ok(bound) = &result {
-                    state.input_claims.retain(|claim| claim.strong_count() != 0);
-                    state.input_claims.push(Arc::downgrade(&bound.claim));
+                    state
+                        .input_bindings
+                        .retain(|binding| binding.strong_count() != 0);
+                    state.input_bindings.push(Arc::downgrade(&bound.binding));
                 }
                 let _ = respond.send(result);
             }
@@ -1387,7 +1386,7 @@ async fn run_session_task(
 
             SessionTaskMsg::MarkClosed { respond } => {
                 state.closed = true;
-                state.release_input_claims();
+                state.close_input_bindings();
                 if let Some(cur) = &state.current_turn {
                     cur.cancel.cancel();
                 }

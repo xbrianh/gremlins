@@ -71,7 +71,7 @@ pub(crate) async fn handle_input(
     };
     let output = writer.clone();
     tokio::select! {
-        _ = writer.closed() => { bound.release_claim(); }
+        _ = writer.closed() => { bound.close(); }
         _ = serve_bound_io(request, &bound, reader, move |frame| {
             let output = output.clone();
             async move { output.write_json_line(&frame).await }
@@ -79,7 +79,7 @@ pub(crate) async fn handle_input(
     }
 }
 
-/// Enqueue exactly once while holding ownership, then release even on rejection.
+/// Enqueue exactly once while the binding is open, then close even on rejection.
 fn correction(request: &Value, bound: &BoundInput) -> Result<Receipt, Value> {
     let result = bound.enqueue(|sender| {
         sender
@@ -97,7 +97,7 @@ fn correction(request: &Value, bound: &BoundInput) -> Result<Receipt, Value> {
             )
             .map_err(|error| error.to_string())
     });
-    bound.release_claim();
+    bound.close();
     result.map_err(|error| bound_error(request, &error))
 }
 
@@ -175,7 +175,7 @@ where
         )
         .await;
     }
-    bound.release_claim();
+    bound.close();
 }
 
 /// The sole receipt settlement loop, used by both stream and one-shot input.
@@ -245,7 +245,7 @@ async fn serve_pending_io<R, W, F>(
             _ = &mut revoked, if !drain_output && bound.is_some() => {
                 // Preserve original incorporation results, including races with revocation.
                 drain_output = true;
-                bound.unwrap().release_claim();
+                bound.unwrap().close();
                 while let Some((token, delivery)) = pending.next().await {
                     if let Some(frame) = receipts.settled(token, delivery) {
                         if output.try_send(frame).is_err() { break; }
@@ -261,7 +261,7 @@ async fn serve_pending_io<R, W, F>(
                 let request = match result { Ok(Some(request)) => request, _ => break };
                 let decoded = match input_rules::command_action(&request, &receipts, output.capacity()) {
                     CommandAction::Detach => {
-                        bound.unwrap().release_claim();
+                        bound.unwrap().close();
                         if output.try_send(serde_json::json!({"type":"detached"})).is_err() { break; }
                         drain_output = true;
                         continue;
@@ -287,7 +287,7 @@ async fn serve_pending_io<R, W, F>(
         }
     }
     if let Some(bound) = bound {
-        bound.release_claim();
+        bound.close();
     }
     drop(output);
     // Disconnect stops publication; a connected, detached peer still gets final receipts.

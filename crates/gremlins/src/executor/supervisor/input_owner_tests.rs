@@ -75,18 +75,52 @@ impl Fixture {
             |_| {},
         )
     }
-    fn claim(&self) -> crate::executor::supervisor::run_registry::ControllerClaim {
-        self.registry
-            .claim_controller(&self.run_id, "execution")
-            .unwrap()
-    }
     fn request(&self) -> Value {
         json!({"op":"input", "target":format!("r:{}:s:build:x:execution", self.run_id), "nonce":7, "req_id":"bind"})
     }
 }
 
+#[tokio::test]
+async fn two_sessions_bind_one_execution_and_deliver_inputs_in_order() {
+    let fixture = Fixture::new().await;
+    let (mut inbox, _revoker) = fixture.inbox();
+    let request = fixture.request();
+    let sessions = ["sess-first", "sess-second"].map(|session_id| {
+        spawn_session_task(
+            fixture.sandbox.path().to_path_buf(),
+            session_id.into(),
+            fixture.registry.clone(),
+            None,
+        )
+    });
+    let first = sessions[0].bind_input(&request).await.unwrap();
+    let second = sessions[1].bind_input(&request).await.unwrap();
+    let receipts = [
+        (&first, "first", "first line"),
+        (&second, "second", "second line"),
+    ]
+    .map(|(bound, req_id, text)| {
+        bound
+            .enqueue(|sender| command(Command::Message { req_id, text }, sender))
+            .unwrap()
+    });
+    for expected in ["first line", "second line"] {
+        let InputCommand::Correction(correction) = inbox.try_recv().unwrap() else {
+            panic!("expected a correction from each session");
+        };
+        assert!(correction.incorporate(|_, text| assert_eq!(text, expected)));
+    }
+    for mut receipt in receipts {
+        assert_eq!(receipt.try_recv().unwrap(), Delivery::Delivered);
+    }
+    for session in sessions {
+        session.teardown(true).await;
+    }
+    fixture.stop().await;
+}
+
 #[tokio::test(start_paused = true)]
-async fn ack_failure_and_timeout_release_without_dispatch() {
+async fn buffered_input_requires_a_successful_ack() {
     for timeout in [false, true] {
         let fixture = Fixture::new().await;
         let (mut inbox, _revoker) = fixture.inbox();
@@ -111,7 +145,6 @@ async fn ack_failure_and_timeout_release_without_dispatch() {
             inbox.try_recv(),
             Err(mpsc::error::TryRecvError::Empty)
         ));
-        let _claim = fixture.claim();
         fixture.stop().await;
     }
 
@@ -147,7 +180,7 @@ async fn ack_failure_and_timeout_release_without_dispatch() {
         _ = &mut serving => panic!("ACK writer must remain pending"),
     }
     session.mark_closed().await;
-    let _claim = fixture.claim();
+    bound.closed().await;
     serving.await;
     assert!(matches!(
         inbox.try_recv(),
@@ -227,7 +260,7 @@ async fn revoke_preserves_original_delivered_before_ended() {
 }
 
 #[tokio::test]
-async fn correction_releases_before_shared_settlement() {
+async fn correction_receipt_is_pending_before_incorporation() {
     let fixture = Fixture::new().await;
     let (_inbox, _revoker) = fixture.inbox();
     let request = fixture.request();
@@ -239,20 +272,19 @@ async fn correction_releases_before_shared_settlement() {
         receipt.try_recv(),
         Err(tokio::sync::oneshot::error::TryRecvError::Empty)
     ));
-    let _claim = fixture.claim();
     fixture.stop().await;
 }
 
 // The capability, not the select-loop's prior closure poll, owns authorization.
 #[tokio::test]
-async fn released_binding_rejects_dispatch() {
+async fn closed_binding_rejects_dispatch() {
     let fixture = Fixture::new().await;
     let (mut inbox, _revoker) = fixture.inbox();
     let bound = bind_global(&fixture.request(), &fixture.registry)
         .await
         .unwrap();
-    bound.release_claim();
-    let _claim = fixture.claim();
+    bound.close();
+    bound.closed().await;
     assert!(bound
         .enqueue(|sender| command(
             Command::Bail {
@@ -295,7 +327,7 @@ async fn connected_one_shot_waits_for_slow_final_write() {
 }
 
 #[tokio::test]
-async fn failed_enqueue_releases_without_queued() {
+async fn failed_enqueue_reports_error_without_queued() {
     let fixture = Fixture::new().await;
     let (_inbox, _revoker) = fixture.inbox();
     let request = fixture.request();
@@ -308,7 +340,6 @@ async fn failed_enqueue_releases_without_queued() {
     request["text"] = json!("fix");
     let result = correction(&request, &bound);
     assert!(result.is_err());
-    let _claim = fixture.claim();
     let (output, mut frames) = mpsc::unbounded_channel();
     serve_pending_io::<BufReader<tokio::io::Empty>, _, _>(
         None,
@@ -327,7 +358,7 @@ async fn failed_enqueue_releases_without_queued() {
 }
 
 #[tokio::test]
-async fn detach_releases_controller_before_original_receipt_settles() {
+async fn detach_preserves_pending_receipt() {
     use tokio::io::AsyncWriteExt;
 
     let fixture = Fixture::new().await;
@@ -358,7 +389,6 @@ async fn detach_releases_controller_before_original_receipt_settles() {
     peer.shutdown().await.unwrap();
     assert_eq!(frames.recv().await.unwrap()["type"], "queued");
     assert_eq!(frames.recv().await.unwrap()["type"], "detached");
-    let _claim = fixture.claim();
     let InputCommand::Correction(correction) = inbox.try_recv().unwrap() else {
         panic!("expected original correction")
     };

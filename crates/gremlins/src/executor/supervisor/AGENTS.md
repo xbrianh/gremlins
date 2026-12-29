@@ -26,7 +26,7 @@ daemon.
 | `attachment.rs` | Live-only passive `handle_watch`: filtered run/stage/invocation bus display and lifecycle. |
 | `input.rs` | Exact execution input IO: use the session/global binder, then deliver commands/receipts independently of display. |
 | `session.rs` | Client session IO layer: `run_session_listener`/`run_session_dispatcher`, `handle_session_main`/`handle_session_op`/`handle_session_aux`, and `verify_session_id`. Uses `SessionTaskHandle` for session state and `RunRegistry` for run operations. |
-| `session_task.rs` | Per-session state owner: `SessionState`, `SessionTaskMsg`, `SessionTaskHandle`, `spawn_session_task`/`run_session_task`, and teardown. Owns exact input resolution (`bind_global` / `SessionTaskHandle::bind_input`), `BoundInput`, session input claims, parked chat gremlins, current turn, the reserved chat run ID, atomic fresh/redrive parking and handles, listener and auxiliary tasks. |
+| `session_task.rs` | Per-session state owner: `SessionState`, `SessionTaskMsg`, `SessionTaskHandle`, `spawn_session_task`/`run_session_task`, and teardown. Owns exact input resolution (`bind_global` / `SessionTaskHandle::bind_input`), `BoundInput`, session input bindings, parked chat gremlins, current turn, the reserved chat run ID, atomic fresh/redrive parking and handles, listener and auxiliary tasks. |
 | `prompt_msg.rs` | `PromptMsg` shared by the session and chat turn loop. |
 | `store.rs` | Live-first `resolve_view_for_id` returns a fallible-status `GremlinView` or a wire error, preferring registered backing over persisted backing; `read_definition` reads committed definition bytes through that view in a blocking task. |
 | `chat/` | TUI chat turn lifecycle. See `chat/AGENTS.md`. |
@@ -199,11 +199,11 @@ They never wake the model. TUI `/bg`, `/bg <id>` and `/bg stop <id>` use this op
   identity, so stale cleanup can't overwrite a replacement.
 - **Display is not input authority.** Bus display/lifecycle frames carry identity
   and descriptive `stage_type`, never a writable capability.
-- **Control is exclusive per exact execution.** `RunRegistry::get_live_input`
+- **Input binds to an exact execution.** `RunRegistry::get_live_input`
   returns only an interactive handle. `SessionState` owns the trusted chat IDs;
-  the binder checks chat ownership before claiming control. A claim on
-  `(run_id, stage_run_id)` is exclusive; competitors get `controller_busy`.
-  `detach` releases the claim; neither detach nor disconnect sends controls.
+  the binder checks chat ownership before binding input. Several sessions may
+  bind input to one execution; its inbox orders their inputs in arrival order.
+  `detach` closes the binding; neither detach nor disconnect sends controls.
 - **Input commands are explicit.** A bound connection accepts only `message`,
   `pause`, `step`, `resume`, and `bail`; it cannot retarget a successor execution.
 - **Lock order.** Never await an ID lock or join stop work while holding the run
@@ -223,6 +223,6 @@ They never wake the model. TUI `/bg`, `/bg <id>` and `/bg stop <id>` use this op
 | Change the event bus | `gremlins::events` (`events/concrete.rs`: `init_bus`, subscriptions, emitters); generic routing in `gremlins-magic-bus` |
 | Understand session lifecycle | `session.rs::run_session_listener` / `handle_session_main`; state in `session_task.rs::SessionState`, accessed through `SessionTaskHandle` |
 | Debug a chat turn | `chat/turn.rs::run_turn` + `chat_handle.rs::ChatGremlinHandle` / `prompt_msg.rs::PromptMsg` |
-| Understand passive watch / exact input | `attachment.rs::handle_watch`, `session_task.rs::bind_global` / `SessionTaskHandle::bind_input`, `input.rs::handle_input`, `run_registry.rs::ControllerClaim` |
+| Understand passive watch / exact input | `attachment.rs::handle_watch`, `session_task.rs::bind_global` / `SessionTaskHandle::bind_input`, `input.rs::handle_input` |
 | Read gremlin state for a query | `ops/query.rs::state_view_for_id`, `store.rs::resolve_view_for_id`, `RunRegistry::get_run_view` |
 | Change socket/lock protocol | `supervisor` delegates to `crate::executor::socket` |

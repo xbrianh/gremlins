@@ -293,11 +293,11 @@ async fn teardown_releases_resources_waits_for_turn_and_reaps_owned_run() {
         state.reserved_chat_run_id = Some(advertised);
         state.chat_gremlins.insert(id.clone(), gremlin);
         let (closed, closed_rx) = watch::channel(false);
-        let claim = Arc::new(InputClaim {
-            claim: Mutex::new(Some(registry.claim_controller(&id, "execution").unwrap())),
+        let binding = Arc::new(InputBinding {
+            open: Mutex::new(true),
             closed,
         });
-        state.input_claims.push(Arc::downgrade(&claim));
+        state.input_bindings.push(Arc::downgrade(&binding));
         let listener = tokio::spawn(std::future::pending::<()>());
         let listener_abort = listener.abort_handle();
         state.listener_task = Some(listener);
@@ -322,8 +322,6 @@ async fn teardown_releases_resources_waits_for_turn_and_reaps_owned_run() {
         assert!(state.chat_ids.is_empty() && state.chat_gremlins.is_empty());
         assert!(state.reserved_chat_run_id.is_none() && state.current_turn.is_none());
         assert!(*closed_rx.borrow());
-        assert!(claim.claim.lock().unwrap().is_none());
-        assert!(registry.claim_controller(&id, "execution").is_ok());
         assert!(turn_cancel.is_cancelled());
         let teardown = tokio::spawn(complete_teardown(job, registry.clone()));
         tokio::time::timeout(Duration::from_secs(5), async {

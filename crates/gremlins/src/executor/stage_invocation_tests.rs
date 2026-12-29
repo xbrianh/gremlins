@@ -3,7 +3,6 @@ use super::{
     gremlin::Gremlin,
     run::{run_chat_stage, run_stage},
     stage_boundary::StageInvocation,
-    supervisor::run_registry::RunRegistry,
     test_harness::{exec, GremlinBuilder},
 };
 use crate::clients::backend::ClientError::Runtime;
@@ -661,17 +660,6 @@ async fn chat_input_and_output_use_invocation_identity() {
                 .collect();
             let overflow = sender.try_send("overflow".into(), "hi".into());
             assert!(matches!(overflow, Err(InputRejected::Full)));
-            let (shutdown, _) = tokio::sync::watch::channel(false);
-            let registry = RunRegistry::new(shutdown);
-            for (first, second) in [
-                (&identity.stage_run_id[..], leaf_id),
-                (leaf_id, &identity.stage_run_id[..]),
-            ] {
-                let claim = registry.claim_controller(id, first).unwrap();
-                let conflict = registry.claim_controller(id, second);
-                assert!(matches!(conflict, Err("controller_busy")));
-                drop(claim);
-            }
             release.notify_one();
             let trace = match outcome {
                 Some(outcome) => {
