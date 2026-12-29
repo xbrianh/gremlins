@@ -318,6 +318,8 @@ async fn run_turn(
     }
 
     let corr_id = turn_corr(id, turn.as_deref());
+    // Requested skills render before the agent stage exists, so their shell jobs
+    // belong to the turn itself.
     let skill_route = EventRoute::new(
         corr_id.clone(),
         EventContext {
