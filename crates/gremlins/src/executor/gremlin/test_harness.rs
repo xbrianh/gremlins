@@ -113,7 +113,8 @@ impl GremlinBuilder {
     pub(in crate::executor) fn failed_boundary(
         self,
         workdir: &tempfile::TempDir,
-    ) -> (Gremlin, String, BoundaryEvidence) {
+    ) -> (Sandbox, Gremlin, String, BoundaryEvidence) {
+        let sandbox = Sandbox::new();
         let initial = format!(
             r#"{{"id":"{}","attempt":"test-0001","stage":"pipeline"}}"#,
             self.id
@@ -136,7 +137,7 @@ impl GremlinBuilder {
             workdir.path().to_path_buf(),
             RuntimeConfig::default(),
         );
-        (worker, initial, evidence)
+        (sandbox, worker, initial, evidence)
     }
 
     pub(super) fn cleanup(

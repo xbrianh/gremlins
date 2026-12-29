@@ -1595,6 +1595,9 @@ fn resolve_state_root_path(overrides: Option<&PathOverrides>) -> PathBuf {
             return p.clone();
         }
     }
+    #[cfg(test)]
+    panic!("a test resolved the real state root without a Sandbox");
+    #[cfg(not(test))]
     dirs::state_dir()
         .or_else(dirs::data_local_dir)
         .or_else(dirs::data_dir)

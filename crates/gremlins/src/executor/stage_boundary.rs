@@ -345,7 +345,8 @@ mod tests {
     async fn failed_persistence_still_emits_matching_active_and_inactive_boundaries() {
         let dir = tempfile::tempdir().unwrap();
         let run = format!("failed-persistence-{}", crate::core::entropy::token_hex(16));
-        let (worker, initial, evidence) = GremlinBuilder::new([]).id(&run).failed_boundary(&dir);
+        let (_sandbox, worker, initial, evidence) =
+            GremlinBuilder::new([]).id(&run).failed_boundary(&dir);
         let (_subscription, mut events) = crate::events::subscribe_run(&run);
         let guard = StageInvocation::new(&worker, "pipeline/worker", "agent", Some("turn-token"));
         let identity = guard.input_identity();
