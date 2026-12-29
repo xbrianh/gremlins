@@ -7,10 +7,10 @@
 
 /// The canonical labels a `Task` tool call can carry as its `kind`.
 ///
-/// These are the exact spellings accepted in `settings.yaml` `task-models`
-/// keys and in the `Task` tool's `kind` argument. Matching is exact and
-/// case-sensitive: no case-folding, no suffix matching, no fallback from an
-/// unknown value.
+/// These are the exact spellings accepted in the `Task` tool's `kind`
+/// argument. Tool-call matching is exact and case-sensitive: no case-folding,
+/// no suffix matching, no fallback from an unknown value. Configuration also
+/// accepts the lowercase forms `scout` and `implement`, but not mixed case.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum TaskKind {
     Fork,
@@ -44,7 +44,24 @@ impl TaskKind {
     /// The canonical spellings that may be configured through `task-models`.
     /// `Fork` is intentionally excluded: it always inherits the parent model
     /// and is rejected as a configuration key.
-    pub(crate) const CONFIGURABLE: [TaskKind; 2] = [TaskKind::Scout, TaskKind::Implement];
+    const CONFIGURABLE: [TaskKind; 2] = [TaskKind::Scout, TaskKind::Implement];
+
+    /// Parse a task-model key: `Scout` or `scout`, `Implement` or `implement`.
+    pub(crate) fn parse_configurable(key: &str) -> Result<TaskKind, String> {
+        Self::CONFIGURABLE
+            .into_iter()
+            .find(|kind| key == kind.as_str() || key == kind.as_str().to_ascii_lowercase())
+            .ok_or_else(|| {
+                format!(
+                    "invalid task-models key {key:?}: expected one of {}",
+                    Self::CONFIGURABLE
+                        .iter()
+                        .map(|kind| kind.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            })
+    }
 
     /// The three canonical spellings, in declaration order.
     pub(crate) const ALL: [TaskKind; 3] = [TaskKind::Fork, TaskKind::Scout, TaskKind::Implement];
@@ -64,6 +81,21 @@ mod tests {
     fn canonical_spellings_round_trip() {
         for kind in TaskKind::ALL {
             assert_eq!(TaskKind::parse(kind.as_str()), Some(kind));
+        }
+    }
+
+    #[test]
+    fn parse_configurable_keys() {
+        for (key, expected) in [
+            ("scout", Some(TaskKind::Scout)),
+            ("Scout", Some(TaskKind::Scout)),
+            ("implement", Some(TaskKind::Implement)),
+            ("Implement", Some(TaskKind::Implement)),
+            ("fork", None),
+            ("Fork", None),
+            ("nonsense", None),
+        ] {
+            assert_eq!(TaskKind::parse_configurable(key).ok(), expected, "{key}");
         }
     }
 

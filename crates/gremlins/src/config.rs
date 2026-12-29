@@ -504,6 +504,16 @@ fn merge_settings_map<T>(
 }
 
 impl ProjectConfigFile {
+    fn normalize_task_models(&mut self) -> Result<(), ConfigError> {
+        normalize_task_models_keys(&mut self.default_task_models)?;
+        if let Some(profiles) = self.model_profiles.as_mut() {
+            for profile in profiles.values_mut() {
+                normalize_task_models_keys(&mut profile.task_models)?;
+            }
+        }
+        Ok(())
+    }
+
     fn merge_project(&mut self, project: ProjectConfigFile) {
         self.default_model = project
             .default_model
@@ -656,7 +666,12 @@ impl Config {
 
     fn load_user_file(path: &Path) -> Result<ConfigFile, ConfigError> {
         match parse_yaml_config(path) {
-            Ok(file) => Ok(file),
+            Ok(mut file) => {
+                file.project
+                    .normalize_task_models()
+                    .map_err(|error| error.at_path(path))?;
+                Ok(file)
+            }
             Err(ConfigError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
                 Ok(ConfigFile::default())
             }
@@ -689,8 +704,11 @@ impl Config {
                 user_path,
             });
         }
-        let project: ProjectConfigFile = serde_yaml::from_value(value)
+        let mut project: ProjectConfigFile = serde_yaml::from_value(value)
             .map_err(|error| ConfigError::Yaml(error).at_path(&project_path))?;
+        project
+            .normalize_task_models()
+            .map_err(|error| error.at_path(&project_path))?;
         file.project.merge_project(project);
         Self::from_file(file).map_err(|error| error.at_path(&project_path))
     }
@@ -709,24 +727,14 @@ impl Config {
             .default_model_by_stage
             .map(|m| m.into_iter().map(|(k, v)| (k, v.0)).collect());
 
-        // Validate every present task-model map before applying precedence,
-        // so a bad key in a shadowed map is still rejected.
-        if let Some(m) = cfg_file.default_task_models.as_ref() {
-            validate_task_models_keys(m.keys())?;
-        }
-
         let task_models: Option<IndexMap<String, String>> = cfg_file
             .default_task_models
             .map(|m| m.into_iter().map(|(k, v)| (k, v.0)).collect());
 
-        // Validate profile-level task-models keys and model-by-stage values
-        // before consuming the map. Profiles are flat: a model-by-stage value
+        // Profiles are flat: a model-by-stage value
         // that names another profile is a load-time error.
         if let Some(profiles) = cfg_file.model_profiles.as_ref() {
             for (name, profile) in profiles {
-                if let Some(m) = profile.task_models.as_ref() {
-                    validate_task_models_keys(m.keys())?;
-                }
                 if let Some(stage_models) = profile.model_by_stage.as_ref() {
                     for value in stage_models.values() {
                         if value.0.strip_prefix("profile/").is_some() {
@@ -1060,10 +1068,8 @@ pub(crate) fn parse_stage_models(
 }
 
 /// Parse an already-resolved stage-level `task-models` map into the kind-keyed
-/// lookup form used by task runners. Keys must already be canonical `TaskKind`
-/// spellings (guaranteed by the YAML reader); an unknown or empty key is a hard
-/// error, matching the load-time validation, so a merged runtime map that
-/// bypasses load-time checks cannot silently drop an override.
+/// lookup form used by task runners. Keys must be configurable `TaskKind`
+/// spellings, matching load-time validation.
 pub(crate) fn parse_task_models_map(
     map: Option<&IndexMap<String, String>>,
 ) -> Result<HashMap<TaskKind, String>, ConfigError> {
@@ -1073,48 +1079,19 @@ pub(crate) fn parse_task_models_map(
 
     let mut by_kind = HashMap::new();
     for (key, val_str) in obj {
-        // Unknown keys are rejected at runtime, matching load-time validation.
-        let Some(kind) = TaskKind::parse(key) else {
-            return Err(ConfigError::TaskModels(format!(
-                "unknown task-models key {key:?}: expected one of {}",
-                TaskKind::CONFIGURABLE
-                    .iter()
-                    .map(|k| k.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )));
-        };
-        // Fork is never configurable: it always inherits the parent model.
-        // Load-time validation rejects it, but skip here as defense-in-depth
-        // in case a merged runtime map bypasses load-time checks.
-        if kind == TaskKind::Fork {
-            continue;
-        }
+        let kind = TaskKind::parse_configurable(key).map_err(ConfigError::TaskModels)?;
         by_kind.insert(kind, val_str.clone());
     }
     Ok(by_kind)
 }
 
-/// Validate that every key in a `task-models`/`default-task-models` map is a
-/// canonical `TaskKind` spelling. An unknown or empty key is a hard error.
-fn validate_task_models_keys<'a>(
-    keys: impl Iterator<Item = &'a String>,
+fn normalize_task_models_keys(
+    map: &mut Option<IndexMap<String, StrictString>>,
 ) -> Result<(), ConfigError> {
-    for key in keys {
-        if TaskKind::parse(key) == Some(TaskKind::Fork) {
-            return Err(ConfigError::TaskModels(
-                "Fork cannot be configured — it always inherits the parent model".to_string(),
-            ));
-        }
-        if TaskKind::parse(key).is_none() {
-            return Err(ConfigError::TaskModels(format!(
-                "unknown task-models key {key:?}: expected one of {}",
-                TaskKind::CONFIGURABLE
-                    .iter()
-                    .map(|k| k.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )));
+    if let Some(map) = map {
+        for (key, value) in std::mem::take(map) {
+            let kind = TaskKind::parse_configurable(&key).map_err(ConfigError::TaskModels)?;
+            map.insert(kind.to_string(), value);
         }
     }
     Ok(())
@@ -2713,70 +2690,16 @@ model-profiles:
         assert_eq!(by_kind.get(&TaskKind::Scout).unwrap(), "openai/gpt-4o-mini");
         assert_eq!(by_kind.get(&TaskKind::Implement).unwrap(), "openai/gpt-4o");
 
-        // Unknown keys are rejected at runtime, matching load-time validation.
+        // Non-configurable kinds are rejected, even in a merged runtime map.
         let map: IndexMap<String, String> = [
             ("Scout".to_string(), "openai/gpt-4o-mini".to_string()),
-            ("Bogus".to_string(), "openai/gpt-5".to_string()),
+            ("Fork".to_string(), "openai/gpt-5".to_string()),
         ]
         .into();
         assert!(parse_task_models_map(Some(&map)).is_err());
 
-        // Fork is skipped by the parser, matching load-time validation.
-        let map: IndexMap<String, String> = [
-            ("Scout".to_string(), "openai/gpt-4o-mini".to_string()),
-            ("Fork".to_string(), "openai/gpt-5".to_string()),
-        ]
-        .into();
-        let by_kind = parse_task_models_map(Some(&map)).unwrap();
-        assert_eq!(by_kind.len(), 1);
-        assert!(!by_kind.contains_key(&TaskKind::Fork));
-
         // Absent key yields an empty map.
         assert!(parse_task_models_map(None).unwrap().is_empty());
-    }
-
-    #[test]
-    fn test_parse_task_models_skips_fork_defensively() {
-        // Defense-in-depth: a merged runtime map could theoretically bypass
-        // load-time validation, so the parser must skip Fork rather than
-        // building an override for it.
-        let map: IndexMap<String, String> = [
-            ("Scout".to_string(), "openai/gpt-4o-mini".to_string()),
-            ("Fork".to_string(), "openai/gpt-5".to_string()),
-        ]
-        .into();
-        let by_kind = parse_task_models_map(Some(&map)).unwrap();
-        assert_eq!(by_kind.len(), 1);
-        assert!(!by_kind.contains_key(&TaskKind::Fork));
-    }
-
-    #[test]
-    fn test_validate_task_models_rejects_unknown_keys() {
-        let map: IndexMap<String, String> =
-            [("Scout".to_string(), "openai/mini".to_string())].into();
-        assert!(validate_task_models_keys(map.keys()).is_ok());
-
-        let bad: IndexMap<String, String> =
-            [("scout".to_string(), "openai/mini".to_string())].into();
-        assert!(validate_task_models_keys(bad.keys()).is_err());
-
-        let star: IndexMap<String, String> =
-            [("Scout*".to_string(), "openai/mini".to_string())].into();
-        assert!(validate_task_models_keys(star.keys()).is_err());
-
-        let empty: IndexMap<String, String> = IndexMap::new();
-        assert!(validate_task_models_keys(empty.keys()).is_ok());
-    }
-
-    #[test]
-    fn test_validate_task_models_rejects_fork() {
-        let fork: IndexMap<String, String> =
-            [("Fork".to_string(), "openai/mini".to_string())].into();
-        let err = validate_task_models_keys(fork.keys()).unwrap_err();
-        assert!(
-            err.to_string().contains("Fork cannot be configured"),
-            "got: {err}"
-        );
     }
 
     #[test]

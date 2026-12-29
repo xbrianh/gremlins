@@ -444,22 +444,8 @@ fn json_string_map_ordered(
         let vs = v.as_str().ok_or_else(|| {
             SchemaError::Generic("'task-models' values must be strings".to_string())
         })?;
-        if TaskKind::parse(ks) == Some(TaskKind::Fork) {
-            return Err(SchemaError::Generic(
-                "Fork cannot be configured — it always inherits the parent model".to_string(),
-            ));
-        }
-        if TaskKind::parse(ks).is_none() {
-            return Err(SchemaError::Generic(format!(
-                "unknown task-models key {ks:?}: expected one of {}",
-                TaskKind::CONFIGURABLE
-                    .iter()
-                    .map(|k| k.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )));
-        }
-        result.insert(ks.to_string(), vs.to_string());
+        let kind = TaskKind::parse_configurable(ks).map_err(SchemaError::Generic)?;
+        result.insert(kind.to_string(), vs.to_string());
     }
     Ok(Some(result))
 }
@@ -1044,21 +1030,7 @@ fn json_default_task_models(
             let value = v.as_str().ok_or_else(|| {
                 SchemaError::Generic("'default_task_models' values must be strings".to_string())
             })?;
-            if TaskKind::parse(key) == Some(TaskKind::Fork) {
-                return Err(SchemaError::Generic(
-                    "Fork cannot be configured — it always inherits the parent model".to_string(),
-                ));
-            }
-            if TaskKind::parse(key).is_none() {
-                return Err(SchemaError::Generic(format!(
-                    "unknown default_task_models key {key:?}: expected one of {}",
-                    TaskKind::CONFIGURABLE
-                        .iter()
-                        .map(|k| k.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )));
-            }
+            let kind = TaskKind::parse_configurable(key).map_err(SchemaError::Generic)?;
             let value = match settings {
                 Some(settings) => config::resolve_model_reference(value, settings)
                     .map_err(SchemaError::Generic)?,
@@ -1069,7 +1041,7 @@ fn json_default_task_models(
                     "invalid default_task_models entry {key:?} ({value:?}): {message}"
                 ))
             })?;
-            result.insert(key.to_string(), value.to_string());
+            result.insert(kind.to_string(), value.to_string());
         }
         if result.is_empty() {
             return Ok(None);
@@ -1747,36 +1719,6 @@ model-profiles:
             .build()
             .unwrap();
         assert_round_trip(&stage);
-    }
-
-    #[test]
-    fn task_models_unknown_key_is_a_schema_error() {
-        // A minimal agent stage carrying a `task-models` map with a
-        // non-`TaskKind` key must be rejected at load time.
-        for bad_key in ["", "scout", "Scout*"] {
-            let mut m = Map::new();
-            m.insert("name".to_string(), Value::String("plan".into()));
-            m.insert("type".to_string(), Value::String("agent".into()));
-            m.insert(
-                "prompt".to_string(),
-                Value::Array(vec![Value::String("hi".into())]),
-            );
-            let mut tc = Map::new();
-            tc.insert(bad_key.to_string(), Value::String("openai/mini".into()));
-            m.insert("task-models".to_string(), Value::Object(tc));
-
-            let err = stage_from_json(&m, Some(&config::Config::default()))
-                .expect_err("an unknown task-models key must be rejected");
-            let msg = err.to_string();
-            assert!(
-                msg.contains("unknown task-models key"),
-                "error must name the bad key, got: {msg}"
-            );
-            assert!(
-                msg.contains("Scout"),
-                "error must list the allowed kinds, got: {msg}"
-            );
-        }
     }
 
     #[test]
