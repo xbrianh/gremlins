@@ -1,7 +1,7 @@
 use super::command_output::{cap_plain, stored_result};
 use super::running_command::{Completion, RunningCommand};
 use super::CommandContext;
-use crate::events::ToolStatus;
+use crate::events::{EventRoute, ToolStatus};
 use std::time::Duration;
 
 pub(super) struct CommandResult {
@@ -22,16 +22,18 @@ impl CommandResult {
 
 pub(super) async fn run_shell_command(
     ctx: &CommandContext,
+    route: &EventRoute,
     command: &str,
     live: Option<super::runtime::LiveOutputTarget>,
     timeout: u64,
     explicit: bool,
 ) -> CommandResult {
-    run_bound_shell_command(ctx, command, live, timeout, explicit, &[]).await
+    run_bound_shell_command(ctx, route, command, live, timeout, explicit, &[]).await
 }
 
 pub(super) async fn run_bound_shell_command(
     ctx: &CommandContext,
+    route: &EventRoute,
     command: &str,
     live: Option<super::runtime::LiveOutputTarget>,
     timeout: u64,
@@ -51,7 +53,7 @@ pub(super) async fn run_bound_shell_command(
         }
     };
     if explicit {
-        return handoff_command(ctx, running, false).await;
+        return handoff_command(ctx, route, running, false).await;
     }
     let pump = tokio::select! {
         biased;
@@ -60,7 +62,7 @@ pub(super) async fn run_bound_shell_command(
     };
     match pump {
         Some(pump) => completion_result(pump.close().await, ctx.max_tool_output_bytes).await,
-        None if ctx.jobs.is_some() => handoff_command(ctx, running, true).await,
+        None if ctx.jobs.is_some() => handoff_command(ctx, route, running, true).await,
         None => {
             running.control().request_stop();
             let pump = running.into_execution().await;
@@ -71,6 +73,7 @@ pub(super) async fn run_bound_shell_command(
 
 async fn handoff_command(
     ctx: &CommandContext,
+    route: &EventRoute,
     running: RunningCommand,
     expired: bool,
 ) -> CommandResult {
@@ -90,7 +93,7 @@ async fn handoff_command(
     ctx.jobs
         .as_ref()
         .expect("validated background table")
-        .start(super::jobs::bash::job(running, cap));
+        .start(super::jobs::bash::job(running, cap), route.clone());
     let Some(preview) = preview else {
         return CommandResult {
             text: cap_plain(prefix, cap),

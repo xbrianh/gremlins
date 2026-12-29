@@ -39,11 +39,53 @@ fn background_call() -> Event {
 }
 
 #[tokio::test]
+async fn background_task_job_events_keep_the_starting_stage_route() {
+    let run = format!("background-stage-route-{}", uuid::Uuid::new_v4());
+    let mut fixture = LoopFixture::new().identified(&run);
+    let stage = "pipeline/implement";
+    let corr = fixture.ctx.params.output_corr_id.clone().with_stage(stage);
+    fixture.ctx.params.output_corr_id = corr.clone();
+    fixture.ctx.params.task_jobs = Some(TaskJobs::for_stage());
+    let (_subscription, mut events) = subscribe_run(&run);
+    let child = named_mock("scout", [reply_turn("review complete", "review complete")]);
+    fixture.task_models(task_selector(TaskKind::Scout, &child, None, None));
+    fixture.script([
+        scripted_turn([background_call()]),
+        finished_turn("held-done", "review incorporated"),
+        finished_turn("accepted", "review incorporated"),
+    ]);
+    within(
+        5,
+        "background stage task completes",
+        fixture.spawn("Review in background"),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    let events = drain_events(&mut events);
+    let jobs: Vec<_> = events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event.kind(),
+                EventKind::JobStarted { .. } | EventKind::JobExited { .. }
+            )
+        })
+        .collect();
+    assert_eq!(jobs.len(), 2);
+    assert!(matches!(jobs[0].kind(), EventKind::JobStarted { .. }));
+    assert!(matches!(jobs[1].kind(), EventKind::JobExited { .. }));
+    for event in jobs {
+        assert_eq!(event.corr_id().stage(), Some(stage));
+        assert!(event.corr_id().matches_prefix(&corr));
+    }
+}
+
+#[tokio::test]
 async fn background_task_allows_edit_and_holds_done_until_report_before_assessment() {
     let mut fixture = LoopFixture::new();
-    fixture.ctx.params.task_jobs = Some(TaskJobs::Owned(JobTable::for_run(
-        "scripted-background-done",
-    )));
+    fixture.ctx.params.task_jobs = Some(TaskJobs::Owned(JobTable::new()));
     let path = fixture.file("changes.txt", "before\n");
     let assessments = Arc::new(Mutex::new(Vec::new()));
     let observed = assessments.clone();
@@ -125,7 +167,7 @@ async fn turn_limit_cancels_background_worker_and_joins_cleanup_before_error() {
     env.set("GREMLINS_AGENT_MAX_TURNS", "2");
     let run = format!("background-turn-limit-{}", uuid::Uuid::new_v4());
     let mut fixture = LoopFixture::new().identified(&run);
-    let jobs = JobTable::for_run(&run);
+    let jobs = JobTable::new();
     fixture.ctx.params.task_jobs = Some(TaskJobs::Owned(jobs.clone()));
     let (_subscription, mut events) = subscribe_run(&run);
     let (child, started, _release) = gated_child(reply_turn("never released", "unused"));
@@ -193,7 +235,7 @@ async fn assert_parent_held(
 async fn held_background_text_is_history_not_the_final_answer() {
     let mut fixture = LoopFixture::new();
     fixture.nudge_budget(0);
-    fixture.ctx.params.task_jobs = Some(TaskJobs::Owned(JobTable::for_run("background-held-text")));
+    fixture.ctx.params.task_jobs = Some(TaskJobs::Owned(JobTable::new()));
     let (child, started, release) =
         gated_child(reply_turn("HELD_TEXT_SCOUT_REPORT", "review complete"));
     fixture.task_models(task_selector(TaskKind::Scout, &child, None, None));
@@ -227,8 +269,7 @@ async fn held_background_text_is_history_not_the_final_answer() {
 #[tokio::test]
 async fn background_child_fatal_hook_error_is_delivered_before_another_parent_request() {
     let mut fixture = LoopFixture::new();
-    fixture.ctx.params.task_jobs =
-        Some(TaskJobs::Owned(JobTable::for_run("background-fatal-hook")));
+    fixture.ctx.params.task_jobs = Some(TaskJobs::Owned(JobTable::new()));
     let path = fixture.file("child-only.txt", "only the Scout reads this\n");
     fixture.ctx.params.tool_hooks = Some(ToolHooks {
         failure_policy: HookFailurePolicy::Fail,
@@ -267,7 +308,7 @@ async fn background_child_fatal_hook_error_is_delivered_before_another_parent_re
 async fn borrowed_tasks_deliver_midturn_report_and_accept_done_with_another_running() {
     let _env = EnvGuard::lock();
     let mut fixture = LoopFixture::new();
-    let jobs = JobTable::for_run("borrowed-midturn-report");
+    let jobs = JobTable::new();
     let receipts = NoticeReceipts::default();
     fixture.ctx.params.task_jobs = Some(TaskJobs::borrowed(jobs.clone(), receipts.clone()));
     let path = fixture.file("parent-work.txt", "parent continued working\n");
@@ -420,7 +461,7 @@ async fn stop_job_consumes_stopped_task_report_without_hiding_another_workers_re
 
     let _env = EnvGuard::lock();
     let mut fixture = LoopFixture::new();
-    fixture.ctx.params.task_jobs = Some(TaskJobs::for_stage("stop-background-task"));
+    fixture.ctx.params.task_jobs = Some(TaskJobs::for_stage());
     let first_started = Arc::new(Notify::new());
     let second_started = Arc::new(Notify::new());
     let second_release = Arc::new(Notify::new());

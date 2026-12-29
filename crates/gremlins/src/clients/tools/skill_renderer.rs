@@ -3,12 +3,13 @@ use std::path::Path;
 use super::runtime::{AgentLoopRuntime, ToolOutcome};
 use super::shell_command::{run_bound_shell_command, CommandResult};
 use super::CommandContext;
-use crate::events::ToolStatus;
+use crate::events::{EventRoute, ToolStatus};
 use crate::skills::{command_allows_exit_one, LoadedSkill, SkillCommand};
 
 /// Operator requests are directly cancellable by the admitting turn.
 pub(crate) async fn render_skill(
     ctx: &CommandContext,
+    route: &EventRoute,
     loaded: &LoadedSkill,
     raw_arguments: &str,
     project_root: &Path,
@@ -20,7 +21,7 @@ pub(crate) async fn render_skill(
         project_root,
         run_id,
         |command| async move {
-            let result = execute(ctx, &command).await;
+            let result = execute(ctx, route, &command).await;
             accepted(loaded, &command, result)
         },
     )
@@ -45,7 +46,7 @@ pub(super) async fn render_model_skill(
                     .to_string();
             let (outcome, result) =
                 super::dispatch::guarded_operation("Bash", ctx, &args, |_, _| async {
-                    let result = execute(&ctx.command_context, &command).await;
+                    let result = execute(&ctx.command_context, &ctx.route, &command).await;
                     let outcome = ToolOutcome {
                         text: result.text.clone(),
                         status: result.status,
@@ -63,9 +64,14 @@ pub(super) async fn render_model_skill(
     .await
 }
 
-async fn execute(ctx: &CommandContext, command: &SkillCommand) -> CommandResult {
+async fn execute(
+    ctx: &CommandContext,
+    route: &EventRoute,
+    command: &SkillCommand,
+) -> CommandResult {
     run_bound_shell_command(
         ctx,
+        route,
         &command.source,
         None,
         ctx.default_timeout_secs(),

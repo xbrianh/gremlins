@@ -73,7 +73,7 @@ async fn wait_for_output(ctx: &AgentLoopRuntime, uri: &str, expected: &str) {
 #[tokio::test]
 async fn background_survives_dropping_turn_future() {
     let dir = tempfile::tempdir().unwrap();
-    let commands = JobTable::for_run("bash-running-test");
+    let commands = JobTable::new();
     let mut ctx = runtime(Some(commands.clone()));
     ctx.command_context.cwd = Some(dir.path().to_path_buf());
     let turn_ctx = ctx.clone();
@@ -113,7 +113,7 @@ async fn background_survives_dropping_turn_future() {
 #[tokio::test]
 async fn background_output_is_readable_after_pipe_closure_before_exit() {
     let dir = tempfile::tempdir().unwrap();
-    let commands = JobTable::for_run("bash-running-test");
+    let commands = JobTable::new();
     let mut ctx = runtime(Some(commands.clone()));
     ctx.command_context.cwd = Some(dir.path().to_path_buf());
     ctx.command_context.command_streams = Some(CommandStreams::new(
@@ -141,7 +141,7 @@ async fn background_output_is_readable_after_pipe_closure_before_exit() {
 
 #[tokio::test]
 async fn explicit_background_metadata_honors_five_byte_budget() {
-    let commands = JobTable::for_run("bash-running-test");
+    let commands = JobTable::new();
     let mut ctx = runtime(Some(commands.clone()));
     ctx.command_context.max_tool_output_bytes = 5;
     let outcome = bash_invoke(
@@ -164,7 +164,7 @@ async fn explicit_background_metadata_honors_five_byte_budget() {
 #[tokio::test]
 async fn chat_timeout_includes_first_output_and_stream_contains_all_output_once() {
     let dir = tempfile::tempdir().unwrap();
-    let commands = JobTable::for_run("bash-running-test");
+    let commands = JobTable::new();
     let mut ctx = runtime(Some(commands.clone()));
     ctx.command_context.cwd = Some(dir.path().to_path_buf());
     let conv = crate::conversation::new_blank_conversation("", false, None);

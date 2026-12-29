@@ -158,7 +158,6 @@ impl Gremlin {
         location: Option<(state::Namespace, String)>,
         scratchpad: WorkDir,
     ) -> Result<Gremlin, String> {
-        let id = gremlin_id.as_str().to_owned();
         // Chat definitions are never serialized — skip the definition.json blob.
 
         let runtime_config = RuntimeConfig::snapshot(cfg);
@@ -182,7 +181,7 @@ impl Gremlin {
             stage_inputs: HashMap::new(),
             runtime_config,
             cancel_token: None,
-            jobs: Some(crate::clients::tools::JobTable::for_run(&id)),
+            jobs: Some(crate::clients::tools::JobTable::new()),
             turn_notice_receipts: Default::default(),
             interactive_sessions: None,
             is_daemon_run: false,

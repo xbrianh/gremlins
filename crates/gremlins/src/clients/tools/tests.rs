@@ -1051,11 +1051,8 @@ fn tool_definitions_filter() {
         runtime.policy.allowed_tools = restricted.then(|| vec!["Read".into()]);
         for task_jobs in [
             None,
-            Some(TaskJobs::Owned(JobTable::for_run("stage-availability"))),
-            Some(TaskJobs::borrowed(
-                JobTable::for_run("chat-availability"),
-                Default::default(),
-            )),
+            Some(TaskJobs::Owned(JobTable::new())),
+            Some(TaskJobs::borrowed(JobTable::new(), Default::default())),
         ] {
             runtime.task_jobs = task_jobs;
             let definitions = runtime.tool_definitions(false);
@@ -1092,7 +1089,7 @@ async fn task_background_handler_returns_running_reference() {
 
     let dir = tmp();
     let mut runtime = ctx(&dir);
-    runtime.task_jobs = Some(TaskJobs::Owned(JobTable::for_run("task-handler-test")));
+    runtime.task_jobs = Some(TaskJobs::Owned(JobTable::new()));
     runtime.task_fn = Some(Arc::new(|_, _| {
         async { Ok(ToolOutcome::from(Ok("child result".into()))) }.boxed()
     }));
@@ -4104,7 +4101,7 @@ async fn statuses() {
     for (label, name, args, expected) in cases {
         let mut runtime = runtime.clone();
         if expected == Running {
-            runtime.command_context.jobs = Some(JobTable::for_run("statuses"));
+            runtime.command_context.jobs = Some(JobTable::new());
         }
         let outcome = invoke_with_conversation(
             label,

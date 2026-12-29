@@ -25,10 +25,16 @@ fn conversation() -> Box<dyn Conversation> {
 #[tokio::test]
 async fn scout_report_and_prefix_lookup() {
     let (_subscription, mut events) = crate::events::subscribe_run("task-test");
-    let jobs = JobTable::for_run("task-test");
+    let jobs = JobTable::new();
     let runner: TaskFn =
         Arc::new(|_, _| async { Ok(ToolOutcome::from(Ok("evidence".into()))) }.boxed());
-    let id = jobs.start(spec(launch(CancelToken::new()), conversation(), runner));
+    let id = jobs.start(
+        spec(launch(CancelToken::new()), conversation(), runner),
+        crate::events::EventRoute::new(
+            crate::events::CorrId::new().with_run("task-test"),
+            crate::events::EventContext::default(),
+        ),
+    );
     assert!(jobs.wait_for_report().await);
     for expected in ["job_started", "job_exited"] {
         let received = tokio::time::timeout(Duration::from_secs(5), events.recv())
@@ -65,7 +71,7 @@ async fn scout_report_and_prefix_lookup() {
 
 #[tokio::test]
 async fn last_table_drop_cancels_child_and_aborts_uncooperative_runner() {
-    let jobs = JobTable::for_run("task-drop");
+    let jobs = JobTable::new();
     let child = CancelToken::new();
     let (dropped, observed) = tokio::sync::oneshot::channel::<()>();
     let dropped = Arc::new(Mutex::new(Some(dropped)));
@@ -77,7 +83,13 @@ async fn last_table_drop_cancels_child_and_aborts_uncooperative_runner() {
         }
         .boxed()
     });
-    jobs.start(spec(launch(child.clone()), conversation(), runner));
+    jobs.start(
+        spec(launch(child.clone()), conversation(), runner),
+        crate::events::EventRoute::new(
+            crate::events::CorrId::new().with_run("task-drop"),
+            crate::events::EventContext::default(),
+        ),
+    );
     tokio::task::yield_now().await;
     let clone = jobs.clone();
     drop(jobs);
