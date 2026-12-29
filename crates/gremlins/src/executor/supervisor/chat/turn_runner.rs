@@ -1,6 +1,5 @@
 //! Bus observation and terminal cleanup for one chat turn.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use tokio::sync::{oneshot, watch};
@@ -16,10 +15,11 @@ use crate::executor::stage_boundary::StageInvocation;
 use crate::executor::RunError;
 
 use super::super::run_registry::RunRegistry;
-use super::super::session_task::SessionTaskHandle;
+use super::super::session_task::{CancelMode, SessionTaskHandle, TurnOutcome};
 
 enum TurnEnd {
     Complete,
+    PendingInterruption,
     Cancelled {
         reason: &'static str,
         discard_artifact: bool,
@@ -49,7 +49,6 @@ pub(super) struct TurnRunner {
     persistent: Arc<CancelToken>,
     corr_id: CorrId,
     done: Arc<watch::Sender<bool>>,
-    hard: Arc<AtomicBool>,
     notice_receipt: Option<NoticeReceipt>,
     producer: Option<Arc<oneshot::Sender<()>>>,
     #[cfg(test)]
@@ -65,7 +64,6 @@ pub(super) struct TurnRunnerCfg {
     pub session_task: SessionTaskHandle,
     pub corr_id: CorrId,
     pub done: Arc<watch::Sender<bool>>,
-    pub hard: Arc<AtomicBool>,
     pub notice_receipt: Option<NoticeReceipt>,
     pub producer: Arc<oneshot::Sender<()>>,
 }
@@ -81,7 +79,6 @@ impl TurnRunner {
             session_task: cfg.session_task,
             corr_id: cfg.corr_id,
             done: cfg.done,
-            hard: cfg.hard,
             notice_receipt: cfg.notice_receipt,
             producer: Some(cfg.producer),
             #[cfg(test)]
@@ -101,11 +98,12 @@ impl TurnRunner {
         self.restore_notices();
         // Restore both the consumed slot and any prior interruption notice.
         gremlin.restore_turn_checkpoint(checkpoint);
-        let hard = self.hard.load(Ordering::Relaxed);
-        if hard {
-            gremlin.clear_interrupted();
-        }
         self.reinsert(gremlin).await;
+        let hard = self
+            .session_task
+            .finalize_turn(self.turn_cancel.clone(), TurnOutcome::RestoredCheckpoint)
+            .await
+            == Some(CancelMode::Hard);
         let reason = if hard || self.persistent.is_cancelled() {
             "cancelled before stage started"
         } else {
@@ -194,13 +192,15 @@ impl TurnRunner {
         if matches!(end, TurnEnd::Complete) {
             cleanup.finalize_replacement().await;
         }
-        let discard = match &end {
-            TurnEnd::Complete => false,
-            TurnEnd::Cancelled {
-                discard_artifact, ..
-            } => *discard_artifact,
-            TurnEnd::Failed(_) => true,
-        };
+        let interrupted_stage = matches!(end, TurnEnd::PendingInterruption);
+        let discard = matches!(
+            end,
+            TurnEnd::Failed(_)
+                | TurnEnd::Cancelled {
+                    discard_artifact: true,
+                    ..
+                }
+        );
         if discard {
             self.restore_notices();
             cleanup.discard_artifact().await;
@@ -211,8 +211,29 @@ impl TurnRunner {
             }
             self.reinsert(gremlin).await;
         }
+        let outcome = if interrupted_stage {
+            TurnOutcome::InterruptedStage
+        } else {
+            TurnOutcome::Complete
+        };
+        let disposition = self
+            .session_task
+            .finalize_turn(self.turn_cancel.clone(), outcome)
+            .await;
+        if interrupted_stage {
+            let hard = disposition == Some(CancelMode::Hard);
+            if hard {
+                self.restore_notices();
+                cleanup.discard_artifact().await;
+            }
+            end = TurnEnd::Cancelled {
+                reason: if hard { "cancelled" } else { "interrupted" },
+                discard_artifact: hard,
+            };
+        }
         match end {
             TurnEnd::Complete => {}
+            TurnEnd::PendingInterruption => unreachable!("interruption finalized"),
             TurnEnd::Cancelled { reason, .. } => {
                 self.write_event(EventKind::Ended {
                     reason: reason.into(),
@@ -242,20 +263,8 @@ impl TurnRunner {
         saw_done: bool,
     ) -> (Option<Gremlin>, TurnEnd) {
         match result {
-            Ok((Err(RunError::Cancelled), mut gremlin)) if self.turn_cancel.is_cancelled() => {
-                let hard = self.hard.load(Ordering::Relaxed);
-                if hard {
-                    gremlin.clear_interrupted();
-                } else {
-                    gremlin.mark_interrupted_for(self.turn.as_deref());
-                }
-                (
-                    Some(gremlin),
-                    TurnEnd::Cancelled {
-                        reason: if hard { "cancelled" } else { "interrupted" },
-                        discard_artifact: hard,
-                    },
-                )
+            Ok((Err(RunError::Cancelled), gremlin)) if self.turn_cancel.is_cancelled() => {
+                (Some(gremlin), TurnEnd::PendingInterruption)
             }
             Ok((Err(error), gremlin)) => (
                 Some(gremlin),
@@ -293,6 +302,9 @@ impl TurnRunner {
             }
         };
         self.reinsert(gremlin).await;
+        self.session_task
+            .finalize_turn(self.turn_cancel.clone(), TurnOutcome::Complete)
+            .await;
         let mut corr = CorrId::new().with_run(&self.id);
         if let Some(turn) = self.turn.as_deref().filter(|turn| !turn.is_empty()) {
             corr = corr.with_turn_token(turn);

@@ -17,8 +17,7 @@ use tokio::sync::{oneshot, watch, RwLock};
 use crate::clients::cancel::CancelToken;
 use crate::clients::interactive::InteractiveHandle;
 use crate::executor::gremlin::{
-    validate_gremlin_id, ChildResult, Gremlin, GremlinStatus, GremlinView, PersistedStop,
-    ReadyPipeline, TerminalOwner,
+    ChildResult, Gremlin, GremlinStatus, GremlinView, PersistedStop, ReadyPipeline, TerminalOwner,
 };
 use crate::executor::run::RunCompletion;
 use crate::executor::state;
@@ -26,8 +25,6 @@ use crate::executor::RunError;
 
 use super::lifecycle::reap_client_for;
 use super::lifecycle::{run_gremlin_task, setup_gremlin_channels};
-#[cfg(test)]
-use super::pending_scope::PendingScopeGuard;
 use super::pending_scope::PendingScopes;
 use crate::events::{emit_corr_event, CorrId, EventKind};
 
@@ -66,12 +63,11 @@ pub(crate) struct RunHandle {
     kind: RunKind,
     /// First launch outcome only; never transferred to a resumed attempt.
     launch_outcome: Option<oneshot::Sender<LaunchOutcome>>,
-    pub cancel: Arc<CancelToken>,
-    pub task: Option<tokio::task::JoinHandle<()>>,
-    pub aborted: Arc<AtomicBool>,
+    cancel: Arc<CancelToken>,
+    task: Option<tokio::task::JoinHandle<()>>,
+    aborted: Arc<AtomicBool>,
     producer_done: Vec<oneshot::Receiver<()>>,
-    #[allow(dead_code)]
-    pub state_tx: watch::Sender<RunState>,
+    state_tx: watch::Sender<RunState>,
     /// Interactive handle (supervisor → agent loop).
     interactive: InteractiveHandle,
     /// Exclusive authority for registered terminal completion.
@@ -202,7 +198,7 @@ pub(crate) struct RunRegistry {
     /// Per-run-ID mutexes; the only exclusion between writers of one run.
     id_locks: RwLock<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Monotonic counter for `chat-{seq:04x}` ids.
-    chat_seq: RwLock<usize>,
+    chat_seq: AtomicUsize,
     /// Live pending-output scopes (in memory only, never serialized).
     pending_scopes: PendingScopes,
 }
@@ -216,7 +212,7 @@ impl RunRegistry {
             in_flight_stops: AtomicUsize::new(0),
             shutdown_tx,
             id_locks: RwLock::new(HashMap::new()),
-            chat_seq: RwLock::new(0),
+            chat_seq: AtomicUsize::new(0),
             pending_scopes: PendingScopes::default(),
         }
     }
@@ -224,22 +220,6 @@ impl RunRegistry {
     /// Shared pending-output capability, without access to run management.
     pub(crate) fn pending_scopes(&self) -> PendingScopes {
         self.pending_scopes.clone()
-    }
-
-    /// Test-only wrapper for opening a scope through the registry.
-    /// Production producers use the narrow `PendingScopes` capability.
-    /// `checkout_root` and `outputs` must come from executor-side preparation,
-    /// never from a socket request. Destinations are resolved paths beneath
-    /// that checkout (not URI-derived paths). Keep the guard with the producer
-    /// invocation; dropping it on any exit, including cancellation, revokes it.
-    #[cfg(test)]
-    pub(crate) fn open_pending_scope(
-        &self,
-        run_id: &str,
-        checkout_root: std::path::PathBuf,
-        outputs: impl IntoIterator<Item = (String, std::path::PathBuf)>,
-    ) -> std::io::Result<PendingScopeGuard> {
-        self.pending_scopes.open(run_id, checkout_root, outputs)
     }
 
     /// Missing URIs among a live scope's declared outputs.
@@ -484,14 +464,15 @@ impl RunRegistry {
             .map_err(|error| format!("chat ID scan task failed: {error}"))?
             .map_err(|error| format!("chat ID scan failed: {error}"))?;
         loop {
-            let candidate = {
-                let mut seq = self.chat_seq.write().await;
-                *seq = seq.checked_add(1).ok_or("chat ID sequence exhausted")?;
-                format!("chat-{:04x}", *seq)
-            };
+            let seq = self
+                .chat_seq
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |seq| {
+                    seq.checked_add(1)
+                })
+                .map_err(|_| "chat ID sequence exhausted")?;
+            let candidate = format!("chat-{:04x}", seq + 1);
             let exists = self.runs.read().await.contains_key(&candidate);
-            if !exists && !persisted.contains(&candidate) && validate_gremlin_id(&candidate).is_ok()
-            {
+            if !exists && !persisted.contains(&candidate) {
                 return Ok(candidate);
             }
         }

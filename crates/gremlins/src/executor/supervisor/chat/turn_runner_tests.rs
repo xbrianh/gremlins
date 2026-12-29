@@ -73,12 +73,15 @@ async fn soft_interrupt_before_stage_emits_interrupted_terminal() {
         registry.clone(),
         None,
     );
-    let persistent = CancelToken::new();
+    assert!(session.reserve_chat_run_id(id.clone()).await);
+    let lock = registry.lock_inactive(&id).await.unwrap();
+    let handle =
+        super::super::turn::spawn_chat_gremlin(gremlin, lock, registry.clone(), session.clone())
+            .await
+            .unwrap();
+    let persistent = handle.cancel.clone();
     let turn_cancel = CancelToken::new();
-    let gremlin = registry
-        .register_chat_for_test(gremlin, persistent.clone())
-        .await;
-    assert!(session.seed_existing_chat_id(&id).await);
+    let gremlin = session.take_gremlin(&id).await.unwrap();
     let producer = registry
         .admit_chat_turn(&id, &persistent, turn_cancel.clone())
         .await
@@ -93,7 +96,6 @@ async fn soft_interrupt_before_stage_emits_interrupted_terminal() {
         registry,
         session_task: session.clone(),
         done: Arc::new(watch::channel(false).0),
-        hard: Arc::default(),
         notice_receipt: None,
         producer,
     });
@@ -434,9 +436,10 @@ async fn background_notices_follow_wake_delivery() {
         .set_current_turn(crate::executor::supervisor::chat::CurrentTurn {
             id: handle.id.clone(),
             turn: Some("previous".into()),
-            cancel: cancel.clone(),
+            cancel: crate::executor::supervisor::session_task::TurnCancellation::new(
+                cancel.clone(),
+            ),
             done,
-            hard: Arc::default(),
         })
         .await;
     let cleanup = session.clone();
@@ -1334,18 +1337,19 @@ async fn accounting_failure_after_done_keeps_completed_turn() {
         .set_pending_with_hooks("Keep this conversation", &model, "", None, None, Vec::new())
         .unwrap();
     let stage = gremlin.next_stage().await.unwrap();
-    let persistent = CancelToken::new();
-    drop(lock);
-    let mut gremlin = registry
-        .register_chat_for_test(gremlin, persistent.clone())
-        .await;
     let session = spawn_session_task(
         sandbox.join("sessions"),
         format!("sess-{suffix}"),
         registry.clone(),
         None,
     );
-    assert!(session.seed_existing_chat_id(&id).await);
+    assert!(session.reserve_chat_run_id(id.clone()).await);
+    let handle =
+        super::super::turn::spawn_chat_gremlin(gremlin, lock, registry.clone(), session.clone())
+            .await
+            .unwrap();
+    let persistent = handle.cancel.clone();
+    let mut gremlin = session.take_gremlin(&id).await.unwrap();
     let turn_cancel = CancelToken::new();
     gremlin.attach_cancel_token(turn_cancel.clone());
     let producer = registry
@@ -1365,7 +1369,6 @@ async fn accounting_failure_after_done_keeps_completed_turn() {
         session_task: session.clone(),
         corr_id: invocation.corr_id(),
         done: Arc::new(done),
-        hard: Arc::default(),
         notice_receipt: None,
         producer,
     });

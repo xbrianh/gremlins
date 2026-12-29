@@ -26,7 +26,6 @@ pub(in crate::executor::supervisor) use turn::spawn_chat_gremlin;
 use std::collections::HashMap;
 use std::num::NonZeroU64;
 use std::path::Path;
-use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock};
 
 use serde_json::Value;
@@ -42,7 +41,7 @@ use super::session_task::SessionTaskHandle;
 use super::{error_response, ok_response};
 use tokio::sync::watch;
 
-use crate::clients::cancel::CancelToken;
+use super::session_task::TurnCancellation;
 
 /// Daemon process environment, captured once at startup. Requests without `env`
 /// fall back to this snapshot.
@@ -54,14 +53,13 @@ pub(crate) struct CurrentTurn {
     /// Client-generated turn id, used to match a `cancel_chat` to the turn
     /// it targets so a late cancel cannot hit a subsequent turn.
     pub(crate) turn: Option<String>,
-    pub(crate) cancel: Arc<CancelToken>,
+    pub(crate) cancel: TurnCancellation,
     /// Set to `true` once the turn has re-inserted its gremlin (or dropped
     /// it). A follow-up `chat` for the same id waits on this so it never
     /// sees the gremlin as "unknown" mid-turn. Waiters clone the receiver;
     /// the value is sticky so a waiter that subscribes after the turn
     /// finished still proceeds immediately.
     pub(crate) done: watch::Receiver<bool>,
-    pub(crate) hard: Arc<AtomicBool>,
 }
 
 pub(crate) fn base_process_env() -> &'static HashMap<String, String> {
@@ -125,16 +123,21 @@ pub(crate) async fn handle_chat(
     let writer = &request_writer;
     log::debug!("handle_chat: received chat request");
 
-    if let Err(message) = input_rules::chat_preflight(request) {
-        let _ = writer
-            .write_json_line(&input_rules::error(request, &message))
-            .await;
-        return;
-    }
+    let (wake, text) = match input_rules::chat_preflight(request) {
+        Ok(input_rules::ChatPreflight::Wake) => (true, ""),
+        Ok(input_rules::ChatPreflight::Prompt(text)) => (false, text),
+        Ok(input_rules::ChatPreflight::Correction { descriptor, text }) => {
+            super::input::handle_correction(request, *descriptor, text, session_task, writer).await;
+            return;
+        }
+        Err(message) => {
+            let _ = writer
+                .write_json_line(&input_rules::error(request, &message))
+                .await;
+            return;
+        }
+    };
 
-    // The daemon owns the conversation; the session owns the gremlin. The
-    // front-end never sends a gremlin id — it only addresses the session.
-    let text = request.get("text").and_then(|v| v.as_str()).unwrap_or("");
     // Optional repository-context snapshot captured by the TUI. Kept separate
     // from `text` and appended to the system prompt as low-trust metadata.
     let context = request
@@ -162,17 +165,6 @@ pub(crate) async fn handle_chat(
     // only on the in-memory `Gremlin.env` — never persisted to state or logs.
     let env = resolve_chat_env(request, base_process_env());
 
-    // ── Targeted message (correction for a live execution) ──────────
-    //
-    // When `target` is present the operator wants to correct a specific
-    // in-flight execution without starting a new turn. The message goes
-    // through the exact execution's input inbox — never through the
-    // session's persistent chat-gremlin task queue.
-    if request.get("target").is_some() {
-        super::input::handle_correction(request, session_task, writer).await;
-        return;
-    }
-
     // Decode the entire payload before admitting any part of an ordinary turn.
     let requested_skills = match decode_requested_skills(request) {
         Ok(skills) => skills,
@@ -188,7 +180,6 @@ pub(crate) async fn handle_chat(
     //
     // Check `is_closed` first so a dead session gets an accurate message
     // rather than the misleading "session busy" error.
-    let wake = request.get("wake").and_then(Value::as_bool) == Some(true);
     // Done reaches the UI before accounting and re-parking finish. Only
     // automatic wakes wait for that turn; ordinary prompts still fail fast.
     if wake {

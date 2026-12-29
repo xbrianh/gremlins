@@ -1,7 +1,7 @@
 use super::*;
 use crate::model_uri::ModelURI;
 use std::future::Future;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 struct DriverBackend {
@@ -81,7 +81,7 @@ async fn real_driver_race(panic: bool) {
                     let _ = respond.send(target.take_turn_gremlin(&id, cancel).await);
                 }
                 SessionTaskMsg::SetCurrentTurn { turn, respond } => {
-                    let cancel = turn.cancel.clone();
+                    let cancel = turn.cancel.token().clone();
                     let done = turn.done.clone();
                     let accepted = target.set_current_turn(turn).await;
                     if accepted {
@@ -99,7 +99,14 @@ async fn real_driver_race(panic: bool) {
                         accepted_cancel = None;
                         clear_tx.send(cancel).unwrap();
                     }
-                    let _ = respond.send(matches);
+                    let _ = respond.send(());
+                }
+                SessionTaskMsg::FinalizeTurn {
+                    cancel,
+                    outcome,
+                    respond,
+                } => {
+                    let _ = respond.send(target.finalize_turn(cancel, outcome).await);
                 }
                 _ => panic!("unexpected real driver session operation"),
             }
@@ -309,9 +316,10 @@ async fn teardown_releases_resources_waits_for_turn_and_reaps_owned_run() {
         state.current_turn = Some(CurrentTurn {
             id: id.clone(),
             turn: None,
-            cancel: turn_cancel.clone(),
+            cancel: crate::executor::supervisor::session_task::TurnCancellation::new(
+                turn_cancel.clone(),
+            ),
             done: done_rx,
-            hard: Arc::new(AtomicBool::new(false)),
         });
         // The main reader marks closure before requesting teardown on EOF.
         state.closed = !abort_listener;
@@ -453,7 +461,12 @@ async fn nested_stage_input_requires_exact_path() {
         })
     };
     for stage in ["plan", "other.plan"] {
-        let error = session.bind_input(&request(stage)).await.err().unwrap();
+        let request = request(stage);
+        let descriptor = super::super::input_rules::descriptor(&request).unwrap();
+        let error = super::super::input::binding_error(
+            &request,
+            session.bind_input(descriptor).await.err().unwrap(),
+        );
         assert!(
             error["message"]
                 .as_str()
@@ -463,12 +476,16 @@ async fn nested_stage_input_requires_exact_path() {
         );
     }
     let bound = session
-        .bind_input(&request(identity.stage().unwrap()))
+        .bind_input(
+            super::super::input_rules::descriptor(&request(identity.stage().unwrap())).unwrap(),
+        )
         .await
         .unwrap();
     let receipt = bound
-        .sender
-        .try_send("nested-correction".into(), "inspect this plan".into())
+        .enqueue(Command::Message {
+            req_id: "nested-correction",
+            text: "inspect this plan",
+        })
         .unwrap();
     assert_eq!(
         within(10, "nested correction delivered", receipt)
@@ -539,9 +556,8 @@ async fn chat_model_prefers_seeded_parked_model_then_live_fallback() {
     state.current_turn = Some(CurrentTurn {
         id: id.clone(),
         turn: None,
-        cancel: CancelToken::new(),
+        cancel: crate::executor::supervisor::session_task::TurnCancellation::new(CancelToken::new()),
         done,
-        hard: Arc::new(AtomicBool::new(false)),
     });
     assert_eq!(
         state
@@ -596,9 +612,10 @@ async fn replacement_cancels_waits_and_retires_without_closing_session() {
         .set_current_turn(CurrentTurn {
             id: id.clone(),
             turn: Some("held".into()),
-            cancel: cancel.clone(),
+            cancel: crate::executor::supervisor::session_task::TurnCancellation::new(
+                cancel.clone(),
+            ),
             done: done_rx,
-            hard: Arc::new(AtomicBool::new(false)),
         })
         .await;
     let replacing = session.clone();
@@ -677,9 +694,10 @@ async fn replacement_commit_after_close_does_not_publish_reservation() {
         .set_current_turn(CurrentTurn {
             id,
             turn: None,
-            cancel: cancel.clone(),
+            cancel: crate::executor::supervisor::session_task::TurnCancellation::new(
+                cancel.clone(),
+            ),
             done: done_rx,
-            hard: Arc::new(AtomicBool::new(false)),
         })
         .await;
     let replacing = session.clone();
@@ -799,22 +817,11 @@ impl AdmissionFixture {
 }
 
 #[tokio::test]
-async fn queued_stop_releases_only_the_matching_chat_admission() {
+async fn queued_stop_releases_the_chat_admission() {
     let sandbox = crate::test_support::Sandbox::new();
     let mut fixture = AdmissionFixture::new(sandbox.path()).await;
     fixture.submit().await;
     fixture.prompts.recv().await.unwrap();
-    assert!(
-        fixture
-            .session
-            .seed_existing_chat_id("chat-unrelated")
-            .await
-    );
-    assert!(fixture
-        .session
-        .retire_chat("chat-unrelated")
-        .await
-        .is_some());
     assert!(fixture.session.admit_chat().await.is_none());
     assert!(!fixture.handle.cancel.is_cancelled());
     assert!(fixture

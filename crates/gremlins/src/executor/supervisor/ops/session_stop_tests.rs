@@ -1,4 +1,5 @@
 use super::*;
+use crate::executor::gremlin::Gremlin;
 use crate::executor::supervisor::{chat::spawn_chat_gremlin, session_task::spawn_session_task};
 use std::sync::Mutex;
 use std::time::Duration;

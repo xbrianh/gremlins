@@ -56,12 +56,6 @@ pub(crate) use self::ops::{
     handle_resume, handle_rm, handle_snapshot, handle_status, handle_stop,
     stop_session_chat_gremlin,
 };
-pub(crate) use self::run_registry::LaunchResult;
-// Tests in executor modules use these session controls.
-#[cfg(test)]
-pub(crate) use self::ops::handle_compact;
-#[cfg(test)]
-pub(crate) use crate::clients::cancel::CancelToken;
 
 /// Validate `"id"` field from a JSON-RPC-style request against [`validate_gremlin_id`].
 pub(crate) fn valid_id(request: &Value) -> Result<&str, Value> {

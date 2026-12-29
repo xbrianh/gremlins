@@ -472,7 +472,6 @@ mod tests {
     #[tokio::test]
     async fn chat_retained_content_survives_interruption_and_manual_compaction() {
         use crate::clients::conversation::RetainedContent;
-        use crate::executor::supervisor::{self, run_registry::RunRegistry};
         use rig_core::test_utils::MockStreamEvent;
 
         const BODY: &str = "verbatim retained body\n";
@@ -603,29 +602,19 @@ mod tests {
                 fixture._sandbox.path().to_path_buf(),
                 ModelURI::parse(spec).unwrap(),
             )));
-        let (shutdown, _) = tokio::sync::watch::channel(false);
-        let registry = Arc::new(RunRegistry::new(shutdown));
-        let session = supervisor::session_task::spawn_session_task(
-            fixture._sandbox.path().join("session"),
-            "retained-session".into(),
-            registry.clone(),
-            None,
-        );
-        let id = fixture.gremlin.id().to_string();
         let assert_compacted = fixture.gremlin.bind_agent_compacted_chat_assertion(
             serde_json::from_value(interrupted["retained_content"].clone()).unwrap(),
             SUMMARY,
         );
-        let gremlin = registry
-            .register_chat_for_test(fixture.gremlin, supervisor::CancelToken::new())
-            .await;
-        session.seed_existing_chat_id(&id).await;
-        session.reinsert_gremlin(&id, gremlin).await;
-        let response = supervisor::handle_compact(&serde_json::Value::Null, &session).await;
-        assert_eq!(response["type"], "ok", "{response}");
-        assert_eq!(response["strategy"], "Local", "{response}");
+        let state = fixture.gremlin.compaction_state().unwrap();
+        let report = fixture
+            .gremlin
+            .compact_chat(state, "helpful")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(json!(report)["strategy"], "Local");
         assert_compacted.await;
-        session.teardown(true).await;
     }
 
     #[tokio::test]

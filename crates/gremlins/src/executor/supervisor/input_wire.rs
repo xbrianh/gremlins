@@ -59,10 +59,46 @@ pub(super) fn required<'a>(value: &'a Value, key: &str) -> Result<&'a str, Strin
         .ok_or_else(|| format!("missing or invalid '{key}'"))
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum ChatRequest<'a> {
+    Prompt(&'a str),
+    Correction {
+        descriptor: Box<Descriptor>,
+        text: &'a str,
+    },
+}
+
+pub(super) fn chat_request(
+    request: &Value,
+    validate_id: impl FnOnce(&str) -> Result<(), String>,
+) -> Result<ChatRequest<'_>, String> {
+    if request.get("target").is_some() || request.get("nonce").is_some() {
+        let (descriptor, text) = exact_request(request, validate_id)?;
+        Ok(ChatRequest::Correction {
+            descriptor: Box::new(descriptor),
+            text: text.ok_or("missing or invalid 'text'")?,
+        })
+    } else {
+        let text = request
+            .get("text")
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty())
+            .ok_or("missing 'text' field")?;
+        Ok(ChatRequest::Prompt(text))
+    }
+}
+
 pub(super) fn descriptor(
     request: &Value,
     validate_id: impl FnOnce(&str) -> Result<(), String>,
 ) -> Result<Descriptor, String> {
+    exact_request(request, validate_id).map(|(descriptor, _)| descriptor)
+}
+
+fn exact_request(
+    request: &Value,
+    validate_id: impl FnOnce(&str) -> Result<(), String>,
+) -> Result<(Descriptor, Option<&str>), String> {
     let fields = request
         .as_object()
         .ok_or("input request must be an object")?;
@@ -105,10 +141,15 @@ pub(super) fn descriptor(
     target
         .stage_run_id()
         .ok_or("target CorrId requires 'x' segment")?;
-    if request.get("op").and_then(Value::as_str) == Some("chat") && nonce.is_none() {
-        return Err("missing or invalid 'nonce'".into());
-    }
-    Ok(Descriptor { target, nonce })
+    let text = if request.get("op").and_then(Value::as_str) == Some("chat") {
+        if nonce.is_none() {
+            return Err("missing or invalid 'nonce'".into());
+        }
+        Some(required(request, "text")?)
+    } else {
+        None
+    };
+    Ok((Descriptor { target, nonce }, text))
 }
 
 pub(super) fn command(request: &Value) -> Result<Command<'_>, String> {
@@ -168,13 +209,23 @@ mod tests {
                         request["nonce"] = json!(nonce);
                     }
                     if op == "chat" {
-                        request["text"] = Value::Null;
+                        request["text"] = json!("fix");
                     }
-                    let actual = descriptor(&request, |run| {
+                    let validate = |run: &str| {
                         assert_eq!(run, " run:α\\ ");
                         Ok(())
-                    })
-                    .unwrap();
+                    };
+                    let actual = if op == "chat" {
+                        let ChatRequest::Correction { descriptor, text } =
+                            chat_request(&request, validate).unwrap()
+                        else {
+                            panic!("expected correction");
+                        };
+                        assert_eq!(text, "fix");
+                        *descriptor
+                    } else {
+                        descriptor(&request, validate).unwrap()
+                    };
                     drop(request);
                     assert_eq!(
                         actual,

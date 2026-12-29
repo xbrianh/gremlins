@@ -1,9 +1,12 @@
 use super::*;
+use crate::clients::cancel::CancelToken;
 use crate::clients::execution_input::{
     ExecutionIdentity, InputCommand, InputReceiver, InputRegistry, InputRevoker,
 };
 use crate::executor::supervisor::{
-    run_registry::LiveInput, session_task::spawn_session_task, CancelToken,
+    chat::spawn_chat_gremlin,
+    run_registry::LiveInput,
+    session_task::{spawn_session_task, SessionTaskHandle},
 };
 use crate::model_uri::ModelURI;
 use serde_json::json;
@@ -12,7 +15,8 @@ struct Fixture {
     run_id: String,
     registry: Arc<RunRegistry>,
     inputs: InputRegistry,
-    _gremlin: crate::executor::gremlin::Gremlin,
+    _gremlin: Option<crate::executor::gremlin::Gremlin>,
+    session: Option<SessionTaskHandle>,
     sandbox: crate::test_support::Sandbox,
 }
 impl Fixture {
@@ -37,14 +41,27 @@ impl Fixture {
         if kind == "pipeline" {
             gremlin.arrange_pipeline_input_owner();
         }
+        let mut session = None;
         let gremlin = if kind == "pipeline" {
-            registry
-                .register_pipeline_input_for_test(gremlin, CancelToken::new())
-                .await
+            Some(
+                registry
+                    .register_pipeline_input_for_test(gremlin, CancelToken::new())
+                    .await,
+            )
         } else {
-            registry
-                .register_chat_for_test(gremlin, CancelToken::new())
+            let owner = spawn_session_task(
+                sandbox.path().into(),
+                "sess-owner".into(),
+                registry.clone(),
+                None,
+            );
+            assert!(owner.reserve_chat_run_id(run_id.clone()).await);
+            let lock = registry.lock_inactive(&run_id).await.unwrap();
+            spawn_chat_gremlin(gremlin, lock, registry.clone(), owner.clone())
                 .await
+                .unwrap();
+            session = Some(owner);
+            None
         };
         let inputs = InputRegistry::default();
         let interactive = match (kind, registry.get_live_input(&run_id).await.unwrap()) {
@@ -58,10 +75,14 @@ impl Fixture {
             registry,
             inputs,
             _gremlin: gremlin,
+            session,
             sandbox,
         }
     }
     async fn stop(&self) {
+        if let Some(session) = &self.session {
+            session.teardown(true).await;
+        }
         self.registry.stop_run(&self.run_id).await;
     }
     fn inbox(&self) -> (InputReceiver, Arc<InputRevoker>) {
@@ -93,17 +114,19 @@ async fn two_sessions_bind_one_execution_and_deliver_inputs_in_order() {
             None,
         )
     });
-    let first = sessions[0].bind_input(&request).await.unwrap();
-    let second = sessions[1].bind_input(&request).await.unwrap();
+    let first = sessions[0]
+        .bind_input(input_rules::descriptor(&request).unwrap())
+        .await
+        .unwrap();
+    let second = sessions[1]
+        .bind_input(input_rules::descriptor(&request).unwrap())
+        .await
+        .unwrap();
     let receipts = [
         (&first, "first", "first line"),
         (&second, "second", "second line"),
     ]
-    .map(|(bound, req_id, text)| {
-        bound
-            .enqueue(|sender| command(Command::Message { req_id, text }, sender))
-            .unwrap()
-    });
+    .map(|(bound, req_id, text)| bound.enqueue(Command::Message { req_id, text }).unwrap());
     for expected in ["first line", "second line"] {
         let InputCommand::Correction(correction) = inbox.try_recv().unwrap() else {
             panic!("expected a correction from each session");
@@ -125,7 +148,12 @@ async fn buffered_input_requires_a_successful_ack() {
         let fixture = Fixture::new().await;
         let (mut inbox, _revoker) = fixture.inbox();
         let request = fixture.request();
-        let bound = bind_global(&request, &fixture.registry).await.unwrap();
+        let bound = bind_global(
+            input_rules::descriptor(&request).unwrap(),
+            &fixture.registry,
+        )
+        .await
+        .unwrap();
         let reader = BufReader::new(&b"{\"cmd\":\"bail\",\"req_id\":\"buffered\"}\n"[..]);
         let serving = serve_bound_io(&request, &bound, reader, move |_| async move {
             if timeout {
@@ -151,20 +179,21 @@ async fn buffered_input_requires_a_successful_ack() {
     let fixture = Fixture::with_registered_kind("chat").await;
     let (mut inbox, _revoker) = fixture.inbox();
     let request = fixture.request();
-    let error = bind_global(&request, &fixture.registry)
-        .await
-        .err()
-        .unwrap();
+    let error = bind_global(
+        input_rules::descriptor(&request).unwrap(),
+        &fixture.registry,
+    )
+    .await
+    .err()
+    .unwrap();
+    let error = binding_error(&request, error);
     assert_eq!(error["message"], "chat input requires its owning session");
     assert_eq!(error["req_id"], "bind");
-    let session = spawn_session_task(
-        fixture.sandbox.path().to_path_buf(),
-        "sess-owner".into(),
-        fixture.registry.clone(),
-        None,
-    );
-    assert!(session.seed_existing_chat_id(&fixture.run_id).await);
-    let bound = session.bind_input(&request).await.unwrap();
+    let session = fixture.session.as_ref().unwrap();
+    let bound = session
+        .bind_input(input_rules::descriptor(&request).unwrap())
+        .await
+        .unwrap();
     let reader = BufReader::new(&b"{\"cmd\":\"bail\",\"req_id\":\"buffered\"}\n"[..]);
     let (started, mut ack_started) = mpsc::unbounded_channel();
     let serving = serve_bound_io(&request, &bound, reader, move |_| {
@@ -217,7 +246,12 @@ async fn revoke_preserves_original_delivered_before_ended() {
     let (close, closed) = tokio::sync::oneshot::channel();
     let (selected, selection) = tokio::sync::oneshot::channel();
     let request = fixture.request();
-    let bound = bind_global(&request, &fixture.registry).await.unwrap();
+    let bound = bind_global(
+        input_rules::descriptor(&request).unwrap(),
+        &fixture.registry,
+    )
+    .await
+    .unwrap();
     let reader = RaceReader {
         command: Some(b"{\"cmd\":\"message\",\"text\":\"fix\",\"req_id\":\"race\"}\n"),
         settle: Some(Box::new(move || {
@@ -264,10 +298,21 @@ async fn correction_receipt_is_pending_before_incorporation() {
     let fixture = Fixture::new().await;
     let (_inbox, _revoker) = fixture.inbox();
     let request = fixture.request();
-    let bound = bind_global(&request, &fixture.registry).await.unwrap();
+    let bound = bind_global(
+        input_rules::descriptor(&request).unwrap(),
+        &fixture.registry,
+    )
+    .await
+    .unwrap();
     let mut request = request;
     request["text"] = json!("fix");
-    let mut receipt = correction(&request, &bound).unwrap();
+    let mut receipt = correction(
+        &request,
+        input_rules::validate_wire(&request).unwrap(),
+        "fix",
+        &bound,
+    )
+    .unwrap();
     assert!(matches!(
         receipt.try_recv(),
         Err(tokio::sync::oneshot::error::TryRecvError::Empty)
@@ -280,19 +325,19 @@ async fn correction_receipt_is_pending_before_incorporation() {
 async fn closed_binding_rejects_dispatch() {
     let fixture = Fixture::new().await;
     let (mut inbox, _revoker) = fixture.inbox();
-    let bound = bind_global(&fixture.request(), &fixture.registry)
-        .await
-        .unwrap();
+    let bound = bind_global(
+        input_rules::descriptor(&fixture.request()).unwrap(),
+        &fixture.registry,
+    )
+    .await
+    .unwrap();
     bound.close();
     bound.closed().await;
     assert!(bound
-        .enqueue(|sender| command(
-            Command::Bail {
-                req_id: "late",
-                reason: None
-            },
-            sender
-        ))
+        .enqueue(Command::Bail {
+            req_id: "late",
+            reason: None
+        })
         .is_err());
     assert!(matches!(
         inbox.try_recv(),
@@ -331,14 +376,27 @@ async fn failed_enqueue_reports_error_without_queued() {
     let fixture = Fixture::new().await;
     let (_inbox, _revoker) = fixture.inbox();
     let request = fixture.request();
-    let bound = bind_global(&request, &fixture.registry).await.unwrap();
+    let bound = bind_global(
+        input_rules::descriptor(&request).unwrap(),
+        &fixture.registry,
+    )
+    .await
+    .unwrap();
     let mut held = Vec::new();
-    while let Ok(receipt) = bound.sender.try_send("fill".into(), "fill".into()) {
+    while let Ok(receipt) = bound.enqueue(Command::Message {
+        req_id: "fill",
+        text: "fill",
+    }) {
         held.push(receipt);
     }
     let mut request = request;
     request["text"] = json!("fix");
-    let result = correction(&request, &bound);
+    let result = correction(
+        &request,
+        input_rules::validate_wire(&request).unwrap(),
+        "fix",
+        &bound,
+    );
     assert!(result.is_err());
     let (output, mut frames) = mpsc::unbounded_channel();
     serve_pending_io::<BufReader<tokio::io::Empty>, _, _>(
@@ -364,7 +422,12 @@ async fn detach_preserves_pending_receipt() {
     let fixture = Fixture::new().await;
     let (mut inbox, _revoker) = fixture.inbox();
     let request = fixture.request();
-    let bound = bind_global(&request, &fixture.registry).await.unwrap();
+    let bound = bind_global(
+        input_rules::descriptor(&request).unwrap(),
+        &fixture.registry,
+    )
+    .await
+    .unwrap();
     let (mut peer, reader) = tokio::io::duplex(1024);
     let (output, mut frames) = mpsc::unbounded_channel();
     let task = tokio::spawn(async move {

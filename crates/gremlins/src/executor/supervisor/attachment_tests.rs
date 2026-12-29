@@ -127,7 +127,7 @@ async fn registered_watch(sandbox: &crate::test_support::Sandbox) -> (Arc<RunReg
     )
     .unwrap();
     let gremlin = registry
-        .register_chat_for_test(gremlin, super::super::CancelToken::new())
+        .register_chat_for_test(gremlin, crate::clients::cancel::CancelToken::new())
         .await;
     (registry, gremlin)
 }

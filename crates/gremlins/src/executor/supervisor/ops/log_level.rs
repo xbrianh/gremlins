@@ -89,8 +89,8 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let daemon_level = crate::executor::daemon_log_level::current();
+        use crate::clients::cancel::CancelToken;
         use crate::executor::gremlin::Attempt;
-        use crate::executor::supervisor::CancelToken;
         use crate::model_uri::ModelURI;
         use crate::test_support::Sandbox;
         use std::collections::HashMap;

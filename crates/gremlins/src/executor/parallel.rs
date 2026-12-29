@@ -27,7 +27,7 @@ use crate::executor::gremlin::{ChildResult, Gremlin, RewindSeed};
 use crate::executor::stage_boundary::stage_key;
 use crate::executor::state;
 use crate::executor::supervisor::run_registry::ChildStop;
-use crate::executor::supervisor::{self, LaunchResult};
+use crate::executor::supervisor::{self, run_registry::LaunchResult};
 use crate::executor::RunError;
 
 mod identity;

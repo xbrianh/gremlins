@@ -1,5 +1,5 @@
 use super::*;
-use std::sync::atomic::Ordering;
+use crate::clients::cancel::CancelToken;
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 struct WaitingBackend;
@@ -78,8 +78,10 @@ async fn previous_turn_cancel_leaves_next_turn_running_and_not_hard() {
         registry.clone(),
         None,
     );
-    let id = "chat-late-cancel";
-    assert!(session.seed_existing_chat_id(id).await);
+    let reserved_id = registry.reserve_chat_id().await.unwrap();
+    assert!(session.reserve_chat_run_id(reserved_id.clone()).await);
+    let id = reserved_id.as_str();
+    let lock = registry.lock_inactive(id).await.unwrap();
     let model = ModelURI::parse("openai/echo").unwrap();
     let worker = Gremlin::init_chat(
         id,
@@ -90,10 +92,9 @@ async fn previous_turn_cancel_leaves_next_turn_running_and_not_hard() {
         Arc::new(config::Config::default()),
     )
     .unwrap();
-    let worker = registry
-        .register_chat_for_test(worker, CancelToken::new())
-        .await;
-    assert!(session.reinsert_gremlin(id, worker).await);
+    let _handle = super::turn::spawn_chat_gremlin(worker, lock, registry.clone(), session.clone())
+        .await
+        .unwrap();
     let previous_cancel = CancelToken::new();
     let (previous_done, done) = watch::channel(false);
     assert!(
@@ -101,8 +102,9 @@ async fn previous_turn_cancel_leaves_next_turn_running_and_not_hard() {
             .set_current_turn(CurrentTurn {
                 id: id.into(),
                 turn: Some("previous".into()),
-                cancel: previous_cancel.clone(),
-                hard: Arc::new(AtomicBool::new(false)),
+                cancel: crate::executor::supervisor::session_task::TurnCancellation::new(
+                    previous_cancel.clone()
+                ),
                 done,
             })
             .await
@@ -128,15 +130,14 @@ async fn previous_turn_cancel_leaves_next_turn_running_and_not_hard() {
     session.clear_current_turn(previous_cancel).await;
     previous_done.send_replace(true);
     let next_cancel = CancelToken::new();
-    let hard = Arc::new(AtomicBool::new(false));
+    let next_cancellation = super::super::session_task::TurnCancellation::new(next_cancel.clone());
     let (next_done, done) = watch::channel(false);
     assert!(
         session
             .set_current_turn(CurrentTurn {
                 id: id.into(),
                 turn: Some("next".into()),
-                cancel: next_cancel.clone(),
-                hard: hard.clone(),
+                cancel: next_cancellation,
                 done,
             })
             .await
@@ -163,14 +164,10 @@ async fn previous_turn_cancel_leaves_next_turn_running_and_not_hard() {
         assert_eq!(serde_json::from_str::<Value>(&reply).unwrap()["type"], "ok");
     }
     assert!(!next_cancel.is_cancelled());
-    assert!(!hard.load(Ordering::Relaxed));
     assert_eq!(
         session.get_current_turn().await.unwrap().turn.as_deref(),
         Some("next")
     );
-    let worker = session.take_gremlin(id).await.unwrap();
-    assert!(worker.interrupted().unwrap());
-    assert!(session.reinsert_gremlin(id, worker).await);
     handle_cancel_chat(
         &serde_json::json!({"turn": "next", "mode": "hard"}),
         &writer,
@@ -179,15 +176,25 @@ async fn previous_turn_cancel_leaves_next_turn_running_and_not_hard() {
     )
     .await;
     assert!(next_cancel.is_cancelled());
-    assert!(hard.load(Ordering::Relaxed));
-    let mut worker = session.take_gremlin(id).await.unwrap();
+    assert!(
+        session
+            .finalize_turn(
+                next_cancel.clone(),
+                super::super::session_task::TurnOutcome::InterruptedStage
+            )
+            .await
+            == Some(super::super::session_task::CancelMode::Hard)
+    );
+    let worker = session.take_gremlin(id).await.unwrap();
     assert!(
         !worker.interrupted().unwrap(),
         "matching late escalation clears the parked notice"
     );
-    worker.mark_interrupted_for(Some("next"));
     assert!(session.reinsert_gremlin(id, worker).await);
     session.clear_current_turn(next_cancel).await;
+    let mut worker = session.take_gremlin(id).await.unwrap();
+    worker.mark_interrupted_for(Some("next"));
+    assert!(session.reinsert_gremlin(id, worker).await);
     next_done.send_replace(true);
     handle_cancel_chat(
         &serde_json::json!({"turn": "previous", "mode": "hard"}),

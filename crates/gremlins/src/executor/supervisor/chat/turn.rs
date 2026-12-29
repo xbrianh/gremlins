@@ -45,7 +45,7 @@ use super::super::chat_handle::ChatGremlinHandle;
 use super::super::error_response;
 use super::super::prompt_msg::{PromptMsg, WakeDecision};
 use super::super::run_registry::{IdLock, RunRegistry, StoppedRun};
-use super::super::session_task::SessionTaskHandle;
+use super::super::session_task::{CancelMode, SessionTaskHandle, TurnCancellation};
 use super::turn_runner::{TurnRunner, TurnRunnerCfg};
 use super::{ok_response, CurrentTurn};
 
@@ -291,7 +291,6 @@ async fn run_turn(
     // A fresh per-turn child cancel token.
     let (done_tx, done_rx) = watch::channel(false);
     let done_tx = Arc::new(done_tx);
-    let hard = Arc::new(AtomicBool::new(false));
 
     // Validate setup without creating an interactive execution target.
     let llm_client = ModelClient::from_uri(chat_model.clone());
@@ -309,9 +308,8 @@ async fn run_turn(
         .set_current_turn(CurrentTurn {
             id: id.to_string(),
             turn: turn.clone(),
-            cancel: turn_cancel.clone(),
+            cancel: TurnCancellation::new(turn_cancel.clone()),
             done: done_rx.clone(),
-            hard: hard.clone(),
         })
         .await
     {
@@ -338,7 +336,6 @@ async fn run_turn(
         session_task: session_task.clone(),
         corr_id,
         done: done_tx,
-        hard: hard.clone(),
         notice_receipt,
         producer,
     });
@@ -509,10 +506,6 @@ async fn run_turn(
     runner.run(stage, gremlin, invocation, client).await;
 }
 
-fn clear_interruption(gremlin: &mut Gremlin, turn: Option<&str>) {
-    gremlin.clear_interrupted_for(turn);
-}
-
 /// Cancel the in-flight chat turn, or (for a permanent stop) the chat task.
 ///
 /// The `mode` field selects the token to cancel. The soft/hard turn modes cancel
@@ -559,8 +552,12 @@ pub(crate) async fn handle_cancel_chat(
         return;
     }
 
-    let reset = (mode == "hard").then_some(clear_interruption as fn(&mut Gremlin, Option<&str>));
-    session_task.cancel_chat_turn(turn, reset).await;
+    let mode = if mode == "hard" {
+        CancelMode::Hard
+    } else {
+        CancelMode::Soft
+    };
+    session_task.cancel_chat_turn(turn, mode).await;
 
     let _ = writer
         .write_json_line(&ok_response(serde_json::json!({})))

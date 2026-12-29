@@ -67,6 +67,10 @@ impl PendingScopes {
     }
 
     /// Open a fresh scope for one invocation of `run_id`.
+    /// `checkout_root` and `outputs` must come from executor-side preparation,
+    /// never from a socket request. Destinations are resolved paths beneath
+    /// that checkout (not URI-derived paths). Keep the guard with the producer
+    /// invocation; dropping it on any exit, including cancellation, revokes it.
     pub(crate) fn open(
         &self,
         run_id: &str,
@@ -290,7 +294,8 @@ mod tests {
         assert!(clone.missing("run-a", &token, &[uri()]).is_err());
 
         let guard = registry
-            .open_pending_scope(
+            .pending_scopes()
+            .open(
                 "run-b",
                 root.path().into(),
                 [(uri(), root.path().join("out"))],

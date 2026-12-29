@@ -12,7 +12,6 @@ mod owner_tests;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, Weak};
 
 use serde_json::Value;
@@ -26,15 +25,68 @@ use crate::executor::socket;
 
 use super::chat::CurrentTurn;
 use super::chat_handle::{ChatGremlinHandle, ChatSubmission};
-use super::input_rules;
+use super::input_wire::{Command, Descriptor};
 use super::run_registry::{LiveInput, RunRegistry};
 
 use super::SessionRegistry;
-use crate::clients::execution_input::InputSender;
+use crate::clients::execution_input::{InputControl, InputSender, Receipt};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CancelMode {
+    Soft,
+    Hard,
+}
+
+pub(super) enum TurnOutcome {
+    InterruptedStage,
+    RestoredCheckpoint,
+    Complete,
+}
+
+/// Cancellation disposition is owned and updated only by the session actor.
+pub(crate) struct TurnCancellation {
+    token: Arc<CancelToken>,
+    disposition: TurnDisposition,
+}
+
+enum TurnDisposition {
+    Pending(CancelMode),
+    Finalized(CancelMode),
+}
+
+impl TurnCancellation {
+    pub(crate) fn new(token: Arc<CancelToken>) -> Self {
+        Self {
+            token,
+            disposition: TurnDisposition::Pending(CancelMode::Soft),
+        }
+    }
+
+    fn token(&self) -> &Arc<CancelToken> {
+        &self.token
+    }
+
+    fn finalize(&mut self) -> CancelMode {
+        let mode = match self.disposition {
+            TurnDisposition::Pending(mode) | TurnDisposition::Finalized(mode) => mode,
+        };
+        self.disposition = TurnDisposition::Finalized(mode);
+        mode
+    }
+
+    fn cancel(&mut self, mode: CancelMode) {
+        if let TurnDisposition::Pending(current) = &mut self.disposition {
+            if mode == CancelMode::Hard {
+                *current = mode;
+            }
+            self.token.cancel();
+        }
+    }
+}
 
 /// Exact input capability that can be closed by its session.
 pub(crate) struct BoundInput {
-    pub(crate) sender: InputSender,
+    sender: InputSender,
     binding: Arc<InputBinding>,
 }
 
@@ -52,15 +104,33 @@ impl InputBinding {
 
 impl BoundInput {
     /// Serialize submission with session closure: a closed binding cannot send.
-    pub(crate) fn enqueue(
-        &self,
-        send: impl FnOnce(&InputSender) -> Result<crate::clients::execution_input::Receipt, String>,
-    ) -> Result<crate::clients::execution_input::Receipt, String> {
+    pub(super) fn enqueue(&self, command: Command<'_>) -> Result<Receipt, String> {
         let open = self.binding.open.lock().unwrap_or_else(|e| e.into_inner());
         if !*open {
             return Err("input binding is closed".into());
         }
-        send(&self.sender)
+        let (req_id, control) = match command {
+            Command::Message { req_id, text } => {
+                return self
+                    .sender
+                    .try_send(req_id.to_owned(), text.to_owned())
+                    .map_err(|error| error.to_string());
+            }
+            Command::Pause { req_id } => (req_id, InputControl::Pause),
+            Command::Step { req_id } => (req_id, InputControl::Step),
+            Command::Resume { req_id } => (req_id, InputControl::Resume),
+            Command::Bail { req_id, reason } => {
+                (req_id, InputControl::Bail(reason.map(str::to_owned)))
+            }
+        };
+        self.sender
+            .try_control(req_id.to_owned(), control)
+            .map_err(|error| error.to_string())
+    }
+
+    /// Completes when the execution revokes its input sender.
+    pub(crate) async fn revoked(&self) {
+        self.sender.closed().await;
     }
 
     pub(crate) fn close(&self) {
@@ -74,21 +144,26 @@ impl BoundInput {
     }
 }
 
+#[derive(Debug)]
+pub(super) enum BindInputError {
+    Message(String),
+    NotOwned(String),
+}
+
 /// Resolve global input without granting authority over session chat runs.
 pub(super) async fn bind_global(
-    request: &Value,
+    descriptor: Descriptor,
     registry: &Arc<RunRegistry>,
-) -> Result<BoundInput, Value> {
-    resolve_input(request, registry, None).await
+) -> Result<BoundInput, BindInputError> {
+    resolve_input(descriptor, registry, None).await
 }
 
 async fn resolve_input(
-    request: &Value,
+    descriptor: Descriptor,
     registry: &Arc<RunRegistry>,
     chat_ids: Option<&HashSet<String>>,
-) -> Result<BoundInput, Value> {
-    let error = |message: &str| input_rules::error(request, message);
-    let descriptor = input_rules::descriptor(request).map_err(|message| error(&message))?;
+) -> Result<BoundInput, BindInputError> {
+    let error = |message: &str| BindInputError::Message(message.to_owned());
     let run_id = descriptor.run_id();
     let stage_run_id = descriptor.stage_run_id();
     let stage = descriptor.stage();
@@ -98,12 +173,7 @@ async fn resolve_input(
         .ok_or_else(|| error("run is not live"))?;
     let interactive = match live_input {
         LiveInput::Chat(_) if !chat_ids.is_some_and(|ids| ids.contains(run_id)) => {
-            let message = if request.get("op").and_then(Value::as_str) == Some("chat") {
-                format!("target {run_id}: not owned by this session")
-            } else {
-                "chat input requires its owning session".into()
-            };
-            return Err(error(&message));
+            return Err(BindInputError::NotOwned(run_id.to_owned()));
         }
         LiveInput::Chat(interactive) | LiveInput::NonChat(interactive) => interactive,
     };
@@ -148,31 +218,32 @@ async fn resolve_input(
 /// Everything the session task knows about one client session.
 ///
 /// The task is the only writer, so no lock is needed around this state.
-pub(crate) struct SessionState {
-    pub session_id: String,
+struct SessionState {
+    session_id: String,
     /// Task that owns the session's `UnixListener`, stashed so teardown can
     /// stop accepting new connections before the socket is unlinked.
-    pub listener_task: Option<JoinHandle<()>>,
+    listener_task: Option<JoinHandle<()>>,
     /// Chat gremlins parked in the session, keyed by gremlin id. A gremlin is
     /// moved out while a turn runs and re-inserted when the turn finishes.
-    pub chat_gremlins: HashMap<String, Gremlin>,
+    chat_gremlins: HashMap<String, Gremlin>,
     /// Gremlin ids owned by this session. Kept separate from `chat_gremlins`
     /// because an in-flight turn temporarily removes its gremlin from the map
     /// without relinquishing ownership.
-    pub chat_ids: HashSet<String>,
+    chat_ids: HashSet<String>,
     /// Reserved identity for the next fresh session chat, owned through `chat_ids`.
     /// Concurrent fresh launches share it and serialize on its ID lock.
     reserved_chat_run_id: Option<String>,
     /// The in-flight chat turn, if any.
-    pub current_turn: Option<CurrentTurn>,
+    current_turn: Option<CurrentTurn>,
+    retiring_turn: Option<CurrentTurn>,
     /// Auxiliary socket tasks (log follow, debug) opened on the session
     /// socket. Aborted when the session dies.
-    pub aux_sockets: Vec<JoinHandle<()>>,
+    aux_sockets: Vec<JoinHandle<()>>,
     /// Set when the main socket reached EOF/error; rejects newly-arriving aux
     /// connections. Distinct from `torn_down`.
-    pub closed: bool,
+    closed: bool,
     /// Set when teardown has begun. Makes teardown idempotent.
-    pub torn_down: bool,
+    torn_down: bool,
     input_bindings: Vec<Weak<InputBinding>>,
     retirement_done: Option<watch::Receiver<bool>>,
     chat_admission: Option<watch::Receiver<()>>,
@@ -180,9 +251,9 @@ pub(crate) struct SessionState {
     /// The session's persistent chat-gremlin task handle, if one has been
     /// spawned. Dropped on teardown, which closes the prompt channel and lets
     /// the task exit.
-    pub chat_handle: Option<ChatGremlinHandle>,
+    chat_handle: Option<ChatGremlinHandle>,
     /// State root used to unlink the session socket after teardown.
-    pub state_root: PathBuf,
+    state_root: PathBuf,
 }
 
 impl SessionState {
@@ -194,6 +265,7 @@ impl SessionState {
             chat_ids: HashSet::new(),
             reserved_chat_run_id: None,
             current_turn: None,
+            retiring_turn: None,
             aux_sockets: Vec::new(),
             closed: false,
             torn_down: false,
@@ -264,34 +336,26 @@ impl SessionState {
             })
     }
 
-    /// Match cancellation and reset parked state in one actor transition.
+    /// Match and record cancellation without releasing turn admission.
     fn cancel_chat_turn(
         &mut self,
         id: Option<&str>,
         token: Option<&str>,
-        reset: Option<fn(&mut Gremlin, Option<&str>)>,
+        mode: CancelMode,
     ) -> Option<watch::Receiver<bool>> {
-        if let Some(current) = &self.current_turn {
+        if let Some(current) = self.current_turn.as_mut().or(self.retiring_turn.as_mut()) {
             if !id.is_none_or(|id| id == current.id)
                 || !token.is_none_or(|token| Some(token) == current.turn.as_deref())
             {
                 return None;
             }
-            if reset.is_some() {
-                current.hard.store(true, Ordering::Relaxed);
-            }
-            current.cancel.cancel();
-            if let Some(reset) = reset {
-                if let Some(gremlin) = self.chat_gremlins.get_mut(&current.id) {
-                    reset(gremlin, token);
-                }
-            }
+            current.cancel.cancel(mode);
             return Some(current.done.clone());
         }
-        if let Some(reset) = reset {
+        if mode == CancelMode::Hard {
             for (worker_id, gremlin) in &mut self.chat_gremlins {
                 if self.chat_ids.contains(worker_id) && id.is_none_or(|id| id == worker_id) {
-                    reset(gremlin, token);
+                    gremlin.clear_interrupted_for(token);
                 }
             }
         }
@@ -389,16 +453,14 @@ impl SessionState {
         Some(self.cancel_turn(Some(id)))
     }
 
-    fn cancel_turn(&self, id: Option<&str>) -> Option<watch::Receiver<bool>> {
-        let cur = self.current_turn.as_ref()?;
+    fn cancel_turn(&mut self, id: Option<&str>) -> Option<watch::Receiver<bool>> {
+        let cur = self.current_turn.as_mut()?;
         if let Some(id) = id {
             if cur.id != id {
                 return None;
             }
         }
-        if !cur.cancel.is_cancelled() {
-            cur.cancel.cancel();
-        }
+        cur.cancel.cancel(CancelMode::Soft);
         Some(cur.done.clone())
     }
 
@@ -435,7 +497,9 @@ impl SessionState {
             handle.cancel.cancel();
         }
         let turn_done = self.cancel_turn(None);
-        self.current_turn = None;
+        if let Some(turn) = self.current_turn.take() {
+            self.retiring_turn = Some(turn);
+        }
         self.reserved_chat_run_id = None;
         ChatRetirement {
             chat_ids: self.chat_ids.drain().collect(),
@@ -583,13 +647,18 @@ pub(super) enum SessionTaskMsg {
     /// Clear `current_turn` if it still points at `cancel` (Arc identity).
     ClearCurrentTurn {
         cancel: Arc<CancelToken>,
-        respond: oneshot::Sender<bool>,
+        respond: oneshot::Sender<()>,
     },
-    /// Match identity, mark hard cancellation and cancel in one transition.
+    FinalizeTurn {
+        outcome: TurnOutcome,
+        cancel: Arc<CancelToken>,
+        respond: oneshot::Sender<Option<CancelMode>>,
+    },
+    /// Match identity, record the mode and cancel in one transition.
     CancelTurn {
         id: Option<String>,
         turn: Option<String>,
-        reset: Option<fn(&mut Gremlin, Option<&str>)>,
+        mode: CancelMode,
         respond: oneshot::Sender<Option<watch::Receiver<bool>>>,
     },
     RetireChat {
@@ -606,8 +675,8 @@ pub(super) enum SessionTaskMsg {
         respond: oneshot::Sender<Option<watch::Sender<()>>>,
     },
     BindInput {
-        request: Value,
-        respond: oneshot::Sender<Result<BoundInput, Value>>,
+        descriptor: Descriptor,
+        respond: oneshot::Sender<Result<BoundInput, BindInputError>>,
     },
     IsClosed {
         respond: oneshot::Sender<bool>,
@@ -642,11 +711,6 @@ pub(super) enum SessionTaskMsg {
     GetChatRunId {
         respond: oneshot::Sender<Option<String>>,
     },
-    #[cfg(test)]
-    SeedExistingChatId {
-        id: String,
-        respond: oneshot::Sender<bool>,
-    },
     RemoveChatId {
         id: String,
         respond: oneshot::Sender<bool>,
@@ -663,12 +727,12 @@ pub(super) enum SessionTaskMsg {
         op: ChatHandleOp,
         respond: oneshot::Sender<ChatHandleReply>,
     },
-    /// Tear the session down. The reply fires once the drain has finished; the
-    /// drain itself runs in a task spawned by this loop (see module docs).
+    /// Start teardown; mailbox closure acknowledges the completed drain.
     Teardown {
+        sender: mpsc::UnboundedSender<SessionTaskMsg>,
         abort_listener: bool,
-        respond: oneshot::Sender<()>,
     },
+    FinishTeardown,
     SetListenerTask {
         task: JoinHandle<()>,
         respond: oneshot::Sender<()>,
@@ -823,15 +887,30 @@ impl SessionTaskHandle {
     }
 
     pub(crate) async fn clear_current_turn(&self, cancel: Arc<CancelToken>) {
-        let (respond, rx) = oneshot::channel();
+        let (respond, receive) = oneshot::channel();
         if self
             .tx
             .send(SessionTaskMsg::ClearCurrentTurn { cancel, respond })
-            .is_err()
+            .is_ok()
         {
-            return;
+            let _ = receive.await;
         }
-        let _ = rx.await;
+    }
+
+    pub(super) async fn finalize_turn(
+        &self,
+        cancel: Arc<CancelToken>,
+        outcome: TurnOutcome,
+    ) -> Option<CancelMode> {
+        let (respond, receive) = oneshot::channel();
+        self.tx
+            .send(SessionTaskMsg::FinalizeTurn {
+                cancel,
+                outcome,
+                respond,
+            })
+            .ok()?;
+        receive.await.ok().flatten()
     }
 
     /// Cancel the current turn, optionally filtered to `id`. Returns the
@@ -844,7 +923,7 @@ impl SessionTaskHandle {
             .send(SessionTaskMsg::CancelTurn {
                 id: id.map(str::to_string),
                 turn: None,
-                reset: None,
+                mode: CancelMode::Soft,
                 respond,
             })
             .is_err()
@@ -854,16 +933,12 @@ impl SessionTaskHandle {
         rx.await.unwrap_or(None)
     }
 
-    pub(crate) async fn cancel_chat_turn(
-        &self,
-        turn: Option<String>,
-        reset: Option<fn(&mut Gremlin, Option<&str>)>,
-    ) {
+    pub(crate) async fn cancel_chat_turn(&self, turn: Option<String>, mode: CancelMode) {
         let (respond, rx) = oneshot::channel();
         let _ = self.tx.send(SessionTaskMsg::CancelTurn {
             id: None,
             turn,
-            reset,
+            mode,
             respond,
         });
         let _ = rx.await;
@@ -908,16 +983,20 @@ impl SessionTaskHandle {
         receive.await.ok().flatten()
     }
 
-    pub(crate) async fn bind_input(&self, request: &Value) -> Result<BoundInput, Value> {
-        let (respond, rx) = oneshot::channel();
+    pub(super) async fn bind_input(
+        &self,
+        descriptor: Descriptor,
+    ) -> Result<BoundInput, BindInputError> {
+        let (respond, receive) = oneshot::channel();
         self.tx
             .send(SessionTaskMsg::BindInput {
-                request: request.clone(),
+                descriptor,
                 respond,
             })
-            .map_err(|_| input_rules::error(request, "session is closed"))?;
-        rx.await
-            .unwrap_or_else(|_| Err(input_rules::error(request, "session is closed")))
+            .map_err(|_| BindInputError::Message("session is closed".into()))?;
+        receive
+            .await
+            .unwrap_or_else(|_| Err(BindInputError::Message("session is closed".into())))
     }
 
     /// `true` when the session is gone or has been marked closed.
@@ -939,25 +1018,6 @@ impl SessionTaskHandle {
             return;
         }
         let _ = rx.await;
-    }
-
-    /// Claim ownership of `id`. `false` when the session task is gone or has
-    /// already been closed/torn down, so a concurrent teardown cannot race a
-    /// freshly-spawned chat gremlin into a dead session.
-    #[cfg(test)]
-    pub(crate) async fn seed_existing_chat_id(&self, id: &str) -> bool {
-        let (respond, rx) = oneshot::channel();
-        if self
-            .tx
-            .send(SessionTaskMsg::SeedExistingChatId {
-                id: id.to_string(),
-                respond,
-            })
-            .is_err()
-        {
-            return false;
-        }
-        rx.await.unwrap_or(false)
     }
 
     pub(super) async fn reserve_chat_run_id(&self, id: String) -> bool {
@@ -1099,18 +1159,11 @@ impl SessionTaskHandle {
     }
 
     pub(crate) async fn teardown(&self, abort_listener: bool) {
-        let (respond, rx) = oneshot::channel();
-        if self
-            .tx
-            .send(SessionTaskMsg::Teardown {
-                abort_listener,
-                respond,
-            })
-            .is_err()
-        {
-            return;
-        }
-        let _ = rx.await;
+        let _ = self.tx.send(SessionTaskMsg::Teardown {
+            sender: self.tx.clone(),
+            abort_listener,
+        });
+        self.tx.closed().await;
     }
 
     /// Stash the listener task. Aborts it if the session task is already gone
@@ -1304,23 +1357,54 @@ async fn run_session_task(
             }
 
             SessionTaskMsg::ClearCurrentTurn { cancel, respond } => {
-                let matches = state
-                    .current_turn
-                    .as_ref()
-                    .is_some_and(|cur| Arc::ptr_eq(&cur.cancel, &cancel));
-                if matches {
-                    state.current_turn = None;
-                }
-                let _ = respond.send(matches);
+                let _ = [&mut state.current_turn, &mut state.retiring_turn]
+                    .into_iter()
+                    .find(|turn| {
+                        turn.as_ref()
+                            .is_some_and(|turn| Arc::ptr_eq(turn.cancel.token(), &cancel))
+                    })
+                    .and_then(Option::take);
+                let _ = respond.send(());
             }
 
+            SessionTaskMsg::FinalizeTurn {
+                cancel,
+                outcome,
+                respond,
+            } => {
+                let mode = state
+                    .current_turn
+                    .iter_mut()
+                    .chain(state.retiring_turn.iter_mut())
+                    .find(|turn| Arc::ptr_eq(turn.cancel.token(), &cancel))
+                    .map(|turn| {
+                        let already_finalized =
+                            matches!(turn.cancel.disposition, TurnDisposition::Finalized(_));
+                        let mode = turn.cancel.finalize();
+                        if !already_finalized {
+                            if let Some(worker) = state.chat_gremlins.get_mut(&turn.id) {
+                                match mode {
+                                    CancelMode::Hard => worker.clear_interrupted(),
+                                    CancelMode::Soft
+                                        if matches!(outcome, TurnOutcome::InterruptedStage) =>
+                                    {
+                                        worker.mark_interrupted_for(turn.turn.as_deref())
+                                    }
+                                    CancelMode::Soft => {}
+                                }
+                            }
+                        }
+                        mode
+                    });
+                let _ = respond.send(mode);
+            }
             SessionTaskMsg::CancelTurn {
                 id,
                 turn,
-                reset,
+                mode,
                 respond,
             } => {
-                let done = state.cancel_chat_turn(id.as_deref(), turn.as_deref(), reset);
+                let done = state.cancel_chat_turn(id.as_deref(), turn.as_deref(), mode);
                 let _ = respond.send(done);
             }
             SessionTaskMsg::RetireChat { id, respond } => {
@@ -1349,11 +1433,14 @@ async fn run_session_task(
                 let _ = respond.send(admission);
             }
 
-            SessionTaskMsg::BindInput { request, respond } => {
+            SessionTaskMsg::BindInput {
+                descriptor,
+                respond,
+            } => {
                 let result = if state.closed || state.torn_down {
-                    Err(input_rules::error(&request, "session is closed"))
+                    Err(BindInputError::Message("session is closed".into()))
                 } else {
-                    resolve_input(&request, &registry, Some(&state.chat_ids)).await
+                    resolve_input(descriptor, &registry, Some(&state.chat_ids)).await
                 };
                 if let Ok(bound) = &result {
                     state
@@ -1376,8 +1463,8 @@ async fn run_session_task(
             SessionTaskMsg::MarkClosed { respond } => {
                 state.closed = true;
                 state.close_input_bindings();
-                if let Some(cur) = &state.current_turn {
-                    cur.cancel.cancel();
+                if let Some(cur) = &mut state.current_turn {
+                    cur.cancel.cancel(CancelMode::Soft);
                 }
                 let _ = respond.send(());
             }
@@ -1429,15 +1516,6 @@ async fn run_session_task(
                 let _ = respond.send(state.reserved_chat_run_id.clone());
             }
 
-            #[cfg(test)]
-            SessionTaskMsg::SeedExistingChatId { id, respond } => {
-                let accepted = !state.torn_down && !state.closed && state.retirement_done.is_none();
-                if accepted {
-                    state.chat_ids.insert(id);
-                }
-                let _ = respond.send(accepted);
-            }
-
             SessionTaskMsg::RemoveChatId { id, respond } => {
                 if state.reserved_chat_run_id.as_deref() == Some(id.as_str()) {
                     state.reserved_chat_run_id = None;
@@ -1478,28 +1556,34 @@ async fn run_session_task(
             }
 
             SessionTaskMsg::Teardown {
+                sender,
                 abort_listener,
-                respond,
             } => {
                 let Some(job) = state.take_teardown(abort_listener) else {
-                    let _ = respond.send(());
-                    return;
+                    continue;
                 };
                 // Deregister before the drain so control-socket cross-session
                 // ops stop routing to a session that is already tearing down.
                 if let Some(sessions) = &sessions {
-                    sessions.lock().unwrap().remove(&session_id);
+                    sessions
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&session_id);
                 }
                 let registry = Arc::clone(&registry);
                 tokio::spawn(async move {
                     complete_teardown(job, registry).await;
-                    let _ = respond.send(());
+                    let _ = sender.send(SessionTaskMsg::FinishTeardown);
                 });
-                break;
             }
 
+            SessionTaskMsg::FinishTeardown => break,
             SessionTaskMsg::SetListenerTask { task, respond } => {
-                state.listener_task = Some(task);
+                if state.torn_down {
+                    task.abort();
+                } else {
+                    state.listener_task = Some(task);
+                }
                 let _ = respond.send(());
             }
 
