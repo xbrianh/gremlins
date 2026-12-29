@@ -49,6 +49,7 @@ pub(super) struct TurnRunner {
     persistent: Arc<CancelToken>,
     corr_id: CorrId,
     done: Arc<watch::Sender<bool>>,
+    notice_receipt: Option<NoticeReceipt>,
     notice_receipts: NoticeReceipts,
     producer: Option<Arc<oneshot::Sender<()>>>,
     #[cfg(test)]
@@ -70,10 +71,6 @@ pub(super) struct TurnRunnerCfg {
 
 impl TurnRunner {
     pub(super) fn new(cfg: TurnRunnerCfg) -> Self {
-        let notice_receipts = NoticeReceipts::default();
-        if let Some(receipt) = cfg.notice_receipt {
-            notice_receipts.push(receipt);
-        }
         Self {
             id: cfg.id,
             turn: cfg.turn,
@@ -83,7 +80,8 @@ impl TurnRunner {
             session_task: cfg.session_task,
             corr_id: cfg.corr_id,
             done: cfg.done,
-            notice_receipts,
+            notice_receipt: cfg.notice_receipt,
+            notice_receipts: NoticeReceipts::default(),
             producer: Some(cfg.producer),
             #[cfg(test)]
             before_accounting_flush: None,
@@ -230,6 +228,8 @@ impl TurnRunner {
             if hard {
                 self.restore_notices();
                 cleanup.discard_artifact().await;
+            } else {
+                self.notice_receipts.restore();
             }
             end = TurnEnd::Cancelled {
                 reason: if hard { "cancelled" } else { "interrupted" },
@@ -345,6 +345,9 @@ impl TurnRunner {
 
     // Restore only notices delivered by this turn, including mid-turn reports.
     fn restore_notices(&mut self) {
+        if let Some(receipt) = self.notice_receipt.take() {
+            receipt.restore();
+        }
         self.notice_receipts.restore();
     }
 

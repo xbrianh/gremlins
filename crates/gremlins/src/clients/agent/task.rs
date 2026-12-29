@@ -153,13 +153,16 @@ fn make_task_runner_at_depth(
                 let selection = if kind == TaskKind::Fork {
                     Ok((parent_selection.clone(), None))
                 } else {
-                    TaskModelSelector::model_for(
-                        task_model_selector.as_ref(),
-                        kind,
-                        model_name.as_deref(),
-                        &parent_selection,
-                    )
-                    .await
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => Err(ClientError::Cancelled.to_string()),
+                        selection = TaskModelSelector::model_for(
+                            task_model_selector.as_ref(),
+                            kind,
+                            model_name.as_deref(),
+                            &parent_selection,
+                        ) => selection,
+                    }
                 };
                 let (selected, selected_spec) = match selection {
                     Ok(selection) => selection,
@@ -1845,6 +1848,65 @@ mod tests {
             parent.requests().is_empty(),
             "a failed task-models resolution must not invoke the parent model"
         );
+    }
+
+    #[tokio::test]
+    async fn make_task_runner_cancels_pending_model_selection() {
+        use crate::clients::cancel::CancelToken;
+        use std::time::Duration;
+        use tokio::sync::Notify;
+
+        let entered = Arc::new(Notify::new());
+        let factory_entered = entered.clone();
+        let factory: TaskModelFactory = Arc::new(move |_spec: &str| {
+            let entered = factory_entered.clone();
+            Box::pin(async move {
+                entered.notify_one();
+                std::future::pending().await
+            })
+        });
+        let selector = TaskModelSelector::new(
+            HashMap::from([(TaskModelKey::Kind(TaskKind::Scout), "openai/mini".into())]),
+            factory,
+        );
+        let runner = make_task_runner(
+            gm_mock_task().model,
+            String::new(),
+            selector,
+            depth_test_ctx(),
+            5.0,
+            10,
+            0,
+            None,
+            None,
+            None,
+            false,
+            None,
+        );
+        let cancel = CancelToken::new();
+        let mut launch = runner(
+            tools::TaskLaunch {
+                kind: TaskKind::Scout,
+                prompt: "go".into(),
+                cancel: cancel.clone(),
+                raw_tool_call_id: "task-launch".into(),
+                model: None,
+                turn: 1,
+            },
+            new_blank_conversation("", false, None),
+        );
+        assert!(futures::poll!(launch.as_mut()).is_pending());
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("task must enter model selection");
+
+        cancel.cancel();
+        let output = tokio::time::timeout(Duration::from_secs(5), launch)
+            .await
+            .expect("cancellation must not wait for model selection")
+            .unwrap();
+        assert_eq!(output.status, ToolStatus::Failed);
+        assert_eq!(output.text, "Task error: cancelled");
     }
 
     #[tokio::test]

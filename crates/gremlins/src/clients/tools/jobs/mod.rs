@@ -230,13 +230,18 @@ impl JobTable {
         &self,
         prefix: &str,
     ) -> Result<(String, NoticeReceipt), String> {
-        let prefix = prefix
-            .strip_prefix("bash://")
-            .or_else(|| prefix.strip_prefix("task://"))
-            .unwrap_or(prefix);
+        let reference = prefix;
+        let (scheme, prefix) = match reference.split_once("://") {
+            Some((scheme @ ("bash" | "task"), prefix)) => (Some(scheme), prefix),
+            _ => (None, reference),
+        };
         let id = {
             let entries = self.table.entries.lock().unwrap_or_else(|e| e.into_inner());
-            resolve(&entries, prefix)?
+            let id = resolve(&entries, prefix)?;
+            if scheme.is_some_and(|scheme| scheme != entries[&id].kind.kind()) {
+                return Err(format!("unknown job: {reference}"));
+            }
+            id
         };
         let result = self.stop(&id).await?;
         {

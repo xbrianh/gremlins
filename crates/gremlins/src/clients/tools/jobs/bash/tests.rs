@@ -58,6 +58,31 @@ async fn wait_for_report_observes_completion_without_consuming_it() {
 }
 
 #[tokio::test]
+async fn stop_and_report_requires_the_matching_uri_kind() {
+    let jobs = JobTable::for_run("stop-uri-kind-test");
+    let ctx = context(jobs.clone());
+    run_shell_command(&ctx, "exec sleep 60", None, 10, true).await;
+    let rows = jobs.list();
+    let id = rows[0]["id"].as_str().unwrap();
+    let wrong_reference = format!("task://{}", &id[..1]);
+    let error = jobs.stop_and_report(&wrong_reference).await.err().unwrap();
+    assert_eq!(error, format!("unknown job: {wrong_reference}"));
+    assert_eq!(jobs.list()[0]["state"], "running");
+
+    let (result, _receipt) = tokio::time::timeout(
+        Duration::from_secs(5),
+        jobs.stop_and_report(&format!("bash://{id}")),
+    )
+    .await
+    .expect("stopping the Bash job should finish promptly")
+    .unwrap();
+    assert!(result.contains("stopped"));
+    assert_eq!(jobs.list()[0]["state"], "stopped");
+    assert!(!jobs.has_outstanding());
+    assert!(jobs.notices().0.is_empty());
+}
+
+#[tokio::test]
 async fn dropping_every_table_handle_stops_the_process_group() {
     let jobs = JobTable::for_run("drop-test");
     let ctx = context(jobs.clone());

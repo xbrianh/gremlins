@@ -79,6 +79,13 @@ use crate::clients::protocol::CompletedRun;
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn background_notices_follow_chat_turn_delivery_and_discard() {
+    for soft_interrupt in [false, true] {
+        check_background_notice_delivery(soft_interrupt).await;
+    }
+}
+
+#[allow(clippy::await_holding_lock)]
+async fn check_background_notice_delivery(soft_interrupt: bool) {
     use crate::clients::tools::JobTable;
     use crate::clients::tools::{AgentLoopRuntime, SandboxMode};
     use crate::events::{EventContext, EventRoute};
@@ -90,11 +97,13 @@ async fn background_notices_follow_chat_turn_delivery_and_discard() {
     let suffix = crate::core::entropy::token_hex(8);
     let model = crate::model_uri::ModelURI::parse(&format!("openai/notices-{suffix}")).unwrap();
     let prompts = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let interrupt_ready = soft_interrupt.then(|| Arc::new(tokio::sync::Notify::new()));
     crate::clients::client::install_test_backend(
         &model.to_string(),
         Arc::new(NoticeBackend {
             script: named_mock("notices", (0..4).map(|_| reply_turn("ok", "done"))),
             prompts: prompts.clone(),
+            interrupt_ready: interrupt_ready.clone(),
         }),
     );
     let (shutdown, _) = tokio::sync::watch::channel(false);
@@ -229,13 +238,27 @@ async fn background_notices_follow_chat_turn_delivery_and_discard() {
             })
             .await
             .unwrap();
+        if index == 3 {
+            if let Some(ready) = &interrupt_ready {
+                use crate::executor::supervisor::session_task::CancelMode;
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    ready.notified().await;
+                    session
+                        .cancel_chat_turn(Some("notice-turn-3".into()), CancelMode::Soft)
+                        .await;
+                })
+                .await
+                .expect("notice delivery must reach cancellation");
+            }
+        }
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 if let crate::events::Recv::Event(event) = events.recv().await {
-                    if matches!(
-                        event.into_kind(),
-                        EventKind::Done { .. } | EventKind::Ended { .. }
-                    ) {
+                    let kind = event.into_kind();
+                    if matches!(kind, EventKind::Done { .. } | EventKind::Ended { .. }) {
+                        if index == 3 && soft_interrupt {
+                            assert!(matches!(kind, EventKind::Ended { reason } if reason == "interrupted"));
+                        }
                         break;
                     }
                 }
@@ -254,7 +277,12 @@ async fn background_notices_follow_chat_turn_delivery_and_discard() {
         assert!(!prompt.contains("background finished"));
     }
     assert!(captured[2].contains("[background finished: exit 7;"));
-    assert!(captured[3].contains("[background finished: exit 7;"));
+    assert_eq!(
+        captured[3].contains("[background finished: exit 7;"),
+        !soft_interrupt,
+        "{}",
+        captured[3]
+    );
     for exit in [8, 9] {
         assert!(!captured[2].contains(&format!("[background finished: exit {exit};")));
         assert!(
@@ -292,6 +320,7 @@ async fn background_notices_follow_wake_delivery() {
         Arc::new(NoticeBackend {
             script: named_mock("notices", [reply_turn("ok", "done")]),
             prompts: prompts.clone(),
+            interrupt_ready: None,
         }),
     );
     let (shutdown, _) = tokio::sync::watch::channel(false);
@@ -511,6 +540,7 @@ async fn background_notices_follow_wake_delivery() {
 struct NoticeBackend {
     script: ScriptedModel,
     prompts: Arc<std::sync::Mutex<Vec<String>>>,
+    interrupt_ready: Option<Arc<tokio::sync::Notify>>,
 }
 
 #[async_trait::async_trait]
@@ -550,6 +580,11 @@ impl Backend for NoticeBackend {
             })
             .await
             .expect("unrelated job finishes without notice delivery");
+            if let Some(ready) = &self.interrupt_ready {
+                ready.notify_one();
+                params.cancel_token.as_ref().unwrap().cancelled().await;
+                return Err(ClientError::Cancelled);
+            }
             return Err(ClientError::Bail {
                 reason: "discard notice turn".into(),
             });
