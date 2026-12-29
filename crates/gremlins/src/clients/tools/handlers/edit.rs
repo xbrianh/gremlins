@@ -35,6 +35,8 @@ fn with_edit_file_lock<T>(path: &Path, f: impl FnOnce() -> T) -> T {
     f()
 }
 
+const REPAIR_DIAGNOSTIC_CHARS: usize = 200;
+
 pub(crate) struct EditTool;
 
 #[async_trait]
@@ -55,7 +57,7 @@ impl ToolHandler for EditTool {
     }
 
     fn repair_args(&self, args: &mut serde_json::Value) -> Result<bool, String> {
-        repair::repair_args(args, self.display_truncation())
+        repair::repair_args(args, REPAIR_DIAGNOSTIC_CHARS)
     }
 
     async fn invoke(

@@ -582,6 +582,7 @@ impl LoopState {
                     let outcome = if let Some(msg) = &j.over_cap {
                         ToolOutcome {
                             text: msg.clone(),
+                            display: msg.as_str().into(),
                             status: ToolStatus::Rejected,
                             retained_content: None,
                         }
@@ -596,7 +597,7 @@ impl LoopState {
                             id: format!("{}{}", ctx.id_prefix, j.id),
                             name: j.name.clone(),
                             call: j.call.clone(),
-                            output: trunc(&outcome.text, tools::display_truncation(&j.name)),
+                            display: outcome.display.clone(),
                             status: outcome.status,
                         })
                         .await;
@@ -1687,8 +1688,8 @@ mod tests {
             .iter()
             .filter_map(|event| match event {
                 EventKind::ToolResult {
-                    id, name, output, ..
-                } => Some((id.as_str(), name.as_str(), output.as_str())),
+                    id, name, display, ..
+                } => Some((id.as_str(), name.as_str(), display.text.as_str())),
                 _ => None,
             })
             .collect()
@@ -2380,8 +2381,8 @@ mod tests {
             saw_usage |= matches!(event.kind(), EventKind::TokenUsage { .. });
             saw_stream_chunk |= matches!(event.kind(), EventKind::StreamChunk { text } if text.contains("after retry"));
             saw_tool_output |= matches!(event.kind(),
-                EventKind::ToolResult { name, output, .. }
-                    if name == "Read" && output.contains("route fixture contents"));
+                EventKind::ToolResult { name, display, .. }
+                    if name == "Read" && display.text.contains("route fixture contents"));
             saw_turn_complete |= matches!(event.kind(), EventKind::TurnComplete { text, .. } if text.contains("after retry"));
             saw_model_call_usage |= matches!(event.kind(), EventKind::ModelCallUsage { .. });
         }
@@ -3677,10 +3678,10 @@ mod tests {
                 if tool_calls.iter().any(|call| call == "Bash(command=\"echo hello-from-child\")") => (),
             "child Bash call must use a structured completion event");
         first_matching!(events,
-            EventKind::ToolResult { name, call, output, .. }
+            EventKind::ToolResult { name, call, display, .. }
                 if name == "Bash"
                     && call == "Bash(command=\"echo hello-from-child\")"
-                    && output.contains("hello-from-child") => (),
+                    && display.text.contains("hello-from-child") => (),
             "child Bash result must use a structured tool event");
 
         // The child's live Bash output must reach the parent stream, carrying

@@ -1,3 +1,4 @@
+use crate::events::{DisplayEnd, ToolDisplay};
 use crate::task_kind::TaskKind;
 use async_trait::async_trait;
 
@@ -126,6 +127,7 @@ impl ToolHandler for TaskTool {
                 .start(job, ctx.route.clone());
             return Ok(ToolOutcome {
                 text: format!("[running in background]\ntask://{task_id}\n"),
+                display: ToolDisplay::new(format!("task://{task_id}"), DisplayEnd::Start, None),
                 status: crate::events::ToolStatus::Running,
                 retained_content: None,
             });
@@ -142,6 +144,7 @@ impl ToolHandler for TaskTool {
         );
         Ok(ToolOutcome {
             text: final_output,
+            display: child_outcome.display,
             status: child_outcome.status,
             retained_content: None,
         })

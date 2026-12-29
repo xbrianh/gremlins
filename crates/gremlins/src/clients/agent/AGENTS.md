@@ -37,7 +37,10 @@ LoopState::run_agent_loop_core
       └─ record_tool_results               // ordered history + prompt roll-forward
 ```
 
-Dispatch publishes an empty `ToolOutputChunk` after each admitted call acquires a permit, then one `ToolResult` on its individual completion. Queued and over-cap calls never announce a start. Cancellation or execution retirement interrupts execution and event delivery. Outcomes remain in request order for full-fidelity history and accounting; live completion order does not change durable recording.
+Dispatch publishes an empty `ToolOutputChunk` after each admitted call acquires a permit, then one `ToolResult` on its individual completion. Queued and over-cap calls never announce a start. Cancellation or execution retirement interrupts execution and event delivery. Outcomes remain in request order for full-fidelity history and accounting; live completion order does not change durable recording. `ToolResult` carries the
+handler-owned display unchanged, independently of the full model-facing text
+recorded in conversation history. Displays retain line breaks and select which
+end matters, with an optional outcome note; the loop does not interpret them.
 
 After each tool batch, `turn_flow.rs` functions handle turn resolution:
 - `handle_done_decision` — inspect tool calls for a `Done` signal

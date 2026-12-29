@@ -96,6 +96,7 @@ pub(crate) async fn bash_invoke(ctx: &AgentLoopRuntime, args_json: &str, id: &st
     .await;
     ToolOutcome {
         text: result.text,
+        display: result.display,
         status: result.status,
         retained_content: None,
     }

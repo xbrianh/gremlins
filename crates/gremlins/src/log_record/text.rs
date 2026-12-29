@@ -92,10 +92,9 @@ pub(super) fn text_body(record: &LogRecord) -> Option<std::borrow::Cow<'_, str>>
             "done: {}",
             if summary.is_empty() { text } else { summary }
         )),
-        EventKind::ToolResult { call, output, .. } => Owned(format!(
-            "◆ {call}: {}",
-            output.split('\n').next().unwrap_or("")
-        )),
+        EventKind::ToolResult { call, display, .. } => {
+            Owned(format!("◆ {call}: {}", display.summary()))
+        }
         EventKind::RunStarted { definition, stage } => Owned(if stage.is_empty() {
             format!("run started: {definition}")
         } else {
@@ -290,16 +289,24 @@ mod tests {
                 Some("done: "),
             ),
             (
-                serde_json::json!({"type":"tool_result","id":"1","name":"Read","call":"file","output":"first\r\nsecond\n","status":"succeeded"}),
-                Some("◆ file: first\r"),
+                serde_json::json!({"type":"tool_result","id":"1","name":"Read","call":"file","display":{"text":"first\r\nsecond\n","keep":"start","note":null},"status":"succeeded"}),
+                Some("◆ file: first"),
             ),
             (
-                serde_json::json!({"type":"tool_result","id":"1","name":"Read","call":"file","output":"","status":"succeeded"}),
+                serde_json::json!({"type":"tool_result","id":"1","name":"Read","call":"file","display":{"text":"","keep":"start","note":null},"status":"succeeded"}),
                 Some("◆ file: "),
             ),
             (
-                serde_json::json!({"type":"tool_result","id":"1","name":"Read","call":"file","output":"\nsecond","status":"succeeded"}),
-                Some("◆ file: "),
+                serde_json::json!({"type":"tool_result","id":"1","name":"Read","call":"file","display":{"text":"\nsecond","keep":"start","note":null},"status":"succeeded"}),
+                Some("◆ file: second"),
+            ),
+            (
+                serde_json::json!({"type":"tool_result","id":"2","name":"Bash","call":"command","display":{"text":"first\nlast\n","keep":"end","note":null},"status":"succeeded"}),
+                Some("◆ command: last"),
+            ),
+            (
+                serde_json::json!({"type":"tool_result","id":"3","name":"Bash","call":"command","display":{"text":"details","keep":"end","note":"exit 2"},"status":"failed"}),
+                Some("◆ command: exit 2"),
             ),
             (
                 serde_json::json!({"type":"run_started","definition":"pipeline","stage":""}),
@@ -330,7 +337,7 @@ mod tests {
                 Some("done: summary"),
             ),
             (
-                serde_json::json!({"type":"tool_result","id":"1","name":"Read","call":"file","output":"body","status":"succeeded"}),
+                serde_json::json!({"type":"tool_result","id":"1","name":"Read","call":"file","display":{"text":"body","keep":"start","note":null},"status":"succeeded"}),
                 Some("◆ file: body"),
             ),
             (

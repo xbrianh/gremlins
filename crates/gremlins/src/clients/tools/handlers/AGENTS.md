@@ -26,7 +26,7 @@ trait methods that differ from their defaults.
 | `mischief.rs` | Mischief | Session-only Markdown DSL reference. |
 | `read.rs` | Read | File or command-snapshot reading, true 1-based line numbers, offset/limit paging, lossy decoding, range budgets, and continuation hints. |
 | `skills.rs` | LoadSkill | Session-only skill loading through shared rendering. Returns optional retained content; recall reads the conversation-owned rendering without executing commands again. |
-| `task.rs` | Task | Seeds Fork from the parent conversation or Scout/Implement from a fresh child, then invokes the runtime's `task_fn` callback. Adds a heading while preserving child status. |
+| `task.rs` | Task | Seeds Fork from the parent conversation or Scout/Implement from a fresh child, then invokes the runtime's `task_fn` callback. Adds a model-facing heading while preserving child status and its answer-only display. |
 | `websearch.rs` | WebSearch | Session-only curl fetching and response formatting. |
 | `write.rs` | Write | Creates or overwrites files and creates missing parent directories. |
 
@@ -41,7 +41,7 @@ trait methods that differ from their defaults.
 | `GrepTool` | `evidence_target`, `title_detail`, `secondary_args`, `sandbox_check`, `output_cap`, `output_marker`, `invoke` |
 | `LandscapeTool` | `title_detail`, `sandbox_check`, `output_cap`, `invoke` |
 | `MischiefTool` | `invoke` |
-| `ReadTool` | `evidence_target`, `title_detail`, `secondary_args`, `display_truncation`, `sandbox_check`, `output_cap`, `invoke` |
+| `ReadTool` | `evidence_target`, `title_detail`, `secondary_args`, `sandbox_check`, `output_cap`, `invoke` |
 | `LoadSkillTool` | `invoke` |
 | `TaskTool` | `title_detail`, `max_per_message`, `invoke` |
 | `WebSearchTool` | `title_detail`, `secondary_args`, `output_cap`, `invoke` |
@@ -51,14 +51,15 @@ trait methods that differ from their defaults.
 logs, and tool-event matching. String values are fully debug quoted without
 per-string secondary clipping. `str_detail`, `push_str_arg`, and `push_u64_arg`
 in `clients/tools/registry.rs` provide shared formatting. Done clips its primary
-summary to 200 characters; Read uses a 500-character display preview.
+summary to 200 characters. Result presentation comes from `ToolOutcome.display`,
+not a handler-specific preview length.
 
 ## Boundaries and invariants
 
 - **Handlers are stateless.** Cwd, environment, limits, policy, hooks, task
   callback, event attribution, and path context come from `AgentLoopRuntime`.
-- **Outcomes are structured.** `ToolOutcome` contains text, `ToolStatus`, and
-  optional retained content. Fallible text helpers convert through
+- **Outcomes are structured.** `ToolOutcome` contains model text, a bounded human-facing display,
+  `ToolStatus`, and optional retained content. Fallible text helpers convert through
   `ToolOutcome::from`; do not classify failures by reading prose. The framework
   runs pre/post-tool hooks; handlers do not duplicate that boundary.
 - **Containment policy belongs to handlers.** `sandbox_check` receives parsed
@@ -94,7 +95,7 @@ summary to 200 characters; Read uses a 500-character display preview.
 - **Task delegates through its callback.** The handler owns argument validation
   and conversation seeding, not nested-loop execution. `TASK_MAX_PER_TURN` in
   `clients/tools/tool_specs.rs` supplies its per-message cap. The Task heading
-  does not replace the child runner's status.
+  does not replace the child runner's status or enter the human-facing display.
 
 ## Where to look for…
 

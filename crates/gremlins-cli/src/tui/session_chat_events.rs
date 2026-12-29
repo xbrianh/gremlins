@@ -240,16 +240,16 @@ pub(super) fn apply_session_chat_event<B: ratatui::backend::Backend>(
             id,
             name: _,
             call,
-            output,
+            display,
             status,
             ..
         } => {
-            log::debug!("ToolResult id={id} output_len={}", output.len());
+            log::debug!("ToolResult id={id} display_len={}", display.text.len());
             live_area.with_target_transcript(&session_chat, |transcript, reasoning| {
                 if parent_event {
                     reasoning.tool_result(&id, at);
                 }
-                transcript.reconcile_tool_result(&id, &call, &output, status);
+                transcript.settle_tool_result(&id, &call, &display, status);
             });
         }
         gremlins::events::EventKind::TurnComplete {

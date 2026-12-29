@@ -699,7 +699,7 @@ impl<B: Backend> LiveArea<B> {
     }
 
     /// Record a tool call with a bare `◇` name line. Production routing
-    /// uses `commit_tool_result`; this direct insertion path exists for
+    /// uses `settle_tool_result`; this direct insertion path exists for
     /// tests and future non-streaming callers.
     #[cfg(test)]
     pub fn push_tool(&mut self, name: &str) {
@@ -4006,7 +4006,11 @@ mod tests {
                         id: "t1".into(),
                         name: "Bash".into(),
                         call: "Bash(command=ls)".into(),
-                        output: "final output\nsecond line".into(),
+                        display: gremlins::events::ToolDisplay::new(
+                            "final output\nsecond line",
+                            gremlins::events::DisplayEnd::Start,
+                            None,
+                        ),
                         status: gremlins::events::ToolStatus::Succeeded,
                     },
                 ]
@@ -4775,7 +4779,7 @@ mod tests {
         for event in [
             serde_json::json!({"type": "stream_chunk"}),
             serde_json::json!({"type": "stream_chunk", "text": 7}),
-            serde_json::json!({"type": "tool_result", "id": "t1", "name": "Bash", "output": "missing call", "status": "succeeded"}),
+            serde_json::json!({"type": "tool_result", "id": "t1", "name": "Bash", "display":{"text":"missing call","keep":"start","note":null}, "status": "succeeded"}),
             serde_json::json!({"type": "done", "text": "missing summary"}),
         ] {
             let mut record = valid.clone();
@@ -4951,7 +4955,7 @@ mod tests {
             ),
             (
                 "tool_result",
-                serde_json::json!({"type":"tool_result","id":"t1","name":"Bash","call":"Bash(echo)","output":"result","status":"succeeded"}),
+                serde_json::json!({"type":"tool_result","id":"t1","name":"Bash","call":"Bash(echo)","display":{"text":"result","keep":"start","note":null},"status":"succeeded"}),
                 "tool_result",
             ),
             (

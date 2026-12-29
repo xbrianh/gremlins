@@ -328,14 +328,10 @@ async fn dispatch_edit(c: &AgentLoopRuntime, edits: impl Into<serde_json::Value>
     invoke("tool-test-id", "Edit", c, &args.to_string()).await
 }
 
-fn edit_result_preview(result: &str) -> String {
-    result.chars().take(display_truncation("Edit")).collect()
-}
-
 const QUOTED_EDIT_HINT: &str = "pass the array directly, not as a quoted string";
 
 #[tokio::test]
-async fn edit_quoted_missing_separator_locates_the_fault_in_the_result_preview() {
+async fn edit_quoted_missing_separator_locates_the_fault() {
     let dir = tmp();
     let path = dir.join("target.txt");
     std::fs::write(&path, "original").unwrap();
@@ -349,14 +345,13 @@ async fn edit_quoted_missing_separator_locates_the_fault_in_the_result_preview()
     );
     let error = serde_json::from_str::<serde_json::Value>(&edits).unwrap_err();
     let result = dispatch_edit(&c, edits).await;
-    let preview = edit_result_preview(&result);
-    assert!(preview.starts_with("Error: Edit.edits:"), "{preview}");
-    assert!(preview.contains(&error.to_string()), "{preview}");
-    assert!(preview.contains("fault-left"), "{preview}");
-    assert!(preview.contains("new_string"), "{preview}");
-    assert!(!preview.contains("payload-start"), "{preview}");
-    assert!(!preview.chars().any(char::is_control), "{preview:?}");
-    assert!(preview.contains(QUOTED_EDIT_HINT), "{preview}");
+    assert!(result.starts_with("Error: Edit.edits:"), "{result}");
+    assert!(result.contains(&error.to_string()), "{result}");
+    assert!(result.contains("fault-left"), "{result}");
+    assert!(result.contains("new_string"), "{result}");
+    assert!(!result.contains("payload-start"), "{result}");
+    assert!(!result.chars().any(char::is_control), "{result:?}");
+    assert!(result.contains(QUOTED_EDIT_HINT), "{result}");
     assert_eq!(std::fs::read_to_string(path).unwrap(), "original");
 }
 
@@ -367,12 +362,11 @@ async fn edit_quoted_unexpected_eof_shows_trailing_context_even_at_a_multibyte_b
     for edits in [unfinished.as_str(), ""] {
         let error = serde_json::from_str::<serde_json::Value>(edits).unwrap_err();
         let result = dispatch_edit(&c, edits).await;
-        let preview = edit_result_preview(&result);
-        assert!(preview.starts_with("Error: Edit.edits:"), "{preview}");
-        assert!(preview.contains(&error.to_string()), "{preview}");
-        assert!(preview.contains(QUOTED_EDIT_HINT), "{preview}");
+        assert!(result.starts_with("Error: Edit.edits:"), "{result}");
+        assert!(result.contains(&error.to_string()), "{result}");
+        assert!(result.contains(QUOTED_EDIT_HINT), "{result}");
         if !edits.is_empty() {
-            assert!(preview.contains("tail-marker"), "{preview}");
+            assert!(result.contains("tail-marker"), "{result}");
         }
     }
 }
@@ -720,6 +714,37 @@ async fn grep_and_glob() {
     assert!(found.contains("one.rs"));
     assert!(found.contains("three.rs"));
     assert!(!found.contains("two.py"));
+}
+
+#[tokio::test]
+async fn glob_capped_result_keeps_its_display_in_sync() {
+    let dir = tmp();
+    let mut c = ctx(&dir);
+    c.command_context.max_tool_output_bytes = 256;
+    for index in 0..20 {
+        std::fs::write(dir.join(format!("matching-file-{index:02}.rs")), "").unwrap();
+    }
+    let conversation = crate::conversation::new_blank_conversation("", false, None);
+    let cancel = crate::clients::cancel::CancelToken::new();
+    let outcome = invoke_with_conversation(
+        "glob-capped",
+        "Glob",
+        &c,
+        r#"{"pattern":"*.rs"}"#,
+        &crate::clients::tools::Invocation::new(&*conversation, &cancel),
+    )
+    .await
+    .unwrap();
+
+    assert!(outcome.text.len() <= 256);
+    assert!(outcome
+        .text
+        .contains("[...truncated at 256 bytes, restrict the path...]"));
+    assert_eq!(
+        outcome.display,
+        crate::events::ToolDisplay::from(outcome.text.as_str())
+    );
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[tokio::test]

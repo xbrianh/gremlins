@@ -9,7 +9,6 @@ pub(super) struct CallRow {
     title: String,
     task: Option<TaskMetadata>,
     body: StreamingWidget,
-    represented: String,
 }
 
 #[derive(Default)]
@@ -26,7 +25,6 @@ impl CallRow {
             title: call.into(),
             task: None,
             body: StreamingWidget::tool(TranscriptWidget::STREAM_MAX_ROWS),
-            represented: String::new(),
         };
         row.refresh_title();
         row
@@ -81,38 +79,21 @@ impl CallRow {
             }
             EventKind::StreamChunk { text } | EventKind::ReasoningChunk { text } => {
                 self.body.push_text(text);
-                self.represented.push_str(text);
             }
             _ => {}
         }
         self.refresh_title();
     }
 
-    pub fn reconcile_result(&mut self, call: &str, output: &str) {
-        if !call.is_empty() {
-            self.call = call.into();
-        }
+    pub fn settled_title(mut self, call: &str, note: Option<&str>) -> String {
         if self.title.is_empty() {
             self.title = call.into();
         }
-        if !output.is_empty() {
-            self.body = StreamingWidget::tool(TranscriptWidget::STREAM_MAX_ROWS);
-            if self.task.is_none() {
-                self.body.push_text(output);
-            } else {
-                for slice in self.represented.split_inclusive('\n') {
-                    self.body.push_text(slice);
-                }
-                let remaining = unrepresented_suffix(&self.represented, output);
-                if !remaining.is_empty() {
-                    if remaining.len() == output.len() {
-                        self.body.flush();
-                    }
-                    self.body.push_text(remaining);
-                }
-            }
+        if let Some(note) = note {
+            self.title.push_str("  ");
+            self.title.push_str(note);
         }
-        self.body.set_title(&self.title);
+        self.title
     }
 
     pub fn end(mut self, ending: TurnEnding) -> StreamingWidget {
@@ -127,20 +108,6 @@ impl CallRow {
     pub fn displayed_tail_is_blank(&self, width: u16, rows: u16, ctx: &RenderContext) -> bool {
         self.body().displayed_tail_is_blank(width, rows, ctx)
     }
-}
-
-fn unrepresented_suffix<'a>(represented: &str, output: &'a str) -> &'a str {
-    if represented.contains(output) {
-        return "";
-    }
-    let overlap = output
-        .char_indices()
-        .map(|(index, _)| index)
-        .chain(std::iter::once(output.len()))
-        .filter(|&index| represented.ends_with(&output[..index]))
-        .max()
-        .unwrap_or(0);
-    &output[overlap..]
 }
 
 fn usage_title(stats: Option<&TurnStats>, totals: Option<&UsageStats>) -> String {

@@ -33,10 +33,6 @@ impl ToolHandler for ReadTool {
         out
     }
 
-    fn display_truncation(&self) -> usize {
-        500
-    }
-
     fn sandbox_check(&self, ctx: &AgentLoopRuntime, args: &serde_json::Value) -> Option<String> {
         if args
             .get("file_path")

@@ -1,5 +1,6 @@
 use super::command_streams::CommandStreams;
 use super::util::{truncate_to_bytes, truncate_with_marker};
+use crate::events::{DisplayEnd, ToolDisplay};
 
 pub(super) fn cap_plain(text: String, cap: u64) -> String {
     if cap == 0 || text.len() as u64 <= cap {
@@ -10,6 +11,17 @@ pub(super) fn cap_plain(text: String, cap: u64) -> String {
     }
 }
 
+struct Rendered {
+    text: String,
+    body: Body,
+}
+
+enum Body {
+    Whole { start: usize },
+    Excerpt { len: u64, tail_start: Option<usize> },
+    Incomplete,
+}
+
 /// Only requested store ranges are materialized, never the entire raw output.
 pub(super) fn stored_result(
     streams: &CommandStreams,
@@ -18,12 +30,83 @@ pub(super) fn stored_result(
     end: Option<u64>,
     cap: u64,
 ) -> String {
-    match render_stored(streams, stream_id, prefix, end, cap) {
-        Ok(text) => cap_plain(text, cap),
-        Err(e) => cap_plain(
-            format!("{prefix}[output incomplete: {e}; bash://{stream_id}]"),
-            cap,
-        ),
+    rendered_result(streams, stream_id, prefix, end, cap).text
+}
+
+pub(super) fn stored_result_and_display(
+    streams: &CommandStreams,
+    stream_id: &str,
+    prefix: &str,
+    cap: u64,
+    note: Option<String>,
+) -> (String, ToolDisplay) {
+    let rendered = rendered_result(streams, stream_id, prefix, None, cap);
+    let display = foreground_display(streams, stream_id, &rendered, note)
+        .unwrap_or_else(|_| incomplete_display());
+    (rendered.text, display)
+}
+
+fn rendered_result(
+    streams: &CommandStreams,
+    stream_id: &str,
+    prefix: &str,
+    end: Option<u64>,
+    cap: u64,
+) -> Rendered {
+    let mut rendered =
+        render_stored(streams, stream_id, prefix, end, cap).unwrap_or_else(|e| Rendered {
+            text: format!("{prefix}[output incomplete: {e}; bash://{stream_id}]"),
+            body: Body::Incomplete,
+        });
+    rendered.text = cap_plain(rendered.text, cap);
+    rendered
+}
+
+fn incomplete_display() -> ToolDisplay {
+    ToolDisplay::new("", DisplayEnd::End, Some("output incomplete".to_owned()))
+}
+
+fn foreground_display(
+    streams: &CommandStreams,
+    stream_id: &str,
+    rendered: &Rendered,
+    note: Option<String>,
+) -> Result<ToolDisplay, crate::executor::state::contracts::StateError> {
+    match rendered.body {
+        Body::Whole { start } => {
+            let body = &rendered.text[start..];
+            let description = match serde_json::from_str::<serde_json::Value>(body.trim()) {
+                Ok(serde_json::Value::Object(value)) => {
+                    Some(format!("JSON object, {} keys", value.len()))
+                }
+                Ok(serde_json::Value::Array(value)) => {
+                    Some(format!("JSON array, {} items", value.len()))
+                }
+                _ => None,
+            };
+            Ok(ToolDisplay::new(
+                description.as_deref().unwrap_or(body),
+                DisplayEnd::End,
+                note,
+            ))
+        }
+        Body::Excerpt { len, tail_start } => {
+            // Overlap keeps a split UTF-8 character outside the retained range.
+            let window = (ToolDisplay::MAX_BYTES + 4) as u64;
+            let tail = tail_start
+                .and_then(|start| rendered.text.get(start..))
+                .unwrap_or("");
+            if tail.len() as u64 >= window {
+                return Ok(ToolDisplay::new(tail, DisplayEnd::End, note));
+            }
+            let tail = streams.read(stream_id, len.saturating_sub(window)..len)?;
+            Ok(ToolDisplay::new(
+                String::from_utf8_lossy(&tail.bytes).as_ref(),
+                DisplayEnd::End,
+                note,
+            ))
+        }
+        Body::Incomplete => Ok(incomplete_display()),
     }
 }
 
@@ -33,7 +116,7 @@ fn render_stored(
     prefix: &str,
     end: Option<u64>,
     configured: u64,
-) -> Result<String, crate::executor::state::contracts::StateError> {
+) -> Result<Rendered, crate::executor::state::contracts::StateError> {
     let len = match end {
         Some(end) => end,
         None => streams.read(stream_id, 0..0)?.len,
@@ -46,12 +129,16 @@ fn render_stored(
     let mut text = prefix.to_owned();
     let available = cap.saturating_sub(text.len());
     // UTF-8 replacement can expand invalid input, so cap decoded text too.
-    if len <= available as u64 {
+    if text.len() <= cap && len <= available as u64 {
         let chunk = streams.read(stream_id, 0..len)?;
         let body = String::from_utf8_lossy(&chunk.bytes);
         if body.len() <= available {
+            let start = text.len();
             text.push_str(&body);
-            return Ok(text);
+            return Ok(Rendered {
+                text,
+                body: Body::Whole { start },
+            });
         }
     }
     let hint = format!("[output: {len} bytes; bash://{stream_id}]\n");
@@ -65,11 +152,17 @@ fn render_excerpt(
     len: u64,
     cap: usize,
     mut text: String,
-) -> Result<String, crate::executor::state::contracts::StateError> {
+) -> Result<Rendered, crate::executor::state::contracts::StateError> {
     let remaining = cap.saturating_sub(text.len());
     let marker = "\n[...truncated...]\n";
     if remaining < marker.len() {
-        return Ok(text);
+        return Ok(Rendered {
+            text,
+            body: Body::Excerpt {
+                len,
+                tail_start: None,
+            },
+        });
     }
     let budget = remaining - marker.len();
     let head_budget = budget / 2;
@@ -87,6 +180,13 @@ fn render_excerpt(
     while !tail.is_char_boundary(start) {
         start += 1;
     }
+    let tail_start = text.len();
     text.push_str(&tail[start..]);
-    Ok(text)
+    Ok(Rendered {
+        text,
+        body: Body::Excerpt {
+            len,
+            tail_start: Some(tail_start),
+        },
+    })
 }

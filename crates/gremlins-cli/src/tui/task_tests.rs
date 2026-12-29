@@ -121,10 +121,6 @@ impl Harness {
         self.emit(&corr(self.parent, None), None, None, json!({"type":"tool_output_chunk",
             "id":id,"name":"Task","call":if id == self.key {"Task(find)"} else {"Task(sibling)"},"text":text}));
     }
-    fn result(&mut self, parent: Option<&str>, key: &str, output: &str) {
-        let event = json!({"type":"tool_result","id":key,"name":"Task","call":"Task(find)","output":output,"status":ToolStatus::Succeeded});
-        self.emit(&corr(parent, None), None, None, event);
-    }
     fn edit<T>(&mut self, f: impl FnOnce(&mut widgets::TranscriptWidget) -> T) -> T {
         self.live.with_target_transcript(&self.target, |t, _| f(t))
     }
@@ -158,38 +154,6 @@ impl Harness {
         let rows = self.rows();
         contains(&rows, &["outer-draft"]);
         assert!(!rows.contains("orphan"));
-    }
-    fn title_style(&mut self, title: &str, completed: bool) {
-        use crate::tui::theme::DEFAULT_THEME;
-        use ratatui::style::Modifier;
-
-        let rows = self.rows();
-        let row = rows.lines().position(|row| row.contains(title)).unwrap();
-        let cells = &self.live.backend().buffer().content[row * 160..(row + 1) * 160];
-        let marker = if completed { "◇" } else { "◆" };
-        let start = cells
-            .iter()
-            .position(|cell| cell.symbol() == marker)
-            .unwrap();
-        assert_eq!(
-            cells[start].fg,
-            if completed {
-                DEFAULT_THEME.subtle
-            } else {
-                DEFAULT_THEME.chrome
-            }
-        );
-        for cell in &cells[start + 2..start + 2 + title.chars().count()] {
-            assert_eq!(
-                cell.fg,
-                if completed {
-                    DEFAULT_THEME.subtle
-                } else {
-                    DEFAULT_THEME.text
-                }
-            );
-            assert_eq!(cell.modifier.contains(Modifier::ITALIC), completed);
-        }
     }
     fn rows(&mut self) -> String {
         screen_app::compose(&mut self.live, &self.app, None).unwrap();
@@ -268,86 +232,6 @@ fn titles_update_kind_model_usage_and_preserve_missing_metadata() {
 }
 
 #[test]
-fn parent_results_retain_output_once_and_ignore_late_progress() {
-    let answer = "final answer";
-    let inputs = [
-        ("result", "thinking\nfinal answer", answer, answer),
-        ("result", "final ans", "answer", "final answer"),
-        ("result", "progress\n", "authoritative", "progress"),
-        ("direct", "progress\n", "", "progress"),
-        ("empty", "progress\n", "", "progress"),
-        ("finish", "progress\n", "", "progress"),
-    ];
-    cases(&inputs, |mut h, (mode, text, result, expected)| {
-        let nested = h.parent.is_some() && mode == "direct";
-        if nested {
-            let owner = corr(h.parent, Some("l"));
-            let event = chunk("stream_chunk", "parent-history\n");
-            h.emit(&owner, Some("Scout"), Some("parent-model"), event);
-            h.result(None, "l", "parent answer");
-        }
-        h.tool(h.key, "");
-        h.title_style("Task(find)", false);
-        h.tool(h.key, "ordinary-output\n");
-        if nested {
-            h.tool("1.aaa.sibling", "independent sibling\n");
-            h.scout("reasoning_chunk", "nested thinking\n");
-            h.tool(h.key, "stale output\n");
-        }
-        h.scout("stream_chunk", text);
-        let stats = stats(1, 1200, 30);
-        let usage = "↑1.2k · ↓30 · ∴- · cache -";
-        h.task(None, None, complete(stats, Value::Null));
-        h.title_style(&format!("Scout (m)  {usage}"), false);
-        let key = h.key;
-        match mode {
-            "result" => h.result(h.parent, key, result),
-            "direct" => h.edit(|t| t.commit_tool_result(key, "Task(find)", ToolStatus::Succeeded)),
-            "empty" => {
-                h.edit(|t| t.reconcile_tool_result(key, "Task(find)", "", ToolStatus::Succeeded))
-            }
-            "finish" => h.edit(|t| {
-                t.reconcile_tool_calls(&["Task(find)".into()]);
-                t.finish_turn(crate::tui::widgets::TurnEnding::Completed);
-            }),
-            _ => unreachable!(),
-        }
-        h.title_style(&format!("Scout (m)  {usage}"), true);
-        let transcript_rows = |rows: &str| {
-            rows.lines()
-                .filter(|row| !row.trim_start().starts_with('◈'))
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
-        let rows = h.rows();
-        if nested {
-            contains(&rows, &["parent-history", "nested thinking"]);
-            contains(&rows, &["independent sibling", "stale output"]);
-            before(&rows, "parent-history", "nested thinking");
-        }
-        let partial = !h.session && text == "final ans";
-        let output = match (mode, h.session) {
-            ("result", true) => result,
-            _ => "ordinary-output",
-        };
-        let expected = if partial { "final ans" } else { expected };
-        once(&rows, &[expected, &format!("Scout (m)  {usage}"), output]);
-        if mode != "finish" {
-            h.result(h.parent, h.key, "duplicate");
-            for event in progress() {
-                h.task(None, None, event);
-            }
-            assert_eq!(transcript_rows(&h.rows()), transcript_rows(&rows));
-            h.clean("");
-        }
-        if !nested {
-            h.edit(|t| t.finish_turn(crate::tui::widgets::TurnEnding::Completed));
-            assert_eq!(transcript_rows(&h.rows()), transcript_rows(&rows));
-        }
-    });
-}
-
-#[test]
 fn missing_launch_is_consumed_without_changing_state() {
     cases(&[()], |mut h, ()| {
         for task in ["1.aaa", "1.aaa.2.bbb"] {
@@ -364,7 +248,7 @@ fn non_task_progress_and_task_non_progress_are_not_consumed() {
         json!({"type":"turn_started","stage_run_id":"stage"}),
         json!({"type":"stream_reset"}),
         json!({"type":"tool_output_chunk","id":"child","name":"Bash","call":"Bash(run)","text":"output"}),
-        json!({"type":"tool_result","id":"child","name":"Bash","call":"Bash(run)","output":"output","status":ToolStatus::Succeeded}),
+        json!({"type":"tool_result","id":"child","name":"Bash","call":"Bash(run)","display":{"text":"output","keep":"start","note":null},"status":ToolStatus::Succeeded}),
         json!({"type":"done","text":"done","summary":"summary","usage":null}),
         json!({"type":"ended","reason":"ended"}),
         json!({"type":"error","message":"error","turn":null}),

@@ -202,14 +202,12 @@ impl StreamPane {
             }
             EventKind::ToolResult {
                 name,
-                output,
+                display,
                 status,
                 ..
             } => {
-                let mut entry = StreamEntry::new(
-                    StreamKind::Tool,
-                    format!("{name} {}", output.lines().next().unwrap_or("")),
-                );
+                let mut entry =
+                    StreamEntry::new(StreamKind::Tool, format!("{name} {}", display.summary()));
                 entry.status = *status;
                 entry
             }
@@ -484,7 +482,7 @@ mod tests {
             json!({"type":"tool_output_chunk","id":"t1","name":"Bash",
                 "call":"Bash(command=ls)","text":"partial output\nsecond line"}),
             json!({"type":"tool_result","id":"t1","name":"Bash",
-                "call":"Bash(command=ls)","output":"final output\nsecond line","status":"succeeded"}),
+                "call":"Bash(command=ls)","display":{"text":"final output\nsecond line","keep":"start","note":null},"status":"succeeded"}),
         ] {
             push(&mut pane, "one", event);
         }

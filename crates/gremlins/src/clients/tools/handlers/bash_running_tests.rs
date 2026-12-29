@@ -191,3 +191,87 @@ async fn chat_timeout_includes_first_output_and_stream_contains_all_output_once(
     wait_for_output(&ctx, uri, "1|before\n2|after\n").await;
     commands.stop_all().await;
 }
+
+#[tokio::test]
+async fn bash_display_table() {
+    use crate::events::DisplayEnd;
+
+    let cases = [
+        (
+            "success",
+            "printf 'first\nlast\n'",
+            false,
+            "first\nlast\n".to_owned(),
+            None,
+        ),
+        (
+            "failure",
+            "printf 'failed\n'; exit 2",
+            false,
+            "failed\n".to_owned(),
+            Some("exit 2"),
+        ),
+        (
+            "timeout",
+            "printf 'waiting\n'; sleep 60",
+            false,
+            "waiting\n".to_owned(),
+            Some("timeout"),
+        ),
+        (
+            "object",
+            "printf '{\"a\":1,\"b\":2}'",
+            false,
+            "JSON object, 2 keys".to_owned(),
+            None,
+        ),
+        (
+            "array",
+            "printf '[1,2,3]'",
+            false,
+            "JSON array, 3 items".to_owned(),
+            None,
+        ),
+        (
+            "embedded JSON",
+            "printf 'result: {\"a\":1}'",
+            false,
+            "result: {\"a\":1}".to_owned(),
+            None,
+        ),
+        (
+            "long tail",
+            "printf '%05000d\\nend\\n' 0",
+            false,
+            format!("{}\nend\n", "0".repeat(4091)),
+            None,
+        ),
+        ("background", "true", true, String::new(), None),
+    ];
+    for (name, command, background, expected, note) in cases {
+        let ctx = runtime(background.then(JobTable::new));
+        let result = bash_invoke(
+            &ctx,
+            &serde_json::json!({"command": command, "timeout": 1, "run_in_background": background})
+                .to_string(),
+            name,
+        )
+        .await;
+        let expected = if background {
+            stream_uri(&result.text).to_owned()
+        } else {
+            expected
+        };
+        assert_eq!(result.display.text, expected, "{name}");
+        assert_eq!(result.display.note.as_deref(), note, "{name}");
+        assert_eq!(
+            result.display.keep,
+            if background {
+                DisplayEnd::Start
+            } else {
+                DisplayEnd::End
+            },
+            "{name}"
+        );
+    }
+}

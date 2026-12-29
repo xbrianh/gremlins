@@ -1,12 +1,12 @@
 use super::defaults::global_registry;
-use super::registry::Invocation;
+use super::registry::{Invocation, ToolHandler};
 use super::runtime::{AgentLoopRuntime, ToolOutcome, ToolResult};
 use super::sandbox::check_tool;
 use super::schema::validate_tool_args;
 use super::util::{parse_args, truncate_with_marker};
 use crate::clients::tools::util::req_str;
 use crate::core::paths::resolve;
-use crate::events::ToolStatus;
+use crate::events::{ToolDisplay, ToolStatus};
 
 /// Dispatch a single tool call with borrowed invocation context.
 pub(crate) async fn invoke_with_conversation(
@@ -30,9 +30,9 @@ pub(crate) async fn invoke_with_conversation(
             Some(outcome) => outcome,
             None => {
                 let mut outcome = handler.invoke(id, ctx, invocation, &args_json).await?;
-                outcome.text = cap_output(
-                    name,
-                    outcome.text,
+                cap_output(
+                    handler,
+                    &mut outcome,
                     ctx.command_context.max_tool_output_bytes,
                 );
                 outcome
@@ -44,6 +44,7 @@ pub(crate) async fn invoke_with_conversation(
     Ok(match result {
         Ok((outcome, ())) => outcome,
         Err(GuardError::Rejected(text)) => ToolOutcome {
+            display: ToolDisplay::from(text.as_str()),
             text,
             status: ToolStatus::Rejected,
             retained_content: None,
@@ -121,19 +122,11 @@ fn preflight(
 
 /// Cap output for tools that can produce unbounded results. Per-tool policy
 /// (`output_cap` + `output_marker`) lives on each handler.
-pub(crate) fn cap_output(name: &str, output: String, cap: u64) -> String {
-    let handler = match global_registry().handlers.get(name) {
-        Some(h) => h,
-        None => return output,
-    };
-    if !handler.output_cap() {
-        return output;
-    }
-    if cap > 0 && output.len() as u64 > cap {
+fn cap_output(handler: &dyn ToolHandler, outcome: &mut ToolOutcome, cap: u64) {
+    if handler.output_cap() && cap > 0 && outcome.text.len() as u64 > cap {
         let marker = handler.output_marker(cap);
-        truncate_with_marker(&output, cap as usize, &marker)
-    } else {
-        output
+        outcome.text = truncate_with_marker(&outcome.text, cap as usize, &marker);
+        outcome.display = ToolDisplay::from(outcome.text.as_str());
     }
 }
 

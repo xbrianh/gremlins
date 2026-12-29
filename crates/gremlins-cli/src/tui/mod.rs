@@ -795,10 +795,14 @@ fn render_execution_frame<B: ratatui::backend::Backend>(
                     reasoning.tool_result(value["id"].as_str().unwrap_or(""), at);
                 }
                 if let Some(gremlins::events::EventKind::ToolResult {
-                    id, call, status, ..
+                    id,
+                    call,
+                    display,
+                    status,
+                    ..
                 }) = record.as_ref().map(|record| &record.event)
                 {
-                    live.commit_tool_result(id, call, *status);
+                    live.settle_tool_result(id, call, display, *status);
                 }
             }
             "stream_reset" => {

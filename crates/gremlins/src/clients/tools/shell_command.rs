@@ -1,11 +1,12 @@
-use super::command_output::{cap_plain, stored_result};
+use super::command_output::{cap_plain, stored_result, stored_result_and_display};
 use super::running_command::{Completion, RunningCommand};
 use super::CommandContext;
-use crate::events::{EventRoute, ToolStatus};
+use crate::events::{DisplayEnd, EventRoute, ToolDisplay, ToolStatus};
 use std::time::Duration;
 
 pub(super) struct CommandResult {
     pub(super) text: String,
+    pub(super) display: ToolDisplay,
     pub(super) status: ToolStatus,
     pub(super) exit_code: Option<i32>,
 }
@@ -13,6 +14,7 @@ pub(super) struct CommandResult {
 impl CommandResult {
     fn failed(text: String) -> Self {
         Self {
+            display: ToolDisplay::new(&text, DisplayEnd::Start, None),
             text,
             status: ToolStatus::Failed,
             exit_code: None,
@@ -96,6 +98,7 @@ async fn handoff_command(
         .start(super::jobs::bash::job(running, cap), route.clone());
     let Some(preview) = preview else {
         return CommandResult {
+            display: background_display(&stream_id),
             text: cap_plain(prefix, cap),
             status: ToolStatus::Running,
             exit_code: None,
@@ -106,6 +109,7 @@ async fn handoff_command(
         Err(error) => {
             prefix.push_str(&format!("[output incomplete: {error}]\n"));
             return CommandResult {
+                display: background_display(&stream_id),
                 text: cap_plain(prefix, cap),
                 status: ToolStatus::Running,
                 exit_code: None,
@@ -120,6 +124,7 @@ async fn handoff_command(
         .as_ref()
         .expect("validated store")
         .clone();
+    let display = background_display(&stream_id);
     let text = super::util::blocking_result(move || {
         Ok(stored_result(
             &streams,
@@ -132,6 +137,7 @@ async fn handoff_command(
     .await;
     match text {
         Ok(text) => CommandResult {
+            display,
             text,
             status: ToolStatus::Running,
             exit_code: None,
@@ -168,25 +174,39 @@ async fn completion_result(completion: Completion, cap: u64) -> CommandResult {
             .map(|c| format!("[exit {c}]\n"))
             .unwrap_or_default()
     };
+    let note = if completion.timed_out {
+        Some("timeout".to_owned())
+    } else if let Some(code) = code.filter(|c| *c != 0) {
+        Some(format!("exit {code}"))
+    } else if completion.incomplete.is_some() {
+        Some("output incomplete".to_owned())
+    } else {
+        None
+    };
     if let Some(error) = completion.incomplete {
         prefix.push_str(&format!("[output incomplete: {error}]\n"));
     }
-    let text = super::util::blocking_result(move || {
-        Ok(stored_result(
+    let text = tokio::task::spawn_blocking(move || {
+        stored_result_and_display(
             &completion.streams,
             &completion.stream_id,
             &prefix,
-            None,
             cap,
-        ))
+            note,
+        )
     })
     .await;
     match text {
-        Ok(text) => CommandResult {
+        Ok((text, display)) => CommandResult {
             text,
+            display,
             status,
             exit_code,
         },
-        Err(error) => CommandResult::failed(error),
+        Err(error) => CommandResult::failed(format!("Error: {error}")),
     }
+}
+
+fn background_display(stream_id: &str) -> ToolDisplay {
+    ToolDisplay::new(format!("bash://{stream_id}"), DisplayEnd::Start, None)
 }

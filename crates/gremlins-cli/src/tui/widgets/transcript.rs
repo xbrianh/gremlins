@@ -17,7 +17,7 @@ use super::{LiveAreaWidget, RenderContext};
 use crate::tui::buffer::{line_wrapped_height, tail_window, LineBuffer};
 use crate::tui::markdown;
 use crate::tui::theme::DEFAULT_THEME;
-use gremlins::events::{CorrId, EventContext, EventKind, ToolStatus};
+use gremlins::events::{CorrId, DisplayEnd, EventContext, EventKind, ToolDisplay, ToolStatus};
 use ratatui::{
     buffer::{Buffer, CellWidth},
     layout::Rect,
@@ -153,59 +153,47 @@ impl TranscriptWidget {
         true
     }
 
-    /// Reconcile an authoritative result with potentially incomplete live output.
-    /// Task output follows streamed progress; other tools replace live chunks.
-    /// Keep the live title (including Task progress stats) when available.
-    pub fn reconcile_tool_result(
+    /// Settle a call with its authoritative display, replacing all live output.
+    /// The live title survives; only the tool chooses the committed body and note.
+    pub fn settle_tool_result(
         &mut self,
         id: &str,
         call: &str,
-        output: &str,
+        display: &ToolDisplay,
         status: ToolStatus,
     ) {
         if (id.is_empty() && call.is_empty()) || self.committed_tool_ids.contains(id) {
             return;
         }
-        if !output.is_empty() {
-            self.live_row(id, call).reconcile_result(call, output);
-        }
-        self.commit_tool_result(id, call, status);
-    }
-
-    /// Commit a finished tool call into the transcript's permanent tool
-    /// segment. Every tool — streaming or not — creates (or reuses) a
-    /// [`StreamingWidget`] and commits via [`commit_tool_stream_block`]
-    /// so the status-coloured `◇` title-plus-tail block is uniform. Non-streaming tools
-    /// with an empty body commit a title-only block. Each tool commits at
-    /// most once, even if a completion event is repeated.
-    pub fn commit_tool_result(&mut self, id: &str, call: &str, status: ToolStatus) {
-        if id.is_empty() && call.is_empty() {
-            return;
-        }
-        if self.committed_tool_ids.contains(id) {
-            return;
-        }
         if !id.is_empty() {
             self.committed_tool_ids.insert(id.to_string());
         }
-        let row = self
-            .calls
-            .iter()
-            .position(|row| row.id() == id)
-            .map(|index| self.calls.remove(index));
-        self.note_committed_call(call);
-
-        let stream = if let Some(row) = row {
-            row.into_body()
-        } else if !call.is_empty() {
-            // Non-streaming tool: seal the accumulator so text that
-            // arrived before this tool call appears before the ◇ block.
-            self.seal_response();
-            Self::title_only_tool(call)
+        let row = if let Some(index) = self.calls.iter().position(|row| row.id() == id) {
+            self.calls.remove(index)
         } else {
-            return;
+            self.seal_response();
+            CallRow::new(id, call)
         };
-        self.commit_tool_stream_block(stream, status);
+        self.note_committed_call(call);
+        let title = row.settled_title(call, display.note.as_deref());
+        let lines: Vec<_> = display
+            .text
+            .lines()
+            .enumerate()
+            .map(|(index, text)| tool_stream_line(text, index))
+            .collect();
+        let mut body = Self::expand_stream_tail(&lines, self.last_width.saturating_sub(1), 4);
+        let cap = Self::STREAM_MAX_ROWS as usize;
+        match display.keep {
+            DisplayEnd::Start => body.truncate(cap),
+            DisplayEnd::End => {
+                body.drain(..body.len().saturating_sub(cap));
+            }
+        }
+        let compact = body.is_empty();
+        let mut block = vec![completed_tool_line(&title, status)];
+        block.extend(body);
+        self.insert_block(block, compact);
     }
 
     /// Seed the current turn's tool-call list for end-of-turn reconciliation.
@@ -430,15 +418,6 @@ impl TranscriptWidget {
         Line::from(spans)
     }
 
-    /// Commit a finished tool stream as title + retained tail above the
-    /// streaming response region.
-    fn commit_tool_stream_block(&mut self, stream: StreamingWidget, status: ToolStatus) {
-        // Store the fully styled title in the FIFO, so later rebuilds and
-        // resizes cannot lose the result's status colour.
-        let title = stream.title().map(|text| completed_tool_line(text, status));
-        self.commit_tool_block_with_title(stream, title);
-    }
-
     fn commit_tool_block_with_title(
         &mut self,
         stream: StreamingWidget,
@@ -450,15 +429,6 @@ impl TranscriptWidget {
         }
         let compact = block.len() == 1;
         self.insert_block(block, compact);
-    }
-
-    /// Create a title-only [`StreamingWidget`] for a tool that produced no
-    /// body output (e.g. Read, Edit, Write, Glob, Grep).
-    fn title_only_tool(call: &str) -> StreamingWidget {
-        let mut stream = StreamingWidget::tool(Self::STREAM_MAX_ROWS);
-        stream.set_title(call);
-        stream.flush();
-        stream
     }
 
     /// Seal the response accumulator: rebuild any accumulated model text

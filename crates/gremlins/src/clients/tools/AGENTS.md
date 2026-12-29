@@ -14,14 +14,14 @@ module in `crate::tool_catalog`.
 | `command_context.rs` | `CommandContext`: cwd, environment, command streams, optional background table, and output byte limit, independent of an agent runtime. |
 | `command_output.rs` | `stored_result` renders stored output or bounded head/tail excerpts; `cap_plain` caps metadata and error text. |
 | `command_streams.rs` | `CommandStreams` allocates opaque run-store output handles and reads byte ranges. `CommandSnapshot` implements a buffered, fixed-visible-length reader. |
-| `defaults.rs` | Global `ToolRegistry` singleton and registry forwarders: `evidence_target`, `max_per_message`, `display_truncation`, `is_completion`, `title_detail`, and `secondary_args`. |
+| `defaults.rs` | Global `ToolRegistry` singleton and registry forwarders: `evidence_target`, `max_per_message`, `is_completion`, `title_detail`, and `secondary_args`. |
 | `definitions.rs` | `definitions_for_policy` builds model-facing definitions; `tool_parameters` derives schemas from catalog fields, with nested Edit fields, Task kinds, and conditional Bash background support. Substitutes concurrency placeholders in descriptions. |
 | `dispatch.rs` | `invoke_with_conversation`, shared `guarded_operation` boundary, preflight, Landscape path-context cache, and handler-directed output capping. |
 | `handlers/` | Stateless concrete handlers and their registry construction; see `handlers/AGENTS.md`. |
 | `hooks.rs` | Pre/post-tool hooks and `run_stop_hooks`; hook input, blocking reasons, and configured failure handling. Uses the separate hook process runner. |
 | `registry.rs` | `ToolHandler`, `ToolRegistry`, and presentation helpers `str_detail`, `push_u64_arg`, `push_str_arg`. |
 | `running_command.rs` | `RunningCommand`, `ProcessGroupGuard`, persistent `Pump`, `LineScanner`, shared output pipe, environment injection, process stopping, and run-store writes. |
-| `runtime.rs` | `ToolOutcome` (text, structured status, optional retained content), `ToolResult`, `TaskLaunch`, `TaskFn`, `SandboxMode`, `SessionAccess`, `ToolPolicy`, `AgentLoopRuntime`, and `LiveOutputTarget`. |
+| `runtime.rs` | `ToolOutcome` (model text, display, structured status, optional retained content), `ToolResult`, `TaskLaunch`, `TaskFn`, `SandboxMode`, `SessionAccess`, `ToolPolicy`, `AgentLoopRuntime`, and `LiveOutputTarget`. |
 | `sandbox.rs` | `check_tool` delegates to handlers. `bash_check` performs static shell-path checks, including simulated cd, heredoc/subshell handling, and symlink checks. |
 | `schema.rs` | `validate_tool_args`: catalog-derived required/type checks and nested Edit validation. |
 | `shell_command.rs` | `run_shell_command` and `run_bound_shell_command`: start/wait, timeout stopping, background handoff, and `CommandResult` text/status/exit code. |
@@ -140,7 +140,7 @@ Handlers implement `registry::ToolHandler`:
 - `evidence_target` identifies an observed target; the loop retains successful,
   nonempty results as worker evidence independently of conversation compaction.
 - `max_per_message` exposes fan-out limits; `completion` marks the turn-end tool.
-- `display_truncation`, `title_detail`, and `secondary_args` control presentation.
+- `title_detail` and `secondary_args` control call presentation.
   Strings are debug quoted without per-string secondary truncation; Done's
   primary summary is clipped to 200 characters.
 - `sandbox_check`, `repair_args`, `output_cap`, and `output_marker` supply the
@@ -150,6 +150,13 @@ The global registry is initialized once with `OnceLock`. Handlers are stateless;
 invocation state comes from `AgentLoopRuntime`, including command context,
 limits, policy, hooks, task callback, event route, ID prefix, and path context.
 `ToolOutcome.retained_content` supports conversation-owned retained instructions.
+`ToolOutcome.display` is the independently chosen human-facing result: newlines
+are retained, `DisplayEnd` chooses which end matters, and an optional note
+summarizes the outcome. `ToolDisplay::new` bounds it to 4 KiB at a character
+boundary. The default display keeps the start of the model text. The agent loop
+passes this display unchanged in `ToolResult`; it does not trim model results
+for presentation. Bash displays output tails (or whole-output JSON descriptions)
+and Task displays child answers without model-facing headings or evidence.
 
 ## Where to look for…
 

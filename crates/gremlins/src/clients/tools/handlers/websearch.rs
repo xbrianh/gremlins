@@ -256,6 +256,7 @@ async fn try_websearch_invoke_with_cap(
         Err(_) => {
             // `process_group_guard` fires as this function returns.
             return Ok(ToolOutcome {
+                display: crate::events::ToolDisplay::from("[timeout]"),
                 text: "[timeout]".into(),
                 status: ToolStatus::TimedOut,
                 retained_content: None,
