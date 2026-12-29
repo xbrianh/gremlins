@@ -1,6 +1,6 @@
 //! Session-owned, lossless delivery of the HOME run log.
 use super::{line_follower::LineFollower, ChatContext, Execution};
-use super::{transport::SessionTransport, ChatEvent, SessionEvent};
+use super::{ChatEvent, SessionEvent};
 use gremlins::{
     events::{EventKind, LogLevel},
     executor::gremlin::GremlinView,
@@ -8,7 +8,6 @@ use gremlins::{
     StreamReader,
 };
 use serde_json::{json, Value};
-use std::sync::Arc;
 use tokio::{
     sync::{mpsc, watch, Mutex},
     task::JoinHandle,
@@ -17,7 +16,6 @@ use tokio::{
 pub(crate) const RETIRED: &str = "session_chat reader belongs to a retired session";
 
 pub(crate) struct ChatReader {
-    transport: Arc<dyn SessionTransport>,
     events: mpsc::Sender<SessionEvent>,
     state: Mutex<State>,
     acquisition: Mutex<()>,
@@ -47,13 +45,8 @@ impl RunReader {
     }
 }
 impl ChatReader {
-    pub(crate) fn new(
-        transport: Arc<dyn SessionTransport>,
-        run: String,
-        events: mpsc::Sender<SessionEvent>,
-    ) -> Self {
+    pub(crate) fn new(run: String, events: mpsc::Sender<SessionEvent>) -> Self {
         Self {
-            transport,
             events,
             state: Mutex::new(State {
                 epoch: 0,
@@ -109,14 +102,13 @@ impl ChatReader {
             display.cancel().await;
         }
     }
-    async fn check_identity(&self, session: &str) -> Result<(), String> {
-        let current = self.transport.state().await;
-        if self.lifecycle.borrow().1 || current.retired || current.session_id != session {
+    fn check_lifecycle(&self) -> Result<(), String> {
+        if self.lifecycle.borrow().1 {
             return Err(RETIRED.into());
         }
         Ok(())
     }
-    pub(crate) async fn ensure(&self, epoch: u64, session: &str) -> Result<(), String> {
+    pub(crate) async fn ensure(&self, epoch: u64) -> Result<(), String> {
         let mut lifecycle = self.lifecycle.subscribe();
         if lifecycle.borrow().1 {
             return Err(RETIRED.into());
@@ -130,7 +122,7 @@ impl ChatReader {
                 let state = self.state.lock().await;
                 let run = state.run.clone();
                 drop(state);
-                self.prepare(epoch, session, &run).await
+                self.prepare(epoch, &run).await
             } => result,
         }
     }
@@ -152,7 +144,7 @@ impl ChatReader {
             _ = lifecycle.changed() => Err(RETIRED.into()),
             result = async {
                 let _acquisition = self.acquisition.lock().await;
-                self.check_identity(session).await?;
+                self.check_lifecycle()?;
                 if response["session_id"].as_str().is_some_and(|id| id != session) {
                     return Err("session_chat acknowledgment belongs to a retired session".into());
                 }
@@ -189,12 +181,12 @@ impl ChatReader {
                     "turn":turn, "session_id":session, "epoch":epoch});
                 self.events.send(SessionEvent::Raw(identity)).await
                     .map_err(|_| "session event receiver closed".to_owned())?;
-                self.prepare(epoch, session, &run).await
+                self.prepare(epoch, &run).await
             } => result,
         }
     }
-    async fn prepare(&self, epoch: u64, session: &str, run: &str) -> Result<(), String> {
-        self.check_identity(session).await?;
+    async fn prepare(&self, epoch: u64, run: &str) -> Result<(), String> {
+        self.check_lifecycle()?;
         if self.state.lock().await.epoch != epoch {
             return Err(RETIRED.into());
         }

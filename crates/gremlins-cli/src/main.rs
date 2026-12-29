@@ -1245,7 +1245,7 @@ async fn remove_request(id: &str, purge: bool) -> Result<(), String> {
         .await
         .map_err(|e| format!("cannot reach executor daemon to remove gremlin {id}: {e}"))?;
     let response = session
-        .execute(SessionRequest::CliRemove {
+        .execute(SessionRequest::Remove {
             id: id.to_owned(),
             purge,
         })
@@ -1254,7 +1254,6 @@ async fn remove_request(id: &str, purge: bool) -> Result<(), String> {
     let response = response.map_err(|e| {
         format!("daemon removal request for gremlin {id} could not be confirmed: {e}")
     })?;
-    check_error(&response)?;
     if response["type"].as_str() != Some("ok")
         || response["id"].as_str() != Some(id)
         || response["removed"].as_bool() != Some(true)

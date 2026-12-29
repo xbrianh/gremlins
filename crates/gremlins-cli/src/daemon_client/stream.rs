@@ -11,7 +11,7 @@ use tokio::{
 
 use super::transport::SessionTransport;
 
-pub(crate) type Opened = (mpsc::Receiver<Value>, JoinHandle<()>);
+pub(crate) type Opened = (mpsc::Receiver<Result<Value, String>>, JoinHandle<()>);
 pub(crate) type OpenResult = Result<Opened, OpenError>;
 
 #[derive(Debug)]
@@ -87,7 +87,7 @@ enum State {
 }
 
 enum Event {
-    Frame(Option<Value>),
+    Frame(Option<Result<Value, String>>),
     Opened(OpenResult),
 }
 
@@ -184,16 +184,14 @@ pub(super) async fn open_with_identity(
     request: Value,
     identity: String,
 ) -> Result<(WatchStream, mpsc::Receiver<Value>), String> {
-    let session = transport.state().await.session_id;
     let initial = transport
-        .open_subscription(session.clone(), request.clone())
+        .open_subscription(request.clone())
         .await
         .map_err(OpenError::into_message)?;
     Ok(spawn(identity, initial, move || {
         let transport = transport.clone();
-        let session = session.clone();
         let request = request.clone();
-        async move { transport.open_subscription(session, request).await }
+        async move { transport.open_subscription(request).await }
     }))
 }
 
@@ -217,7 +215,7 @@ where
         let mut outbox = Outbox::new(tx.clone(), identity);
         let mut draining_reopen = false;
         let mut failures = 0u32;
-        let mut recovering = false;
+        let mut last_notice: Option<String> = None;
         loop {
             if matches!(state, State::Done) && outbox.is_empty() {
                 break;
@@ -234,7 +232,7 @@ where
                     permit.send(outbox.pop_for_send().unwrap());
                 }
                 event = state.next(), if !draining_reopen => match event {
-                    Event::Frame(Some(frame)) => {
+                    Event::Frame(Some(Ok(frame))) => {
                         if frame["type"] == "watch_ended" {
                             if let Some(last) = outbox.overflow.take() {
                                 outbox.held.push_back(last);
@@ -243,7 +241,7 @@ where
                             continue;
                         }
                         failures = 0;
-                        recovering = false;
+                        last_notice = None;
                         if outbox.enqueue_or_hold(frame).is_err() {
                             break;
                         }
@@ -268,20 +266,28 @@ where
                     }
                     event => {
                         outbox.overflow = None;
-                        if matches!(event, Event::Opened(Err(_))) || recovering {
+                        if matches!(event, Event::Opened(Err(_))) || last_notice.is_some() {
                             failures = failures.saturating_add(1);
                         }
-                        if !recovering {
-                            let error: String = match event {
-                                Event::Opened(Err(error)) => error.into_message(),
-                                _ => "reader closed before recovery".into(),
-                            };
-                            outbox.push_notice(
-                                "reconnecting",
-                                &format!("watch transport disconnected; retrying: {error}"),
-                            );
+                        let candidate = match event {
+                            Event::Frame(Some(Err(error))) => Some(error),
+                            Event::Opened(Err(error)) if last_notice.is_none() => {
+                                Some(error.into_message())
+                            }
+                            Event::Frame(None) if last_notice.is_none() => {
+                                Some("reader closed before recovery".into())
+                            }
+                            _ => None,
+                        };
+                        if let Some(error) = candidate {
+                            if last_notice.as_ref() != Some(&error) {
+                                outbox.push_notice(
+                                    "reconnecting",
+                                    &format!("watch transport disconnected; retrying: {error}"),
+                                );
+                                last_notice = Some(error);
+                            }
                         }
-                        recovering = true;
                         state.close().await;
                         state = reopening(failures, opener());
                     }

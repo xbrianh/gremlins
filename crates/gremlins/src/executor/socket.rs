@@ -257,11 +257,14 @@ pub fn bind_socket(state_root: &Path) -> Result<UnixListener, String> {
 }
 
 /// Connect to the executor socket.
-pub async fn connect_socket(state_root: &Path) -> Result<UnixStream, String> {
+pub async fn connect_socket(state_root: &Path) -> std::io::Result<UnixStream> {
     let path = socket_path(state_root);
-    UnixStream::connect(&path)
-        .await
-        .map_err(|e| format!("failed to connect to executor at {}: {e}", path.display()))
+    UnixStream::connect(&path).await.map_err(|e| {
+        std::io::Error::new(
+            e.kind(),
+            format!("failed to connect to executor at {}: {e}", path.display()),
+        )
+    })
 }
 
 /// Bind a session socket (`<id>.sock`). Any stale socket file is

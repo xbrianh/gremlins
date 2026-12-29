@@ -112,16 +112,16 @@ fn typed_socket_operation(op: &str, payload: &serde_json::Value) -> Result<Sessi
             .ok_or_else(|| format!("/{op} requires a run id"))
     };
     match op {
-        "launch" => Ok(SessionRequest::Launch {
-            project_root: gremlins::config::project_root()
+        "launch" => Ok(SessionRequest::launch(
+            gremlins::config::project_root()
                 .to_string_lossy()
                 .into_owned(),
-            definition: payload["definition"]
+            payload["definition"]
                 .as_str()
                 .filter(|s| !s.is_empty())
                 .ok_or("/launch requires a definition")?
                 .to_owned(),
-            args: payload["args"]
+            payload["args"]
                 .as_array()
                 .ok_or("/launch requires args")?
                 .iter()
@@ -131,7 +131,7 @@ fn typed_socket_operation(op: &str, payload: &serde_json::Value) -> Result<Sessi
                         .ok_or_else(|| "invalid launch argument".to_owned())
                 })
                 .collect::<Result<Vec<_>, _>>()?,
-        }),
+        )),
         "rm" => Ok(SessionRequest::Remove {
             id: id()?,
             purge: payload["purge"] == true,
@@ -147,7 +147,10 @@ fn typed_socket_operation(op: &str, payload: &serde_json::Value) -> Result<Sessi
                 .into_owned(),
         }),
         "stop" => Ok(SessionRequest::Stop { id: id()? }),
-        "resume" => Ok(SessionRequest::Resume { id: id()? }),
+        "resume" => Ok(SessionRequest::ResumeWithOptions {
+            id: id()?,
+            stage: None,
+        }),
         "compact" => Ok(SessionRequest::Compact),
         "model" if payload["clear"] == true => Ok(SessionRequest::ClearModel {
             project_root: gremlins::config::project_root()
@@ -2864,7 +2867,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                                 continue;
                             }
                             client.request_async(serde_json::json!({"kind":"socket","op":"resume","target":app.selected_target.to_string()}),
-                                SessionRequest::Resume { id: selected });
+                                SessionRequest::ResumeWithOptions { id: selected, stage: None });
                         }
                         KeyCode::Char(_) => {
                             match dispatch_character_key(&mut app, &key) {
@@ -4140,7 +4143,7 @@ mod tests {
         );
         assert!(
             matches!(typed_socket_operation("resume", &json!({"id":"run"})),
-            Ok(SessionRequest::Resume { id }) if id == "run")
+            Ok(SessionRequest::ResumeWithOptions { id, stage: None }) if id == "run")
         );
         assert!(matches!(
             typed_socket_operation("compact", &json!({})),
@@ -4167,11 +4170,18 @@ mod tests {
             typed_socket_operation("config", &json!({})),
             Ok(SessionRequest::Config { project_root }) if project_root == gremlins::config::project_root().to_string_lossy()
         ));
+        let actual = typed_socket_operation("launch", &json!({"definition":"demo", "args":[]}));
+        let expected = SessionRequest::launch(
+            gremlins::config::project_root()
+                .to_string_lossy()
+                .into_owned(),
+            "demo".into(),
+            Vec::new(),
+        );
         assert!(matches!(
-            typed_socket_operation("launch", &json!({"definition":"demo", "args":[]})),
-            Ok(SessionRequest::Launch { project_root, definition, args })
-                if project_root == gremlins::config::project_root().to_string_lossy()
-                    && definition == "demo" && args.is_empty()
+            (actual, expected),
+            (Ok(SessionRequest::LaunchWithOptions(got)), SessionRequest::LaunchWithOptions(want))
+                if got == want
         ));
         assert!(typed_socket_operation("launch", &json!({"id":"run"})).is_err());
         assert!(typed_socket_operation("stop", &json!({})).is_err());

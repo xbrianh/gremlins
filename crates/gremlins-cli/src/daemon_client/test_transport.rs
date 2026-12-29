@@ -1,7 +1,7 @@
 //! In-memory wire transport shared by chat policy and session tests.
 use super::{
     stream::OpenResult,
-    transport::{BoxFuture, ReplyEnvelope, SessionTransport, TransportState},
+    transport::{BoxFuture, ReplyEnvelope, SessionTransport},
     Execution,
 };
 use serde_json::{json, Value};
@@ -38,7 +38,7 @@ impl super::DaemonSession {
             write_entered: tokio::sync::Notify::new(),
         });
         (
-            Self::from_transport(transport, "home-chat".into()),
+            Self::from_transport(transport, "captured-session".into(), "home-chat".into()),
             receiver,
         )
     }
@@ -58,15 +58,21 @@ impl super::DaemonSession {
             before_write: Mutex::new(Some(before_write)),
             write_entered: tokio::sync::Notify::new(),
         });
-        (Self::from_transport(transport, "home-chat".into()), release)
+        (
+            Self::from_transport(transport, "withheld-session".into(), "home-chat".into()),
+            release,
+        )
     }
 }
 
 pub(super) type Request = (Value, oneshot::Sender<Result<ReplyEnvelope, String>>);
 pub(super) enum Operation {
     Release(Execution),
+    Send {
+        request: Value,
+        reply: oneshot::Sender<Result<Value, String>>,
+    },
     Request {
-        control: bool,
         request: Value,
         reply: oneshot::Sender<Result<Value, String>>,
     },
@@ -86,26 +92,21 @@ pub(super) struct FakeTransport {
     pub(super) write_entered: tokio::sync::Notify,
 }
 impl SessionTransport for FakeTransport {
-    fn state(&self) -> BoxFuture<'_, TransportState> {
-        Box::pin(async {
-            TransportState {
-                session_id: self.session_id.into(),
-                retired: false,
-            }
-        })
-    }
-    fn send(
-        &self,
-        mut request: Value,
-        _epoch: u64,
-    ) -> BoxFuture<'_, Result<ReplyEnvelope, String>> {
+    fn send(&self, mut request: Value) -> BoxFuture<'_, Result<ReplyEnvelope, String>> {
         Box::pin(async move {
+            if request["op"] != "chat" {
+                let (reply, rx) = oneshot::channel();
+                self.operations
+                    .send(Operation::Send { request, reply })
+                    .map_err(|_| "operations closed")?;
+                let value = rx.await.map_err(|_| "request lost".to_owned())??;
+                return Ok(ReplyEnvelope { value, order: 0 });
+            }
             let held = self.before_write.lock().unwrap().take();
             self.write_entered.notify_one();
             if let Some(held) = held {
                 let _ = held.await;
             }
-            // Epoch retirement belongs to DaemonSession, not this fake.
             request["session_id"] = json!(self.session_id);
             let (tx, rx) = oneshot::channel();
             self.requests
@@ -114,12 +115,12 @@ impl SessionTransport for FakeTransport {
             rx.await.map_err(|_| "connection lost".to_owned())?
         })
     }
-    fn open_subscription(&self, session: String, request: Value) -> BoxFuture<'_, OpenResult> {
+    fn open_subscription(&self, request: Value) -> BoxFuture<'_, OpenResult> {
         Box::pin(async move {
             let (reply, rx) = oneshot::channel();
             self.opens
                 .send(Opening {
-                    session,
+                    session: self.session_id.into(),
                     request,
                     reply,
                 })
@@ -127,15 +128,11 @@ impl SessionTransport for FakeTransport {
             rx.await.map_err(|_| "opening lost".to_owned())?
         })
     }
-    fn request(&self, control: bool, request: Value) -> BoxFuture<'_, Result<Value, String>> {
+    fn request(&self, request: Value) -> BoxFuture<'_, Result<Value, String>> {
         Box::pin(async move {
             let (reply, rx) = oneshot::channel();
             self.operations
-                .send(Operation::Request {
-                    control,
-                    request,
-                    reply,
-                })
+                .send(Operation::Request { request, reply })
                 .map_err(|_| "operations closed")?;
             rx.await.map_err(|_| "request lost".to_owned())?
         })

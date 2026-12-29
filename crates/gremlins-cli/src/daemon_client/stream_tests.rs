@@ -6,7 +6,11 @@ use std::sync::{
 };
 use tokio::time::timeout;
 
-fn connection() -> (mpsc::Sender<Value>, Opened, tokio::task::AbortHandle) {
+fn connection() -> (
+    mpsc::Sender<Result<Value, String>>,
+    Opened,
+    tokio::task::AbortHandle,
+) {
     let (tx, rx) = mpsc::channel(1024);
     let task = tokio::spawn(std::future::pending());
     let abort = task.abort_handle();
@@ -100,17 +104,17 @@ async fn repeated_frames_across_reconnect_without_dedup() {
     let (tx, initial, _) = connection();
     let (reconnect_tx, reopened, _) = connection();
     let (mut watch, mut rx, calls) = reconnecting(initial, reopened, "unexpected extra reconnect");
-    tx.send(frame(1)).await.unwrap();
-    tx.send(frame(2)).await.unwrap();
+    tx.send(Ok(frame(1))).await.unwrap();
+    tx.send(Ok(frame(2))).await.unwrap();
     assert_eq!(next(&mut rx).await, frame(1));
     assert_eq!(next(&mut rx).await, frame(2));
     drop(tx);
     for value in [1, 2, 3, 3, 100] {
-        reconnect_tx.send(frame(value)).await.unwrap();
+        reconnect_tx.send(Ok(frame(value))).await.unwrap();
     }
     let idless_log = json!({"type":"log", "text":"same"});
-    reconnect_tx.send(idless_log.clone()).await.unwrap();
-    reconnect_tx.send(idless_log.clone()).await.unwrap();
+    reconnect_tx.send(Ok(idless_log.clone())).await.unwrap();
+    reconnect_tx.send(Ok(idless_log.clone())).await.unwrap();
     notices(&mut rx, "run").await;
     for value in [1, 2, 3, 3, 100] {
         assert_eq!(next(&mut rx).await, frame(value));
@@ -128,12 +132,12 @@ async fn overflow_is_nonblocking_and_reports_lag_without_another_frame() {
     let (tx, initial, _) = connection();
     let (mut watch, mut rx) = spawn("run".into(), initial, || async { Err("offline".into()) });
     for value in 1..=CAPACITY as u64 + 1 {
-        tx.send(frame(value)).await.unwrap();
+        tx.send(Ok(frame(value))).await.unwrap();
     }
     settle().await;
     // Keep lag pending across a second burst; input must not accumulate.
     for value in 1000..2000 {
-        tx.send(frame(value)).await.unwrap();
+        tx.send(Ok(frame(value))).await.unwrap();
     }
     settle().await;
     // All input was consumed despite a completely full outgoing queue.
@@ -149,7 +153,7 @@ async fn overflow_is_nonblocking_and_reports_lag_without_another_frame() {
     );
     settle().await;
     assert!(rx.try_recv().is_err());
-    tx.send(frame(257)).await.unwrap();
+    tx.send(Ok(frame(257))).await.unwrap();
     assert_eq!(next(&mut rx).await, frame(257));
     watch.cancel().await;
 }
@@ -171,10 +175,10 @@ async fn empty_reopens_do_not_repeat_outage_warning_before_fresh_frames() {
         let opened = connections.pop_front();
         async move { opened.ok_or_else(|| "unexpected reconnect".into()) }
     });
-    tx.send(frame(1)).await.unwrap();
+    tx.send(Ok(frame(1))).await.unwrap();
     assert_eq!(next(&mut rx).await, frame(1));
     drop(tx);
-    live_tx.send(frame(2)).await.unwrap();
+    live_tx.send(Ok(frame(2))).await.unwrap();
     notices(&mut rx, "run").await;
     for _ in 0..2 {
         assert_eq!(
@@ -193,7 +197,7 @@ async fn empty_reopens_do_not_repeat_outage_warning_before_fresh_frames() {
         Err(mpsc::error::TryRecvError::Empty)
     ));
     drop(live_tx);
-    fresh_tx.send(frame(3)).await.unwrap();
+    fresh_tx.send(Ok(frame(3))).await.unwrap();
     notices(&mut rx, "run").await;
     assert_eq!(next(&mut rx).await, frame(3));
     assert_eq!(calls.load(Ordering::SeqCst), 4);
@@ -216,10 +220,10 @@ async fn failed_opener_then_success_reports_one_outage_before_reconnected() {
         };
         async move { result }
     });
-    tx.send(frame(1)).await.unwrap();
+    tx.send(Ok(frame(1))).await.unwrap();
     assert_eq!(next(&mut rx).await, frame(1));
     drop(tx);
-    live_tx.send(frame(2)).await.unwrap();
+    live_tx.send(Ok(frame(2))).await.unwrap();
     assert_eq!(next(&mut rx).await["type"], "reconnecting");
     assert_eq!(next(&mut rx).await["type"], "reconnected");
     assert_eq!(next(&mut rx).await, frame(2));
@@ -243,7 +247,7 @@ async fn initial_connection_has_no_reconnected_notice() {
         rx.try_recv(),
         Err(mpsc::error::TryRecvError::Empty)
     ));
-    tx.send(frame(1)).await.unwrap();
+    tx.send(Ok(frame(1))).await.unwrap();
     assert_eq!(next(&mut rx).await, frame(1));
     settle().await;
     assert!(matches!(
@@ -259,14 +263,17 @@ async fn reopening_preserves_notice_order_after_queued_output() {
     let (live_tx, live, _) = connection();
     let (mut watch, mut rx, _) = reconnecting(initial, live, "unexpected reconnect");
     for value in 0..=CAPACITY as u64 {
-        tx.send(frame(value)).await.unwrap();
+        tx.send(Ok(frame(value))).await.unwrap();
     }
     settle().await;
     drop(tx);
     settle().await;
     let terminal = frame(999);
-    live_tx.send(terminal.clone()).await.unwrap();
-    live_tx.send(json!({"type":"watch_ended"})).await.unwrap();
+    live_tx.send(Ok(terminal.clone())).await.unwrap();
+    live_tx
+        .send(Ok(json!({"type":"watch_ended"})))
+        .await
+        .unwrap();
     for value in 0..CAPACITY as u64 {
         assert_eq!(next(&mut rx).await, frame(value));
     }
@@ -289,7 +296,7 @@ async fn blocked_receiver_pauses_flapping_reopens_and_remains_cancellable() {
         async move { Ok(opened) }
     });
     for value in 0..CAPACITY as u64 {
-        tx.send(frame(value)).await.unwrap();
+        tx.send(Ok(frame(value))).await.unwrap();
     }
     settle().await;
     drop(tx);
@@ -306,7 +313,7 @@ async fn losses_after_reopen_have_a_new_lag_notice() {
     let (live_tx, live, _) = connection();
     let (mut watch, mut rx, _) = reconnecting(initial, live, "unexpected reconnect");
     for value in 0..=CAPACITY as u64 {
-        tx.send(frame(value)).await.unwrap();
+        tx.send(Ok(frame(value))).await.unwrap();
     }
     settle().await;
     drop(tx);
@@ -318,7 +325,7 @@ async fn losses_after_reopen_have_a_new_lag_notice() {
     // A new overflow must be reported after the reconnect, independently
     // of the pre-outage loss notice.
     for value in 0..=CAPACITY as u64 {
-        live_tx.send(frame(value)).await.unwrap();
+        live_tx.send(Ok(frame(value))).await.unwrap();
     }
     settle().await;
     let mut delivered = 0;
@@ -343,17 +350,17 @@ async fn terminal_retained_on_overflow_follows_lag_and_stops() {
         count.fetch_add(1, Ordering::SeqCst);
         async { Err("unexpected reconnect".into()) }
     });
-    tx.send(frame(1)).await.unwrap();
+    tx.send(Ok(frame(1))).await.unwrap();
     assert_eq!(next(&mut rx).await, frame(1));
-    tx.send(frame(2)).await.unwrap();
+    tx.send(Ok(frame(2))).await.unwrap();
     assert_eq!(next(&mut rx).await, frame(2));
     for value in 3..=CAPACITY as u64 + 2 {
-        tx.send(frame(value)).await.unwrap();
+        tx.send(Ok(frame(value))).await.unwrap();
     }
-    tx.send(frame(999)).await.unwrap();
+    tx.send(Ok(frame(999))).await.unwrap();
     let terminal = record("r:run", json!({"type":"run_completed", "exit_code":0}));
-    tx.send(terminal.clone()).await.unwrap();
-    tx.send(json!({"type":"watch_ended"})).await.unwrap();
+    tx.send(Ok(terminal.clone())).await.unwrap();
+    tx.send(Ok(json!({"type":"watch_ended"}))).await.unwrap();
     settle().await;
     for value in 3..=CAPACITY as u64 + 2 {
         assert_eq!(next(&mut rx).await, frame(value));
@@ -490,10 +497,10 @@ async fn daemon_announcements_control_watch_recovery() {
         });
         // A scoped watch need not receive a run-end record.
         let scoped = record("r:A:s:x", json!({"type":"stream_chunk", "text":"live"}));
-        tx.send(scoped.clone()).await.unwrap();
+        tx.send(Ok(scoped.clone())).await.unwrap();
         assert_eq!(next(&mut rx).await, scoped);
         if case == "announced" {
-            tx.send(json!({"type":"watch_ended"})).await.unwrap();
+            tx.send(Ok(json!({"type":"watch_ended"}))).await.unwrap();
         }
         drop(tx);
         match case {
@@ -506,7 +513,7 @@ async fn daemon_announcements_control_watch_recovery() {
                 live_tx
                     .as_ref()
                     .unwrap()
-                    .send(scoped.clone())
+                    .send(Ok(scoped.clone()))
                     .await
                     .unwrap();
                 assert_eq!(next(&mut rx).await, scoped);

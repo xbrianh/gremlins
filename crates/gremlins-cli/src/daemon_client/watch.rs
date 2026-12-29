@@ -21,7 +21,8 @@ pub(crate) async fn open(session: String, request: Value) -> stream::OpenResult 
     let (mut frames, reader) = transport::open_stream(session, request.clone()).await?;
     let mut guard = ReaderGuard(Some(reader));
     let result = match frames.recv().await {
-        Some(ack) => validate_ack(&request, &ack),
+        Some(Ok(ack)) => validate_ack(&request, &ack),
+        Some(Err(error)) => Err(error.into()),
         None => Err("connection closed before subscription acknowledgment".into()),
     };
     match result {

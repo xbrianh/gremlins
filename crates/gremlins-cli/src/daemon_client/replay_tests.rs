@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use std::{collections::VecDeque, future::Future, io::Write, time::Duration};
 use tokio::sync::mpsc;
 const RUN: &str = "gr-replay-test";
-type Wire = mpsc::Sender<Value>;
+type Wire = mpsc::Sender<Result<Value, String>>;
 
 // State-root is process-global; each scenario runs in an isolated subprocess.
 macro_rules! scenario {
@@ -61,7 +61,7 @@ fn notice() -> Value {
 }
 async fn send(wire: &Wire, frames: &[Value]) {
     for frame in frames {
-        wire.send(frame.clone()).await.unwrap();
+        wire.send(Ok(frame.clone())).await.unwrap();
     }
 }
 async fn until(mut ready: impl FnMut() -> bool) {
@@ -109,6 +109,7 @@ impl Fixture {
                 before_write: None.into(),
                 write_entered: tokio::sync::Notify::new(),
             }),
+            "owner".into(),
             "reserved".into(),
         );
         let fixture = Self {
