@@ -27,6 +27,7 @@ fn child_runtime(
     ctx.policy = ctx.policy.restricted_child();
     ctx.path_context = PathContext::default();
     ctx.command_context.jobs = None;
+    ctx.task_jobs = None;
     ctx.route.context = EventContext {
         model: model.map(str::to_owned),
         task_kind: Some(kind.to_string()),
@@ -439,22 +440,20 @@ mod tests {
         let headless = depth_test_ctx();
         let mut chat = headless.clone();
         chat.command_context.jobs = Some(tools::JobTable::for_run("task-test"));
-        let child = child_runtime(chat.clone(), "2.a3f1", "launch", TaskKind::Scout, None);
+        let mut pipeline = headless.clone();
+        pipeline.task_jobs = Some(tools::JobTable::for_run("pipeline-test"));
+        let mut both = chat.clone();
+        both.task_jobs = pipeline.task_jobs.clone();
+        let child = child_runtime(both.clone(), "2.a3f1", "launch", TaskKind::Scout, None);
 
-        for (label, runtime, available) in [
-            ("session chat", &chat, true),
-            ("headless", &headless, false),
-            ("nested runtime", &child, false),
+        for (label, runtime, bash_available, task_available) in [
+            ("session chat", &chat, true, false),
+            ("headless without table", &headless, false, false),
+            ("pipeline", &pipeline, false, true),
+            ("independent tables", &both, true, true),
+            ("nested runtime", &child, false, false),
         ] {
-            let defs = tools::definitions_for_policy(
-                &crate::clients::tools::ToolPolicy {
-                    session: Default::default(),
-                    mode: crate::clients::tools::ToolMode::Full,
-                    allowed_tools: None,
-                },
-                runtime.command_context.jobs.is_some(),
-                false,
-            );
+            let defs = runtime.tool_definitions(false);
             let bash = defs
                 .iter()
                 .find(|tool| tool.name.as_str() == "Bash")
@@ -463,8 +462,19 @@ mod tests {
                 bash.parameters["properties"]
                     .get("run_in_background")
                     .is_some(),
-                available,
-                "{label}"
+                bash_available,
+                "{label}: Bash"
+            );
+            let task = defs
+                .iter()
+                .find(|tool| tool.name.as_str() == "Task")
+                .unwrap();
+            assert_eq!(
+                task.parameters["properties"]
+                    .get("run_in_background")
+                    .is_some(),
+                task_available,
+                "{label}: Task"
             );
         }
     }
@@ -498,7 +508,7 @@ mod tests {
             Some("child-model"),
         );
 
-        let definitions = tools::definitions_for_policy(&child.policy, false, false);
+        let definitions = child.tool_definitions(false);
         assert!(definitions.iter().any(|tool| tool.name.as_str() == "Read"));
         assert!(!definitions.iter().any(|tool| tool.name.as_str() == "Bash"));
         assert!(!definitions

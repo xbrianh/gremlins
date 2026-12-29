@@ -20,6 +20,12 @@ pub(crate) struct ToolOutcome {
     pub retained_content: Option<RetainedContent>,
 }
 
+impl ToolOutcome {
+    pub(super) fn task_report(&self, kind: TaskKind) -> String {
+        format!("# {kind}\n\n{}", self.text)
+    }
+}
+
 impl From<Result<String, String>> for ToolOutcome {
     fn from(result: Result<String, String>) -> Self {
         match result {
@@ -135,6 +141,8 @@ pub(crate) struct AgentLoopRuntime {
     pub(crate) sandbox: SandboxMode,
     pub(crate) policy: ToolPolicy,
     pub(crate) task_fn: Option<TaskFn>,
+    /// Owned background task table; nested task runtimes clear this capability.
+    pub(crate) task_jobs: Option<super::jobs::JobTable>,
     /// Turn of the loop currently dispatching tools.
     pub(crate) turn: usize,
     /// Prefix prepended to tool call IDs emitted on the shared event stream.

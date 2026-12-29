@@ -100,6 +100,7 @@ async fn session_background_lifecycle() {
             sandbox: SandboxMode::AllowAll,
             policy: crate::clients::tools::ToolPolicy { allowed_tools: None, ..Default::default() },
             task_fn: None,
+            task_jobs: None,
             turn: 0,
             id_prefix: String::new(),
             event_payload_id: String::new(),

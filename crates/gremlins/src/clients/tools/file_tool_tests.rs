@@ -28,6 +28,7 @@ fn runtime(cwd: &Path) -> AgentLoopRuntime {
         sandbox: SandboxMode::Roots(vec![cwd.to_path_buf()]),
         policy: Default::default(),
         task_fn: None,
+        task_jobs: None,
         turn: 0,
         id_prefix: String::new(),
         event_payload_id: "test.".to_string(),

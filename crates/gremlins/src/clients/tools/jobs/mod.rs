@@ -1,4 +1,7 @@
 pub(super) mod bash;
+pub(super) mod task;
+
+use crate::clients::error::ClientError;
 
 use crate::events::{emit_corr_event, CorrId, EventKind};
 use futures::future::{BoxFuture, Shared};
@@ -16,6 +19,9 @@ struct Finished {
 trait Job: Send + Sync {
     fn label(&self, id: &str) -> String;
     fn request_stop(&self) -> bool;
+    fn drop_running(&self, _task: &tokio::task::AbortHandle) {
+        self.request_stop();
+    }
     fn list_row(&self, id: &str, state: &str, duration: f64) -> serde_json::Value;
     fn output(
         &self,
@@ -25,8 +31,15 @@ trait Job: Send + Sync {
     ) -> BoxFuture<'static, Result<String, String>>;
     fn running_notice(&self, id: &str, elapsed: f64) -> String;
     fn finished_notice(&self, id: &str, state: &str, finished: &Finished) -> String;
-    fn started_event(&self, id: &str) -> EventKind;
-    fn exited_event(&self, id: &str, state: &str, duration: f64) -> EventKind;
+    fn take_error(&self) -> Option<ClientError> {
+        None
+    }
+    fn started_event(&self, _id: &str) -> Option<EventKind> {
+        None
+    }
+    fn exited_event(&self, _id: &str, _state: &str, _duration: f64) -> Option<EventKind> {
+        None
+    }
 }
 
 pub(super) struct JobSpec {
@@ -41,6 +54,7 @@ type Waiter = Shared<BoxFuture<'static, Result<(), String>>>;
 struct Entry {
     kind: Arc<dyn Job>,
     task: Option<Waiter>,
+    abort: Option<tokio::task::AbortHandle>,
     started: Instant,
     completion: Option<Finished>,
     reported: bool,
@@ -75,7 +89,9 @@ impl Drop for Table {
         let entries = self.entries.get_mut().unwrap_or_else(|e| e.into_inner());
         for entry in entries.values() {
             if entry.completion.is_none() {
-                entry.kind.request_stop();
+                if let Some(task) = &entry.abort {
+                    entry.kind.drop_running(task);
+                }
             }
         }
     }
@@ -102,6 +118,19 @@ pub(crate) struct NoticeReceipt {
 }
 
 impl NoticeReceipt {
+    pub(crate) fn take_error(&self) -> Option<ClientError> {
+        let entries = self
+            .table
+            .table
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.ids
+            .iter()
+            .filter_map(|id| entries.get(id))
+            .find_map(|entry| entry.kind.take_error())
+    }
+
     pub(crate) fn restore(self) {
         self.table.restore_notices(&self.ids);
     }
@@ -131,6 +160,14 @@ impl JobTable {
             table: Default::default(),
             run_id: run_id.to_owned(),
         }
+    }
+
+    /// Running jobs and completed jobs whose notices have not been delivered.
+    pub(crate) fn has_outstanding(&self) -> bool {
+        let entries = self.table.entries.lock().unwrap_or_else(|e| e.into_inner());
+        entries
+            .values()
+            .any(|entry| entry.completion.is_none() || !entry.reported)
     }
 
     pub(crate) fn list(&self) -> Vec<serde_json::Value> {
@@ -185,7 +222,7 @@ impl JobTable {
         Ok(format!("{label}: {}", entries[&id].state()))
     }
 
-    pub(super) fn start(&self, job: JobSpec) {
+    pub(super) fn start(&self, job: JobSpec) -> String {
         let JobSpec {
             id,
             started,
@@ -195,13 +232,16 @@ impl JobTable {
         let weak = Arc::downgrade(&self.table);
         let run_id = self.run_id.clone();
         let mut entries = self.table.entries.lock().unwrap_or_else(|e| e.into_inner());
-        emit_corr_event(&CorrId::new().with_run(&run_id), kind.started_event(&id));
+        if let Some(event) = kind.started_event(&id) {
+            emit_corr_event(&CorrId::new().with_run(&run_id), event);
+        }
         entries.insert(
             id.clone(),
             Entry {
                 kind,
                 started,
                 task: None,
+                abort: None,
                 completion: None,
                 reported: false,
                 stopped: false,
@@ -214,22 +254,25 @@ impl JobTable {
                 let mut entries = table.entries.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(entry) = entries.get_mut(&task_id) {
                     entry.completion = Some(finished);
-                    emit_corr_event(
-                        &CorrId::new().with_run(&run_id),
+                    if let Some(event) =
                         entry
                             .kind
-                            .exited_event(&task_id, entry.state(), entry.duration_secs()),
-                    );
+                            .exited_event(&task_id, entry.state(), entry.duration_secs())
+                    {
+                        emit_corr_event(&CorrId::new().with_run(&run_id), event);
+                    }
                 }
                 table.changed.notify_waiters();
             }
         });
+        entries.get_mut(&id).expect("registered job").abort = Some(task.abort_handle());
         // Joining must wait for task termination, not merely completion publication.
         let waiter = task
             .map(|result| result.map_err(|error| error.to_string()))
             .boxed()
             .shared();
         entries.get_mut(&id).expect("registered job").task = Some(waiter);
+        id
     }
 
     pub(crate) async fn stop_all(&self) {
@@ -251,7 +294,6 @@ impl JobTable {
     }
 
     /// Wait without consuming the notice; prompt delivery owns acknowledgement.
-    #[allow(dead_code)] // Used by the next job kind's orchestration.
     pub(crate) async fn wait_for_report(&self) -> bool {
         loop {
             let changed = self.table.changed.notified();

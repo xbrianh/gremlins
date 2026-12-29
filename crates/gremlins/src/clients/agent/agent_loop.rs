@@ -859,9 +859,7 @@ pub(crate) async fn run_agent_loop(
     let idle_timeout = ctx.idle_timeout;
     let max_turns = crate::config::max_agent_turns();
     let mut tool_ctx = assemble_runtime(&model, &ctx, &opts);
-    let tool_defs = tools::definitions_for_policy(
-        &tool_ctx.policy,
-        tool_ctx.command_context.jobs.is_some(),
+    let tool_defs = tool_ctx.tool_definitions(
         ctx.params
             .task_models
             .as_ref()
@@ -946,6 +944,7 @@ fn install_task_runner(
     // launch context needs the launcher's full URI for recursive inheritance;
     // backend event metadata may contain just a bare request-model ID.
     let mut task_ctx = tool_ctx.clone();
+    task_ctx.task_jobs = None;
     task_ctx.route.context.model = ctx.params.event_model.clone();
     tool_ctx.task_fn = Some(super::task::make_task_runner(
         model.clone(),
@@ -1016,6 +1015,7 @@ fn assemble_runtime(
             allowed_tools: opts.tool_filter.map(<[String]>::to_vec),
         },
         task_fn: None,
+        task_jobs: ctx.params.task_jobs.clone(),
         turn: 0,
         id_prefix: String::new(),
         event_payload_id: event_payload_id.clone(),
@@ -1131,7 +1131,7 @@ pub(crate) async fn run_agent_loop_nested(
         compaction: false,
     };
     // child_runtime has already restricted the policy for both admission and schemas.
-    let tool_defs = tools::definitions_for_policy(&tool_ctx.policy, false, named_task_models);
+    let tool_defs = tool_ctx.tool_definitions(named_task_models);
     let mut nested_tool_ctx = tool_ctx.clone();
     // Prefix tool call IDs with the task id so two tasks that reuse a
     // raw provider ID (e.g. `call_0`) don't collide on the parent TUI's per-ID
@@ -1232,6 +1232,17 @@ struct LoopRun<'a, 'o> {
 }
 
 async fn run_agent_loop_core(run: LoopRun<'_, '_>) -> Result<CompletedRun, ClientError> {
+    let jobs = run.tool_ctx.task_jobs.clone();
+    let result = run_agent_loop_owned(run).await;
+    if result.is_err() {
+        if let Some(jobs) = jobs {
+            jobs.stop_all().await;
+        }
+    }
+    result
+}
+
+async fn run_agent_loop_owned(run: LoopRun<'_, '_>) -> Result<CompletedRun, ClientError> {
     let LoopRun {
         mut state,
         model,
@@ -1311,6 +1322,15 @@ async fn drive_turns(
         }
 
         state.await_interactive_turn(cancel).await?;
+        if let Some(jobs) = &resolution.tool_ctx.task_jobs {
+            let (text, receipt) = jobs.notices();
+            if let Some(receipt) = receipt {
+                if let Some(error) = receipt.take_error() {
+                    return Err(error);
+                }
+                state.conv.append_notice(&text);
+            }
+        }
 
         // Snapshot before request construction so TTFT includes connection /
         // queue latency, not just server-side time-to-first-token.
@@ -1611,6 +1631,7 @@ pub(crate) fn test_tool_ctx() -> crate::clients::tools::AgentLoopRuntime {
             ..Default::default()
         },
         task_fn: None,
+        task_jobs: None,
         turn: 0,
         id_prefix: String::new(),
         event_payload_id: String::new(),
@@ -3837,3 +3858,6 @@ mod record_totals_tests;
 
 #[cfg(test)]
 mod compaction_tests;
+
+#[cfg(test)]
+mod background_task_tests;

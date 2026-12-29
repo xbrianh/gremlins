@@ -74,6 +74,21 @@ impl ToolHandler for TaskTool {
             )));
         }
 
+        let background = match args.get("run_in_background") {
+            None => false,
+            Some(serde_json::Value::Bool(background)) => *background,
+            Some(_) => {
+                return Ok(ToolOutcome::from(Err(
+                    "Error: Task run_in_background must be a boolean".into(),
+                )));
+            }
+        };
+        if background && ctx.task_jobs.is_none() {
+            return Ok(ToolOutcome::from(Err(
+                "Error: background Task not available in this runtime".into(),
+            )));
+        }
+
         // Seed the child conversation here so the task runner does not
         // need to clone again. Fork inherits parent history (via fork());
         // Scout/Implement get a fresh conversation (via spawn()).
@@ -84,20 +99,30 @@ impl ToolHandler for TaskTool {
         } else {
             invocation.conversation().spawn_child(prompt)
         };
-        let child_outcome = f(
-            TaskLaunch {
-                cancel: invocation.child_token(),
-                kind,
-                model,
-                prompt: prompt.to_string(),
-                raw_tool_call_id: id.to_string(),
-                turn: ctx.turn,
-            },
-            conversation,
-        )
-        .await?;
+        let launch = TaskLaunch {
+            cancel: invocation.child_token(),
+            kind,
+            model,
+            prompt: prompt.to_string(),
+            raw_tool_call_id: id.to_string(),
+            turn: ctx.turn,
+        };
+        if background {
+            let job = crate::clients::tools::jobs::task::spec(launch, conversation, f.clone());
+            let task_id = ctx
+                .task_jobs
+                .as_ref()
+                .expect("checked task ownership")
+                .start(job);
+            return Ok(ToolOutcome {
+                text: format!("[running in background]\ntask://{task_id}\n"),
+                status: crate::events::ToolStatus::Running,
+                retained_content: None,
+            });
+        }
+        let child_outcome = f(launch, conversation).await?;
         // Label the result so concurrent Task outputs can be told apart.
-        let final_output = format!("# {kind}\n\n{}", child_outcome.text);
+        let final_output = child_outcome.task_report(kind);
         log::info!(
             "task dispatch complete: kind={kind} prompt_len={p_len} prompt_preview={p_preview:?} output_len={o_len} output_preview={o_preview:?}",
             p_len = prompt.len(),

@@ -140,6 +140,7 @@ async fn background_notices_follow_chat_turn_delivery_and_discard() {
             ..Default::default()
         },
         task_fn: None,
+        task_jobs: None,
         turn: 0,
         id_prefix: String::new(),
         event_payload_id: String::new(),
@@ -309,6 +310,7 @@ async fn background_notices_follow_wake_delivery() {
             ..Default::default()
         },
         task_fn: None,
+        task_jobs: None,
         turn: 0,
         id_prefix: String::new(),
         event_payload_id: String::new(),

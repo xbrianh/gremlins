@@ -60,6 +60,8 @@ pub struct RunParams {
     /// to build surfaces as a `Task error: …` string; a task kind
     /// with no configured entry keeps the parent model.
     pub task_models: Option<TaskModelSelector>,
+    /// Owned table for background Task launches, independent of Bash ownership.
+    pub(crate) task_jobs: Option<super::tools::JobTable>,
     /// Supervisor-owned cancel token. When set, the backend uses it instead of
     /// creating its own, so `gremlins stop` cancels in-flight agent loops.
     pub cancel_token: Option<Arc<CancelToken>>,
@@ -110,6 +112,7 @@ impl RunParams {
             base_env: None,
             allow_all: false,
             task_models: None,
+            task_jobs: None,
             cancel_token: None,
             prepopulated_conversation: crate::conversation::new_blank_for_run_params(),
             session_access: Default::default(),
@@ -145,6 +148,7 @@ impl Clone for RunParams {
             base_env: self.base_env.clone(),
             allow_all: self.allow_all,
             task_models: self.task_models.clone(),
+            task_jobs: self.task_jobs.clone(),
             cancel_token: self.cancel_token.clone(),
             prepopulated_conversation: self.prepopulated_conversation.clone(),
             session_access: self.session_access.clone(),

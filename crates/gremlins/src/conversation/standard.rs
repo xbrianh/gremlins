@@ -470,9 +470,11 @@ impl Conversation for StandardConversation {
         &self.retained_content
     }
 
-    fn record_prose(&mut self, text: &str) {
-        if !text.is_empty() {
-            self.last_text = text.to_string();
+    fn record_prose(&mut self, text: Option<&str>) {
+        match text {
+            Some(text) if !text.is_empty() => self.last_text = text.to_owned(),
+            Some(_) => {}
+            None => self.last_text.clear(),
         }
     }
 
@@ -723,6 +725,10 @@ impl Conversation for StandardConversation {
 
     fn set_preserve_reasoning(&mut self, preserve: bool) {
         self.preserve_reasoning_in_history = preserve;
+    }
+
+    fn append_notice(&mut self, text: &str) {
+        self.next_prompt.append_notice(text);
     }
 
     fn inject_operator(&mut self, text: &str) {

@@ -131,6 +131,7 @@ pub(crate) static TOOL_SPECS: &[ToolSpec] = &[
         fields: &[
             FieldSpec { name: "kind", description: "The kind of task to delegate.", ty: "string", required: true, validated: true },
             FieldSpec { name: "model", description: "Name of a task model to run this worker on. Use only a name your instructions give you; otherwise omit it.", ty: "string", required: false, validated: false },
+            FieldSpec { name: "run_in_background", description: "Run this worker in the background and return its job ID at once. Its report arrives in a later message. Background workers share your working directory: give each one files nobody else is editing.", ty: "boolean", required: false, validated: false },
             FieldSpec { name: "prompt", description: "Full task briefing for the worker. Non-Fork kinds start with a clean conversation context and see nothing from your conversation — include all relevant file contents, diffs, plans, and instructions the worker needs directly in this field. The Fork kind inherits the parent conversation history before this prompt.", ty: "string", required: true, validated: true },
         ],
         chat_only: false,

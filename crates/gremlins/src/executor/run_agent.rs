@@ -261,6 +261,13 @@ pub(crate) async fn run_agent_with_client(
         base_env: None,
         allow_all: prepared.allow_all,
         task_models,
+        task_jobs: if is_chat {
+            None
+        } else {
+            Some(crate::clients::tools::JobTable::for_run(
+                gremlin.id().as_str(),
+            ))
+        },
         cancel_token: gremlin.cancel_token.clone(),
         prepopulated_conversation,
         session_access: gremlin.session_access.clone(),

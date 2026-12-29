@@ -24,7 +24,6 @@ pub(crate) use defaults::{
     display_truncation, evidence_target, is_completion, max_per_message, secondary_args,
     title_detail,
 };
-pub(crate) use definitions::definitions_for_policy;
 pub(crate) use dispatch::invoke_with_conversation;
 pub(crate) use hooks::run_stop_hooks;
 pub(crate) use jobs::{JobTable, NoticeReceipt};

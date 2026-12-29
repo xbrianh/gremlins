@@ -102,6 +102,7 @@ fn ctx(cwd: &Path) -> AgentLoopRuntime {
             ..Default::default()
         },
         task_fn: None,
+        task_jobs: None,
         turn: 0,
         id_prefix: String::new(),
         event_payload_id: "test.".to_string(),
@@ -1024,6 +1025,7 @@ fn tool_definitions_filter() {
         },
         false,
         false,
+        false,
     );
     let all_names: Vec<_> = all.iter().map(|t| t.name.as_str()).collect();
     assert!(all_names.contains(&"Landscape"), "got: {all_names:?}");
@@ -1035,6 +1037,7 @@ fn tool_definitions_filter() {
         },
         false,
         false,
+        false,
     );
     let names: Vec<_> = filtered.iter().map(|t| t.name.as_str()).collect();
     // Task and Done are always available regardless of the filter.
@@ -1043,9 +1046,9 @@ fn tool_definitions_filter() {
     assert!(!names.contains(&"WebSearch"), "got: {names:?}");
     assert!(!names.contains(&"Mischief"), "got: {names:?}");
 
-    let policy = crate::clients::tools::runtime::ToolPolicy::default();
+    let runtime = ctx(Path::new("."));
     for named_task_models in [false, true] {
-        let definitions = definitions_for_policy(&policy, false, named_task_models);
+        let definitions = definitions_for_policy(&runtime.policy, false, false, named_task_models);
         let task = definitions
             .iter()
             .find(|tool| tool.name.as_str() == "Task")
@@ -1062,6 +1065,42 @@ fn tool_definitions_filter() {
     }
 }
 
+#[tokio::test]
+async fn task_background_handler_returns_running_reference() {
+    use crate::clients::tools::registry::ToolHandler;
+    use futures::FutureExt;
+
+    let dir = tmp();
+    let mut runtime = ctx(&dir);
+    runtime.task_jobs = Some(JobTable::for_run("task-handler-test"));
+    runtime.task_fn = Some(Arc::new(|_, _| {
+        async { Ok(ToolOutcome::from(Ok("child result".into()))) }.boxed()
+    }));
+    let conversation = crate::conversation::new_blank_conversation("parent", false, None);
+    let cancel = crate::clients::cancel::CancelToken::new();
+    let invocation = Invocation::new(&*conversation, &cancel);
+    let handler = crate::clients::tools::handlers::task::TaskTool;
+
+    let outcome = handler
+        .invoke(
+            "launch",
+            &runtime,
+            &invocation,
+            r#"{"kind":"Scout","prompt":"inspect","run_in_background":true}"#,
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome.status, ToolStatus::Running);
+    let jobs = runtime.task_jobs.as_ref().unwrap();
+    let listed = jobs.list();
+    let id = listed[0]["id"].as_str().unwrap();
+    assert_eq!(
+        outcome.text,
+        format!("[running in background]\ntask://{id}\n")
+    );
+    assert!(jobs.wait_for_report().await);
+}
+
 #[test]
 fn task_and_done_always_available() {
     let filtered = definitions_for_policy(
@@ -1070,6 +1109,7 @@ fn task_and_done_always_available() {
             mode: ToolMode::Full,
             allowed_tools: Some(&["Read".to_string()]).map(|names| names.to_vec()),
         },
+        false,
         false,
         false,
     );
@@ -1090,6 +1130,7 @@ fn mischief_passes_filter_in_chat() {
             mode: ToolMode::Full,
             allowed_tools: Some(&["Read".into(), "Bash".into()]).map(|names| names.to_vec()),
         },
+        false,
         false,
         false,
     );
@@ -1199,6 +1240,7 @@ fn load_skill_in_tool_definitions_in_chat() {
         },
         false,
         false,
+        false,
     );
     let names: Vec<_> = defs.iter().map(|t| t.name.as_str()).collect();
     assert!(names.contains(&"LoadSkill"), "got: {names:?}");
@@ -1213,6 +1255,7 @@ fn load_skill_not_in_tool_definitions_outside_chat() {
             mode: ToolMode::Full,
             allowed_tools: None,
         },
+        false,
         false,
         false,
     );
@@ -1230,6 +1273,7 @@ fn load_skill_passes_filter_in_chat() {
             mode: ToolMode::Full,
             allowed_tools: Some(&["Read".into(), "Bash".into()]).map(|names| names.to_vec()),
         },
+        false,
         false,
         false,
     );

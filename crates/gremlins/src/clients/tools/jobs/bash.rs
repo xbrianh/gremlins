@@ -117,20 +117,20 @@ impl Job for Bash {
         text
     }
 
-    fn started_event(&self, id: &str) -> EventKind {
-        EventKind::BackgroundStarted {
+    fn started_event(&self, id: &str) -> Option<EventKind> {
+        Some(EventKind::BackgroundStarted {
             id: id.to_owned(),
             command: self.text.clone(),
             pgid: self.pgid,
-        }
+        })
     }
 
-    fn exited_event(&self, id: &str, state: &str, duration: f64) -> EventKind {
-        EventKind::BackgroundExited {
+    fn exited_event(&self, id: &str, state: &str, duration: f64) -> Option<EventKind> {
+        Some(EventKind::BackgroundExited {
             id: id.to_owned(),
             command: self.text.clone(),
             state: state.to_owned(),
             duration_secs: duration,
-        }
+        })
     }
 }

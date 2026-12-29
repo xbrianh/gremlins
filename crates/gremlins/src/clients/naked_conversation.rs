@@ -63,8 +63,8 @@ impl Conversation for NakedConversation {
         self.box_self()
     }
 
-    fn record_prose(&mut self, text: &str) {
-        self.last_text = text.to_string();
+    fn record_prose(&mut self, text: Option<&str>) {
+        self.last_text = text.unwrap_or_default().to_owned();
     }
 
     fn record_turn(
@@ -181,6 +181,10 @@ impl Conversation for NakedConversation {
 
     fn set_next_prompt(&mut self, prompt: &str) {
         self.next_prompt = PendingPrompt::new(Message::user(prompt));
+    }
+
+    fn append_notice(&mut self, text: &str) {
+        self.next_prompt.append_notice(text);
     }
 
     fn inject_operator(&mut self, text: &str) {
