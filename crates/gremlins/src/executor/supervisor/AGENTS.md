@@ -178,8 +178,9 @@ Only the owning session's current chat table is accessible; a request-supplied
 `run_id` is ignored. The reply carries the chat `run_id` captured before any
 await, so clients can reject results from a replaced chat.
 
-The table publishes turnless `JobStarted { id, kind, label }` and
-`JobExited { id, kind, label, state, duration_secs }` events. They do not directly
+The table publishes `JobStarted { id, kind, label }` and
+`JobExited { id, kind, label, state, duration_secs }` events with the launching
+execution's captured correlation and context. They do not directly
 start model turns: current-run exits except `stopped` cause the TUI to request a
 coalesced wake, labeled `background jobs finished`. TUI `/bg`, `/bg all`,
 `/bg <id>` and `/bg stop <id>` use this op.

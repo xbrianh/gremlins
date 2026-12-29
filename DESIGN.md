@@ -390,8 +390,9 @@ the output so far.
 `JobTable` table; headless and nested Task runtimes don't, and Bash
 advertises `run_in_background` only when the table exists. A background command
 (or a chat command that reaches its foreground timeout) keeps its pump and
-stream and returns immediately. The table emits turnless `JobStarted`
-and `JobExited` events, which never wake the model by themselves. At the
+stream and returns immediately. The table emits `JobStarted` and `JobExited`
+events with the launching execution's captured correlation and context; they
+never wake the model by themselves. At the
 next chat prompt, running and newly finished command IDs are prepended; the TUI
 turns completion events into a `chat` request with `wake: true` when the chat is
 idle, and the daemon replies `started: false` if there is nothing to report. An
