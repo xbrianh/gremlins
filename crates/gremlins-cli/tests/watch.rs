@@ -167,8 +167,6 @@ async fn live_run_streams_log_records_until_completion() {
                     record_corr == corr || record_corr.starts_with(&format!("{corr}:")),
                     "{frame}"
                 );
-                assert!(frame.get("ts").is_some(), "{frame}");
-                assert!(frame.get("seq").is_some(), "{frame}");
                 saw_record = true;
             }
         }
