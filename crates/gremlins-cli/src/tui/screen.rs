@@ -1090,13 +1090,17 @@ impl ColumnWidths {
         w
     }
 
+    fn minimum_width(&self) -> usize {
+        let identity_min = self.status + 2 + 5 + 4;
+        2 + 3 * 2 + identity_min
+    }
+
     /// Drop usage from the right, then duration, preserving the identity minima.
     fn clamp(&mut self, max_width: usize) {
-        let identity_min = self.status + 2 + 5 + 4;
+        let minimum = self.minimum_width();
         const OVERHEAD: usize = 2 + 3 * 2;
-        self.clip_width = (max_width < OVERHEAD + identity_min).then_some(max_width);
-        while OVERHEAD
-            + identity_min
+        self.clip_width = (max_width < minimum).then_some(max_width);
+        while minimum
             + self.duration.map_or(0, |w| w + 2)
             + self.metrics.iter().map(|w| w + 2).sum::<usize>()
             > max_width
@@ -1391,7 +1395,7 @@ impl RunsView {
         let mut widths = ColumnWidths::from_runs(rows, ctx.now);
         let panes = ctx
             .watch_selection
-            .and_then(|_| list_watch_panes(area, widths.natural_width()));
+            .and_then(|_| list_watch_panes(area, widths.natural_width(), widths.minimum_width()));
         let mut table = panes.map_or(area, |(table, _, _)| table);
         widths.clamp(table.width as usize);
         let (heading, footer) = Self::table_chrome(table.width, &widths, rows);
@@ -1633,11 +1637,19 @@ impl RunsView {
     }
 }
 
-fn list_watch_panes(area: Rect, natural_width: usize) -> Option<(Rect, Rect, Rect)> {
-    if area.height == 0 || area.width < 3 || natural_width > (area.width as usize - 3) / 2 {
+fn list_watch_panes(
+    area: Rect,
+    natural_width: usize,
+    minimum_width: usize,
+) -> Option<(Rect, Rect, Rect)> {
+    if area.height == 0 || area.width < 3 {
         return None;
     }
-    let width = natural_width as u16;
+    let half = (area.width as usize - 3) / 2;
+    if half < minimum_width {
+        return None;
+    }
+    let width = natural_width.min(half) as u16;
     Some((
         Rect::new(area.x, area.y, width, area.height),
         Rect::new(area.x + width + 1, area.y, 1, area.height),
@@ -2281,14 +2293,6 @@ mod tests {
             for y in divider_end..area.bottom() {
                 assert_ne!(buf[(natural + 1, y)].symbol(), "│");
             }
-            let narrow = Rect::new(0, 0, natural * 2 + 2, 16);
-            let mut buf = Buffer::empty(narrow);
-            view.render(narrow, &mut buf, &ctx);
-            assert!(!dump_buffer(&buf).contains('│'));
-            assert!(!dump_buffer(&buf).contains("preview output"));
-            assert_eq!(buf[(93, 2)].symbol(), "═");
-            assert_eq!(buf[(93, 2)].fg, DEFAULT_THEME.code_border);
-
             let mut unselected = render_context(&app, "0", None, |_| false);
             unselected.watch_selection = None;
             let mut buf = Buffer::empty(area);
@@ -2297,6 +2301,38 @@ mod tests {
             assert!(!dump_buffer(&buf).contains("preview output"));
             assert_eq!(buf[(94, 2)].symbol(), "─");
             assert_eq!(buf[(94, 2)].fg, DEFAULT_THEME.code_border);
+        }
+    }
+
+    #[test]
+    fn run_list_keeps_preview_with_long_ids() {
+        let mut app = App::new("test-project".to_owned());
+        let long_id = format!("failed-persistence-{}", "a".repeat(32));
+        app.on_run_started(long_id.clone(), "saved".into(), String::new());
+        app.on_run_started("run-A".into(), "saved".into(), String::new());
+        app.show_runs();
+        let mut ctx = render_context(&app, "0", None, |_| false);
+        ctx.watch_ids = vec!["run-A".into(), long_id];
+        ctx.watch_selection = Some("run-A");
+        let mut view = RunsView::new();
+        view.push_stream_line("selected run preview".into());
+        let area = Rect::new(0, 0, 160, 16);
+        let half = (area.width - 3) / 2;
+        let mut buf = Buffer::empty(area);
+        view.render(area, &mut buf, &ctx);
+
+        let preview = (0..area.height)
+            .map(|y| {
+                (half + 1..area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(preview.contains("selected run preview"));
+        assert_eq!(buf[(half - 1, 2)].symbol(), "═");
+        for y in 0..area.height {
+            assert_eq!(buf[(half, y)].symbol(), " ");
         }
     }
 
