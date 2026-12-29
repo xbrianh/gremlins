@@ -3,7 +3,6 @@ use std::path::Path;
 use super::command_streams::CommandStreams;
 use super::dispatch::invoke;
 use super::{invoke_with_conversation, AgentLoopRuntime, CommandContext, SandboxMode};
-use crate::clients::conversation::ConversationStub;
 use crate::config::RunLimits;
 use crate::events::{CorrId, EventContext, EventRoute, ToolStatus};
 use crate::executor::state::temporary_tool_streams;
@@ -73,13 +72,13 @@ async fn continuation_hint_stays_inside_byte_budget() {
     let cap = format!("1|{first}\n").len() as u64;
     let mut ctx = runtime(dir.path());
     ctx.command_context.max_tool_output_bytes = cap;
-    let conversation = ConversationStub::new("");
+    let conversation = crate::conversation::new_blank_conversation("", false, None);
     let outcome = invoke_with_conversation(
         "bounded-page",
         "Read",
         &ctx,
         &serde_json::json!({"file_path": file, "limit": 1}).to_string(),
-        &conversation,
+        &*conversation,
     )
     .await
     .unwrap();

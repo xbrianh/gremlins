@@ -305,7 +305,7 @@ fn make_task_runner_at_depth(
 mod tests {
     use super::super::agent_loop::test_tool_ctx;
     use super::*;
-    use crate::clients::conversation::ConversationStub;
+    use crate::conversation::new_blank_conversation;
     use crate::events::{CorrId, EventRoute, Recv, SubscriberRegistration};
     use rig_core::completion::Message;
     use std::collections::{HashMap, HashSet};
@@ -964,7 +964,7 @@ mod tests {
                 raw_tool_call_id: "parent-message".into(),
                 turn: 1,
             },
-            Box::new(ConversationStub::new("")),
+            new_blank_conversation("", false, None),
         )
         .await
         .unwrap();
@@ -1252,7 +1252,7 @@ mod tests {
         );
 
         let parent_history = vec![Message::user("earlier parent turn")];
-        let parent_conversation = Box::new(ConversationStub::with_history("", parent_history));
+        let parent_conversation = new_blank_conversation("", false, Some(parent_history));
         let output = runner(
             tools::TaskLaunch {
                 kind: TaskKind::Fork,
@@ -1375,7 +1375,7 @@ mod tests {
                 raw_tool_call_id: "task-launch".into(),
                 turn: 1,
             },
-            Box::new(ConversationStub::new("")),
+            new_blank_conversation("", false, None),
         )
         .await
         .unwrap();
@@ -1515,7 +1515,7 @@ mod tests {
                 raw_tool_call_id: "outer-task-id".into(),
                 turn: 1,
             },
-            Box::new(ConversationStub::new("")),
+            new_blank_conversation("", false, None),
         )
         .await
         .unwrap();
@@ -1701,7 +1701,7 @@ mod tests {
                 raw_tool_call_id: "task-launch".into(),
                 turn: 1,
             },
-            Box::new(ConversationStub::new("")),
+            new_blank_conversation("", false, None),
         )
         .await
         .unwrap();
@@ -1752,7 +1752,7 @@ mod tests {
                 raw_tool_call_id: "task-launch".into(),
                 turn: 1,
             },
-            Box::new(ConversationStub::new("")),
+            new_blank_conversation("", false, None),
         )
         .await
         .unwrap();
@@ -1804,7 +1804,7 @@ mod tests {
                 raw_tool_call_id: "task-launch".into(),
                 turn: 1,
             },
-            Box::new(ConversationStub::new("")),
+            new_blank_conversation("", false, None),
         ));
         tokio::time::advance(std::time::Duration::from_secs(60)).await;
         let output = handle.await.unwrap().unwrap();
@@ -1852,7 +1852,7 @@ mod tests {
                 raw_tool_call_id: "task-launch".into(),
                 turn: 1,
             },
-            Box::new(ConversationStub::new("")),
+            new_blank_conversation("", false, None),
         ));
         tokio::time::advance(std::time::Duration::from_secs(200)).await;
         let output = handle.await.unwrap().unwrap();
@@ -1919,7 +1919,7 @@ mod tests {
                         raw_tool_call_id: format!("task-launch-{i}"),
                         turn: 1,
                     },
-                    Box::new(ConversationStub::new("")),
+                    new_blank_conversation("", false, None),
                 ))
             })
             .collect();
@@ -2032,7 +2032,7 @@ mod tests {
                         raw_tool_call_id: "task-launch-one".into(),
                         turn: 7,
                     },
-                    Box::new(ConversationStub::new("")),
+                    new_blank_conversation("", false, None),
                 )
                 .await
                 .unwrap();
@@ -2043,7 +2043,7 @@ mod tests {
                         raw_tool_call_id: "task-launch-two".into(),
                         turn: 8,
                     },
-                    Box::new(ConversationStub::new("")),
+                    new_blank_conversation("", false, None),
                 )
                 .await
                 .unwrap();
@@ -2152,7 +2152,7 @@ mod tests {
                 None,
                 None,
                 false,
-                Box::new(ConversationStub::new("")),
+                new_blank_conversation("", false, None),
                 None,
             )
             .await;

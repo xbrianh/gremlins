@@ -164,7 +164,7 @@ pub(crate) async fn invoke(
     ctx: &AgentLoopRuntime,
     args_json: &str,
 ) -> String {
-    let conv = Box::new(crate::clients::conversation::ConversationStub::new(""));
+    let conv = crate::conversation::new_blank_conversation("", false, None);
     invoke_with_conversation(id, name, ctx, args_json, &*conv)
         .await
         .unwrap()
