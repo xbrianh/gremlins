@@ -82,6 +82,23 @@ impl InspectedRuns {
     }
 }
 
+fn inspected_stage_models(
+    exact: &std::collections::HashMap<String, String>,
+    prefix: &std::collections::HashMap<String, String>,
+) -> IndexMap<String, String> {
+    let mut models: IndexMap<String, String> = exact
+        .iter()
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .chain(
+            prefix
+                .iter()
+                .map(|(key, value)| (format!("{key}*"), value.clone())),
+        )
+        .collect();
+    models.sort_keys();
+    models
+}
+
 impl Config {
     /// Inspect resolved models and effective settings from one merged snapshot.
     pub(crate) fn inspect_for_overlay(
@@ -122,18 +139,14 @@ impl Config {
             )
             .map_err(ConfigError::Profile)?
             .unwrap_or_default(),
-            model_by_stage: selected
-                .and_then(|profile| profile.model_by_stage.as_ref())
-                .into_iter()
-                .flatten()
-                .filter(|(key, _)| key.as_str() != "*")
-                .map(|(key, value)| (key.clone(), value.clone()))
-                .collect(),
-            default_model_by_stage: {
-                let mut stage_models = config.stage_models;
-                stage_models.shift_remove("*");
-                stage_models
-            },
+            model_by_stage: inspected_stage_models(
+                &config.profile_exact_stage_models,
+                &config.profile_prefix_stage_models,
+            ),
+            default_model_by_stage: inspected_stage_models(
+                &config.exact_stage_models,
+                &config.prefix_stage_models,
+            ),
         };
         let unselected_profiles = config
             .model_profiles

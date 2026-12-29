@@ -74,7 +74,7 @@ mod tests {
         let expected = format!(
             "# user: {}\n# project: {}\n\
              chat:\n  model: chatgpt/chat-model\n  profile: talk\n  source: tui.json\n  task-models:\n    Scout: chatgpt/chat-scout\n    Implement: chatgpt/heavy\n\
-             runs:\n  model: chatgpt/run-model\n  profile: simple\n  task-models:\n    Scout: chatgpt/run-scout\n    Implement: chatgpt/heavy\n  model-by-stage:\n    review-*: chatgpt/reviewer\n  default-model-by-stage:\n    review-final: chatgpt/final-reviewer\n    plan: chatgpt/chat-model\n\
+             runs:\n  model: chatgpt/run-model\n  profile: simple\n  task-models:\n    Scout: chatgpt/run-scout\n    Implement: chatgpt/heavy\n  model-by-stage:\n    review-*: chatgpt/reviewer\n  default-model-by-stage:\n    plan: chatgpt/chat-model\n    review-final: chatgpt/final-reviewer\n\
              unselected-profiles:\n- heavy\n\
              skill-overrides:\n  review: name-only\n\
              hooks:\n  pre-tool-use:\n  - command: user-guard\n    tool: Bash\n  - command: project-guard\n  stop:\n  - command: make check\n\

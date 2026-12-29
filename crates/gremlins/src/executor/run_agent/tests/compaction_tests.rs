@@ -120,10 +120,7 @@ async fn chat_compaction_policy_is_inherited_with_independent_descendant_state()
             if !parent_only {
                 conversation.observe_prompt_tokens(Some(100));
             }
-            let script = conversation
-                .render_turn(crate::clients::conversation::TurnRender::Conversation, None)
-                .await
-                .unwrap();
+            let script = conversation.render_turn(None).await.unwrap();
             let summary = crate::clients::compaction::compaction_block_as_message(
                 &CompactionBlock {
                     content: SUMMARY.into(),
@@ -395,10 +392,7 @@ impl Backend for SubmissionBackend {
             temperature: None,
             max_tokens: Some(128),
         });
-        let rendered = conversation
-            .render_turn(crate::clients::conversation::TurnRender::Conversation, None)
-            .await
-            .unwrap();
+        let rendered = conversation.render_turn(None).await.unwrap();
         let mut messages = rendered.messages;
         messages.push(rendered.next_user_prompt);
         self.requests.lock().unwrap().push(messages);

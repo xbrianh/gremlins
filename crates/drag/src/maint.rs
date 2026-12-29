@@ -6,8 +6,8 @@
 // - Tools-based exploration: the agent uses Landscape, Read, Grep, and Glob
 //   to explore the directory's source files rather than having source
 //   embedded in the prompt.
-// - Caching the mean score per directory (one entry per scored directory,
-//   not per estimate).
+// - Caching raw per-estimate dimension scores, grouped by scored directory
+//   on load, and recomputing aggregates from them.
 // - Computing the directory-level drag formula.
 
 use std::collections::{HashMap, HashSet};
@@ -56,11 +56,11 @@ fn compute_maint_score_from_map(dims: &HashMap<&str, f64>) -> f64 {
     (sum / max).clamp(0.0, 1.0)
 }
 
-/// Compute the 95% CI on the aggregate maintainability score from
-/// per-estimate scores, using the same `compute_maint_score_from_map`
-/// formula so the CI is always centred on the point estimate.
+/// Compute the 95% CI from per-estimate maintainability scores using
+/// `compute_maint_score_from_map` and `mean_with_ci`.
 ///
-/// Missing dimensions in an estimate default to the neutral 2.0.
+/// Missing dimensions in an estimate default to the neutral 2.0. An empty
+/// batch returns a point interval at the score computed from `dim_means`.
 /// Returns (ci_lower, ci_upper), clamped to [0, 1].
 fn compute_maint_ci(
     estimate_batch: &[DirMaintainability],
@@ -101,7 +101,9 @@ type MaintEstimateTask = tokio::task::JoinHandle<(String, Result<HashMap<String,
 /// dimension scores. Aggregation to a 0–1 score is recomputed from these.
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
 pub(crate) struct MaintCacheEntry {
-    /// `dir_path || "\0" || blake3(all source files)` — hex, first 16 chars.
+    /// First 16 hex characters of a BLAKE3 hash of the cache version, directory
+    /// path, sorted direct source paths and content hashes, estimate count,
+    /// and maintainability config hash.
     pub key: String,
     #[serde(alias = "package")]
     pub dir: String,
@@ -188,7 +190,7 @@ pub(crate) async fn score_directory_maintainability(
             Err(e) => return Err(format!("[{dir_name}] {e}")),
         };
 
-        // Cache key: dir_path + hash of all source file contents + estimates.
+        // Include source inputs, estimate count, and configuration in the cache key.
         let cache_key = compute_dir_cache_key(dir, estimates, config_hash)
             .map_err(|e| format!("[{dir_name}] cache key computation failed: {e}"))?;
 
@@ -537,8 +539,10 @@ fn build_multi_dim_prompt(
 
 /// Run a single multi-dimension maintainability estimate through an ephemeral
 /// gremlin Agent stage.  Returns a HashMap<String, u8> of dimension scores.
-/// `dir` is used as the agent's working directory so it can access
-/// source files via its tools.
+/// `dir` is exposed through `extra_sandbox_roots` for source access via tools;
+/// the agent works in an ephemeral temporary workspace. It is also passed as
+/// the definition path to `Gremlin::init`, which derives the project root from
+/// its parent.
 #[allow(clippy::too_many_arguments)]
 async fn run_maint_agent(
     dir_name: &str,
@@ -650,11 +654,10 @@ fn validate_maint_scores(
 // Cache
 // ---------------------------------------------------------------------------
 
-/// Compute a BLAKE3-based cache key from the directory path, a Merkle-tree
-/// of all source file contents, the estimate count, and the maintainability
-/// config hash. Any change to the directory path, any source file, the
-/// number of estimates, or the dimension configuration invalidates the
-/// entry.
+/// Compute a versioned BLAKE3 cache key from the directory path, sorted
+/// relative paths and content hashes of direct source files, the estimate
+/// count, and the maintainability config hash. Changes to these inputs
+/// invalidate the entry; nested source files are scored independently.
 ///
 /// Directories with no recognized source files are valid and produce a
 /// key derived from the directory path, estimate count, and config hash

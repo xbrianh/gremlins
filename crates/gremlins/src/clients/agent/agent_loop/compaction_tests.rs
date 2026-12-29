@@ -196,13 +196,7 @@ async fn automatic_compaction_stops_after_rejected_done_reports_no_useful_reduct
                         // honor suppression when the Done check runs.
                         conversation.record_turn("probe", &[], &[], Some(11), None);
                         conversation.finish_turn(vec![]);
-                        conversation
-                            .render_turn(
-                                crate::clients::conversation::TurnRender::Conversation,
-                                None,
-                            )
-                            .await
-                            .unwrap();
+                        conversation.render_turn(None).await.unwrap();
                     }
                     if attempt == 0 {
                         DoneVerdict::Retry("verify the remaining work".into())

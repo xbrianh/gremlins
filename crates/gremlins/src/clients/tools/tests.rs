@@ -1432,10 +1432,7 @@ async fn compacted_skills_remain_recallable_after_restore() {
     conversation.retain_content(loaded.retained_content.unwrap());
     std::fs::remove_file(dir.path().join("marker")).unwrap();
     conversation.commit_compaction(Message::assistant("Work summary"));
-    let turn = conversation
-        .render_turn(crate::clients::conversation::TurnRender::Conversation, None)
-        .await
-        .unwrap();
+    let turn = conversation.render_turn(None).await.unwrap();
     let request = format!("{:?} {:?}", turn.messages, turn.next_user_prompt);
     assert!(request.contains(&newer));
     assert!(request.contains("END_NEWER_FOLLOW_THIS"));
@@ -1491,10 +1488,7 @@ async fn compacted_skills_remain_recallable_after_restore() {
     }
     assert!(!dir.path().join("marker").exists());
     restored.commit_compaction(Message::assistant("Work summary"));
-    let turn = restored
-        .render_turn(crate::clients::conversation::TurnRender::Conversation, None)
-        .await
-        .unwrap();
+    let turn = restored.render_turn(None).await.unwrap();
     let request = format!("{:?} {:?}", turn.messages, turn.next_user_prompt);
     assert!(request.contains("END_NEWER_FOLLOW_THIS"));
     assert!(
@@ -1503,10 +1497,7 @@ async fn compacted_skills_remain_recallable_after_restore() {
     );
     restored.install_task_prompt(&format!("Continue with these instructions:\n{rendered}"));
     restored.commit_compaction(Message::assistant("Work summary"));
-    let turn = restored
-        .render_turn(crate::clients::conversation::TurnRender::Conversation, None)
-        .await
-        .unwrap();
+    let turn = restored.render_turn(None).await.unwrap();
     let request = format!("{:?} {:?}", turn.messages, turn.next_user_prompt);
     assert_eq!(request.matches("END_NEWER_FOLLOW_THIS").count(), 1);
     for args in [

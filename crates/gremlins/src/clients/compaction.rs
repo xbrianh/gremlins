@@ -625,12 +625,9 @@ mod tests {
                 panic!("local compaction must not run without a caller route")
             });
 
-            conv.render_turn(
-                crate::clients::conversation::TurnRender::Conversation,
-                Some("system".into()),
-            )
-            .await
-            .expect("missing attribution must not panic or prevent rendering");
+            conv.render_turn(Some("system".into()))
+                .await
+                .expect("missing attribution must not panic or prevent rendering");
 
             assert!(!backend.received.lock().unwrap().is_empty());
             assert_eq!(conv.compacted_prefix(), server_summary);
@@ -824,13 +821,7 @@ mod tests {
         conv.record_turn("last answer", &[], &[], Some(2), None);
         conv.set_next_prompt(NEXT);
         let before = conv.committed_history();
-        let script = conv
-            .render_turn(
-                crate::clients::conversation::TurnRender::Conversation,
-                Some("system".into()),
-            )
-            .await
-            .unwrap();
+        let script = conv.render_turn(Some("system".into())).await.unwrap();
         assert_eq!(*backend.received.lock().unwrap(), before);
         assert_eq!(
             script.messages,

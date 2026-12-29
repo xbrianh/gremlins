@@ -147,13 +147,6 @@ impl std::fmt::Display for TurnScriptError {
 
 impl std::error::Error for TurnScriptError {}
 
-/// The prompt presentation requested by the loop entry point.
-#[derive(Clone, Copy)]
-pub(crate) enum TurnRender {
-    Conversation,
-    Task,
-}
-
 /// Coarse byte-length sum of a message's text content.
 ///
 /// Used by `render_turn` for prompt-size gating. Tool-call arguments are
@@ -349,7 +342,6 @@ pub(crate) trait Conversation: Send + Sync {
     /// before assembling the script.
     async fn render_turn(
         &mut self,
-        render: TurnRender,
         system_prompt: Option<String>,
     ) -> Result<TurnScript, TurnScriptError>;
 
@@ -577,7 +569,6 @@ impl Conversation for ConversationStub {
 
     async fn render_turn(
         &mut self,
-        _render: crate::clients::conversation::TurnRender,
         system_prompt: Option<String>,
     ) -> Result<TurnScript, TurnScriptError> {
         let next_user_prompt = self.next_prompt.for_request();

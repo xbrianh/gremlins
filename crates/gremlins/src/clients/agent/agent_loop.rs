@@ -17,7 +17,7 @@ use super::interactive::inbox_boundary;
 use super::turn_flow::{self, CompletedTurn, RunResolution};
 use super::usage_fold::RequestFold;
 use crate::clients::cancel::{default_classify, is_retryable, CancelToken};
-use crate::clients::conversation::{Conversation, TurnRender, TurnScriptError};
+use crate::clients::conversation::{Conversation, TurnScriptError};
 use crate::clients::error::ClientError;
 use crate::clients::format::{format_tool_call_parts, trunc};
 #[cfg(test)]
@@ -323,7 +323,6 @@ impl LoopState {
         cancel: &CancelToken,
         opts: &LoopOpts<'_>,
         idle_timeout: f64,
-        render: TurnRender,
         chain: &str,
         turn_retry_backoff: &[f64],
         timeout_retry_backoff: &[f64],
@@ -336,7 +335,7 @@ impl LoopState {
             _ = cancel.cancelled() => {
                 return Err(ClientError::Cancelled);
             }
-            b = self.prepare_stream_request(model, tool_defs, opts, render, chain) => b?,
+            b = self.prepare_stream_request(model, tool_defs, opts, chain) => b?,
         };
 
         // Phase 2: launch the model stream, handling pre-stream errors and
@@ -445,7 +444,6 @@ impl LoopState {
         model: &DynModel<Completion>,
         tool_defs: &[ToolDefinition],
         opts: &LoopOpts<'_>,
-        render: TurnRender,
         chain: &str,
     ) -> Result<CompletionRequest, ClientError> {
         let effective_system = self.system_prompt.clone().or_else(|| opts.preamble.clone());
@@ -481,7 +479,7 @@ impl LoopState {
         self.transcript_start = committed;
         let script = self
             .conv
-            .render_turn(render, effective_system)
+            .render_turn(effective_system)
             .await
             .map_err(|e| match e {
                 TurnScriptError::TooLarge { limit, actual } => {
@@ -896,7 +894,6 @@ pub(crate) async fn run_agent_loop(
         cancel: &cancel,
         opts: &opts,
         idle_timeout,
-        render: TurnRender::Conversation,
         stop_hooks: Some(turn_flow::run_stop_hook),
         done: done.as_ref(),
         assess_text,
@@ -1172,7 +1169,6 @@ pub(crate) async fn run_agent_loop_nested(
         cancel,
         opts: &opts,
         idle_timeout,
-        render: TurnRender::Task,
         stop_hooks: None,
         done: None,
         assess_text: done.as_ref().is_some_and(DoneAssessment::assess_text_turn),
@@ -1231,7 +1227,6 @@ struct LoopRun<'a, 'o> {
     opts: &'a LoopOpts<'o>,
     max_turns: usize,
     idle_timeout: f64,
-    render: TurnRender,
     stop_hooks: Option<turn_flow::StopHook>,
     done: Option<&'a DoneAssessment>,
     assess_text: bool,
@@ -1248,7 +1243,6 @@ async fn run_agent_loop_core(run: LoopRun<'_, '_>) -> Result<CompletedRun, Clien
         opts,
         max_turns,
         idle_timeout,
-        render,
         stop_hooks,
         done,
         assess_text,
@@ -1272,7 +1266,6 @@ async fn run_agent_loop_core(run: LoopRun<'_, '_>) -> Result<CompletedRun, Clien
             tool_defs,
             opts,
             idle_timeout,
-            render,
             chain,
             turn_retry_backoff: &turn_retry_backoff,
             timeout_retry_backoff: &timeout_retry_backoff,
@@ -1301,7 +1294,6 @@ struct TurnDriver<'a, 'o> {
     tool_defs: &'a [ToolDefinition],
     opts: &'a LoopOpts<'o>,
     idle_timeout: f64,
-    render: TurnRender,
     chain: &'a str,
     turn_retry_backoff: &'a [f64],
     timeout_retry_backoff: &'a [f64],
@@ -1361,7 +1353,6 @@ impl TurnDriver<'_, '_> {
                 cancel,
                 self.opts,
                 self.idle_timeout,
-                self.render,
                 self.chain,
                 self.turn_retry_backoff,
                 self.timeout_retry_backoff,
@@ -1744,7 +1735,7 @@ mod tests {
         opts.temperature = Some(0.5);
         opts.max_tokens = Some(1024);
         let request = state
-            .prepare_stream_request(&model, &[], &opts, TurnRender::Conversation, "context-test")
+            .prepare_stream_request(&model, &[], &opts, "context-test")
             .await
             .unwrap();
         let context = state.conv.request_context().expect("resolved context");

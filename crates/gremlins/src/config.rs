@@ -12,6 +12,9 @@ use crate::task_kind::TaskKind;
 mod inspect;
 
 /// Default name of the project-local overlay directory.
+///
+/// Keep this constant and `overlay_dirname()` until the static definition loader
+/// can migrate its callers together; it currently depends on both interfaces.
 pub(crate) const OVERLAY_DIRNAME: &str = ".gremlins";
 
 /// Default turn-level retry backoff schedule in seconds.
@@ -278,7 +281,6 @@ fn present_tool<'de, D: serde::Deserializer<'de>>(
 pub struct Config {
     default_model: Option<String>,
     tui_model: Option<String>,
-    stage_models: IndexMap<String, String>,
     exact_stage_models: HashMap<String, String>,
     prefix_stage_models: HashMap<String, String>,
     profile_exact_stage_models: HashMap<String, String>,
@@ -399,7 +401,7 @@ struct CompactionSection {
     /// Headless (pipeline) soft trigger in tokens.
     #[serde(rename = "threshold-tokens", default)]
     threshold_tokens: Option<u64>,
-    /// Session chat and its descendants; disabled when absent from both files.
+    /// Session chat and its descendants; defaults to 150000 tokens, or 0 to disable.
     #[serde(rename = "chat-threshold-tokens", default)]
     chat_threshold_tokens: Option<u64>,
 }
@@ -885,7 +887,6 @@ impl Config {
             chat_done_nudge,
             default_model,
             tui_model,
-            stage_models: stage_models.unwrap_or_default(),
             exact_stage_models,
             prefix_stage_models,
             profile_exact_stage_models,
@@ -970,10 +971,6 @@ impl Config {
 
     pub(crate) fn limits(&self) -> &RunLimits {
         &self.limits
-    }
-
-    pub fn overlay_dirname(&self) -> &'static str {
-        OVERLAY_DIRNAME
     }
 }
 
@@ -1191,6 +1188,7 @@ pub fn global_config() -> Result<Arc<Config>, ConfigError> {
     Ok(cfg)
 }
 
+#[cfg(any(test, feature = "config-test-support"))]
 pub fn clear_global() {
     *GLOBAL_CONFIG.lock().unwrap() = None;
 }
@@ -1204,10 +1202,6 @@ fn env_default_model() -> Option<String> {
         .ok()
         .filter(|s| !s.is_empty())
 }
-
-// ---------------------------------------------------------------------------
-// Client-profile resolution
-// ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
 // TUI model override (gremlins-managed tui.json)
@@ -1424,16 +1418,7 @@ pub(crate) fn resolve_tui_model_spec(
     Ok((source, resolved, task_models, profile.map(String::from)))
 }
 
-/// Extract a profile name from a `profile/<name>` model reference.
-///
-/// This is the shared spelling used by every model-profile resolution path
-/// ([`resolve_model_reference`], `default-model-by-stage` in [`Config::load`],
-/// and task-model inheritance in the Markdown `.gremlin.md` definition loader).
-/// The old `profile:<name>`
-/// spelling is intentionally not recognized here: it passes through
-/// resolution unchanged and fails normal client-specifier shape parsing.
-/// Only a provider token of `profile` (as in `profile/<name>`) reaches the
-/// reserved-profile-prefix check in the model grammar.
+/// Return the suffix of a `profile/` model reference, or `None`.
 pub fn profile_name(spec: &str) -> Option<&str> {
     spec.strip_prefix("profile/")
 }
@@ -1549,30 +1534,12 @@ pub(crate) fn stream_idle_timeout() -> f64 {
         .unwrap_or(600.0)
 }
 
-/// GREMLINS_AGENT_MAX_TURNS, with GREMLINS_OPENAI_AGENTS_MAX_TURNS as fallback.
-/// Default 1000.
+/// GREMLINS_AGENT_MAX_TURNS. Default 1000.
 pub(crate) fn max_agent_turns() -> usize {
     std::env::var("GREMLINS_AGENT_MAX_TURNS")
         .ok()
         .and_then(|v| v.parse().ok())
-        .or_else(|| {
-            std::env::var("GREMLINS_OPENAI_AGENTS_MAX_TURNS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-        })
         .unwrap_or(1000)
-}
-
-/// Copilot API key: `GITHUB_COPILOT_API_KEY` then `COPILOT_API_KEY`.
-pub(crate) fn copilot_api_key() -> Option<String> {
-    std::env::var("GITHUB_COPILOT_API_KEY")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            std::env::var("COPILOT_API_KEY")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-        })
 }
 
 /// GREMLINS_TELEMETRY — "1" or "true" enables per-turn telemetry logging.
@@ -1737,7 +1704,8 @@ pub fn project_root() -> PathBuf {
     resolve_project_root(overrides.as_ref())
 }
 
-pub fn overlay_dirname() -> &'static str {
+/// Return the default overlay name, not a configured overlay path.
+pub(crate) fn overlay_dirname() -> &'static str {
     OVERLAY_DIRNAME
 }
 

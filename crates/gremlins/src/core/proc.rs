@@ -60,7 +60,7 @@ impl std::error::Error for ProcError {}
 
 /// Return a process's exit code, or the negated signal number on Unix when
 /// a signal terminated it.
-pub fn exit_code(status: &std::process::ExitStatus) -> i32 {
+fn exit_code(status: &std::process::ExitStatus) -> i32 {
     #[cfg(unix)]
     {
         status
@@ -153,30 +153,44 @@ type ShellPublication<'a, 'writer> = std::pin::Pin<
     Box<dyn std::future::Future<Output = &'a mut (dyn StreamWriter + 'writer)> + Send + 'a>,
 >;
 
+#[derive(Clone, Copy)]
+struct ShellTimeout {
+    seconds: f64,
+    duration: Duration,
+}
+
+impl ShellTimeout {
+    fn from_seconds(seconds: f64) -> Result<Self, ProcError> {
+        let invalid = || ProcError::InvalidTimeout(seconds);
+        let duration = Duration::try_from_secs_f64(seconds).map_err(|_| invalid())?;
+        Ok(Self { seconds, duration })
+    }
+}
+
 pub async fn run_shell_async(
     shell_cmd: &str,
     cwd: Option<&Path>,
     env: Option<&HashMap<String, String>>,
     timeout: Option<f64>,
-    mut stream_writer: Option<&mut (dyn StreamWriter + '_)>,
+    stream_writer: Option<&mut (dyn StreamWriter + '_)>,
     line_tx: Option<mpsc::UnboundedSender<LineEvent>>,
 ) -> Result<ProcResult, ProcError> {
     if shell_cmd.is_empty() {
         return Err(ProcError::EmptyCommand);
     }
-    let now = tokio::time::Instant::now();
-    let (deadline, warning) = match timeout {
-        Some(t) => {
-            let invalid = || ProcError::InvalidTimeout(t);
-            let duration = Duration::try_from_secs_f64(t).map_err(|_| invalid())?;
-            let warning = Duration::try_from_secs_f64(t * 0.8).map_err(|_| invalid())?;
-            (
-                Some(now.checked_add(duration).ok_or_else(invalid)?),
-                Some(now.checked_add(warning).ok_or_else(invalid)?),
-            )
-        }
-        None => (None, None),
-    };
+    let timeout = timeout.map(ShellTimeout::from_seconds).transpose()?;
+    run_shell_with_timeout(shell_cmd, cwd, env, timeout, stream_writer, line_tx).await
+}
+
+async fn run_shell_with_timeout(
+    shell_cmd: &str,
+    cwd: Option<&Path>,
+    env: Option<&HashMap<String, String>>,
+    timeout: Option<ShellTimeout>,
+    mut stream_writer: Option<&mut (dyn StreamWriter + '_)>,
+    line_tx: Option<mpsc::UnboundedSender<LineEvent>>,
+) -> Result<ProcResult, ProcError> {
+    let timeout_seconds = timeout.map(|t| t.seconds);
 
     let mut command = tokio::process::Command::new("bash");
     command.arg("-c");
@@ -197,12 +211,21 @@ pub async fn run_shell_async(
         command.envs(e.iter());
     }
 
-    let t0 = Instant::now();
     log::info!(
-        "run_shell_async: starting pid=soon cwd={cwd:?} timeout={timeout:?}s cmd={:.200}",
+        "run_shell_async: starting pid=soon cwd={cwd:?} timeout={timeout_seconds:?}s cmd={:.200}",
         shell_cmd
     );
 
+    let t0 = tokio::time::Instant::now();
+    let (deadline, warning) = match timeout {
+        Some(t) => {
+            let deadline = t0
+                .checked_add(t.duration)
+                .ok_or(ProcError::InvalidTimeout(t.seconds))?;
+            (Some(deadline), Some(t0 + t.duration.mul_f64(0.8)))
+        }
+        None => (None, None),
+    };
     let mut child = command.spawn().map_err(ProcError::Io)?;
     let pid = child
         .id()
@@ -273,7 +296,7 @@ pub async fn run_shell_async(
             _ = sleep_until_optional(drain_deadline) => { break; }
             _ = sleep_until_optional(warning), if !warned && status.is_none() => {
                 warned = true;
-                log::warn!("run_shell_async: pid={pid} approaching timeout ({:.1}s elapsed of {:.1}s)", t0.elapsed().as_secs_f64(), timeout.unwrap());
+                log::warn!("run_shell_async: pid={pid} approaching timeout ({:.1}s elapsed of {:.1}s)", t0.elapsed().as_secs_f64(), timeout_seconds.unwrap());
             }
             _ = tokio::time::sleep_until(heartbeat), if status.is_none() => {
                 log::info!("run_shell_async: pid={pid} heartbeat elapsed={:.0}s", t0.elapsed().as_secs_f64());
@@ -356,13 +379,13 @@ pub async fn run_shell_async(
         log::warn!(
             "run_shell_async: pid={pid} timed out after {:.2}s (timeout={}) stdout_so_far={} stderr_so_far={} ps={:.200}",
             timeout_elapsed,
-            timeout.unwrap(),
+            timeout_seconds.unwrap(),
             stdout_buf.len(),
             stderr_buf.len(),
             ps_snapshot.lines().collect::<Vec<_>>().join(" | "),
         );
         return Err(ProcError::TimeoutExpired(
-            timeout.unwrap(),
+            timeout_seconds.unwrap(),
             stdout_buf,
             stderr_buf,
         ));
@@ -489,12 +512,13 @@ pub async fn run_logged_commands(
         });
     }
 
-    if let Some(t) = timeout {
-        if !t.is_finite() || t < 0.0 || t > Duration::MAX.as_secs_f64() {
+    let shell_timeout = match timeout.map(ShellTimeout::from_seconds).transpose() {
+        Ok(timeout) => timeout,
+        Err(error) => {
             close_command_stream(log_writer.take()).await;
-            return Err(ProcError::InvalidTimeout(t));
+            return Err(error);
         }
-    }
+    };
 
     let t0 = Instant::now();
 
@@ -515,11 +539,11 @@ pub async fn run_logged_commands(
     let script = build_instrumented_script(cmds, substitution_env);
 
     // Run the script — streaming output goes through the same handle.
-    let result = run_shell_async(
+    let result = run_shell_with_timeout(
         &script,
         Some(cwd),
         Some(env),
-        timeout,
+        shell_timeout,
         log_writer
             .as_mut()
             .map(|writer| writer.as_mut() as &mut dyn StreamWriter),
