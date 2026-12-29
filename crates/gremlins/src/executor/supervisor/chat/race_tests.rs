@@ -142,22 +142,12 @@ async fn previous_turn_cancel_leaves_next_turn_running_and_not_hard() {
             .await
     );
     let mut worker = session.take_gremlin(id).await.unwrap();
-    let chat = worker
-        .definition
-        .as_any_mut()
-        .unwrap()
-        .downcast_mut::<crate::definition::ChatDefinition>()
-        .unwrap();
-    chat.mark_interrupted_for(Some("next"));
-    let checkpoint = worker.definition.clone_box();
+    worker.mark_interrupted_for(Some("next"));
+    let checkpoint = worker.turn_checkpoint();
     worker
-        .definition
-        .as_any_mut()
-        .unwrap()
-        .downcast_mut::<crate::definition::ChatDefinition>()
-        .unwrap()
-        .set_pending("abandoned setup", &model, "", None);
-    worker.definition = checkpoint;
+        .set_pending_with_hooks("abandoned setup", &model, "", None, None, Vec::new())
+        .unwrap();
+    worker.restore_turn_checkpoint(checkpoint);
     assert!(session.reinsert_gremlin(id, worker).await);
     cancel.await;
     handle_cancel_chat(
@@ -178,14 +168,8 @@ async fn previous_turn_cancel_leaves_next_turn_running_and_not_hard() {
         session.get_current_turn().await.unwrap().turn.as_deref(),
         Some("next")
     );
-    let mut worker = session.take_gremlin(id).await.unwrap();
-    assert!(worker
-        .definition
-        .as_any_mut()
-        .unwrap()
-        .downcast_mut::<crate::definition::ChatDefinition>()
-        .unwrap()
-        .interrupted());
+    let worker = session.take_gremlin(id).await.unwrap();
+    assert!(worker.interrupted().unwrap());
     assert!(session.reinsert_gremlin(id, worker).await);
     handle_cancel_chat(
         &serde_json::json!({"turn": "next", "mode": "hard"}),
@@ -197,17 +181,11 @@ async fn previous_turn_cancel_leaves_next_turn_running_and_not_hard() {
     assert!(next_cancel.is_cancelled());
     assert!(hard.load(Ordering::Relaxed));
     let mut worker = session.take_gremlin(id).await.unwrap();
-    let chat = worker
-        .definition
-        .as_any_mut()
-        .unwrap()
-        .downcast_mut::<crate::definition::ChatDefinition>()
-        .unwrap();
     assert!(
-        !chat.interrupted(),
+        !worker.interrupted().unwrap(),
         "matching late escalation clears the parked notice"
     );
-    chat.mark_interrupted_for(Some("next"));
+    worker.mark_interrupted_for(Some("next"));
     assert!(session.reinsert_gremlin(id, worker).await);
     session.clear_current_turn(next_cancel).await;
     next_done.send_replace(true);
@@ -218,15 +196,9 @@ async fn previous_turn_cancel_leaves_next_turn_running_and_not_hard() {
         &registry,
     )
     .await;
-    let mut worker = session.take_gremlin(id).await.unwrap();
+    let worker = session.take_gremlin(id).await.unwrap();
     assert!(
-        worker
-            .definition
-            .as_any_mut()
-            .unwrap()
-            .downcast_mut::<crate::definition::ChatDefinition>()
-            .unwrap()
-            .interrupted(),
+        worker.interrupted().unwrap(),
         "stale cancellation must preserve a later parked notice"
     );
     assert!(session.reinsert_gremlin(id, worker).await);
@@ -237,15 +209,9 @@ async fn previous_turn_cancel_leaves_next_turn_running_and_not_hard() {
         &registry,
     )
     .await;
-    let mut worker = session.take_gremlin(id).await.unwrap();
+    let worker = session.take_gremlin(id).await.unwrap();
     assert!(
-        !worker
-            .definition
-            .as_any_mut()
-            .unwrap()
-            .downcast_mut::<crate::definition::ChatDefinition>()
-            .unwrap()
-            .interrupted(),
+        !worker.interrupted().unwrap(),
         "tokenless hard cleanup clears the parked notice"
     );
     assert!(session.reinsert_gremlin(id, worker).await);

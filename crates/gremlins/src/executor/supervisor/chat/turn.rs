@@ -37,7 +37,6 @@ use tokio::sync::{mpsc, watch};
 use super::super::rpc::ReplyWriter as SharedWriter;
 use crate::clients::cancel::CancelToken;
 use crate::clients::client::Client as ModelClient;
-use crate::definition::ChatDefinition;
 use crate::events::{emit_corr_event, CorrId, EventKind};
 use crate::executor::gremlin::Gremlin;
 use crate::executor::stage_boundary::{stage_path, StageInvocation};
@@ -349,7 +348,7 @@ async fn run_turn(
     });
 
     if persistent.is_cancelled() || runner.turn_cancel.is_cancelled() {
-        let checkpoint = gremlin.definition.clone_box();
+        let checkpoint = gremlin.turn_checkpoint();
         runner.stop_before_stage(gremlin, checkpoint).await;
         return;
     }
@@ -370,7 +369,7 @@ async fn run_turn(
             return;
         }
     };
-    gremlin.definition.with_model(&chat_model);
+    gremlin.with_model(&chat_model);
     // Refresh per-turn fields: the chat gremlin is persistent and reused, so a
     // later turn's environment / project root must replace the earlier ones.
     gremlin.project_root = project_root;
@@ -380,7 +379,7 @@ async fn run_turn(
     // Checkpoint before set_pending consumes a prior interruption notice.
     // Restore it if cancellation wins before stage execution, including after
     // next_stage has advanced the conversation artifact slot.
-    let definition_checkpoint = gremlin.definition.clone_box();
+    let definition_checkpoint = gremlin.turn_checkpoint();
     gremlin.runtime_config.limits = limits;
     gremlin.runtime_config.clear_scratchpad = clear_scratchpad;
     if !wake {
@@ -430,21 +429,20 @@ async fn run_turn(
             text = format!("{dynamic_preamble}\n---\n{text}");
         }
     }
-    // Queue this turn's prompt onto the ChatDefinition so `next_stage()` builds
-    // the agent stage on demand.
-    let definition = gremlin
-        .definition
-        .as_any_mut()
-        .and_then(|a| a.downcast_mut::<ChatDefinition>())
-        .expect("chat gremlin must carry a ChatDefinition");
-    definition.set_pending_with_hooks(
+    // Queue this turn's prompt so `next_stage()` builds the agent stage on demand.
+    if let Err(error) = gremlin.set_pending_with_hooks(
         &text,
         &chat_model,
         &system_prompt,
         task_models,
         tool_hooks,
         retained_content,
-    );
+    ) {
+        runner
+            .abort(gremlin, &format!("definition error: {error}"))
+            .await;
+        return;
+    }
     // Keep the state.json `model` field in sync.
     gremlin.save_model_label(chat_model.to_string());
     // ── Drive the event loop ───────────────────────────────────────────
@@ -456,7 +454,7 @@ async fn run_turn(
         return;
     }
     // Build the stage (consumes the pending prompt).
-    let stage = match gremlin.definition.next_stage().await {
+    let stage = match gremlin.next_stage().await {
         Ok(stage) => stage,
         Err(e) => {
             let msg = format!("definition error: {e}");
@@ -515,13 +513,7 @@ async fn run_turn(
 }
 
 fn clear_interruption(gremlin: &mut Gremlin, turn: Option<&str>) {
-    if let Some(chat) = gremlin
-        .definition
-        .as_any_mut()
-        .and_then(|definition| definition.downcast_mut::<ChatDefinition>())
-    {
-        chat.clear_interrupted_for(turn);
-    }
+    gremlin.clear_interrupted_for(turn);
 }
 
 /// Cancel the in-flight chat turn, or (for a permanent stop) the chat task.
@@ -845,17 +837,8 @@ mod tests {
         assert_invocations_absent();
         assert!(registry.contains_run(&handle.id).await);
         assert!(session.get_current_turn().await.is_none());
-        let mut parked = session.take_gremlin(&handle.id).await.unwrap();
-        assert_eq!(
-            parked
-                .definition
-                .as_any_mut()
-                .unwrap()
-                .downcast_mut::<ChatDefinition>()
-                .unwrap()
-                .turn_count(),
-            0
-        );
+        let parked = session.take_gremlin(&handle.id).await.unwrap();
+        assert_eq!(parked.turn_count(), Some(0));
         assert!(session.reinsert_gremlin(&handle.id, parked).await);
         session.teardown(true).await;
     }

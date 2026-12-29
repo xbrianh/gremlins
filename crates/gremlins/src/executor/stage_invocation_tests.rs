@@ -99,7 +99,7 @@ impl Fixture {
     }
     async fn new(stage: StageSpec, chat: bool) -> Self {
         let (sandbox, mut g) = GremlinBuilder::new([stage]).random_id().build();
-        let node = Arc::new(g.definition.next_stage().await.unwrap());
+        let node = Arc::new(g.next_stage().await.unwrap());
         let handle = if chat {
             let (sessions, handle) = Sessions::new();
             handle.set_input_registry(g.execution_inputs.clone());
@@ -488,7 +488,7 @@ async fn sequence_paths_match_boundary_payloads_and_isolate_prefix_subscriptions
             .with_stage("inspect"),
     );
     for _ in 0..2 {
-        let node = g.definition.next_stage().await.unwrap();
+        let node = g.next_stage().await.unwrap();
         run_stage(&node, &mut g).await.unwrap();
     }
     let events = Trace::new(g.id().to_string(), bus.drain());

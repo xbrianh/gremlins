@@ -107,13 +107,13 @@ async fn race(stop: bool) {
     let observation = pin.observe_terminal();
     let view = GremlinView::from(&id).unwrap();
     let accepted = Arc::new(AtomicUsize::new(0));
-    gremlin.definition = Box::new(WritingDefinition {
-        inner: gremlin.definition,
+    gremlin.set_fixture_definition(Box::new(WritingDefinition {
+        inner: gremlin.clone_definition(),
         id: id.clone(),
         pin: pin.clone(),
         stop,
         accepted: accepted.clone(),
-    });
+    }));
     registry
         .launch_locked(
             lock,
@@ -269,13 +269,13 @@ async fn stop_joins_background_command_before_drain_and_finished_marker() {
         assert_eq!(unsafe { libc::kill(pid as libc::pid_t, 0) }, 0);
 
         let accepted = Arc::new(AtomicUsize::new(0));
-        gremlin.definition = Box::new(WritingDefinition {
-            inner: gremlin.definition,
+        gremlin.set_fixture_definition(Box::new(WritingDefinition {
+            inner: gremlin.clone_definition(),
             id: id.clone(),
             pin: pin.clone(),
             stop: true,
             accepted: accepted.clone(),
-        });
+        }));
         let (subscription, mut events) = crate::events::subscribe_run(&id);
         let (receipt_tx, mut receipt) = oneshot::channel();
         registry

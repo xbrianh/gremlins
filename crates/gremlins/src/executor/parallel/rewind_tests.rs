@@ -45,7 +45,7 @@ async fn nested_seeds_skip_prefixes_and_done_branches_but_rerun_fresh_siblings()
     let branch = SequenceBuilder::new("branch").stage(inner).build().unwrap();
     let program = ParallelBuilder::new("outer").stage(branch).build().unwrap();
     let (_sandbox, mut parent) = GremlinBuilder::new([program]).build();
-    let stage = parent.definition.next_stage().await.unwrap();
+    let stage = parent.next_stage().await.unwrap();
     let mut frame = cursor_frame(&stage);
     frame["branches"] = json!({"branch":{"name":"branch", "type":"branch", "done":false,
     "rewind_seed":{"keys":[], "cursor":{
@@ -77,13 +77,13 @@ async fn nonhistorical_rewind_retains_only_selected_binary_artifact() {
             "group",
             "target",
             None,
-            parent.definition.clone_box(),
+            parent.clone_definition(),
         )
         .await
         .unwrap();
     let keep = "artifact://keep.bin";
     child.arrange_nonhistorical_binary_rewind().await;
-    let mut definition = child.definition.clone_box();
+    let mut definition = child.clone_definition();
     let stage = definition.next_stage().await.unwrap();
     let seeded_cursor = cursor_frame(&stage);
     let frame = json!({
@@ -120,7 +120,7 @@ async fn retains_only_selected_source_artifacts_without_mutating_source() {
             "group",
             "target",
             None,
-            parent.definition.clone_box(),
+            parent.clone_definition(),
         )
         .await
         .unwrap();
@@ -136,12 +136,12 @@ async fn retains_only_selected_source_artifacts_without_mutating_source() {
             "group",
             "target",
             None,
-            parent.definition.clone_box(),
+            parent.clone_definition(),
         )
         .await
         .unwrap();
     let child_attempt = Attempt::select(&child_id);
-    let mut definition = child.definition.clone_box();
+    let mut definition = child.clone_definition();
     let stage = definition.next_stage().await.unwrap();
     let seeded_cursor = cursor_frame(&stage);
     source.assert_artifact_text(keep, "source").await;
@@ -194,7 +194,7 @@ async fn cancelled_preparation_excludes_child_until_physical_copy_finishes() {
             .unwrap();
         let (_sandbox, mut parent) = GremlinBuilder::new([program]).random_id().build();
         parent.arrange_nonhistorical_binary_rewind().await;
-        let stage = parent.definition.next_stage().await.unwrap();
+        let stage = parent.next_stage().await.unwrap();
         let ExecutorStage::Parallel { children, .. } = &stage else {
             unreachable!()
         };

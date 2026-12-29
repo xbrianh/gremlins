@@ -100,7 +100,7 @@ Two cancel tokens govern a chat gremlin:
   authoritative liveness signal.
 - A per-turn **child** token is installed on the run map for each turn (and held
   by `CurrentTurn`). Soft/hard cancel modes cancel that child token, which the
-  turn's event loop races; soft marks `ChatDefinition::interrupted` and preserves
+  turn's event loop races; soft marks the worker interrupted and preserves
   the per-turn artifact, hard clears both. Execution teardown revokes input;
   terminal display remains on the event bus.
 

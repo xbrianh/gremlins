@@ -19,7 +19,7 @@ impl Gremlin {
     pub(crate) fn resolve_model_spec(&self, stage: &ExecutorStage) -> Result<ModelURI, RunError> {
         stage
             .model()
-            .or_else(|| self.definition.default_model())
+            .or_else(|| self.default_model())
             .cloned()
             .ok_or_else(|| {
                 RunError::stage_failed(stage.name(), "no model configured for agent stage")

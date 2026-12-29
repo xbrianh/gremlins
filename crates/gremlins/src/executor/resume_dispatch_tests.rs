@@ -11,13 +11,13 @@ use crate::{
         exec::ExecBuilder,
     },
     clients::CancelToken,
-    definition::{ExecutorStage, GremlinDefinition, StageSpec},
+    definition::{ExecutorStage, StageSpec},
 };
 use serde_json::json;
 use std::{path::Path, time::Duration};
 
 async fn next(gremlin: &mut Gremlin) -> ExecutorStage {
-    gremlin.definition.next_stage().await.unwrap()
+    gremlin.next_stage().await.unwrap()
 }
 
 fn reopen(gremlin: &Gremlin, stages: Vec<StageSpec>, root: &Path) -> Gremlin {

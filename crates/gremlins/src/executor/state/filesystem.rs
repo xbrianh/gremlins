@@ -1046,7 +1046,7 @@ mod namespace_deletion_tests {
                 std::fs::write(root.join("state.json"), b"{}").unwrap();
                 let store = FileSystemStateStore::from_path(root);
                 let error = publish_next(&store, Vec::new()).await.unwrap_err();
-                let error = error.downcast_ref::<std::io::Error>().unwrap();
+                let error = error.downcast::<std::io::Error>().unwrap();
                 assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
                 assert!(error.to_string().contains("exhausted at 9999"));
                 assert!(!attempt_dir_path("gr-exhausted", 10000).exists());

@@ -94,7 +94,7 @@ same messages if the server is skipped or unsuccessful. The summary replaces the
 whole committed history, including short chats; no recent-turn tail is retained.
 
 `handle_compact` owns session selection, same-ID turn exclusion, taking the parked
-worker, and checking its `ChatDefinition` for interruption. Interrupted workers
+worker, and checking its interruption state through Gremlin. Interrupted workers
 are reinserted before rejection. Otherwise it passes the shared compaction state
 and static chat-system fallback to `Gremlin::compact_chat`, then awaits guarded
 reinsertion exactly once on every ordinary result before formatting a response.

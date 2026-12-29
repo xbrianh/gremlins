@@ -112,7 +112,7 @@ pub(super) async fn chat_stages<'a>(
         stages.push(chat.next_stage().await.unwrap());
     }
     // Execution uses the installed definition's chat-lifetime cache key.
-    fixture.gremlin.definition = Box::new(chat);
+    fixture.gremlin.set_fixture_definition(Box::new(chat));
     stages
 }
 

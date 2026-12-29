@@ -1,10 +1,7 @@
 use crate::executor::state::contracts::ArtifactRead;
-use std::collections::HashMap;
-
 use serde_json::Value;
 
-use super::{bootstrap_script, register_stage_inputs, resolve_env, Gremlin};
-use crate::definition::{GremlinDefinition, StaticDefinition};
+use super::Gremlin;
 use crate::executor::RunError;
 
 impl Gremlin {
@@ -19,8 +16,9 @@ impl Gremlin {
         if let Some(cursor) = &self.resume_cursor {
             let name = cursor["name"]
                 .as_str()
-                .ok_or_else(|| RunError::Message("invalid resume cursor".into()))?;
-            self.definition.goto(name);
+                .ok_or_else(|| RunError::Message("invalid resume cursor".into()))?
+                .to_owned();
+            self.goto(&name);
         }
         Ok(())
     }
@@ -55,7 +53,7 @@ impl Gremlin {
             return Ok(());
         }
         let is_fork = !super::recorded_parent_id(self.state.as_ref())?.is_empty();
-        let bootstrap = self.definition.bootstrap();
+        let bootstrap = self.bootstrap();
         let has_bootstrap = !bootstrap.cmds.is_empty()
             || (!is_fork
                 && (!bootstrap.bind.is_empty()
@@ -88,19 +86,13 @@ impl Gremlin {
         // cursor even when the definition is already loaded (e.g. test
         // helpers that pre-seed a real definition).
         if let Some(name) = resume_from {
-            self.definition.goto(name);
+            self.goto(name);
         }
 
-        if !self.definition.is_stub() {
-            if let Some(definition) = self
-                .definition
-                .as_any_mut()
-                .and_then(|value| value.downcast_mut::<StaticDefinition>())
-            {
-                if let Some(cursor) = &resume_cursor {
-                    crate::executor::run::validate_resume_cursor(&definition.stages, cursor)
-                        .map_err(RunError::Message)?;
-                }
+        if !self.is_stub() {
+            if let Some(cursor) = &resume_cursor {
+                self.validate_resume_cursor(cursor)
+                    .map_err(RunError::Message)?;
             }
             self.loop_iter = loop_iter;
             self.resume_cursor = resume_cursor;
@@ -110,7 +102,7 @@ impl Gremlin {
         let definition = self.load_runtime_definition(resume_cursor.as_ref())?;
         let scripts = self.materialize_scripts()?;
         let env = self
-            .resolve_runtime_inputs(&definition, resume_cursor.is_none(), scripts.path())
+            .resolve_runtime_inputs(definition.as_ref(), resume_cursor.is_none(), scripts.path())
             .await?;
 
         self.scripts = Some(scripts);
@@ -146,102 +138,5 @@ impl Gremlin {
             None
         };
         Ok((loop_iter, resume_cursor))
-    }
-
-    fn load_runtime_definition(
-        &self,
-        resume_cursor: Option<&Value>,
-    ) -> Result<StaticDefinition, RunError> {
-        let native = self.native_definition.clone();
-        let mut definition = if let Some(live) = &native {
-            live.reload_keeping_native_checks()
-                .map_err(|error| RunError::Message(error.to_string()))?
-        } else {
-            // Parse the committed hermetic snapshot's already-expanded bytes.
-            let bytes = self.read_snapshot()?;
-            StaticDefinition::from_expanded_bytes(&bytes)
-                .map_err(|error| RunError::Message(error.to_string()))?
-        };
-
-        if let Some(cursor) = resume_cursor {
-            crate::executor::run::validate_resume_cursor(&definition.stages, cursor)
-                .map_err(RunError::Message)?;
-        }
-
-        // Persist the loaded definition's path so `definition.path()` still
-        // names the definition this run used, even when it was loaded from the
-        // hermetic snapshot blob.
-        if let Some(path) = &self.definition_path {
-            definition.path = path.clone();
-        }
-        Ok(definition)
-    }
-
-    async fn resolve_runtime_inputs(
-        &self,
-        definition: &StaticDefinition,
-        register_inputs: bool,
-        bin: &std::path::Path,
-    ) -> Result<HashMap<String, String>, RunError> {
-        if register_inputs {
-            register_stage_inputs(
-                self.state.as_ref(),
-                &definition.bootstrap,
-                &self.stage_inputs,
-            )
-            .await?;
-        }
-
-        let env = resolve_env(
-            bootstrap_script(&definition.bootstrap),
-            self.id.as_str(),
-            &self.project_root,
-            self.workdir.as_ref().map(|w| w.path()),
-            &self.runtime_config.base_process_env,
-            &self.stage_inputs,
-            bin,
-        )?;
-        Ok(env)
-    }
-
-    fn install_runtime(
-        &mut self,
-        mut definition: StaticDefinition,
-        loop_iter: String,
-        resume_cursor: Option<Value>,
-        resume_from: Option<&str>,
-        env: HashMap<String, String>,
-    ) {
-        // Nothing below this line can fail, so this is the commit point.
-        let default_model = definition
-            .default_model
-            .as_ref()
-            .map(ToString::to_string)
-            .unwrap_or_default();
-        if let Some(name) = resume_from {
-            definition.goto(name);
-        }
-        self.definition = Box::new(definition);
-        self.loop_iter = loop_iter;
-        self.resume_cursor = resume_cursor;
-        self.native_definition = None;
-
-        // Populate clean commands from the definition if not already set
-        // (forked children inherit them from the parent).
-        if self.clean_cmds.is_empty() {
-            let cmds = self.definition.clean_cmds();
-            if !cmds.is_empty() {
-                self.clean_cmds = cmds.to_vec();
-            }
-        }
-
-        // The Python launcher sources bootstrap.env before the workspace
-        // exists, so GREMLIN_WORKDIR (and any variable the script
-        // derives from it) is absent. resolve_env produces the correct map now
-        // that the workspace is real.
-        self.env = env;
-
-        // The resolved label is only knowable once the definition is loaded.
-        self.save_model_label(default_model);
     }
 }

@@ -8,9 +8,9 @@ use tokio::task::JoinError;
 
 use crate::clients::cancel::CancelToken;
 use crate::clients::tools::background_commands::NoticeReceipt;
-use crate::definition::{ExecutorStage, GremlinDefinition};
+use crate::definition::ExecutorStage;
 use crate::events::{emit_corr_event, subscribe_run, CorrId, EventKind, ReceiverHalf, Recv};
-use crate::executor::gremlin::Gremlin;
+use crate::executor::gremlin::{Gremlin, TurnCheckpoint};
 use crate::executor::run::run_chat_stage_with_client;
 use crate::executor::stage_boundary::StageInvocation;
 use crate::executor::RunError;
@@ -96,20 +96,14 @@ impl TurnRunner {
     pub(super) async fn stop_before_stage(
         &mut self,
         mut gremlin: Gremlin,
-        checkpoint: Box<dyn GremlinDefinition>,
+        checkpoint: TurnCheckpoint,
     ) {
         self.restore_notices();
         // Restore both the consumed slot and any prior interruption notice.
-        gremlin.definition = checkpoint;
+        gremlin.restore_turn_checkpoint(checkpoint);
         let hard = self.hard.load(Ordering::Relaxed);
         if hard {
-            if let Some(chat) = gremlin
-                .definition
-                .as_any_mut()
-                .and_then(|a| a.downcast_mut::<crate::definition::ChatDefinition>())
-            {
-                chat.clear_interrupted();
-            }
+            gremlin.clear_interrupted();
         }
         self.reinsert(gremlin).await;
         let reason = if hard || self.persistent.is_cancelled() {
@@ -139,13 +133,7 @@ impl TurnRunner {
             invocation: Some(invocation),
             _lifetime: self.producer.as_ref().expect("admitted turn").clone(),
         };
-        if let Some(chat) = gremlin
-            .definition
-            .as_any_mut()
-            .and_then(|definition| definition.downcast_mut::<crate::definition::ChatDefinition>())
-        {
-            chat.save_compaction_prompt_tokens();
-        }
+        gremlin.save_compaction_prompt_tokens();
         let mut task = tokio::spawn(async move {
             let mut production = production;
             let invocation = production.invocation.take().expect("stage invocation");
@@ -217,13 +205,9 @@ impl TurnRunner {
             self.restore_notices();
             cleanup.discard_artifact().await;
         }
-        if let Some(mut gremlin) = gremlin {
+        if let Some(gremlin) = gremlin {
             if !matches!(end, TurnEnd::Complete) {
-                if let Some(chat) = gremlin.definition.as_any_mut().and_then(|definition| {
-                    definition.downcast_mut::<crate::definition::ChatDefinition>()
-                }) {
-                    chat.restore_compaction_prompt_tokens();
-                }
+                gremlin.restore_compaction_prompt_tokens();
             }
             self.reinsert(gremlin).await;
         }
@@ -260,16 +244,10 @@ impl TurnRunner {
         match result {
             Ok((Err(RunError::Cancelled), mut gremlin)) if self.turn_cancel.is_cancelled() => {
                 let hard = self.hard.load(Ordering::Relaxed);
-                if let Some(chat) = gremlin
-                    .definition
-                    .as_any_mut()
-                    .and_then(|a| a.downcast_mut::<crate::definition::ChatDefinition>())
-                {
-                    if hard {
-                        chat.clear_interrupted();
-                    } else {
-                        chat.mark_interrupted_for(self.turn.as_deref());
-                    }
+                if hard {
+                    gremlin.clear_interrupted();
+                } else {
+                    gremlin.mark_interrupted_for(self.turn.as_deref());
                 }
                 (
                     Some(gremlin),

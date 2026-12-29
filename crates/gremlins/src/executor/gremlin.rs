@@ -48,6 +48,9 @@ use binding_edits::publish_file;
 use binding_edits::{prepare_binding_namespace, publish_file};
 mod bootstrap_outputs;
 mod checkpoint_edit;
+mod definition;
+mod definition_loading;
+pub(in crate::executor) use definition::TurnCheckpoint;
 mod conversations;
 pub(in crate::executor) use conversations::pipeline_conversation_uri;
 #[cfg(test)]
@@ -455,7 +458,7 @@ pub struct Gremlin {
     /// read until [`Gremlin::init_runtime`]. `None` means no definition could be
     /// located — a handle that reaches `init_runtime` without one is an error.
     pub definition_path: Option<PathBuf>,
-    pub definition: Box<dyn GremlinDefinition>,
+    definition: Box<dyn GremlinDefinition>,
     workdir: Option<WorkDir>,
     scratchpad: WorkDir,
     pub project_root: PathBuf,
@@ -1322,7 +1325,7 @@ impl Gremlin {
                 "gremlin {requested}: could not load definition for clean commands: {error}"
             );
         }
-        if !gremlin.definition.clean_cmds().is_empty() {
+        if !gremlin.clean_cmds().is_empty() {
             match scripts::materialize_confirmed_scripts(gremlin.state.as_ref()) {
                 Ok(scripts) => gremlin.scripts = Some(scripts),
                 Err(error) => {
@@ -1445,7 +1448,7 @@ impl Gremlin {
             let display_path = self
                 .definition_path
                 .clone()
-                .unwrap_or_else(|| self.definition.path().to_path_buf());
+                .unwrap_or_else(|| self.path().to_path_buf());
             self.definition = Box::new(StaticDefinition::with_clean_cmds(display_path, clean_cmds));
         }
 
@@ -1476,10 +1479,7 @@ impl Gremlin {
         let mut subs = framework_subs(
             stage_name,
             &self.cwd().to_string_lossy(),
-            self.definition
-                .default_model()
-                .map(ModelURI::model)
-                .unwrap_or(""),
+            self.default_model().map(ModelURI::model).unwrap_or(""),
         );
         subs.insert(
             "kind".to_string(),
@@ -1679,7 +1679,7 @@ pub(crate) fn resolve_env(
 #[cfg(test)]
 mod tests {
     async fn init_stub(gremlin: &mut Gremlin) {
-        assert!(gremlin.definition.is_stub());
+        assert!(gremlin.is_stub());
         gremlin.init_runtime(None).await.unwrap();
     }
 
@@ -2159,16 +2159,16 @@ mod tests {
     }
 
     fn assert_definition(gremlin: &Gremlin, name: &str) {
-        assert_eq!(gremlin.definition.name(), name);
+        assert_eq!(gremlin.name(), name);
         assert_eq!(
-            gremlin.definition.default_model().unwrap().to_string(),
+            gremlin.default_model().unwrap().to_string(),
             "model://openai/true"
         );
     }
 
     async fn assert_resumed_stage(gremlin: &mut Gremlin, check_type: bool) {
         assert_definition(gremlin, "definition");
-        let stage = gremlin.definition.next_stage().await.unwrap();
+        let stage = gremlin.next_stage().await.unwrap();
         assert_eq!(stage.name(), "run");
         if check_type {
             assert_eq!(stage.stage_type(), "exec");
@@ -2178,7 +2178,7 @@ mod tests {
 
     async fn assert_done(gremlin: &mut Gremlin) {
         assert!(matches!(
-            gremlin.definition.next_stage().await.unwrap(),
+            gremlin.next_stage().await.unwrap(),
             crate::definition::ExecutorStage::Done
         ));
     }
@@ -2213,7 +2213,7 @@ mod tests {
         // Construction is cheap: the model label is blank until the run
         // loads the definition, and nothing has been parsed yet.
         assert_eq!(raw["model"], "");
-        assert!(gremlin.definition.is_stub());
+        assert!(gremlin.is_stub());
         assert!(gremlin.env.is_empty());
 
         // The workspace is on record, and the returned handle agrees with
@@ -2222,7 +2222,7 @@ mod tests {
 
         // Lazy init is what fills in the runtime fields.
         gremlin.init_runtime(None).await.unwrap();
-        assert_eq!(gremlin.definition.name(), "demo");
+        assert_eq!(gremlin.name(), "demo");
         assert_eq!(gremlin.env["GREMLINS_GREMLIN_ID"], gremlin.id().as_str());
         assert!(gremlin
             .status_view()
@@ -2240,9 +2240,9 @@ mod tests {
         assert_eq!(raw["model"], "model://openai/true");
 
         // Idempotent: a second call is a no-op, not a re-parse.
-        let path_before = gremlin.definition.path().to_path_buf();
+        let path_before = gremlin.path().to_path_buf();
         gremlin.init_runtime(None).await.unwrap();
-        assert_eq!(gremlin.definition.path(), path_before);
+        assert_eq!(gremlin.path(), path_before);
     }
 
     #[tokio::test]
@@ -2255,7 +2255,7 @@ mod tests {
         let workdir = workspace_path(&launched);
         let definition_path = launched.definition_path.clone();
         launched.init_runtime(None).await.unwrap();
-        let definition_name = launched.definition.name().to_string();
+        let definition_name = launched.name().to_string();
         drop(launched);
 
         let mut opened = Gremlin::open(&id).unwrap();
@@ -2270,7 +2270,7 @@ mod tests {
         assert_eq!(opened.definition_path, definition_path);
 
         opened.init_runtime(None).await.unwrap();
-        assert_eq!(opened.definition.name(), definition_name);
+        assert_eq!(opened.name(), definition_name);
         assert_eq!(opened.env["GREMLINS_GREMLIN_ID"], id);
     }
 
@@ -2339,7 +2339,7 @@ mod tests {
             .collect();
         let decoy = format!("{id}-prefix");
         let decoy_key = state::seed_attempt(&decoy, 1, &checkpoint);
-        assert!(created.definition.is_stub());
+        assert!(created.is_stub());
         drop(created);
 
         // Purge the inactive run without initializing a worker.
@@ -2374,7 +2374,7 @@ mod tests {
         drop(launched);
 
         let handle = Gremlin::open(&id).unwrap();
-        assert!(handle.definition.is_stub());
+        assert!(handle.is_stub());
 
         // Run consumes the lazy worker; inspect its retained snapshot privately.
         let result = handle.run(None).await;
@@ -2689,8 +2689,8 @@ mod tests {
 
         let mut gremlin = Gremlin::open(&fx.id).unwrap();
         init_stub(&mut gremlin).await;
-        assert!(!gremlin.definition.is_stub());
-        assert_eq!(gremlin.definition.clean_cmds().len(), 1);
+        assert!(!gremlin.is_stub());
+        assert_eq!(gremlin.clean_cmds().len(), 1);
 
         gremlin.clean(true).await;
 
@@ -2761,7 +2761,7 @@ mod tests {
 
             let mut gremlin = Gremlin::open(&fx.id).unwrap();
             assert!(
-                gremlin.definition.is_stub(),
+                gremlin.is_stub(),
                 "{name}: initial definition should be a stub"
             );
             assert!(
@@ -2776,14 +2776,14 @@ mod tests {
                     "{name}: error should name {expected_error}: {error}"
                 );
                 assert!(
-                    gremlin.definition.is_stub(),
+                    gremlin.is_stub(),
                     "{name}: failed attach should keep the stub"
                 );
             } else {
                 gremlin.attach_clean_cmds().expect(name);
-                assert_eq!(gremlin.definition.clean_cmds().len(), 1, "{name}");
+                assert_eq!(gremlin.clean_cmds().len(), 1, "{name}");
                 assert_eq!(
-                    gremlin.definition.path(),
+                    gremlin.path(),
                     source_definition.as_path(),
                     "{name}: clean-only definition should keep the recorded source path as its display path"
                 );
@@ -2855,7 +2855,7 @@ mod tests {
 
     async fn native_check(gremlin: &mut Gremlin) -> crate::builders::DoneCheck {
         use crate::definition::ExecutorStage;
-        let ExecutorStage::Sequence(seq) = gremlin.definition.next_stage().await.unwrap() else {
+        let ExecutorStage::Sequence(seq) = gremlin.next_stage().await.unwrap() else {
             panic!("expected sequence");
         };
         let ExecutorStage::Agent { stage, .. } = &seq.stages[0] else {

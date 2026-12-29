@@ -21,7 +21,6 @@ impl Gremlin {
         .await
         .map_err(|error| error.to_string())?;
         let model = self
-            .definition
             .default_model()
             .cloned()
             .ok_or_else(|| "no default model configured for compaction".to_owned())?;

@@ -25,8 +25,9 @@ fn markdown_run(sandbox: &Sandbox, run: &mut Gremlin, spec: &str, hook: &str) {
         ),
     )
     .unwrap();
-    run.definition =
-        Box::new(StaticDefinition::from_source_file(&path, None, &Default::default()).unwrap());
+    run.set_fixture_definition(Box::new(
+        StaticDefinition::from_source_file(&path, None, &Default::default()).unwrap(),
+    ));
 }
 
 fn install(script: &ScriptedModel) -> String {

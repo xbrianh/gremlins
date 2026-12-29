@@ -112,7 +112,7 @@ async fn scratchpad_tools_and_cleanup_for_pipeline_and_chat() {
             ],
         );
         let spec = install(&script);
-        run.definition.with_model(&ModelURI::parse(&spec).unwrap());
+        run.with_model(&ModelURI::parse(&spec).unwrap());
         stage(&mut run, if chat { "chat-0001" } else { "work" })
             .await
             .unwrap();
@@ -161,7 +161,7 @@ async fn scratchpad_clearing_between_pipeline_stages() {
             ],
         );
         let spec = install(&script);
-        run.definition.with_model(&ModelURI::parse(&spec).unwrap());
+        run.with_model(&ModelURI::parse(&spec).unwrap());
         if fail_first {
             install_test_backend(
                 &ModelURI::parse(&spec).unwrap().to_string(),
@@ -181,9 +181,7 @@ async fn scratchpad_clearing_between_pipeline_stages() {
             run.retire_fixture().await;
             let mut reopened = GremlinBuilder::new([]).reconstruct(&run, run.project_root.clone());
             reopened.runtime_config = run.runtime_config.clone();
-            reopened
-                .definition
-                .with_model(&ModelURI::parse(&spec).unwrap());
+            reopened.with_model(&ModelURI::parse(&spec).unwrap());
             reopened.resume_cursor = Some(json!([]));
             run = reopened;
         }

@@ -108,6 +108,6 @@ impl Gremlin {
     }
 
     pub(in crate::executor) fn initialize_run_definition(&self) {
-        super::snapshot::save(self.state.as_ref(), &self.definition.serialize().unwrap()).unwrap();
+        super::snapshot::save(self.state.as_ref(), &self.serialize_definition().unwrap()).unwrap();
     }
 }

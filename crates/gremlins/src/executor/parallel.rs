@@ -588,7 +588,7 @@ mod tests {
         stages: Vec<StageSpec>,
     ) -> (crate::test_support::Sandbox, Gremlin, ExecutorStage) {
         let (sandbox, mut gremlin) = GremlinBuilder::new(stages).build();
-        let stage = gremlin.definition.next_stage().await.unwrap();
+        let stage = gremlin.next_stage().await.unwrap();
         gremlin
             .enter_cursor(&[], crate::executor::gremlin::cursor_frame(&stage))
             .unwrap();

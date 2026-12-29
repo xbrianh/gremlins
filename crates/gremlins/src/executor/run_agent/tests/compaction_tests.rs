@@ -270,25 +270,30 @@ async fn chat_compaction_suppression_lasts_until_a_new_chat_but_allows_manual_co
     });
     LOCAL_ATTEMPTS.store(0, Ordering::Relaxed);
     fixture.backend(spec, backend.clone());
-    fixture.gremlin.definition = Box::new(ChatDefinition::new(
-        "chat".into(),
-        "chat.yaml".into(),
-        model.clone(),
-        "Answer the operator.".into(),
-    ));
+    fixture
+        .gremlin
+        .set_fixture_definition(Box::new(ChatDefinition::new(
+            "chat".into(),
+            "chat.yaml".into(),
+            model.clone(),
+            "Answer the operator.".into(),
+        )));
 
     // The first submission fails after disabling automatic compaction. Sharing
     // permission up front must preserve suppression without a CompletedRun.
     for (prompt, expected_attempts) in [(CHAT_A, 1), (CHAT_B, 1)] {
-        let chat = fixture
+        fixture
             .gremlin
-            .definition
-            .as_any_mut()
-            .unwrap()
-            .downcast_mut::<ChatDefinition>()
+            .set_pending_with_hooks(
+                prompt,
+                &model,
+                "Answer the operator.",
+                None,
+                None,
+                Vec::new(),
+            )
             .unwrap();
-        chat.set_pending(prompt, &model, "Answer the operator.", None);
-        let node = fixture.gremlin.definition.next_stage().await.unwrap();
+        let node = fixture.gremlin.next_stage().await.unwrap();
         let invocation =
             StageInvocation::enter(fixture.gremlin.id().as_str(), node.name(), "agent");
         let result = fixture.execute(&node, &invocation).await;
@@ -298,7 +303,7 @@ async fn chat_compaction_suppression_lasts_until_a_new_chat_but_allows_manual_co
                 "injected post-loop failure",
             );
             // Failed submissions have no persisted turn to resume after.
-            fixture.gremlin.definition.goto("chat");
+            fixture.gremlin.goto("chat");
         } else {
             result.unwrap();
         }
@@ -328,21 +333,26 @@ async fn chat_compaction_suppression_lasts_until_a_new_chat_but_allows_manual_co
     );
     assert_eq!(LOCAL_ATTEMPTS.load(Ordering::Relaxed), 2);
 
-    fixture.gremlin.definition = Box::new(ChatDefinition::new(
-        "chat".into(),
-        "chat.yaml".into(),
-        model.clone(),
-        "Answer the operator.".into(),
-    ));
-    let chat = fixture
+    fixture
         .gremlin
-        .definition
-        .as_any_mut()
-        .unwrap()
-        .downcast_mut::<ChatDefinition>()
+        .set_fixture_definition(Box::new(ChatDefinition::new(
+            "chat".into(),
+            "chat.yaml".into(),
+            model.clone(),
+            "Answer the operator.".into(),
+        )));
+    fixture
+        .gremlin
+        .set_pending_with_hooks(
+            CHAT_C,
+            &model,
+            "Answer the operator.",
+            None,
+            None,
+            Vec::new(),
+        )
         .unwrap();
-    chat.set_pending(CHAT_C, &model, "Answer the operator.", None);
-    let node = fixture.gremlin.definition.next_stage().await.unwrap();
+    let node = fixture.gremlin.next_stage().await.unwrap();
     let invocation = StageInvocation::enter(fixture.gremlin.id().as_str(), node.name(), "agent");
     fixture.execute(&node, &invocation).await.unwrap();
     assert_eq!(
@@ -450,7 +460,9 @@ async fn chat_submissions_carry_observations_even_when_automatic_compaction_is_d
             .compaction_threshold_tokens = threshold;
         chat.set_pending(prompt, &model, "Answer the operator.", None);
         let node = chat.next_stage().await.unwrap();
-        fixture.gremlin.definition = Box::new(chat.clone());
+        fixture
+            .gremlin
+            .set_fixture_definition(Box::new(chat.clone()));
         let invocation =
             StageInvocation::enter(fixture.gremlin.id().as_str(), node.name(), "agent");
         fixture.execute(&node, &invocation).await.unwrap();

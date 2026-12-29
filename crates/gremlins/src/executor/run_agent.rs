@@ -158,14 +158,11 @@ pub(crate) async fn run_agent_with_client(
         conv.retain_content(item.clone());
     }
     if is_chat {
-        if let Some(chat) = gremlin
-            .definition
-            .as_any_mut()
-            .and_then(|definition| definition.downcast_mut::<crate::definition::ChatDefinition>())
-        {
-            conv = conv
-                .with_prompt_cache_key(chat.prompt_cache_key())
-                .with_compaction_state(chat.compaction_state());
+        if let Some(key) = gremlin.prompt_cache_key() {
+            conv = conv.with_prompt_cache_key(key);
+        }
+        if let Some(state) = gremlin.compaction_state() {
+            conv = conv.with_compaction_state(state);
         }
     }
     for item in &agent.retained_inputs {
@@ -604,12 +601,14 @@ mod tests {
         assert!(!interrupted["messages"].as_array().unwrap().is_empty());
 
         // The cancelled stage has persisted its prompt; no turn is active now.
-        fixture.gremlin.definition = Box::new(crate::definition::ChatDefinition::new(
-            "retained-chat".into(),
-            fixture._sandbox.path().to_path_buf(),
-            ModelURI::parse(spec).unwrap(),
-            "helpful".into(),
-        ));
+        fixture
+            .gremlin
+            .set_fixture_definition(Box::new(crate::definition::ChatDefinition::new(
+                "retained-chat".into(),
+                fixture._sandbox.path().to_path_buf(),
+                ModelURI::parse(spec).unwrap(),
+                "helpful".into(),
+            )));
         let (shutdown, _) = tokio::sync::watch::channel(false);
         let registry = Arc::new(RunRegistry::new(shutdown));
         let session = supervisor::session_task::spawn_session_task(
@@ -788,9 +787,7 @@ mod tests {
     }
 
     fn select_model(gremlin: &mut Gremlin, spec: &str) {
-        gremlin
-            .definition
-            .with_model(&ModelURI::parse(spec).unwrap());
+        gremlin.with_model(&ModelURI::parse(spec).unwrap());
     }
 
     fn assert_json_eq(actual: impl serde::Serialize, expected: impl serde::Serialize) {
@@ -861,12 +858,7 @@ mod tests {
             "openai/lifecycle-log-context",
             usage_backend(UsageMode::Reported, Outcome::Success),
         );
-        let expected_model = fixture
-            .gremlin
-            .definition
-            .default_model()
-            .unwrap()
-            .to_string();
+        let expected_model = fixture.gremlin.default_model().unwrap().to_string();
         let (node, invocation) = fixture.stage(1, CHAT_A).await;
         within(
             15,
@@ -913,7 +905,7 @@ mod tests {
                 RunFixture::new(GremlinBuilder::new([stage]).model(default_spec).build());
             let backend = usage_backend(UsageMode::Reported, Outcome::Success);
             install_backend(&spec, backend);
-            let mut node = fixture.gremlin.definition.next_stage().await.unwrap();
+            let mut node = fixture.gremlin.next_stage().await.unwrap();
             if selection == "stage" {
                 let ExecutorStage::Agent { model, .. } = &mut node else {
                     unreachable!()
@@ -982,7 +974,7 @@ mod tests {
                 &expected_spec,
                 usage_backend(UsageMode::Reported, Outcome::Success),
             );
-            let node = fixture.gremlin.definition.next_stage().await.unwrap();
+            let node = fixture.gremlin.next_stage().await.unwrap();
             crate::executor::run::run_stage(&node, &mut fixture.gremlin)
                 .await
                 .unwrap();
@@ -1024,7 +1016,7 @@ mod tests {
         let mut fixture = RunFixture::new(GremlinBuilder::new([stage]).model(base).build());
         let backend = usage_backend(UsageMode::Capture, Outcome::Success);
         install_backend(effective, backend.clone());
-        let mut node = fixture.gremlin.definition.next_stage().await.unwrap();
+        let mut node = fixture.gremlin.next_stage().await.unwrap();
         let resolved = fixture.gremlin.resolve_agent_client(&node).await.unwrap();
         assert_eq!(
             resolved.client.to_string(),
@@ -1052,7 +1044,6 @@ mod tests {
         stage.prompts = vec!["changed prompt".into()];
         fixture
             .gremlin
-            .definition
             .with_model(&ModelURI::parse("anthropic/not-announced").unwrap());
         assert!(
             run_agent_with_client(&node, &mut fixture.gremlin, &invocation, Ok(resolved))
@@ -1076,7 +1067,7 @@ mod tests {
         let stage = AgentBuilder::new("announced").prompt("hi").build().unwrap();
         let mut fixture = RunFixture::new(GremlinBuilder::new([stage]).model(spec).build());
         install_backend(spec, usage_backend(UsageMode::Reported, Outcome::Success));
-        let node = fixture.gremlin.definition.next_stage().await.unwrap();
+        let node = fixture.gremlin.next_stage().await.unwrap();
         let client = fixture.gremlin.resolve_agent_client(&node).await;
         let expected = client.as_ref().unwrap().client.to_string();
         let invocation = crate::executor::stage_boundary::StageInvocation::new_with_model(
@@ -1090,7 +1081,6 @@ mod tests {
         // would fail instead of running the client announced by the boundary.
         fixture
             .gremlin
-            .definition
             .with_model(&ModelURI::parse("openai/not-the-announced-client").unwrap());
         crate::executor::run::run_chat_stage_with_client(
             &node,
@@ -1376,7 +1366,7 @@ mod tests {
         let gremlin = &mut fixture.gremlin;
         let backend = usage_backend(UsageMode::Capture, Outcome::Success);
         install_backend("openai/old-prepared-model", backend.clone());
-        let node = gremlin.definition.next_stage().await.unwrap();
+        let node = gremlin.next_stage().await.unwrap();
         let invocation = StageInvocation::enter(
             gremlin.id().as_str(),
             &crate::executor::stage_boundary::stage_path(&[], node.name()),

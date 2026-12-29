@@ -213,7 +213,7 @@ impl Gremlin {
 
     fn into_teardown(self) -> WorkspaceTeardown {
         let clean_cmds = if self.clean_cmds.is_empty() {
-            self.definition.clean_cmds().to_vec()
+            self.clean_cmds().to_vec()
         } else {
             self.clean_cmds
         };

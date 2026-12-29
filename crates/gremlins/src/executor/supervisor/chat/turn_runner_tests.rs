@@ -1,50 +1,45 @@
-use crate::definition::{ChatDefinition, GremlinDefinition};
 use crate::events::{emit_corr_event, subscribe_run, CorrId, EventKind, ReceiverHalf};
 
 #[tokio::test]
 async fn definition_checkpoint_restores_unexecuted_slot_and_interrupt_notice() {
     let model = crate::model_uri::ModelURI::parse("openai/gpt-4").unwrap();
-    let mut definition: Box<dyn GremlinDefinition> = Box::new(ChatDefinition::new(
-        "chat".into(),
-        ".".into(),
-        model.clone(),
-        String::new(),
-    ));
-    definition
-        .as_any_mut()
-        .unwrap()
-        .downcast_mut::<ChatDefinition>()
-        .unwrap()
-        .mark_interrupted_for(Some("interrupted-turn"));
-    let checkpoint = definition.clone_box();
-    definition
-        .as_any_mut()
-        .unwrap()
-        .downcast_mut::<ChatDefinition>()
-        .unwrap()
-        .set_pending("abandoned", &model, "", None);
-    assert_eq!(definition.next_stage().await.unwrap().name(), "chat-0001");
-    definition = checkpoint;
-    let chat = definition
-        .as_any_mut()
-        .unwrap()
-        .downcast_mut::<ChatDefinition>()
+    let sandbox = crate::test_support::Sandbox::new();
+    let mut gremlin = crate::executor::gremlin::Gremlin::init_chat(
+        "chat-checkpoint",
+        &model,
+        "",
+        sandbox.path(),
+        &Default::default(),
+        Arc::new(crate::config::Config::default()),
+    )
+    .unwrap();
+    gremlin.mark_interrupted_for(Some("interrupted-turn"));
+    let checkpoint = gremlin.turn_checkpoint();
+    gremlin
+        .set_pending_with_hooks("abandoned", &model, "", None, None, Vec::new())
         .unwrap();
-    assert_eq!(chat.turn_count(), 0);
-    assert!(chat.interrupted());
-    chat.clear_interrupted_for(Some("abandoned-turn"));
-    assert!(
-        chat.interrupted(),
+    assert_eq!(gremlin.next_stage().await.unwrap().name(), "chat-0001");
+    gremlin.restore_turn_checkpoint(checkpoint);
+    assert_eq!(gremlin.turn_count(), Some(0));
+    assert_eq!(gremlin.interrupted(), Some(true));
+    gremlin.clear_interrupted_for(Some("abandoned-turn"));
+    assert_eq!(
+        gremlin.interrupted(),
+        Some(true),
         "restoration must retain the original token"
     );
-    let mut restored = chat.clone();
-    restored.clear_interrupted_for(Some("interrupted-turn"));
-    assert!(
-        !restored.interrupted(),
+    let checkpoint = gremlin.turn_checkpoint();
+    gremlin.clear_interrupted_for(Some("interrupted-turn"));
+    assert_eq!(
+        gremlin.interrupted(),
+        Some(false),
         "the original token still owns its restored notice"
     );
-    chat.set_pending("retry", &model, "", None);
-    assert_eq!(definition.next_stage().await.unwrap().name(), "chat-0001");
+    gremlin.restore_turn_checkpoint(checkpoint);
+    gremlin
+        .set_pending_with_hooks("retry", &model, "", None, None, Vec::new())
+        .unwrap();
+    assert_eq!(gremlin.next_stage().await.unwrap().name(), "chat-0001");
 }
 
 #[tokio::test]
@@ -71,7 +66,7 @@ async fn soft_interrupt_before_stage_emits_interrupted_terminal() {
     )
     .unwrap();
     let id = gremlin.id().to_string();
-    let checkpoint = gremlin.definition.clone_box();
+    let checkpoint = gremlin.turn_checkpoint();
     let session = spawn_session_task(
         sandbox.join("sessions"),
         format!("sess-{suffix}"),
@@ -1323,15 +1318,10 @@ async fn accounting_failure_after_done_keeps_completed_turn() {
         Arc::new(crate::config::Config::default()),
     )
     .unwrap();
-    let mut definition = ChatDefinition::new(
-        id.clone(),
-        sandbox.path().to_path_buf(),
-        model.clone(),
-        String::new(),
-    );
-    definition.set_pending("Keep this conversation", &model, "", None);
-    gremlin.definition = Box::new(definition);
-    let stage = gremlin.definition.next_stage().await.unwrap();
+    gremlin
+        .set_pending_with_hooks("Keep this conversation", &model, "", None, None, Vec::new())
+        .unwrap();
+    let stage = gremlin.next_stage().await.unwrap();
     let persistent = CancelToken::new();
     drop(lock);
     let mut gremlin = registry

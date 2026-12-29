@@ -14,6 +14,7 @@ use async_trait::async_trait;
 use indexmap::IndexMap;
 use thiserror::Error;
 
+use crate::clients::conversation::{CompactionState, PromptCacheKey, RetainedContent};
 use crate::model_uri::ModelURI;
 use crate::schemas::bootstrap::Bootstrap;
 use crate::schemas::error::SchemaError;
@@ -154,6 +155,45 @@ impl ExecutorStage {
     }
 }
 
+/// Opaque cache identity shared across a chat session's turns.
+#[derive(Clone)]
+pub struct SessionCacheKey(PromptCacheKey);
+
+impl SessionCacheKey {
+    pub(crate) fn into_inner(self) -> PromptCacheKey {
+        self.0
+    }
+}
+
+/// Opaque shared compaction state for a chat session.
+#[derive(Clone)]
+pub struct SessionCompaction(CompactionState);
+
+impl SessionCompaction {
+    pub(crate) fn into_inner(self) -> CompactionState {
+        self.0
+    }
+}
+
+/// Opaque runtime additions to a chat turn; defaults to no hooks or content.
+#[derive(Default)]
+pub struct TurnExtras {
+    tool_hooks: Option<crate::config::StageHooks>,
+    retained_content: Vec<RetainedContent>,
+}
+
+impl TurnExtras {
+    pub(crate) fn new(
+        tool_hooks: Option<crate::config::StageHooks>,
+        retained_content: Vec<RetainedContent>,
+    ) -> Self {
+        Self {
+            tool_hooks,
+            retained_content,
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // GremlinDefinition trait
 // ---------------------------------------------------------------------------
@@ -226,12 +266,51 @@ pub trait GremlinDefinition: Send + Sync {
     /// Returns `Ok(ExecutorStage::Done)` when the definition has no more stages.
     async fn next_stage(&mut self) -> Result<ExecutorStage, DefinitionError>;
 
-    /// Escape hatch for downcasting to concrete definition types.
-    ///
-    /// Defaults to `None`. Override in definition types that need
-    /// concrete access from callers that know the type at compile time.
-    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+    /// Session cache identity, when this definition supports chat turns.
+    fn prompt_cache_key(&self) -> Option<SessionCacheKey> {
         None
+    }
+
+    fn compaction_state(&self) -> Option<SessionCompaction> {
+        None
+    }
+
+    fn interrupted(&self) -> Option<bool> {
+        None
+    }
+
+    #[cfg(test)]
+    fn turn_count(&self) -> Option<usize> {
+        None
+    }
+
+    /// Queue a chat turn, or reject definitions that do not support chat.
+    fn set_pending_with_hooks(
+        &mut self,
+        _prompt: &str,
+        _model: &ModelURI,
+        _system_prompt: &str,
+        _task_models: Option<IndexMap<String, String>>,
+        _extras: TurnExtras,
+    ) -> Result<(), DefinitionError> {
+        Err(DefinitionError::Message(
+            "definition does not support chat turns".into(),
+        ))
+    }
+
+    fn clear_interrupted(&mut self) {}
+
+    fn clear_interrupted_for(&mut self, _turn: Option<&str>) {}
+
+    fn mark_interrupted_for(&mut self, _turn: Option<&str>) {}
+
+    fn save_compaction_prompt_tokens(&self) {}
+
+    fn restore_compaction_prompt_tokens(&self) {}
+
+    /// Validate a persisted cursor against this definition's stage structure.
+    fn validate_resume_cursor(&self, _cursor: &serde_json::Value) -> Result<(), String> {
+        Ok(())
     }
 
     /// Serialize this definition to bytes.
@@ -314,8 +393,57 @@ impl GremlinDefinition for Box<dyn GremlinDefinition> {
         self.as_mut().next_stage().await
     }
 
-    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
-        self.as_mut().as_any_mut()
+    fn prompt_cache_key(&self) -> Option<SessionCacheKey> {
+        self.as_ref().prompt_cache_key()
+    }
+
+    fn compaction_state(&self) -> Option<SessionCompaction> {
+        self.as_ref().compaction_state()
+    }
+
+    fn interrupted(&self) -> Option<bool> {
+        self.as_ref().interrupted()
+    }
+
+    #[cfg(test)]
+    fn turn_count(&self) -> Option<usize> {
+        self.as_ref().turn_count()
+    }
+
+    fn set_pending_with_hooks(
+        &mut self,
+        prompt: &str,
+        model: &ModelURI,
+        system_prompt: &str,
+        task_models: Option<IndexMap<String, String>>,
+        extras: TurnExtras,
+    ) -> Result<(), DefinitionError> {
+        self.as_mut()
+            .set_pending_with_hooks(prompt, model, system_prompt, task_models, extras)
+    }
+
+    fn clear_interrupted(&mut self) {
+        self.as_mut().clear_interrupted()
+    }
+
+    fn clear_interrupted_for(&mut self, turn: Option<&str>) {
+        self.as_mut().clear_interrupted_for(turn)
+    }
+
+    fn mark_interrupted_for(&mut self, turn: Option<&str>) {
+        self.as_mut().mark_interrupted_for(turn)
+    }
+
+    fn save_compaction_prompt_tokens(&self) {
+        self.as_ref().save_compaction_prompt_tokens()
+    }
+
+    fn restore_compaction_prompt_tokens(&self) {
+        self.as_ref().restore_compaction_prompt_tokens()
+    }
+
+    fn validate_resume_cursor(&self, cursor: &serde_json::Value) -> Result<(), String> {
+        self.as_ref().validate_resume_cursor(cursor)
     }
 
     fn serialize(&self) -> Result<Vec<u8>, DefinitionError> {

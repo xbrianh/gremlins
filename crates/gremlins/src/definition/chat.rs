@@ -25,7 +25,10 @@ use crate::schemas::bootstrap::Bootstrap;
 use crate::stage_spec::agent::Agent;
 use crate::stage_spec::done_check::require_answer_text;
 
-use super::{DefinitionError, ExecutorStage, GremlinDefinition};
+use super::{
+    DefinitionError, ExecutorStage, GremlinDefinition, SessionCacheKey, SessionCompaction,
+    TurnExtras,
+};
 
 #[derive(Debug, Clone)]
 struct PendingTurn {
@@ -126,7 +129,8 @@ impl ChatDefinition {
         system_prompt: &str,
         task_models: Option<IndexMap<String, String>>,
     ) {
-        self.set_pending_with_hooks(prompt, model, system_prompt, task_models, None, Vec::new());
+        self.set_pending_with_hooks(prompt, model, system_prompt, task_models, None, Vec::new())
+            .expect("chat definitions support pending turns");
     }
 
     pub(crate) fn set_pending_with_hooks(
@@ -137,7 +141,7 @@ impl ChatDefinition {
         task_models: Option<IndexMap<String, String>>,
         tool_hooks: Option<crate::config::StageHooks>,
         retained_content: Vec<RetainedContent>,
-    ) {
+    ) -> Result<(), DefinitionError> {
         let text = if self.interrupted.take().is_some() {
             format!("Your previous response was interrupted.\n\n{prompt}")
         } else {
@@ -151,6 +155,7 @@ impl ChatDefinition {
             tool_hooks,
             retained_content,
         });
+        Ok(())
     }
 
     /// Mark the definition as interrupted so the next [`set_pending`] call
@@ -240,8 +245,64 @@ impl GremlinDefinition for ChatDefinition {
         self.default_model = model.clone();
     }
 
-    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
-        Some(self)
+    fn prompt_cache_key(&self) -> Option<SessionCacheKey> {
+        Some(SessionCacheKey(ChatDefinition::prompt_cache_key(self)))
+    }
+
+    fn compaction_state(&self) -> Option<SessionCompaction> {
+        Some(SessionCompaction(ChatDefinition::compaction_state(self)))
+    }
+
+    fn interrupted(&self) -> Option<bool> {
+        Some(ChatDefinition::interrupted(self))
+    }
+
+    #[cfg(test)]
+    fn turn_count(&self) -> Option<usize> {
+        Some(ChatDefinition::turn_count(self))
+    }
+
+    fn set_pending_with_hooks(
+        &mut self,
+        prompt: &str,
+        model: &ModelURI,
+        system_prompt: &str,
+        task_models: Option<IndexMap<String, String>>,
+        extras: TurnExtras,
+    ) -> Result<(), DefinitionError> {
+        let TurnExtras {
+            tool_hooks,
+            retained_content,
+        } = extras;
+        ChatDefinition::set_pending_with_hooks(
+            self,
+            prompt,
+            model,
+            system_prompt,
+            task_models,
+            tool_hooks,
+            retained_content,
+        )
+    }
+
+    fn clear_interrupted(&mut self) {
+        ChatDefinition::clear_interrupted(self)
+    }
+
+    fn clear_interrupted_for(&mut self, turn: Option<&str>) {
+        ChatDefinition::clear_interrupted_for(self, turn)
+    }
+
+    fn mark_interrupted_for(&mut self, turn: Option<&str>) {
+        ChatDefinition::mark_interrupted_for(self, turn)
+    }
+
+    fn save_compaction_prompt_tokens(&self) {
+        ChatDefinition::save_compaction_prompt_tokens(self)
+    }
+
+    fn restore_compaction_prompt_tokens(&self) {
+        ChatDefinition::restore_compaction_prompt_tokens(self)
     }
 
     /// Deep-clone including the turn counter and pending state. The gremlin is
@@ -373,13 +434,11 @@ mod tests {
         }
         def.mark_interrupted();
         def.goto("chat-0001");
-        let mut cloned = def.clone_box();
-        let chat = cloned
-            .as_any_mut()
-            .unwrap()
-            .downcast_mut::<ChatDefinition>()
-            .unwrap();
-        assert_eq!(chat.prompt_cache_key().as_str(), key.as_str());
+        let cloned = def.clone_box();
+        assert_eq!(
+            cloned.prompt_cache_key().unwrap().into_inner().as_str(),
+            key.as_str()
+        );
     }
 
     #[test]
@@ -467,7 +526,8 @@ mod tests {
             None,
             None,
             instructions.clone(),
-        );
+        )
+        .unwrap();
         let first = def.next_stage().await.unwrap();
         assert_eq!(first.name(), "chat-0001");
         let ExecutorStage::Agent { stage, .. } = first else {
@@ -579,39 +639,6 @@ mod tests {
             "sys".into(),
         );
         assert!(def.serialize().is_err());
-    }
-
-    /// Regression: `set_pending` must dispatch to the concrete `ChatDefinition`
-    /// when the caller only has a `Box<dyn GremlinDefinition>`. The definition
-    /// is boxed, the concrete factory path is used (downcast via `as_any_mut`),
-    /// and `next_stage()` on the boxed trait must produce an agent stage from
-    /// the queued prompt rather than immediately returning `Done`.
-    #[tokio::test]
-    async fn set_pending_through_boxed_trait_dispatches_to_chat_definition() {
-        let mut def: Box<dyn GremlinDefinition> = Box::new(ChatDefinition::new(
-            "chat".into(),
-            PathBuf::from("."),
-            model("openai/gpt-4"),
-            "sys".into(),
-        ));
-
-        // Downcast to the concrete ChatDefinition — this is the
-        // production path used by the supervisor.
-        let chat = def
-            .as_any_mut()
-            .and_then(|a| a.downcast_mut::<ChatDefinition>())
-            .expect("must downcast to ChatDefinition");
-        chat.set_pending("hello", &model("openai/gpt-4"), "sys", None);
-
-        // Now call next_stage() through the boxed trait — it must
-        // consume the pending prompt and produce chat-0001.
-        let stage = def.next_stage().await.unwrap();
-        assert_eq!(stage.name(), "chat-0001");
-        assert_eq!(stage.stage_type(), "agent");
-
-        // No more pending — the next call returns Done.
-        let stage = def.next_stage().await.unwrap();
-        assert!(matches!(stage, ExecutorStage::Done));
     }
 
     /// `mark_interrupted` + `set_pending` prepends the interrupt notice

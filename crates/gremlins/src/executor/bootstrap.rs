@@ -126,7 +126,7 @@ pub async fn run_definition_bootstrap(
     skip_launch: bool,
 ) -> Result<(), RunError> {
     // Snapshot the bootstrap block before installing effective stage inputs.
-    let bootstrap = gremlin.definition.bootstrap().clone();
+    let bootstrap = gremlin.bootstrap().clone();
     let cwd = gremlin.cwd();
     let env = gremlin.env.clone();
     let mut output_checkout = None;

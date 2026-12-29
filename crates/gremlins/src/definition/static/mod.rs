@@ -23,7 +23,9 @@ pub mod loader;
 pub(crate) mod markdown;
 pub use markdown::{summarize_definition, DefinitionSummary};
 mod models;
+mod resume;
 mod tree;
+pub(crate) use resume::validate_resume_cursor;
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -472,8 +474,8 @@ impl GremlinDefinition for StaticDefinition {
         self.default_model = Some(model.clone());
     }
 
-    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
-        Some(self)
+    fn validate_resume_cursor(&self, cursor: &serde_json::Value) -> Result<(), String> {
+        validate_resume_cursor(&self.stages, cursor)
     }
 
     fn clone_box(&self) -> Box<dyn GremlinDefinition> {

@@ -89,13 +89,13 @@ pub(crate) async fn handle_compact(_request: &Value, session_task: &SessionTaskH
 async fn compact_parked_chat(
     mut gremlin: crate::executor::gremlin::Gremlin,
 ) -> (crate::executor::gremlin::Gremlin, Value) {
-    let chat = gremlin
-        .definition
-        .as_any_mut()
-        .and_then(|a| a.downcast_mut::<crate::definition::ChatDefinition>())
-        .expect("chat gremlin must carry a ChatDefinition");
-    let compaction_state = chat.compaction_state();
-    if chat.interrupted() {
+    let Some(compaction_state) = gremlin.compaction_state() else {
+        return (
+            gremlin,
+            error_response("definition does not support chat compaction"),
+        );
+    };
+    if gremlin.interrupted() == Some(true) {
         return (
             gremlin,
             error_response("cannot compact an interrupted chat turn"),

@@ -108,7 +108,7 @@ fn group(children: impl IntoIterator<Item = StageSpec>) -> StageSpec {
 
 async fn fixture(stage: StageSpec) -> (crate::test_support::Sandbox, Gremlin, ExecutorStage) {
     let (sandbox, mut gremlin) = GremlinBuilder::new([stage]).random_id().build();
-    let stage = gremlin.definition.next_stage().await.unwrap();
+    let stage = gremlin.next_stage().await.unwrap();
     (sandbox, gremlin, stage)
 }
 
@@ -288,7 +288,7 @@ async fn relaunched_parent_mid_group_preserves_usage_without_replaying_charges()
     let mut resumed = Gremlin::open(&id).unwrap();
     resumed.init_runtime(None).await.unwrap();
     resumed.runtime_config.registry = Some(registry.clone());
-    let stage = resumed.definition.next_stage().await.unwrap();
+    let stage = resumed.next_stage().await.unwrap();
     let release = async {
         gate.reached.notified().await;
         gate.release.notify_one();
