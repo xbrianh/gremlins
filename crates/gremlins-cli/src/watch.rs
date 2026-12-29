@@ -116,15 +116,11 @@ async fn receive_events(
             None => return Ok(()),
         };
         for frame in frames {
-            let kind = frame
-                .get("type")
-                .and_then(Value::as_str)
-                .ok_or("malformed watch frame: missing string type")?;
             // Preserve all JSON fields, including unknown fields.
             if !write_frame(output, &frame)? {
                 return Ok(());
             }
-            if kind == "error" {
+            if frame.get("type").and_then(Value::as_str) == Some("error") {
                 return Err(frame
                     .get("message")
                     .and_then(Value::as_str)
@@ -144,7 +140,7 @@ mod tests {
         for completed in [false, true] {
             let (sender, events) = tokio::sync::mpsc::channel(4);
             let frames = vec![
-                json!({"type":"event", "extra":{"x":1}}),
+                json!({"ts":1, "seq":1, "corr_id":"r:run", "event":{"type":"stage_started"}, "extra":{"x":1}}),
                 json!({"type":"future_frame", "extra":{"x":2}}),
             ];
             sender
@@ -177,7 +173,7 @@ mod tests {
     #[tokio::test]
     async fn error_in_middle_of_batch_stops_before_later_frames() {
         let (sender, events) = tokio::sync::mpsc::channel(1);
-        let first = json!({"type":"event", "extra":{"x":1}});
+        let first = json!({"ts":1, "seq":1, "corr_id":"r:run", "event":{"type":"stage_started"}, "extra":{"x":1}});
         let error = json!({"type":"error", "message":"watch failed", "extra":true});
         sender
             .send(SessionEvent::Subscription {
@@ -185,7 +181,7 @@ mod tests {
                 frames: vec![
                     first.clone(),
                     error.clone(),
-                    json!({"type":"event", "extra":{"x":2}}),
+                    json!({"ts":2, "seq":2, "corr_id":"r:run", "event":{"type":"stage_completed"}, "extra":{"x":2}}),
                 ],
             })
             .await
@@ -212,6 +208,10 @@ mod tests {
                 Ok(())
             }
         }
-        assert!(!write_frame(&mut Closed, &json!({"type":"event"})).unwrap());
+        assert!(!write_frame(
+            &mut Closed,
+            &json!({"ts":1, "seq":1, "corr_id":"r:run", "event":{"type":"stage_started"}})
+        )
+        .unwrap());
     }
 }
