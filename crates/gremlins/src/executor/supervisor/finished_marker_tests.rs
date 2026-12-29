@@ -65,7 +65,9 @@ impl GremlinDefinition for WritingDefinition {
     fn path(&self) -> &Path {
         self.inner.path()
     }
-    fn goto(&mut self, _: &str) {}
+    fn goto(&mut self, _: &str) -> Result<(), DefinitionError> {
+        Ok(())
+    }
     async fn next_stage(&mut self) -> Result<ExecutorStage, DefinitionError> {
         for i in 0.. {
             emit_corr_event(

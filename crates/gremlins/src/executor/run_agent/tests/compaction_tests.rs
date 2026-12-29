@@ -301,8 +301,7 @@ async fn chat_compaction_suppression_lasts_until_a_new_chat_but_allows_manual_co
                 result.unwrap_err().to_string(),
                 "injected post-loop failure",
             );
-            // Failed submissions have no persisted turn to resume after.
-            fixture.gremlin.goto("chat");
+            fixture.gremlin.goto("chat-0001").unwrap();
         } else {
             result.unwrap();
         }

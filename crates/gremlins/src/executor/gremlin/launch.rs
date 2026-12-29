@@ -6,12 +6,12 @@ use serde_json::{Map, Value};
 
 use super::{
     project_root_for, validate_gremlin_id, Gremlin, GremlinConfig, GremlinId, RuntimeConfig,
-    WorkDir,
+    RuntimeDefinition, WorkDir,
 };
 use crate::clients::client::Client as ModelClient;
 use crate::clients::execution_input::InputRegistry;
 use crate::config;
-use crate::definition::{ChatDefinition, GremlinDefinition, StaticDefinition};
+use crate::definition::{ChatDefinition, StaticDefinition};
 use crate::executor::state;
 use crate::executor::state::contracts::StateStore;
 use crate::executor::RunError;
@@ -161,11 +161,11 @@ impl Gremlin {
         Ok(Gremlin {
             id: gremlin_id,
             definition_path: None,
-            definition: Box::new(ChatDefinition::new(
+            definition: RuntimeDefinition::Provider(Box::new(ChatDefinition::new(
                 "chat".to_string(),
                 PathBuf::from("."),
                 default_model.clone(),
-            )),
+            ))),
             workdir: None,
             scratchpad,
             project_root,
@@ -301,12 +301,11 @@ impl Gremlin {
         .inspect_err(|_| workdir.remove_workspace())?;
         let mut stub = StaticDefinition::stub();
         stub.path = definition_path.clone();
-        let stub: Box<dyn GremlinDefinition> = Box::new(stub);
         let gremlin = Gremlin {
             scratchpad,
             id: gremlin_id,
             definition_path: Some(definition_path),
-            definition: stub,
+            definition: RuntimeDefinition::Pipeline(Box::new(stub)),
             workdir: Some(workdir),
             project_root: project_root.to_path_buf(),
             state,

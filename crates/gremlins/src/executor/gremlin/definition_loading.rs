@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
-use super::{bootstrap_script, register_stage_inputs, resolve_env, Gremlin};
+use super::{bootstrap_script, register_stage_inputs, resolve_env, Gremlin, RuntimeDefinition};
 use crate::definition::{GremlinDefinition, StaticDefinition};
 use crate::executor::RunError;
 
@@ -10,7 +10,7 @@ impl Gremlin {
     pub(super) fn load_runtime_definition(
         &self,
         resume_cursor: Option<&Value>,
-    ) -> Result<Box<dyn GremlinDefinition>, RunError> {
+    ) -> Result<Box<StaticDefinition>, RunError> {
         let native = self.native_definition.clone();
         let definition = if let Some(live) = &native {
             live.reload_keeping_native_checks()
@@ -60,10 +60,9 @@ impl Gremlin {
 
     pub(super) fn install_runtime(
         &mut self,
-        mut definition: Box<dyn GremlinDefinition>,
+        definition: Box<StaticDefinition>,
         loop_iter: String,
         resume_cursor: Option<Value>,
-        resume_from: Option<&str>,
         env: HashMap<String, String>,
     ) {
         // Nothing below this line can fail, so this is the commit point.
@@ -71,10 +70,7 @@ impl Gremlin {
             .default_model()
             .map(ToString::to_string)
             .unwrap_or_default();
-        if let Some(name) = resume_from {
-            definition.goto(name);
-        }
-        self.definition = definition;
+        self.definition = RuntimeDefinition::Pipeline(definition);
         self.loop_iter = loop_iter;
         self.resume_cursor = resume_cursor;
         self.native_definition = None;

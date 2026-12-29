@@ -133,6 +133,16 @@ pub(super) fn publish_resume(
 }
 
 impl Gremlin {
+    pub(super) async fn plan_start_cursor(
+        definition: &StaticDefinition,
+        state: &serde_json::Map<String, Value>,
+        target: &str,
+    ) -> Result<Value, RunError> {
+        crate::executor::rewind::start_cursor(definition.stages(), state, target)
+            .await
+            .map_err(RunError::Message)
+    }
+
     /// Select a recorded child's backing once and capture its read-only rewind seed.
     pub(in crate::executor) async fn plan_recorded_child(
         id: &str,

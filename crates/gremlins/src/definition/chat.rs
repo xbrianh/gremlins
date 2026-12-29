@@ -64,6 +64,7 @@ pub struct ChatDefinition {
     compaction_state: CompactionState,
     /// Zero-based turn counter. Incremented by [`next_stage`].
     turn: usize,
+    produced_turns: usize,
     /// Operator input queued by the supervisor, consumed by the next
     /// `next_stage` call.
     pending: Option<PendingTurn>,
@@ -82,6 +83,7 @@ impl ChatDefinition {
             prompt_cache_key: PromptCacheKey::new(),
             compaction_state: CompactionState::new(),
             turn: 0,
+            produced_turns: 0,
             pending: None,
             interrupted: None,
         }
@@ -301,21 +303,16 @@ impl GremlinDefinition for ChatDefinition {
         &self.path
     }
 
-    /// Parse `chat-NNNN` to extract the turn index and reposition the counter
-    /// for rollback.  Unknown names reset to turn 0.
-    fn goto(&mut self, stage: &str) {
-        if let Some(num_str) = stage.strip_prefix("chat-") {
-            if let Ok(num) = num_str.parse::<usize>() {
-                if num > 0 {
-                    // Stage names are 1-based; internal counter is 0-based.
-                    // `goto("chat-0003")` sets turn=3 so the *next*
-                    // `next_stage` call produces `chat-0004`.
-                    self.turn = num;
-                    return;
-                }
-            }
-        }
-        self.turn = 0;
+    fn goto(&mut self, stage: &str) -> Result<(), DefinitionError> {
+        let turn = stage
+            .strip_prefix("chat-")
+            .and_then(|number| number.parse::<usize>().ok())
+            .filter(|turn| {
+                *turn > 0 && *turn <= self.produced_turns && stage == format!("chat-{turn:04}")
+            })
+            .ok_or_else(|| DefinitionError::Message(format!("unknown chat stage {stage:?}")))?;
+        self.turn = turn - 1;
+        Ok(())
     }
 
     /// Consume the pending prompt and build an agent stage.
@@ -335,6 +332,7 @@ impl GremlinDefinition for ChatDefinition {
         };
 
         self.turn += 1;
+        self.produced_turns = self.produced_turns.max(self.turn);
         let stage_name = format!("chat-{:04}", self.turn);
 
         let mut options: HashMap<String, serde_json::Value> = HashMap::new();
@@ -462,41 +460,23 @@ mod tests {
 
     #[tokio::test]
     async fn goto_repositions_turn_counter() {
-        let mut def = ChatDefinition::new("chat".into(), PathBuf::from("."), model("openai/gpt-4"));
-        def.goto("chat-0003");
-        // counter is now 3, so next stage is chat-0004
-        def.set_pending(
-            "turn 4",
-            &model("openai/gpt-4"),
-            "sys",
-            None,
-            None,
-            Vec::new(),
-        )
-        .unwrap();
-        assert_eq!(def.next_stage().await.unwrap().name(), "chat-0004");
-    }
-
-    #[tokio::test]
-    async fn goto_unknown_resets_to_zero() {
-        let mut def = ChatDefinition::new("chat".into(), PathBuf::from("."), model("openai/gpt-4"));
-        def.set_pending("t1", &model("openai/gpt-4"), "sys", None, None, Vec::new())
+        let model = model("openai/gpt-4");
+        let mut def = ChatDefinition::new("chat".into(), PathBuf::from("."), model.clone());
+        for _ in 0..3 {
+            def.set_pending("turn", &model, "sys", None, None, Vec::new())
+                .unwrap();
+            def.next_stage().await.unwrap();
+        }
+        def.goto("chat-0002").unwrap();
+        assert!(def.goto("chat-0009").is_err());
+        def.set_pending("replay", &model, "sys", None, None, Vec::new())
             .unwrap();
-        let _ = def.next_stage().await.unwrap();
-
-        def.goto("no-such-stage");
-        assert!(def.is_at_start());
-
-        def.set_pending(
-            "t1 again",
-            &model("openai/gpt-4"),
-            "sys",
-            None,
-            None,
-            Vec::new(),
-        )
-        .unwrap();
-        assert_eq!(def.next_stage().await.unwrap().name(), "chat-0001");
+        assert_eq!(def.next_stage().await.unwrap().name(), "chat-0002");
+        def.goto("chat-0001").unwrap();
+        def.goto("chat-0003").unwrap();
+        def.set_pending("replay", &model, "sys", None, None, Vec::new())
+            .unwrap();
+        assert_eq!(def.next_stage().await.unwrap().name(), "chat-0003");
     }
 
     #[tokio::test]

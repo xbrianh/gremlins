@@ -20,6 +20,8 @@ pub mod loader;
 pub(crate) mod markdown;
 pub use markdown::{summarize_definition, DefinitionSummary};
 mod models;
+mod path;
+pub(crate) use path::{resolve_stage_path, StagePathError};
 mod resume;
 mod tree;
 pub(crate) use resume::validate_resume_cursor;
@@ -435,12 +437,15 @@ impl GremlinDefinition for StaticDefinition {
         &self.path
     }
 
-    fn goto(&mut self, stage: &str) {
-        if let Some(pos) = self.stages.iter().position(|s| s.name() == stage) {
-            self.cursor = pos;
-        } else {
-            self.cursor = 0;
-        }
+    fn goto(&mut self, stage: &str) -> Result<(), DefinitionError> {
+        let path = resolve_stage_path(&self.stages, stage)
+            .map_err(|error| DefinitionError::Message(error.to_string()))?;
+        self.cursor = self
+            .stages
+            .iter()
+            .position(|stage| std::ptr::eq(stage, path[0]))
+            .ok_or_else(|| DefinitionError::Message("stage path has no root".into()))?;
+        Ok(())
     }
 
     async fn next_stage(&mut self) -> Result<ExecutorStage, DefinitionError> {
@@ -656,35 +661,32 @@ mod tests {
 
     #[tokio::test]
     async fn goto_jumps_to_existing_stage() {
-        let def = definition_with(vec![
+        use crate::builders::composite::SequenceBuilder;
+
+        let definition = definition_with(vec![
             parsed_agent("alpha"),
             parsed_agent("beta"),
-            parsed_agent("gamma"),
+            SequenceBuilder::new("group")
+                .stage(parsed_exec("work"))
+                .build()
+                .unwrap(),
         ]);
-        let mut sd = def;
-
-        sd.goto("gamma");
-        let s = sd.next_stage().await.unwrap();
-        assert_eq!(s.name(), "gamma");
-
-        // After exhausting gamma, we get Done.
-        let s = sd.next_stage().await.unwrap();
-        assert!(matches!(s, ExecutorStage::Done));
-    }
-
-    #[tokio::test]
-    async fn goto_unknown_resets_to_zero() {
-        let def = definition_with(vec![parsed_agent("alpha"), parsed_agent("beta")]);
-        let mut sd = def;
-
-        // Advance past alpha.
-        let _ = sd.next_stage().await.unwrap();
-        assert_eq!(sd.next_stage().await.unwrap().name(), "beta");
-
-        // Unknown name resets cursor to 0.
-        sd.goto("no-such-stage");
-        let s = sd.next_stage().await.unwrap();
-        assert_eq!(s.name(), "alpha");
+        for (path, accepted, next) in [
+            ("group", true, "group"),
+            ("group.work", true, "group"),
+            ("missing", false, "beta"),
+            ("group.missing", false, "beta"),
+            ("group..work", false, "beta"),
+        ] {
+            let mut definition = definition.clone();
+            assert_eq!(definition.next_stage().await.unwrap().name(), "alpha");
+            assert_eq!(definition.goto(path).is_ok(), accepted, "{path}");
+            assert_eq!(
+                definition.next_stage().await.unwrap().name(),
+                next,
+                "{path}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -692,7 +694,7 @@ mod tests {
         let def = definition_with(vec![parsed_agent("x"), parsed_agent("y")]);
         let mut bx: Box<dyn GremlinDefinition> = Box::new(def);
 
-        bx.goto("y");
+        bx.goto("y").unwrap();
         let s = bx.next_stage().await.unwrap();
         assert_eq!(s.name(), "y");
     }

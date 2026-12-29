@@ -1871,6 +1871,35 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
     }
 
     #[tokio::test]
+    async fn run_starts_at_an_exact_nested_path_or_fails_without_running() {
+        for (path, succeeds) in [("s.y", true), ("s.nope", false)] {
+            let stages = vec![
+                exec("a", "touch a.marker"),
+                sequence(
+                    "s",
+                    1,
+                    [exec("x", "touch x.marker"), exec("y", "touch y.marker")],
+                ),
+                exec("b", "touch b.marker"),
+            ];
+            let (sandbox, gremlin) = stage_fixture(stages);
+            let result = gremlin.run(Some(path)).await.into_outcome();
+            if succeeds {
+                assert_eq!(result.unwrap(), 0);
+            } else {
+                assert!(result.is_err());
+            }
+            for (name, ran) in [("a", false), ("x", false), ("y", succeeds), ("b", succeeds)] {
+                assert_eq!(
+                    sandbox.path().join(format!("{name}.marker")).exists(),
+                    ran,
+                    "{path}: {name}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn run_exec_only_resume_reconciles_interrupted_native_accounting() {
         let (sandbox, mut gremlin) = stage_fixture([exec("resume", "touch resumed.marker")]);
         let accounting = PinnedAccounting::open(gremlin.id().as_str());

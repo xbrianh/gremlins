@@ -1,5 +1,5 @@
 //! Shared seeded executor fixtures.
-use super::{validate_gremlin_id, Gremlin, RuntimeConfig, WorkDir};
+use super::{validate_gremlin_id, Gremlin, RuntimeConfig, RuntimeDefinition, WorkDir};
 use crate::executor::{
     state::{
         self,
@@ -153,11 +153,11 @@ impl GremlinBuilder {
     }
 
     pub(in crate::executor) fn into_definition(mut self) -> Box<dyn GremlinDefinition> {
-        self.take_definition()
+        Box::new(self.take_definition())
     }
 
-    fn take_definition(&mut self) -> Box<dyn GremlinDefinition> {
-        Box::new(if self.stub {
+    fn take_definition(&mut self) -> StaticDefinition {
+        if self.stub {
             StaticDefinition::stub()
         } else {
             StaticDefinition::new(
@@ -170,7 +170,7 @@ impl GremlinBuilder {
                 vec![],
                 None,
             )
-        })
+        }
     }
 
     fn assemble(
@@ -184,7 +184,7 @@ impl GremlinBuilder {
         Gremlin {
             scratchpad: super::scratchpad(&validate_gremlin_id(&self.id).unwrap(), false).unwrap(),
             id: validate_gremlin_id(&self.id).unwrap(),
-            definition,
+            definition: RuntimeDefinition::Pipeline(Box::new(definition)),
             definition_path: None,
             workdir,
             project_root,

@@ -5,32 +5,13 @@ use serde_json::{json, Map, Value};
 
 use super::gremlin::ArtifactReader;
 use super::gremlin::Gremlin;
+use crate::definition::r#static::{resolve_stage_path, StagePathError};
 use crate::stage_spec::node::StageSpec;
 
 pub(crate) struct RewindPlan {
     pub cursor: Value,
     pub keys: Vec<String>,
     pub history: Value,
-}
-
-fn children(stage: &StageSpec) -> &[StageSpec] {
-    match stage {
-        StageSpec::Sequence { body, .. } | StageSpec::Parallel { body, .. } => body,
-        _ => &[],
-    }
-}
-
-fn resolve<'a>(stages: &'a [StageSpec], path: &[&str]) -> Result<Vec<&'a StageSpec>, String> {
-    let (name, rest) = path.split_first().ok_or("empty rewind path")?;
-    let stage = stages
-        .iter()
-        .find(|s| s.name() == *name)
-        .ok_or_else(|| format!("unknown rewind stage path component {name:?}"))?;
-    let mut result = vec![stage];
-    if !rest.is_empty() {
-        result.extend(resolve(children(stage), rest)?);
-    }
-    Ok(result)
 }
 
 fn snapshots(state: &Map<String, Value>) -> Vec<&Value> {
@@ -191,10 +172,12 @@ pub(in crate::executor) async fn plan(
     state: &Map<String, Value>,
     target: &str,
 ) -> Result<RewindPlan, String> {
-    if target.is_empty() || target.split('.').any(str::is_empty) {
-        return Err("invalid rewind stage path".into());
-    }
-    let path = resolve(stages, &target.split('.').collect::<Vec<_>>())?;
+    let path = resolve_stage_path(stages, target).map_err(|error| match error {
+        StagePathError::EmptyComponent => "invalid rewind stage path".into(),
+        StagePathError::Unknown(name) => {
+            format!("unknown rewind stage path component {name:?}")
+        }
+    })?;
     let existing = state.get("cursor").ok_or("no execution cursor to rewind")?;
     crate::executor::run::validate_resume_cursor(stages, existing)?;
     if state.get("progress_history_complete") != Some(&Value::Bool(true))
@@ -212,6 +195,15 @@ pub(in crate::executor) async fn plan(
         keys,
         history,
     })
+}
+
+pub(in crate::executor) async fn start_cursor(
+    stages: &[StageSpec],
+    state: &Map<String, Value>,
+    target: &str,
+) -> Result<Value, String> {
+    let path = resolve_stage_path(stages, target).map_err(|error| error.to_string())?;
+    build_cursor(state, &path, &[]).await
 }
 
 async fn build_cursor(
@@ -328,53 +320,6 @@ mod tests {
 
     fn frame(name: &str, iteration: u64, child_index: u64, child: Value) -> Value {
         json!({"name": name, "iteration": iteration, "child_index": child_index, "child": child})
-    }
-
-    #[test]
-    fn resolve_uses_exact_names_in_qualified_scopes() {
-        let stages = vec![
-            sequence(
-                "left",
-                vec![exec("check", "true"), exec("check-more", "true")],
-            ),
-            ParallelBuilder::new("right")
-                .stage(sequence("nested", vec![exec("check", "true")]))
-                .build()
-                .unwrap(),
-        ];
-        let path = resolve(&stages, &["right", "nested", "check"]).unwrap();
-        assert!(std::ptr::eq(path[0], &stages[1]));
-        assert!(std::ptr::eq(path[1], &children(&stages[1])[0]));
-        assert!(std::ptr::eq(path[2], &children(path[1])[0]));
-        let left = resolve(&stages, &["left", "check"]).unwrap();
-        assert!(std::ptr::eq(left[1], &children(&stages[0])[0]));
-        assert_eq!(
-            resolve(&stages, &["left", "check-more"]).unwrap()[1].name(),
-            "check-more"
-        );
-        assert!(resolve(&stages, &["left", "chec"]).is_err());
-        assert!(resolve(&stages, &["Left", "check"]).is_err());
-    }
-
-    #[test]
-    fn resolve_rejects_unknown_empty_and_leaf_children() {
-        let mut empty = sequence("empty", vec![exec("unused", "true")]);
-        if let StageSpec::Sequence { body, .. } = &mut empty {
-            body.clear();
-        }
-        let stages = vec![sequence("group", vec![exec("leaf", "true")]), empty];
-        for path in [
-            vec![],
-            vec![""],
-            vec!["missing"],
-            vec!["leaf"],
-            vec!["group", "missing"],
-            vec!["group", ""],
-            vec!["group", "leaf", "child"],
-            vec!["empty", "child"],
-        ] {
-            assert!(resolve(&stages, &path).is_err(), "path: {path:?}");
-        }
     }
 
     #[test]

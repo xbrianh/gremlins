@@ -1,7 +1,8 @@
 use crate::executor::state::contracts::ArtifactRead;
 use serde_json::Value;
 
-use super::Gremlin;
+use super::{Gremlin, RuntimeDefinition};
+use crate::definition::GremlinDefinition;
 use crate::executor::RunError;
 
 impl Gremlin {
@@ -13,12 +14,20 @@ impl Gremlin {
         self.clear_stale_active_invocations();
         crate::executor::accounting::journal::recover(self.state.clone()).await?;
         self.init_runtime(resume_from).await?;
-        if let Some(cursor) = &self.resume_cursor {
+        if resume_from.is_some() {
+            let cursor = self
+                .resume_cursor
+                .as_ref()
+                .ok_or_else(|| RunError::Message("missing planned start cursor".into()))?
+                .clone();
+            self.enter_cursor(&[], cursor)?;
+        } else if let Some(cursor) = &self.resume_cursor {
             let name = cursor["name"]
                 .as_str()
                 .ok_or_else(|| RunError::Message("invalid resume cursor".into()))?
                 .to_owned();
-            self.goto(&name);
+            self.goto(&name)
+                .map_err(|error| RunError::Message(error.to_string()))?;
         }
         Ok(())
     }
@@ -81,15 +90,24 @@ impl Gremlin {
     /// transient bootstrap failure — starts the whole sequence over instead of
     /// finding a half-built runtime it believes is finished.
     pub async fn init_runtime(&mut self, resume_from: Option<&str>) -> Result<(), RunError> {
-        let (loop_iter, resume_cursor) = self.read_runtime_position(resume_from)?;
-        // Apply goto before checking is_stub — a resume must position the
-        // cursor even when the definition is already loaded (e.g. test
-        // helpers that pre-seed a real definition).
-        if let Some(name) = resume_from {
-            self.goto(name);
-        }
-
+        let state = if resume_from.is_some() {
+            super::history::read_planning_state(self.state.as_ref())?
+        } else {
+            super::strict_checkpoint(self.state.as_ref())?
+        };
+        let (loop_iter, mut resume_cursor) = self.read_runtime_position(&state, resume_from)?;
+        let register_inputs = resume_cursor.is_none();
         if !self.is_stub() {
+            if let Some(path) = resume_from {
+                self.goto(path)
+                    .map_err(|error| RunError::Message(error.to_string()))?;
+                let RuntimeDefinition::Pipeline(definition) = &self.definition else {
+                    return Err(RunError::Message(
+                        "explicit stage start requires a pipeline tree; opaque provider accepted goto but exposes no tree".into(),
+                    ));
+                };
+                resume_cursor = Some(Self::plan_start_cursor(definition, &state, path).await?);
+            }
             if let Some(cursor) = &resume_cursor {
                 self.validate_resume_cursor(cursor)
                     .map_err(RunError::Message)?;
@@ -99,22 +117,32 @@ impl Gremlin {
             return Ok(());
         }
 
-        let definition = self.load_runtime_definition(resume_cursor.as_ref())?;
+        let mut definition = self.load_runtime_definition(resume_cursor.as_ref())?;
+        if let Some(path) = resume_from {
+            definition
+                .goto(path)
+                .map_err(|error| RunError::Message(error.to_string()))?;
+            let cursor = Self::plan_start_cursor(&definition, &state, path).await?;
+            definition
+                .validate_resume_cursor(&cursor)
+                .map_err(RunError::Message)?;
+            resume_cursor = Some(cursor);
+        }
         let scripts = self.materialize_scripts()?;
         let env = self
-            .resolve_runtime_inputs(definition.as_ref(), resume_cursor.is_none(), scripts.path())
+            .resolve_runtime_inputs(definition.as_ref(), register_inputs, scripts.path())
             .await?;
 
         self.scripts = Some(scripts);
-        self.install_runtime(definition, loop_iter, resume_cursor, resume_from, env);
+        self.install_runtime(definition, loop_iter, resume_cursor, env);
         Ok(())
     }
 
     fn read_runtime_position(
         &self,
+        state: &serde_json::Map<String, Value>,
         resume_from: Option<&str>,
     ) -> Result<(String, Option<Value>), RunError> {
-        let state = super::strict_checkpoint(self.state.as_ref())?;
         let loop_iter = match state.get("parallel_loop_iter") {
             Some(Value::String(scope)) if !scope.is_empty() => scope.clone(),
             None | Some(Value::Null)

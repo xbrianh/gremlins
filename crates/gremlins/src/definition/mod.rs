@@ -256,10 +256,11 @@ pub trait GremlinDefinition: Send + Sync {
     /// The filesystem path the definition was loaded from.
     fn path(&self) -> &Path;
 
-    /// Jump the cursor to a named top-level stage.
+    /// Position at the named stage or fail without changing the position.
     ///
-    /// If the name is not found, the cursor resets to position 0 (the start).
-    fn goto(&mut self, stage: &str);
+    /// Static definitions accept dot-separated paths and yield the path's root;
+    /// the executor owns the nested execution position.
+    fn goto(&mut self, stage: &str) -> Result<(), DefinitionError>;
 
     /// Return the next stage(s) to run.
     ///
@@ -375,7 +376,7 @@ impl GremlinDefinition for Box<dyn GremlinDefinition> {
         self.as_ref().path()
     }
 
-    fn goto(&mut self, stage: &str) {
+    fn goto(&mut self, stage: &str) -> Result<(), DefinitionError> {
         self.as_mut().goto(stage)
     }
 
@@ -445,7 +446,7 @@ impl GremlinDefinition for Box<dyn GremlinDefinition> {
 // DefinitionError
 // ---------------------------------------------------------------------------
 
-/// Errors that can arise from [`GremlinDefinition::next_stage`].
+/// Errors that can arise while positioning or advancing a definition.
 #[derive(Error, Debug)]
 pub enum DefinitionError {
     /// A schema-level problem (missing keys, type mismatches, etc.).
