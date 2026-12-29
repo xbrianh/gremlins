@@ -755,7 +755,7 @@ async fn committed_notification_follows_durable_projection_and_not_recovery() {
 }
 
 #[tokio::test]
-async fn accounting_write_failure_is_visible_and_sticky_at_flush() {
+async fn accounting_projection_recovers_at_flush() {
     let (dir, store) = seed(json!({}));
     let collector = AccountingCollector::start(
         "accounting-write-failure",
@@ -771,17 +771,70 @@ async fn accounting_write_failure_is_visible_and_sticky_at_flush() {
         &event.corr_id,
         EventKind::ModelCallUsage { usage: event.usage },
     );
-    let first = collector.flush().await.unwrap_err();
-    drop(blocked);
-    let second = collector.flush().await.unwrap_err();
-    let (AccountingError::Shared(first), AccountingError::Shared(second)) = (first, second) else {
-        panic!("failed barriers must retain a shared accounting cause");
-    };
-    assert!(Arc::ptr_eq(&first, &second));
-    assert!(matches!(first.as_ref(), AccountingError::Storage(_)));
+    assert!(collector.flush().await.is_err());
+    assert!(collector.flush().await.is_err());
     while let Ok(event) = receiver.try_recv() {
         assert!(!matches!(event.kind(), EventKind::UsageCommitted { .. }));
     }
+    drop(blocked);
+    collector.flush().await.unwrap();
+    assert_eq!(totals(&dir), json!({"prompt_tokens": 5, "turns": 1}));
+    assert_eq!(checkpoint_records(&dir), 1);
+    let notifications: Vec<_> = std::iter::from_fn(|| receiver.try_recv().ok())
+        .filter(|event| matches!(event.kind(), EventKind::UsageCommitted { .. }))
+        .collect();
+    assert_eq!(notifications.len(), 1);
+    assert_committed_snapshot(notifications[0].kind(), &dir);
+    collector.flush().await.unwrap();
+    assert!(receiver.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn accounting_append_recovers_before_new_usage_at_flush() {
+    let run = "accounting-append-recovery";
+    let (dir, store) = seed(json!({}));
+    let blocked = dir.block_log();
+    let collector = AccountingCollector::start(
+        run,
+        store.clone(),
+        RunLog::start(store, run.to_string(), None),
+    );
+    let (_subscriber, mut receiver) = crate::events::subscribe_run(run);
+    let first = record(run, "first-execution", "first", 5);
+    emit_corr_event(
+        &first.corr_id,
+        EventKind::ModelCallUsage { usage: first.usage },
+    );
+    assert!(collector.flush().await.is_err());
+    while let Ok(event) = receiver.try_recv() {
+        assert!(!matches!(event.kind(), EventKind::UsageCommitted { .. }));
+    }
+    drop(blocked);
+    let second = record(run, "second-execution", "second", 7);
+    emit_corr_event(
+        &second.corr_id,
+        EventKind::ModelCallUsage {
+            usage: second.usage,
+        },
+    );
+    collector.flush().await.unwrap();
+    let ledger = NativeJournal::load(dir.reopen())
+        .await
+        .unwrap()
+        .into_ledger();
+    assert_eq!(ledger.revision(), 2);
+    for (execution, tokens) in [("first-execution", 5), ("second-execution", 7)] {
+        let usage = ledger.totals(&[CorrId::new().with_run(run).with_stage_run_id(execution)]);
+        assert_eq!(usage.prompt_tokens, Some(tokens));
+        assert_eq!(usage.turns, Some(1));
+    }
+    assert_eq!(totals(&dir), json!({"prompt_tokens": 12, "turns": 2}));
+    let notifications = std::iter::from_fn(|| receiver.try_recv().ok())
+        .filter(|event| matches!(event.kind(), EventKind::UsageCommitted { .. }))
+        .count();
+    assert_eq!(notifications, 2);
+    collector.flush().await.unwrap();
+    assert!(receiver.try_recv().is_err());
 }
 
 #[tokio::test]

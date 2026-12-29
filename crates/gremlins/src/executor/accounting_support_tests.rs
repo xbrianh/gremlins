@@ -491,6 +491,11 @@ impl SeededLedger {
         crate::executor::state::obstruct(&self.key, StoredObject::Blob(USAGE_ROWS))
     }
 
+    #[must_use]
+    pub(in crate::executor) fn block_log(&self) -> Obstruction {
+        crate::executor::state::obstruct(&self.key, StoredObject::Blob(RUN_LOG))
+    }
+
     /// Summary, journal and rows: everything accounting projects.
     pub(crate) fn projections(&self) -> [Vec<u8>; 3] {
         [

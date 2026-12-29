@@ -235,7 +235,9 @@ impl NativeJournal {
         replacements.push(CheckpointReplacement::new(USAGE_ROWS, prepared.rows));
         loop {
             let snapshot = Self::read_checkpoint(store).await?;
-            let mut candidate = snapshot.decode_object()?;
+            let mut candidate = snapshot
+                .decode_object()
+                .map_err(|error| AccountingError::Other(error.to_string()))?;
             candidate.insert("token_usage".into(), prepared.totals.clone());
             candidate.insert("usage_revision".into(), Value::from(prepared.revision));
             let bytes = serde_json::to_vec(&candidate)?;
