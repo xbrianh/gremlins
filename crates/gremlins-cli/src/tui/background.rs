@@ -256,7 +256,7 @@ mod tests {
     use ratatui::backend::TestBackend;
 
     fn fixture() -> (App, LiveArea<TestBackend>) {
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         app.set_chat_run_id("home".into());
         app.selected_target = app.session_chat_target();
         let mut live = LiveArea::with_backend(TestBackend::new(100, 24), 100, 24);
@@ -305,7 +305,7 @@ mod tests {
 
     #[test]
     fn startup_refresh_is_due_without_a_chat_run_and_deferred_during_recreation() {
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         app.chat_run_id = None;
         app.session_recreating = true;
         assert!(take_refresh_request(&mut app).is_none());

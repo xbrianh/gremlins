@@ -396,7 +396,7 @@ mod tests {
 
     #[test]
     fn log_lines_show_only_warn_and_error_without_ending_turn() {
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         let target = app.session_chat_target();
         app.conversations.begin_session_chat_turn("current".into());
         app.set_conversation_status(target.clone(), ConversationStatus::Running);
@@ -433,7 +433,7 @@ mod tests {
 
     #[test]
     fn log_lines_keep_turn_isolation_and_background_ownership() {
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         let target = app.session_chat_target();
         app.conversations.begin_session_chat_turn("current".into());
         let mut live = LiveArea::with_backend(TestBackend::new(80, 24), 80, 24);

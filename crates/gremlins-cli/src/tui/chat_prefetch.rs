@@ -24,6 +24,7 @@ const MAX_BLOCK_BYTES: usize = 2000;
 
 /// Maximum bytes per matcher section body (before the section header).
 const MAX_PER_MATCHER_BYTES: usize = 800;
+const MAX_GREMLIN_LINE_BYTES: usize = 240;
 
 const MAX_GREMLIN_IDS: usize = 3;
 const MAX_DEFINITION_NAMES: usize = 3;
@@ -101,8 +102,7 @@ fn prefetch_gremlins(text: &str, deadline: Instant) -> Option<String> {
             None => continue,
         };
         let line = format!("{id}: {}", format_attempt_summary(&summary));
-        // Cap each individual line at ~200 chars just in case
-        lines.push(cap_bytes(line, 240));
+        lines.push(cap_bytes(line, MAX_GREMLIN_LINE_BYTES));
     }
 
     if lines.is_empty() {

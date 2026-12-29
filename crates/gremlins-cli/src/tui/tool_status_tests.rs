@@ -104,7 +104,7 @@ fn tool_status_is_painted_across_session_execution_and_inline_watch() {
             ("failed", DEFAULT_THEME.danger),
             ("succeeded", DEFAULT_THEME.subtle),
         ] {
-            let mut app = App::new();
+            let mut app = App::new("test-project".to_owned());
             let mut live = LiveArea::with_backend(TestBackend::new(100, 40), 100, 40);
             match path {
                 DrawingPath::SessionChat => {

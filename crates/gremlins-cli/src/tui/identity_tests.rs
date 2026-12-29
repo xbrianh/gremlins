@@ -65,7 +65,7 @@ fn identity_event(
 #[test]
 fn reserved_identity_and_acknowledgments_preserve_turn_ownership() {
     for completed in [false, true] {
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         let id = app.chat_run_id.as_deref().expect("preinstall identity");
         assert!(!id.is_empty());
         let original = identity_target(id);
@@ -104,7 +104,7 @@ fn reserved_identity_and_acknowledgments_preserve_turn_ownership() {
 
 #[test]
 fn aggregate_inline_watch_routes_child_frames_by_subscription() {
-    let mut app = App::new();
+    let mut app = App::new("test-project".to_owned());
     let mut live = identity_live_area(&app);
     app.watch_following = Some("pipeline-root".into());
     live.show_runs();
@@ -117,7 +117,7 @@ fn aggregate_inline_watch_routes_child_frames_by_subscription() {
 
 #[test]
 fn stale_completion_and_failure_preserve_current_turn_then_failure_retires_it() {
-    let mut app = App::new();
+    let mut app = App::new("test-project".to_owned());
     let target = app.session_chat_target();
     let mut live = identity_live_area(&app);
     app.conversations.begin_session_chat_turn("earlier".into());
@@ -175,7 +175,7 @@ fn stale_completion_and_failure_preserve_current_turn_then_failure_retires_it() 
 
 #[test]
 fn reset_preserves_background_attachment() {
-    let mut app = App::new();
+    let mut app = App::new("test-project".to_owned());
     let mut live = identity_live_area(&app);
     let mut attachment = crate::tui::Attachment {
         target: Some(identity_target("background")),
@@ -195,7 +195,7 @@ fn reset_preserves_background_attachment() {
 #[test]
 fn migration_collisions_preserve_drafts_and_rekey_only_session_state() {
     for selected in ["source", "destination", "other"] {
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         let source = app.session_chat_target();
         let destination = identity_target("replacement");
         let mut live = identity_live_area(&app);
@@ -280,7 +280,7 @@ fn migration_collisions_preserve_drafts_and_rekey_only_session_state() {
 
 #[test]
 fn parked_chat_model_reply_is_restored_on_conversation_selection() {
-    let mut app = App::new();
+    let mut app = App::new("test-project".to_owned());
     let session = app.session_chat_target();
     let other = identity_target("other");
     let mut live = identity_live_area(&app);

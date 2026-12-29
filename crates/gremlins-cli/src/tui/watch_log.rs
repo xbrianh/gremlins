@@ -191,12 +191,8 @@ impl WatchLog {
         self.selection = selection.clone();
         live.clear_watch_stream();
         self.body_height = super::screen_app::watch_body_height(live, app);
-        if selection.is_some() {
-            // Never show the previous row's output under the new row's header.
-            live.clear_watch_stream();
-            live.push_watch_line("loading…".into());
-        }
         if let Some(selection) = selection {
+            live.push_watch_line("loading…".into());
             let body_height = self.body_height;
             let cancelled = self.cancelled.clone();
             self.launch(move || selection.start_cancellable(body_height, cancelled));
@@ -357,7 +353,7 @@ mod tests {
     }
 
     fn fixture() -> (App, TestArea) {
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         app.on_run_started("R".into(), "saved".into(), String::new());
         app.show_runs();
         app.watch_selection = Some("R".into());
@@ -844,7 +840,7 @@ mod tests {
     fn sandbox_session_preview_waits_for_registration() {
         sandbox("sandbox_session_preview_waits_for_registration", || {
             tokio::runtime::Runtime::new().unwrap().block_on(async {
-                let mut app = App::new();
+                let mut app = App::new("test-project".to_owned());
                 app.set_chat_run_id("R".into());
                 app.show_runs();
                 let mut live = LiveArea::with_backend(TestBackend::new(160, 45), 160, 45);

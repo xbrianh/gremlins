@@ -30,7 +30,7 @@ fn boundary(path: &str, invocation: &str, seconds: i64, active: bool) -> Value {
 }
 
 fn fixture(loaded: bool) -> (App, LiveArea<TestBackend>) {
-    let mut app = App::new();
+    let mut app = App::new("test-project".to_owned());
     app.on_run_started(RUN.into(), "saved".into(), String::new());
     app.show_runs();
     app.watch_selection = Some(RUN.into());
@@ -235,7 +235,7 @@ async fn resumed_watch_keeps_selection_and_receives_new_attempts() {
                 .event(SessionEvent::SubscriptionCompleted { id: renewed })
                 .await;
             assert!(coordinator.app.watch_tree.is_some());
-            assert!(handle_esc_reset(
+            assert!(handle_ctrl_c_first_press_reset(
                 &mut coordinator.app,
                 &mut coordinator.live,
                 &coordinator.session,

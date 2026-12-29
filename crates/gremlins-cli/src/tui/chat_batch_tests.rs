@@ -5,7 +5,7 @@ use ratatui::backend::TestBackend;
 
 #[test]
 fn queued_home_output_preserves_transcript_order() {
-    let mut app = App::new();
+    let mut app = App::new("test-project".to_owned());
     let original = app.session_chat_target();
     app.conversations.begin_session_chat_turn("current".into());
     app.set_conversation_status(original, ConversationStatus::Running);

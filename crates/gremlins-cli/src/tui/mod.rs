@@ -981,10 +981,6 @@ fn dispatch_character_key(app: &mut App, key: &crossterm::event::KeyEvent) -> Ch
     CharacterKeyAction::InputChanged
 }
 
-fn move_watch_cursor(app: &mut App, delta: i32) {
-    app.watch_cursor_move(delta);
-}
-
 /// Close the watch stream pane: release the follow socket and clear the log tail.
 fn close_watch_follow<B: ratatui::backend::Backend>(
     app: &mut App,
@@ -1020,8 +1016,6 @@ fn handle_store_result<B: ratatui::backend::Backend>(
     status_reads: &mut store_queries::StatusReads,
     watch_seeds: &mut watch_seed::WatchSeeds,
 ) {
-    // Apply results before completing the read: completion may advance the
-    // generation for a queued usage refresh, invalidating this accepted result.
     match event {
         store_queries::ResultEvent::Snapshot { generation, runs } => {
             store_queries::prepare_initial_snapshot(
@@ -1053,10 +1047,9 @@ fn handle_store_result<B: ratatui::backend::Backend>(
         }
         store_queries::ResultEvent::ActiveInvocations {
             request,
-            selector,
             executions,
         } => {
-            if watch_seeds.apply(&mut app.live_executions, request, &selector, executions) {
+            if watch_seeds.apply(&mut app.live_executions, request, executions) {
                 app.ensure_watch_selection();
             }
         }
@@ -1450,34 +1443,18 @@ fn hard_cancel_active_turn<B: ratatui::backend::Backend>(
     clear_active_turn_ui(app, live_area);
 }
 
-/// Run the shared Esc / first-Ctrl+C reset path.
-/// Ordering is deliberate: an open watch stream pane closes first, then any
-/// full-screen view returns to chat, then the main input bar is cleared and
-/// any in-flight chat turn is cancelled.
-///
-/// Returns `true` when a screen was exited or a watch pane was closed, in
-/// which case the caller should `continue` the event loop immediately; the
-/// clear/cancel path returns `false` and falls through, exactly as the
-/// original Esc arm did.
-fn handle_esc_reset<B: ratatui::backend::Backend>(
+/// Dismiss a layer or clear the input on the first Ctrl+C press.
+fn handle_ctrl_c_first_press_reset<B: ratatui::backend::Backend>(
     app: &mut App,
     live_area: &mut LiveArea<B>,
     session: &Arc<DaemonSession>,
     watch_follow: &mut WatchFollow,
 ) -> bool {
-    // Note: Esc only clears the ephemeral tool slot when it actually cancels
-    // an in-flight turn (via `clear_current_turn` below). Clearing it up
-    // front was wrong: Esc on the Runs screen (closing a pane or returning
-    // to chat) while a turn streams in the background must not wipe that
-    // turn's live tool streams.
+    // Dismissing a layer must preserve a background turn's live tool streams.
     if dismiss_non_chat_layer(app, live_area, session, watch_follow) {
         return true;
     }
 
-    // Idle Esc is now handled by the event-loop-level routing (it is inert
-    // when no turn is active). This path is only reached for the idle
-    // Ctrl+C first-press fall-through; clear the prompt to match the
-    // historical behaviour.
     app.clear_input();
     app.input_cursor = 0;
     app.clear_completion();
@@ -1830,10 +1807,8 @@ pub async fn run() -> Result<(), RunError> {
         if stderr_redirected {
             // The operator's stderr may itself have been redirected before
             // launch (for example `gremlins 2>/dev/null`), so restoring fd 2
-            // is not enough to make the error visible. Issue #1951 requires
-            // these fatal event-loop/daemon errors on stdout after the
-            // terminal is restored. The CLI exits nonzero without printing
-            // this message again.
+            // is not enough to make the error visible. Print fatal errors on
+            // stdout after restoring the terminal.
             println!("gremlins: {e}");
             return Err(RunError::Reported);
         }
@@ -1970,6 +1945,10 @@ struct LoopIo {
 }
 
 async fn run_app(live_area: &mut LiveArea) -> io::Result<()> {
+    let project_name = gremlins::config::project_root()
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "?".to_string());
     let mut session = crate::daemon_client::DaemonSession::connect(true)
         .await
         .map_err(|e| io::Error::new(io::ErrorKind::NotConnected, e))?;
@@ -1980,6 +1959,7 @@ async fn run_app(live_area: &mut LiveArea) -> io::Result<()> {
     spawn_terminal_reader(reader, ct_tx);
     run_app_loop(
         live_area,
+        project_name,
         LoopIo {
             session,
             events,
@@ -1993,16 +1973,18 @@ async fn run_app(live_area: &mut LiveArea) -> io::Result<()> {
 
 async fn run_app_loop<B: ratatui::backend::Backend>(
     live_area: &mut LiveArea<B>,
+    project_name: String,
     mut io: LoopIo,
     resize: fn(&mut LiveArea<B>, u16, u16) -> io::Result<()>,
 ) -> io::Result<()> {
-    let result = run_app_loop_inner(live_area, &mut io, resize).await;
+    let result = run_app_loop_inner(live_area, project_name, &mut io, resize).await;
     io.session.close().await;
     result
 }
 
 async fn run_app_loop_inner<B: ratatui::backend::Backend>(
     live_area: &mut LiveArea<B>,
+    project_name: String,
     io: &mut LoopIo,
     resize: fn(&mut LiveArea<B>, u16, u16) -> io::Result<()>,
 ) -> io::Result<()> {
@@ -2013,13 +1995,12 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
         suspend_handle,
     } = io;
     let client = Arc::clone(session);
-    let mut app = App::new();
+    let mut app = App::new(project_name);
 
     // Seed the in-memory history from the persisted file before the event
     // loop starts, so Up/Down recall survives a TUI restart.
     app.input_history = load_history();
 
-    // ── Connect to the daemon socket ──────────────────────────────
     install_session_chat(&mut app, session).await;
 
     // ── Initial state snapshot ────────────────────────────────────
@@ -2040,7 +2021,6 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
     frame_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // Dedicated follow for the inline watch stream pane.
     let mut watch_follow = WatchFollow::default();
-    // A navigation shortcut must not replace the very draft being parked.
     let mut attachment = Attachment::default();
     let mut watch_seeds = watch_seed::WatchSeeds::default();
 
@@ -2148,7 +2128,6 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                                 // Already searching: cycle to next (older) match.
                                 app.search_next();
                             } else {
-                                // Enter search mode.
                                 app.enter_search();
                             }
                             live_area.ensure_input_cursor_visible(
@@ -2220,10 +2199,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                             if log_follow.take().is_some() {
                                 continue;
                             }
-                            // First press (or an expired previous press): reset
-                            // exactly like Esc. The one-second quit window is
-                            // already armed by `ctrl_c_should_quit`.
-                            if handle_esc_reset(
+                            if handle_ctrl_c_first_press_reset(
                                 &mut app,
                                 live_area,
                                 session,
@@ -2824,14 +2800,14 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                                 && app.screen == Screen::Runs =>
                         {
                             if let Some(view) = live_area.runs_view_mut() { view.release_jump_window(); }
-                            move_watch_cursor(&mut app, 1);
+                            app.watch_cursor_move(1);
                         }
                         KeyCode::Char('k')
                             if key.modifiers.is_empty()
                                 && app.screen == Screen::Runs =>
                         {
                             if let Some(view) = live_area.runs_view_mut() { view.release_jump_window(); }
-                            move_watch_cursor(&mut app, -1);
+                            app.watch_cursor_move(-1);
                         }
                         KeyCode::Char('s')
                             if key.modifiers.is_empty()
@@ -2899,7 +2875,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                             }
                             if app.screen == Screen::Runs {
                                 if let Some(view) = live_area.runs_view_mut() { view.release_jump_window(); }
-                                move_watch_cursor(&mut app, -1);
+                                app.watch_cursor_move(-1);
                             } else if app.screen.is_chat() {
                                 if let Some(entry) = app.history_up().map(|s| s.to_string()) {
                                     app.replace_input(&entry);
@@ -2919,7 +2895,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                             }
                             if app.screen == Screen::Runs {
                                 if let Some(view) = live_area.runs_view_mut() { view.release_jump_window(); }
-                                move_watch_cursor(&mut app, 1);
+                                app.watch_cursor_move(1);
                             } else if app.screen.is_chat() && app.history_cursor.is_some() {
                                 let entry = app.history_down().unwrap_or("").to_string();
                                 app.replace_input(&entry);
@@ -3273,7 +3249,7 @@ mod attachment_tests {
     type TestArea = LiveArea<ratatui::backend::TestBackend>;
 
     fn passive_fixture() -> (App, TestArea, Attachment, Target) {
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         let mut live = LiveArea::with_backend(ratatui::backend::TestBackend::new(100, 40), 100, 40);
         let target = Target::from_run("run");
         screen_app::select_conversation(&mut live, &mut app, target.clone());
@@ -3286,7 +3262,7 @@ mod attachment_tests {
 
     #[test]
     fn subscription_batch_updates_pending_without_rendering_records() {
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         let mut live = LiveArea::with_backend(ratatui::backend::TestBackend::new(100, 40), 100, 40);
         app.show_runs();
         live.show_runs();
@@ -3561,7 +3537,7 @@ mod attachment_tests {
 
     #[test]
     fn exact_agent_selection_pins_native_address_but_exec_does_not() {
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         let mut attachment = Attachment::default();
         let mut execution = app::LiveExecution {
             run_id: "run".into(),
@@ -3978,7 +3954,7 @@ mod tests {
 
         let (session, mut requests) = DaemonSession::with_captured_chat_requests();
         let session = Arc::new(session);
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         app.set_chat_run_id(session.chat_run_id().await);
         let mut live = LiveArea::with_backend(TestBackend::new(120, 24), 120, 24);
         let target = app.session_chat_target();
@@ -4028,7 +4004,7 @@ mod tests {
 
         let (session, mut requests) = DaemonSession::with_captured_chat_requests();
         let session = Arc::new(session);
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         app.set_chat_run_id(session.chat_run_id().await);
         let mut live = LiveArea::with_backend(TestBackend::new(120, 24), 120, 24);
         let target = app.session_chat_target();
@@ -4392,7 +4368,7 @@ mod tests {
         use super::{finish_session_chat_request, LiveArea, Target};
         use ratatui::backend::TestBackend;
 
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         let mut area = LiveArea::with_backend(TestBackend::new(80, 24), 80, 24);
         app.active_request = true;
         let stage = Target::invocation("pipeline", "review", "review-turn");
@@ -4419,7 +4395,7 @@ mod tests {
         let now = Instant::now();
         assert_eq!(interrupt.press(now), InterruptAction::SendSoft);
         interrupt.ended_turn = Some("old turn".into());
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         app.selected_target = Target::from_run("pipeline");
         interrupt.disarm_if_stale(&app, now);
         assert!(interrupt.ended_turn.is_none());
@@ -4432,7 +4408,7 @@ mod tests {
         use super::{selected_session_chat_turn_active, ComposerAction, Target};
         use crate::daemon_client::Execution;
 
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         app.conversations
             .begin_session_chat_turn("session-chat-turn".into());
         let target = Target::invocation("pipeline", "review", "review-turn");
@@ -4463,7 +4439,7 @@ mod tests {
     fn composer_and_interrupts_use_session_chat_owner_not_display_state() {
         use super::selected_session_chat_turn_active;
 
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         app.conversations
             .begin_session_chat_turn("session-chat-turn".into());
         for active in [false, true] {
@@ -4481,7 +4457,7 @@ mod tests {
         use crate::daemon_client::Execution;
         use ratatui::backend::TestBackend;
 
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         let mut area = LiveArea::with_backend(TestBackend::new(80, 24), 80, 24);
         app.conversations.begin_session_chat_turn("old".into());
         let execution = |turn: &str, nonce| Execution {
@@ -4578,7 +4554,7 @@ mod tests {
 
     #[test]
     fn watch_key_actions_follow_screen_selection_and_search_state() {
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         assert_eq!(watch_key_action(&app), WatchKeyAction::EnterRuns);
         app.screen = Screen::Runs;
         assert_eq!(watch_key_action(&app), WatchKeyAction::ExitToChat);

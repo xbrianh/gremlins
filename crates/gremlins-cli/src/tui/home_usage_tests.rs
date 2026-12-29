@@ -73,7 +73,7 @@ struct Home {
 
 impl Home {
     fn idle() -> Self {
-        let app = App::new();
+        let app = App::new("test-project".to_owned());
         let mut live = LiveArea::with_backend(TestBackend::new(120, 24), 120, 24);
         screen_app::sync_app_state(&mut live, &app);
         Self {

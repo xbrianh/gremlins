@@ -10,7 +10,7 @@ use ratatui::backend::TestBackend;
 use serde_json::{json, Value};
 
 fn fixture() -> (App, LiveArea<TestBackend>) {
-    let mut app = App::new();
+    let mut app = App::new("test-project".to_owned());
     app.set_chat_run_id("home".into());
     app.selected_target = app.session_chat_target();
     let mut live = LiveArea::with_backend(TestBackend::new(100, 24), 100, 24);

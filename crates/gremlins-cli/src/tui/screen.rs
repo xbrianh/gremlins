@@ -1757,7 +1757,7 @@ mod tests {
     fn command_tooltip_frames_restore_chat_and_never_enter_scrollback() {
         use crate::tui::render_context::TooltipRow;
 
-        let app = App::new();
+        let app = App::new("test-project".to_owned());
         let mut ctx = render_context(&app, "0");
         let rows: Vec<_> = (0..9)
             .map(|index| TooltipRow {
@@ -1825,7 +1825,7 @@ mod tests {
             (41, 18, false),
         ] {
             for status in ["running", "done", "error"] {
-                let mut app = App::new();
+                let mut app = App::new("test-project".to_owned());
                 app.on_run_started("long-run-identity".into(), "saved".into(), String::new());
                 app.show_runs();
                 app.watch_following = following.then(|| "long-run-identity".into());
@@ -1869,7 +1869,7 @@ mod tests {
 
     #[test]
     fn watch_body_measurement_is_zero_without_a_visible_stream() {
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         let live = LiveArea::with_backend(TestBackend::new(81, 24), 81, 24);
         app.watch_following = Some("run".into());
         assert_eq!(crate::tui::screen_app::watch_body_height(&live, &app), 0);
@@ -1978,7 +1978,7 @@ mod tests {
     /// Create a LiveArea<TestBackend> with the given dimensions.
     fn chat_test_area(cols: u16, rows: u16) -> (LiveArea<TestBackend>, App) {
         let live = new_live(cols, rows);
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         app.project_name = "gremlins".to_string();
         (live, app)
     }
@@ -2004,7 +2004,7 @@ mod tests {
 
     #[test]
     fn watch_snapshot_table_jumps_retain_run_window() {
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         for id in ["0", "a", "b", "c", "d", "e", "f"] {
             app.active_runs.insert(id.into(), ActiveRun::new("running"));
         }
@@ -2050,7 +2050,7 @@ mod tests {
 
     #[test]
     fn watch_snapshot_clipping_run_rows_and_height_changes() {
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         app.active_runs
             .insert("listed".into(), ActiveRun::new("running"));
         for attempt in ["one", "two"] {
@@ -2120,7 +2120,7 @@ mod tests {
     #[test]
     fn watch_snapshot_tree_jumps_pin_both_pane_widths() {
         use crate::tui::stage_tree::RowKey;
-        let app = App::new();
+        let app = App::new("test-project".to_owned());
         // Width one exercises the tree-only fallback; wide Watch splits tree/log.
         for width in [1, 480] {
             let mut tree = scrolling_tree();
@@ -2181,7 +2181,7 @@ mod tests {
 
     #[test]
     fn following_composes_tree_instead_of_run_table() {
-        let app = App::new();
+        let app = App::new("test-project".to_owned());
         let tree = crate::tui::stage_tree::StageTree::new("root".into());
         let mut ctx = render_context(&app, "0");
         ctx.watch_following = Some("root");
@@ -2239,7 +2239,7 @@ mod tests {
 
     #[test]
     fn run_list_previews_output_at_its_natural_width() {
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         app.chat_run_id = None;
         app.on_run_started("run-A".into(), "saved".into(), String::new());
         app.show_runs();
@@ -2339,7 +2339,7 @@ mod tests {
 
     #[test]
     fn tree_layouts_pin_headers_and_keep_last_selection_visible_at_small_heights() {
-        let app = App::new();
+        let app = App::new("test-project".to_owned());
         let tree = scrolling_tree();
         let mut ctx = render_context(&app, "0");
         ctx.watch_tree = Some(&tree);
@@ -2392,7 +2392,7 @@ mod tests {
         use gremlins::executor::gremlin::RunUsage;
         use unicode_width::UnicodeWidthStr;
 
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         let mut run = ActiveRun::new("running");
         run.stage = "stage9".into();
         app.active_runs.insert("root".into(), run);
@@ -2495,7 +2495,7 @@ mod tests {
 
     #[test]
     fn tree_usage_labels_follow_pane_width_not_terminal_width() {
-        let app = App::new();
+        let app = App::new("test-project".to_owned());
         let tree = scrolling_tree();
         let mut ctx = render_context(&app, "0");
         ctx.watch_tree = Some(&tree);
@@ -2531,7 +2531,7 @@ mod tests {
 
     #[test]
     fn render_context_running_flag_tracks_daemon_run_status() {
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         assert!(!render_context(&app, "0").has_running_runs);
 
         app.active_runs.insert("run".into(), ActiveRun::new("done"));
@@ -2552,7 +2552,7 @@ mod tests {
     #[test]
     fn selected_identity_survives_missing_metadata_and_follow_failure() {
         use crate::tui::app::Target;
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         app.migrate_chat_run_id("reserved-chat".into());
         let mut live = new_live(160, 20);
         compose(&mut live, &app, None).unwrap();
@@ -2589,7 +2589,7 @@ mod tests {
     #[test]
     fn watch_identity_tracks_selection_not_inline_preview_and_replacements() {
         use crate::tui::app::Target;
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         app.migrate_chat_run_id("chat-a".into());
         let mut live = new_live(120, 24);
         let mut run = ActiveRun::new("running");
@@ -2650,7 +2650,7 @@ mod tests {
         use crate::tui::app::{ConversationStatus, Target};
 
         for background in [false, true] {
-            let mut app = App::new();
+            let mut app = App::new("test-project".to_owned());
             let mut live = new_live(80, 24);
             let old = app.session_chat_target();
             let new = Target::from_run("identified");
@@ -2728,7 +2728,7 @@ mod tests {
         ] {
             for bus_first in [true, false] {
                 let mut live = new_live(100, 24);
-                let mut app = App::new();
+                let mut app = App::new("test-project".to_owned());
                 select_conversation(&mut live, &mut app, target.clone());
                 identity_draft(&mut app, "visible draft", 4);
                 if bus_first {
@@ -2771,7 +2771,7 @@ mod tests {
 
         for bus_first in [true, false] {
             let mut live = new_live(100, 24);
-            let mut app = App::new();
+            let mut app = App::new("test-project".to_owned());
             let origin = Target::invocation("run", "review", "original");
             let successor = Target::invocation("run", "review", "successor");
             select_conversation(&mut live, &mut app, origin.clone());
@@ -2817,7 +2817,7 @@ mod tests {
         use crate::tui::app::{LiveExecution, Target};
 
         let mut live = new_live(90, 20);
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         let selector = Target::from_run("run");
         let invocation = |index: usize| Target::invocation("run", "review", index.to_string());
         let execution = LiveExecution {
@@ -2900,7 +2900,7 @@ mod tests {
 
         for success in [true, false] {
             let mut live = new_live(90, 20);
-            let mut app = App::new();
+            let mut app = App::new("test-project".to_owned());
             let session_chat = app.session_chat_target();
             app.conversations.set_execution(
                 session_chat.clone(),
@@ -2964,7 +2964,7 @@ mod tests {
         use crate::tui::app::{ComposerAction, Target};
         for success in [true, false] {
             let mut live = new_live(90, 20);
-            let mut app = App::new();
+            let mut app = App::new("test-project".to_owned());
             app.active_request = true;
             let session_chat = app.session_chat_target();
             app.conversations.set_execution(
@@ -3040,7 +3040,7 @@ mod tests {
         use crate::tui::app::Target;
 
         let mut live = new_live(90, 24);
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         let stage = Target::invocation("pipeline", "review", "original");
         live.submit_prompt("session_chat prompt".into());
         live.with_target_transcript(&app.selected_target, |transcript, _| {
@@ -3079,7 +3079,7 @@ mod tests {
         for (width, prompt, expected) in
             [(2, "abc", "»abc"), (3, "abc", "»abc"), (4, "界a", "»界a")]
         {
-            let app = App::new();
+            let app = App::new("test-project".to_owned());
             let ctx = render_context(&app, "0");
             let mut transcript = TranscriptWidget::new();
             transcript.submit_prompt(prompt.into());
@@ -3211,7 +3211,7 @@ mod tests {
     #[test]
     fn live_tool_output_never_reaches_scrollback() {
         let mut live = new_live(40, 8);
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         app.project_name = "gremlins".to_string();
 
         for i in 0..10 {
@@ -3775,7 +3775,7 @@ mod tests {
         // turn's reasoning never becomes part of the next turn's transcript.
         live_area.submit_prompt("second".to_string());
 
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         app.project_name = "gremlins".to_string();
         compose(&mut live_area, &app, None).unwrap();
 
@@ -3791,7 +3791,7 @@ mod tests {
     #[test]
     fn runs_screen_occludes_chat_and_switches_back() {
         let mut live = new_live(80, 24);
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         app.project_name = "gremlins".to_string();
 
         app.active_runs.insert(
@@ -4077,7 +4077,7 @@ mod tests {
     /// Creates a chat live area and an app with one gremlin with the given status.
     fn setup_watch_test(cols: u16, rows: u16, status: &str) -> (LiveArea<TestBackend>, App) {
         let live = new_live(cols, rows);
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         app.project_name = "gremlins".to_string();
         app.active_runs.insert(
             "g1".to_string(),
@@ -4228,7 +4228,7 @@ mod tests {
     #[test]
     fn empty_watch_table_renders_empty_state() {
         let mut live = new_live(40, 8);
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         app.chat_run_id = None;
 
         app.screen = Screen::Runs;
@@ -4245,7 +4245,7 @@ mod tests {
     #[test]
     fn reserved_session_chat_renders_before_registration_without_duplicate_rows() {
         let mut live = new_live(160, 20);
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         let id = "reserved-session-chat";
         app.set_chat_run_id(id.into());
         app.show_runs();
@@ -4269,7 +4269,7 @@ mod tests {
     fn watch_table_cumulative_metrics_align_wide_narrow_and_restored() {
         use unicode_width::UnicodeWidthStr;
 
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         app.chat_run_id = None;
         let stage = "構築🦀e\u{301}長いステージ".repeat(3);
         for (id, started_at, prompt, cached, output, reasoning, turns) in [

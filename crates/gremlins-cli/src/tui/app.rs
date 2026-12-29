@@ -188,12 +188,7 @@ impl Screen {
 }
 
 impl App {
-    pub fn new() -> Self {
-        let project_name = gremlins::config::project_root()
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| "?".to_string());
-
+    pub fn new(project_name: String) -> Self {
         Self {
             input: InputBuffer::new(),
             input_cursor: 0,
@@ -600,8 +595,8 @@ impl App {
                 .get(b)
                 .map(|r| r.status.as_str())
                 .unwrap_or_default();
-            let running = |s: &str| s != "running";
-            running(ra).cmp(&running(rb)).then_with(|| a.cmp(b))
+            let not_running = |s: &str| s != "running";
+            not_running(ra).cmp(&not_running(rb)).then_with(|| a.cmp(b))
         });
         let mut rows: Vec<String> = watch_run_preorder(&ids).into_iter().cloned().collect();
         let mut orphans: Vec<String> = self.temporary_sources().map(str::to_owned).collect();
@@ -1194,7 +1189,7 @@ impl App {
 mod tests {
     #[test]
     fn hidden_tooltip_stays_hidden_until_command_word_changes() {
-        let mut app = super::App::new();
+        let mut app = super::App::new("test-project".to_owned());
         app.skills.push(super::SkillEntry {
             name: "roll".into(),
             argument_hint: None,
@@ -1223,7 +1218,7 @@ mod tests {
 
     #[test]
     fn tooltip_is_only_visible_in_chat_outside_history_search() {
-        let mut app = super::App::new();
+        let mut app = super::App::new("test-project".to_owned());
         app.replace_input("/quit");
         app.reset_cursor_to_end();
         assert!(!app.hide_tooltip());
@@ -1244,7 +1239,7 @@ mod tests {
 
     #[test]
     fn removal_retains_unrevisioned_measured_usage_and_unrelated_updates_preserve_it() {
-        let mut app = super::App::new();
+        let mut app = super::App::new("test-project".to_owned());
         app.set_chat_run_id("chat".into());
         app.active_runs.insert(
             "chat".into(),
@@ -1321,7 +1316,7 @@ mod tests {
     #[test]
     fn typed_listing_merges_usage_and_preserves_missing_fields() {
         use gremlins::executor::gremlin::RunUsage;
-        let mut app = super::App::new();
+        let mut app = super::App::new("test-project".to_owned());
         app.project_name = "fallback".into();
         let mut listing = listing();
         listing.view.status = "running".into();
@@ -1370,7 +1365,7 @@ mod tests {
     #[test]
     fn listing_revision_guard_only_rejects_usage() {
         use gremlins::executor::gremlin::RunUsage;
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         let mut listing = listing();
         app.upsert_run_from_listing(&listing);
         app.active_runs
@@ -1424,7 +1419,7 @@ mod tests {
 
     #[test]
     fn typed_listing_defaults_unknown_usage_and_falls_back_to_app_project() {
-        let mut app = super::App::new();
+        let mut app = super::App::new("test-project".to_owned());
         app.project_name = "fallback".into();
         let mut listing = listing();
         app.upsert_run_from_listing(&listing);
@@ -1455,7 +1450,7 @@ mod tests {
 
     #[test]
     fn lifecycle_boundaries_allow_restart_after_end() {
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         for active in [true, false, true, false] {
             app.observe_lifecycle_frame(&boundary("turn", active));
             assert_eq!(app.live_executions.len(), usize::from(active));
@@ -1464,7 +1459,7 @@ mod tests {
 
     #[test]
     fn pipeline_metadata_never_mutates_liveness() {
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         app.observe_lifecycle_frame(&boundary("turn", true));
         let rows = app.watch_ids();
         let execution = app.live_executions.values().next().unwrap().clone();
@@ -1486,7 +1481,7 @@ mod tests {
 
     #[test]
     fn reserved_session_chat_run_is_listed_once_and_selects_aggregate() {
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         app.set_chat_run_id("run".into());
         app.active_runs.insert("z".into(), ActiveRun::new("done"));
         app.show_runs();
@@ -1523,7 +1518,7 @@ mod tests {
 
     #[test]
     fn chat_run_setter_updates_routing_without_stealing_selection_or_draft() {
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         let initial = Target::from_run(super::PENDING_SESSION_ID);
         assert_eq!(app.session_chat_target(), initial);
         assert!(app.is_session_chat(&initial));
@@ -1558,7 +1553,7 @@ mod tests {
     #[test]
     fn conversation_status_persists_independently_per_target() {
         use super::{App, ConversationStatus as Status, Target};
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         let a = Target::from_run("a");
         let b = Target::invocation("b", "exec", "original");
         assert_eq!(app.conversation_status(&a), Status::ReadOnly);
@@ -1580,7 +1575,7 @@ mod tests {
     #[test]
     fn session_chat_status_defaults_to_request_state_and_accepts_explicit_updates() {
         use super::{App, ConversationStatus as Status, Target};
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         let target = app.session_chat_target();
         assert_eq!(app.conversation_status(&target), Status::Idle);
         app.active_request = true;
@@ -1598,7 +1593,7 @@ mod tests {
 
     #[test]
     fn newer_parked_edit_survives_a_successful_session_chat_receipt() {
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         app.conversations.set_execution(
             app.session_chat_target(),
             Some(Execution {
@@ -1627,7 +1622,7 @@ mod tests {
 
     #[test]
     fn cancel_search_preserves_completed_path_in_submission() {
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         let target = Target::invocation("run", "review", "invocation");
         app.select_composer(target.clone());
         app.conversations.set_execution(
@@ -1666,7 +1661,7 @@ mod tests {
 
     #[test]
     fn cancel_search_submits_using_current_session_chat_idle_state() {
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         app.conversations.set_execution(
             app.session_chat_target(),
             Some(Execution {
@@ -1691,7 +1686,7 @@ mod tests {
 
     #[test]
     fn cursor_moves_left_right_on_char_boundaries() {
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         app.input.replace_all("aé😀b");
         app.input_cursor = app.input.len();
 
@@ -1720,7 +1715,7 @@ mod tests {
 
     #[test]
     fn insert_at_cursor_keeps_utf8_boundary() {
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         app.input.replace_all("ab");
         app.input_cursor = 1;
 
@@ -1732,7 +1727,7 @@ mod tests {
 
     #[test]
     fn backspace_deletes_char_before_cursor() {
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         app.input.replace_all("aé😀b");
         app.input_cursor = app.input.len();
 
@@ -1759,7 +1754,7 @@ mod tests {
 
     #[test]
     fn delete_removes_char_at_cursor() {
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         app.input.replace_all("aé😀b");
         app.input_cursor = "a".len();
 
@@ -1782,7 +1777,7 @@ mod tests {
 
     #[test]
     fn home_end_jump_to_ends() {
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         app.input.replace_all("hello");
         app.input_cursor = 2;
 
@@ -1796,7 +1791,7 @@ mod tests {
     #[test]
     fn watch_order_tracks_status_before_name() {
         for reverse in [false, true] {
-            let mut app = App::new();
+            let mut app = App::new("test-project".to_owned());
             app.chat_run_id = None;
             let mut runs = vec![
                 ("a", "done"),
@@ -1831,7 +1826,7 @@ mod tests {
 
     #[test]
     fn watch_nested_runs_use_nearest_ancestor_and_stable_sibling_order() {
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         app.chat_run_id = None;
         for (id, status) in [
             ("P", "done"),
@@ -1866,7 +1861,7 @@ mod tests {
 
     #[test]
     fn watch_run_rows_orphans_and_navigation() {
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         app.chat_run_id = None;
         app.on_run_started("b".into(), "def".into(), "run".into());
         app.on_run_started("a".into(), "def".into(), "run".into());
@@ -1938,7 +1933,7 @@ mod tests {
 
     #[test]
     fn on_token_usage_preserves_last_turn_values_on_none() {
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         // Simulate first live turn event with real cache-hit data.
         app.on_token_usage(
             "g1".into(),
@@ -1976,7 +1971,7 @@ mod tests {
     /// value from the prior turn is overwritten with None.
     #[test]
     fn on_token_usage_live_partial_usage_replaces_both_fields() {
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         // Turn 1: 5000 prompt, 2500 cached → 50% cache rate.
         app.on_token_usage(
             "g1".into(),

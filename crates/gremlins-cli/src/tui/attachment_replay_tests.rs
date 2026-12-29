@@ -92,7 +92,7 @@ async fn finished_attachment() {
     let mut session = DaemonSession::connect(false).await.unwrap();
     let mut receiver = session.take_events();
     let session = Arc::new(session);
-    let mut app = App::new();
+    let mut app = App::new("test-project".to_owned());
     let mut live = LiveArea::with_backend(ratatui::backend::TestBackend::new(100, 40), 100, 40);
     let mut attachment = Attachment::default();
     select_passive_watch(

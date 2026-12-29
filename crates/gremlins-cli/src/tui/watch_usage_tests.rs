@@ -113,7 +113,7 @@ impl Fixture {
                 .iter()
                 .any(|row| row.key == RowKey::Child(child.clone())));
         }
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         app.on_run_started(id.clone(), "pipeline".into(), String::new());
         app.show_runs();
         app.watch_selection = Some(id.clone());

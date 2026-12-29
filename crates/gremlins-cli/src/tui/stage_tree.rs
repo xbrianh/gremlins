@@ -1796,7 +1796,7 @@ mod tests {
     fn watch_enter_resolves_exact_tree_conversations() {
         use crate::tui::app::{ActiveRun, App, Target};
 
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         app.active_runs
             .insert("run".into(), ActiveRun::new("running"));
         app.watch_selection = Some("run".into());
@@ -2253,7 +2253,7 @@ mod tests {
         tree.load(&definition());
         tree.observe_record(&record("outer.fork", "b", true, 15));
 
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         app.active_runs.insert(
             "run".into(),
             ActiveRun {

@@ -7,7 +7,7 @@
 
         let (session, _withheld_write) = DaemonSession::with_withheld_chat_events();
         let session = Arc::new(session);
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         app.set_chat_run_id(session.chat_run_id().await);
         let mut live = LiveArea::with_backend(TestBackend::new(120, 24), 120, 24);
         let target = app.session_chat_target();
@@ -58,7 +58,7 @@
 
         let (session, _requests) = DaemonSession::with_captured_chat_requests();
         let session = Arc::new(session);
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         app.set_chat_run_id(session.chat_run_id().await);
         let mut live = LiveArea::with_backend(TestBackend::new(120, 24), 120, 24);
         let target = app.session_chat_target();

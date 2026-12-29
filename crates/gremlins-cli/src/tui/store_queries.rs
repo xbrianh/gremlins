@@ -32,7 +32,6 @@ pub(super) enum ResultEvent {
     },
     ActiveInvocations {
         request: super::watch_seed::Request,
-        selector: Target,
         executions: Option<Vec<super::render_context::LiveExecution>>,
     },
     WatchDefinition {
@@ -302,9 +301,6 @@ impl StatusReads {
         }
         self.in_flight = None;
         if std::mem::take(&mut self.pending) {
-            if self.generation == generation {
-                self.generation = self.generation.wrapping_add(1);
-            }
             self.in_flight = Some(self.generation);
             Some(self.generation)
         } else {
@@ -602,7 +598,7 @@ mod tests {
         assert_eq!(fork.depth, scout.depth + 1);
 
         // Assert the actual name cells, not merely the retained kinds/statuses.
-        let app = super::super::app::App::new();
+        let app = super::super::app::App::new("test-project".to_owned());
         let mut ctx = super::super::screen_app::render_context(&app, "0");
         ctx.watch_tree = Some(&seeded);
         ctx.now = noon + chrono::Duration::seconds(123);
@@ -691,7 +687,7 @@ mod tests {
             frame.ts = timestamp(seconds);
             frame
         };
-        let mut running = App::new();
+        let mut running = App::new("test-project".to_owned());
         running.on_run_started(id.clone(), String::new(), String::new());
         running.show_runs();
         running.watch_following = Some(id.clone());
@@ -860,7 +856,7 @@ mod tests {
         // Exercise the existing view toggle without a terminal or key loop.
         use super::super::{screen::RunsView, widgets::LiveAreaWidget};
         let mut view = RunsView::new();
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         let legend_area = ratatui::layout::Rect::new(0, 0, 240, 30);
         for watch in [false, true] {
             app.watch_following = watch.then(|| id.clone());
@@ -956,7 +952,7 @@ mod tests {
         };
         use ratatui::{buffer::Buffer, layout::Rect};
 
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         let running = listing_fixture(&serde_json::json!({"gremlins": [{
             "id": "clock-run", "status": "running", "revision": 7,
             "started_at": "2026-01-01T12:00:00Z", "prompt_tokens": 12000
@@ -1053,7 +1049,7 @@ mod tests {
     #[test]
     fn recreated_chat_rejects_stale_listings_before_home_and_watch_can_regress() {
         for initial in [true, false] {
-            let mut app = App::new();
+            let mut app = App::new("test-project".to_owned());
             app.set_chat_run_id("chat".into());
             let current = listing_fixture(&serde_json::json!({"gremlins":[{
                 "id":"chat", "status":"running", "revision":7,
@@ -1097,7 +1093,7 @@ mod tests {
         let old =
             listing_fixture(&serde_json::json!({"gremlins":[{"id":"old","status":"running"}]}));
         let new = listing_fixture(&serde_json::json!({"gremlins":[{"id":"new","status":"done"}]}));
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         assert!(super::reconcile_store_snapshot(&mut app, 0, 0, &old).is_empty());
         app.watch_selection = Some("old".into());
         assert!(super::reconcile_store_snapshot(&mut app, 1, 2, &new).is_empty());
@@ -1119,7 +1115,7 @@ mod tests {
     #[test]
     fn second_request_invalidates_in_flight_store_snapshot() {
         let mut reads = StatusReads::default();
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         let initial = listing_fixture(&serde_json::json!({"gremlins":[{
             "id":"new-run", "status":"running"
         }]}));
@@ -1136,7 +1132,7 @@ mod tests {
     #[test]
     fn initial_and_refresh_listings_own_totals_for_every_status() {
         for status in ["running", "orphan", "done", "failed", "stopped"] {
-            let mut app = App::new();
+            let mut app = App::new("test-project".to_owned());
             let mut runs = listing_fixture(&serde_json::json!({"gremlins":[{
                 "id":"run", "status":status, "prompt_tokens":12800,
                 "completion_tokens":200, "turns":16
@@ -1162,7 +1158,7 @@ mod tests {
         let runs = listing_fixture(&serde_json::json!({"gremlins":[{
             "id":"done", "status":"done", "prompt_tokens":100
         }]}));
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         app.on_run_started("live".into(), "pipeline".into(), "work".into());
         app.watch_following = Some("live".into());
         let mut pending = true;
@@ -1201,7 +1197,7 @@ mod tests {
         let fresh = listing_fixture(&serde_json::json!({"gremlins":[
             {"id":"kept", "status":"done", "prompt_tokens":100}
         ]}));
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         app.on_run_started("removed".into(), "pipeline".into(), "work".into());
         let mut pending = true;
         assert!(!super::prepare_initial_snapshot(
@@ -1232,7 +1228,7 @@ mod tests {
                 "id":"run", "status":status, "stage":"disk-stage",
                 "project":"/disk", "prompt_tokens":100, "turns":3
             }]}));
-            let mut app = App::new();
+            let mut app = App::new("test-project".to_owned());
             app.on_run_started("run".into(), "live-definition".into(), "live-stage".into());
             let run = app.active_runs.get_mut("run").unwrap();
             run.project = "/live".into();
@@ -1268,7 +1264,7 @@ mod tests {
                         "turns":3
                     }]})
                 });
-                let mut app = App::new();
+                let mut app = App::new("test-project".to_owned());
                 if missing {
                     app.on_run_started("run".into(), "pipeline".into(), "work".into());
                     app.on_token_usage("run".into(), Some(80), Some(30));
@@ -1325,8 +1321,8 @@ mod tests {
                         usage.cache_creation_input_tokens = Some(20);
                         usage.turns = Some(3);
                     }
-                    let mut actual = App::new();
-                    let mut expected = App::new();
+                    let mut actual = App::new("test-project".to_owned());
+                    let mut expected = App::new("test-project".to_owned());
                     for app in [&mut actual, &mut expected] {
                         if existing {
                             app.on_run_started("run".into(), "pipeline".into(), "work".into());
@@ -1442,7 +1438,7 @@ mod tests {
             panic!("expected snapshot")
         };
         assert_eq!(generation, 0);
-        let mut app = super::super::App::new();
+        let mut app = super::super::App::new("test-project".to_owned());
         super::reconcile_store_snapshot(&mut app, generation, 0, &runs);
         assert_eq!(app.active_runs.len(), 2);
         assert_eq!(app.active_runs["gr-orphan"].status, "orphan");
@@ -1472,7 +1468,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        let mut app = super::super::App::new();
+        let mut app = super::super::App::new("test-project".to_owned());
         for id in ["A", "B"] {
             app.on_run_started(id.into(), "test".into(), "work".into());
         }

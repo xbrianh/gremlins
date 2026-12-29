@@ -138,7 +138,7 @@ mod bus_record_tests {
 
     #[test]
     fn bus_records_update_only_the_correlated_run() {
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         let effects = apply_bus_record(
             &mut app,
             record(
@@ -240,7 +240,7 @@ mod bus_record_tests {
 
     #[test]
     fn complete_usage_committed_immediately_replaces_totals_without_effects() {
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         app.active_runs.insert("A".into(), populated_run());
         app.watch_following = Some("A".into());
         app.watch_follow_error = Some("old error".into());
@@ -277,7 +277,7 @@ mod bus_record_tests {
 
     #[test]
     fn recreated_chat_seeds_retained_usage_before_live_revision_checks() {
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         app.set_chat_run_id("A".into());
         app.active_runs.insert("A".into(), populated_run());
         for revision in [0, 6, 7] {
@@ -302,7 +302,7 @@ mod bus_record_tests {
 
     #[test]
     fn usage_committed_ignores_stale_and_equal_revisions() {
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         app.active_runs.insert("A".into(), populated_run());
         let before = format!("{:?}", app.active_runs["A"]);
         for revision in [0, 6, 7] {
@@ -316,7 +316,7 @@ mod bus_record_tests {
 
     #[test]
     fn usage_committed_accepts_initial_zero_revision_only_for_correlated_run() {
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         app.active_runs.insert("A".into(), populated_run());
         let before = format!("{:?}", app.active_runs["A"]);
         assert_no_effects(apply_bus_record(&mut app, record("B", usage_event(0))));
@@ -341,7 +341,7 @@ mod bus_record_tests {
 
     #[test]
     fn terminal_records_clear_only_the_followed_runs_error() {
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         app.on_run_started("A".into(), "def".into(), "work".into());
         app.watch_following = Some("A".into());
         app.watch_follow_error = Some("error".into());
@@ -380,7 +380,7 @@ mod bus_record_tests {
 
     #[test]
     fn apply_boundaries_preserves_sibling_invocations_and_returns_no_effects() {
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         let mut seeds = WatchSeeds::default();
         for invocation in ["one", "two"] {
             let effects = apply(&mut app, &mut seeds, boundary("A", invocation, true));
@@ -400,7 +400,7 @@ mod bus_record_tests {
 
     #[test]
     fn apply_returns_run_lifecycle_effects() {
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         let mut seeds = WatchSeeds::default();
         let effects = apply(
             &mut app,
@@ -456,7 +456,7 @@ mod bus_record_tests {
             ),
         ] {
             for followed in [None, Some("B"), Some("A")] {
-                let mut app = App::new();
+                let mut app = App::new("test-project".to_owned());
                 app.watch_following = followed.map(str::to_owned);
                 let effects = apply_bus_record(&mut app, record("A", event.clone()));
                 assert!(effects.refresh_status);
@@ -471,7 +471,7 @@ mod bus_record_tests {
 
     #[tokio::test]
     async fn apply_boundary_before_opened_prevents_stale_seed_resurrection() {
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         let mut seeds = WatchSeeds::default();
         let run = "bus-events-seed-regression-nonexistent";
         let selector = Target::from_run(run);
@@ -500,7 +500,6 @@ mod bus_record_tests {
         assert!(seeds.apply(
             &mut app.live_executions,
             request,
-            &selector,
             Some(vec![stale.clone(), unseen.clone()])
         ));
         assert!(!app.live_executions.contains_key(&stale.key()));

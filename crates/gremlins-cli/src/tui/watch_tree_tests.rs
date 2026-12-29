@@ -22,7 +22,7 @@ fn definition_bytes() -> Vec<u8> {
 }
 
 fn fixture() -> (App, TestArea) {
-    let mut app = App::new();
+    let mut app = App::new("test-project".to_owned());
     app.on_run_started("run".into(), "saved".into(), String::new());
     app.on_run_started("other".into(), "saved".into(), String::new());
     app.show_runs();
@@ -55,7 +55,7 @@ fn down_moves_stage_cursor_only_while_following_and_live_records_do_not_feed_str
         .as_mut()
         .unwrap()
         .load(&StaticDefinition::deserialize_owned(&definition_bytes()).unwrap());
-    move_watch_cursor(&mut app, 1); // Down dispatches to the stage cursor.
+    app.watch_cursor_move(1); // Down dispatches to the stage cursor.
     assert_eq!(app.watch_selection.as_deref(), Some("run"));
     assert_eq!(
         app.watch_tree.as_ref().unwrap().cursor,
@@ -92,7 +92,7 @@ fn down_moves_stage_cursor_only_while_following_and_live_records_do_not_feed_str
         &Some(7),
     );
     assert!(rendered(&app, &mut live).contains("[lagged: display fell behind]"));
-    move_watch_cursor(&mut app, 1);
+    app.watch_cursor_move(1);
     let after = rendered(&app, &mut live);
     assert!(!after.contains("publish output outside cursor"), "{after}");
     assert_eq!(app.watch_selection.as_deref(), Some("run"));
@@ -100,7 +100,7 @@ fn down_moves_stage_cursor_only_while_following_and_live_records_do_not_feed_str
     app.watch_tree = None;
     let ids = app.watch_ids();
     app.watch_selection = Some(ids[0].clone());
-    move_watch_cursor(&mut app, 1);
+    app.watch_cursor_move(1);
     assert_eq!(app.watch_selection.as_ref(), Some(&ids[1]));
 }
 

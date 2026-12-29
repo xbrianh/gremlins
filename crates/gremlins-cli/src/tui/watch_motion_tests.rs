@@ -6,7 +6,7 @@ use stage_tree::{RowKey, StageTree};
 
 #[test]
 fn watch_visible_motion_accepts_only_unmodified_or_shift_uppercase_in_runs() {
-    let mut app = App::new();
+    let mut app = App::new("test-project".to_owned());
     app.show_runs();
     for ch in ['H', 'M', 'L'] {
         for modifiers in [KeyModifiers::NONE, KeyModifiers::SHIFT] {
@@ -49,7 +49,7 @@ fn watch_visible_motion_accepts_only_unmodified_or_shift_uppercase_in_runs() {
 
 #[test]
 fn chat_keeps_motion_letters_in_composer_and_history_search_does_not_route() {
-    let mut app = App::new();
+    let mut app = App::new("test-project".to_owned());
     assert!(app.screen.is_chat());
     for ch in ['H', 'M', 'L'] {
         for modifiers in [KeyModifiers::NONE, KeyModifiers::SHIFT] {
@@ -95,7 +95,7 @@ fn ctrl_l_dispatch_requests_redraw_without_moving_watch_or_typing() {
 }
 
 fn runs() -> App {
-    let mut app = App::new();
+    let mut app = App::new("test-project".to_owned());
     for id in ["a", "b", "c"] {
         app.on_run_started(id.into(), "pipeline".into(), String::new());
     }
@@ -182,7 +182,7 @@ fn tree_jump_matches_j_k_cursor_and_log_scope_without_changing_target_or_follow(
         (-1, RowKey::Stage("first".into())),
         (-1, RowKey::Root),
     ] {
-        move_watch_cursor(&mut step, delta);
+        step.watch_cursor_move(delta);
         jump.watch_cursor_jump(WatchRow::Tree {
             run_id: "a".into(),
             key: key.clone(),

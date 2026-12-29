@@ -60,7 +60,7 @@ fn before(rows: &str, first: &str, second: &str) {
 
 impl Harness {
     fn new(session: bool, parent: Option<&'static str>, key: &'static str) -> Self {
-        let mut app = App::new();
+        let mut app = App::new("test-project".to_owned());
         app.conversations.begin_session_chat_turn("turn".into());
         let target = app.session_chat_target();
         let mut live = LiveArea::with_backend(TestBackend::new(160, 80), 160, 80);
