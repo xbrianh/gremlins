@@ -14,6 +14,7 @@ pub(crate) mod landscape;
 pub(crate) mod mischief;
 pub(crate) mod read;
 pub(crate) mod skills;
+pub(crate) mod stop_job;
 pub(crate) mod task;
 pub(crate) mod websearch;
 pub(crate) mod write;
@@ -33,6 +34,7 @@ pub(crate) fn default_registry() -> ToolRegistry {
         ("WebSearch", Arc::new(websearch::WebSearchTool)),
         ("LoadSkill", Arc::new(skills::LoadSkillTool)),
         ("Task", Arc::new(task::TaskTool)),
+        ("StopJob", Arc::new(stop_job::StopJobTool)),
         ("Done", Arc::new(done::DoneTool)),
         ("Mischief", Arc::new(mischief::MischiefTool)),
     ])

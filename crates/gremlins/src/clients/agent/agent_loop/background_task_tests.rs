@@ -363,3 +363,132 @@ async fn borrowed_tasks_deliver_midturn_report_and_accept_done_with_another_runn
     assert!(restored.contains("MIDTURN_BORROWED_REPORT"));
     jobs.stop_all().await;
 }
+
+#[tokio::test]
+async fn stop_job_consumes_stopped_task_report_without_hiding_another_workers_report() {
+    use rig_core::completion::CompletionRequest;
+    use rig_core::driver::{Exchange, Model, Opening, Transport};
+    use rig_core::test_utils::{MockFrame, MockScript};
+
+    #[derive(Clone)]
+    struct Parent {
+        requests: Arc<Mutex<Vec<CompletionRequest>>>,
+        first_started: Arc<Notify>,
+        second_started: Arc<Notify>,
+    }
+
+    impl Transport<MockScript> for Parent {
+        fn send(&self, request: CompletionRequest, exchange: Exchange) -> Opening<MockFrame> {
+            let mut requests = self.requests.lock().unwrap();
+            let turn = requests.len();
+            let mut steps = Vec::new();
+            let events = match turn {
+                0 => scripted_turn([background_call()]),
+                1 => {
+                    steps.push(Step::Wait {
+                        started: Arc::new(Notify::new()),
+                        release: self.first_started.clone(),
+                    });
+                    scripted_turn([Event::tool_call(
+                        "second-background-review",
+                        "Task",
+                        json!({"kind": "Scout", "prompt": "Another review", "run_in_background": true}),
+                    )])
+                }
+                2 => {
+                    steps.push(Step::Wait {
+                        started: Arc::new(Notify::new()),
+                        release: self.second_started.clone(),
+                    });
+                    let results = request_tool_results(&request);
+                    let id = results[0]
+                        .lines()
+                        .find(|line| line.starts_with("task://"))
+                        .unwrap();
+                    scripted_turn([Event::tool_call("stop-first", "StopJob", json!({"id": id}))])
+                }
+                3 => finished_turn("held-done", "wait for the remaining worker"),
+                4 => finished_turn("accepted", "remaining review incorporated"),
+                _ => panic!("unexpected parent request"),
+            };
+            requests.push(request.clone());
+            drop(requests);
+            steps.push(Step::Events(events));
+            Transport::<MockScript>::send(&Scripted::steps([steps]), request, exchange)
+        }
+    }
+
+    let _env = EnvGuard::lock();
+    let mut fixture = LoopFixture::new();
+    fixture.ctx.params.task_jobs = Some(TaskJobs::for_stage("stop-background-task"));
+    let first_started = Arc::new(Notify::new());
+    let second_started = Arc::new(Notify::new());
+    let second_release = Arc::new(Notify::new());
+    let mut child = named_mock("two-stoppable-workers", []);
+    child.transport = Scripted::steps([
+        vec![Step::Wait {
+            started: first_started.clone(),
+            release: Arc::new(Notify::new()),
+        }],
+        vec![
+            Step::Wait {
+                started: second_started.clone(),
+                release: second_release.clone(),
+            },
+            Step::Events(reply_turn("REMAINING_WORKER_REPORT", "second review")),
+        ],
+    ]);
+    fixture.task_models(task_selector(TaskKind::Scout, &child, None, None));
+    let parent = Parent {
+        requests: Arc::default(),
+        first_started,
+        second_started,
+    };
+    let model = Model::new(MockScript::default(), parent.clone()).erase();
+    let handle = fixture.spawn_cancellable(model, "Run two background reviews", CancelToken::new());
+    within(
+        5,
+        "StopJob returns before the remaining worker finishes",
+        async {
+            while parent.requests.lock().unwrap().len() < 4 {
+                tokio::task::yield_now().await;
+            }
+        },
+    )
+    .await;
+    let results = request_tool_results(&parent.requests.lock().unwrap()[3]);
+    let first_id = results[0]
+        .lines()
+        .find(|line| line.starts_with("task://"))
+        .unwrap();
+    let second_id = results[1]
+        .lines()
+        .find(|line| line.starts_with("task://"))
+        .unwrap();
+    assert_eq!(
+        results[2],
+        format!(
+            "background task {}: stopped",
+            first_id.strip_prefix("task://").unwrap()
+        )
+    );
+    second_release.notify_one();
+    let run = within(5, "Done accepts after the remaining report", handle)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        run.summary.as_deref(),
+        Some("remaining review incorporated")
+    );
+    let requests = parent.requests.lock().unwrap();
+    assert_eq!(requests.len(), 5);
+    let history = format!("{:?}", requests[4].chat_history);
+    assert!(history.contains("REMAINING_WORKER_REPORT"));
+    assert!(history.contains(&format!(
+        "background finished: done; task=Scout; {second_id}"
+    )));
+    assert!(!history.contains(&format!(
+        "background finished: stopped; task=Scout; {first_id}"
+    )));
+}

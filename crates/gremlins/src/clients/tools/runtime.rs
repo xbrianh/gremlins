@@ -112,6 +112,14 @@ impl Default for ToolPolicy {
     }
 }
 impl ToolPolicy {
+    pub(super) fn available(
+        &self,
+        spec: &crate::tool_catalog::ToolSpec,
+        task_background_available: bool,
+    ) -> bool {
+        self.allows(spec) && (spec.name != "StopJob" || task_background_available)
+    }
+
     pub(crate) fn allows(&self, spec: &crate::tool_catalog::ToolSpec) -> bool {
         if self.mode == super::tool_specs::ToolMode::NoTools {
             return false;

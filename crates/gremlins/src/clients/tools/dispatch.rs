@@ -104,7 +104,7 @@ fn preflight(
     let spec = crate::tool_catalog::TOOL_SPECS
         .iter()
         .find(|spec| spec.name == name);
-    if !spec.is_some_and(|spec| ctx.policy.allows(spec)) {
+    if !spec.is_some_and(|spec| ctx.policy.available(spec, ctx.task_jobs.is_some())) {
         return Err(unknown());
     }
     let mut args = parse_args(args_json).map_err(|_| "Error: invalid arguments".to_string())?;

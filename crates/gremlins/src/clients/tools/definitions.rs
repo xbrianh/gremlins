@@ -102,7 +102,7 @@ pub(super) fn definitions_for_policy(
 ) -> Vec<ToolDefinition> {
     let mut all = Vec::new();
     for spec in TOOL_SPECS {
-        if !policy.allows(spec) {
+        if !policy.available(spec, task_background_available) {
             continue;
         }
         let description = spec

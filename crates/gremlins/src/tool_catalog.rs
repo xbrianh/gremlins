@@ -62,7 +62,7 @@ pub(crate) static TOOL_SPECS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "Bash",
-        description: "Execute a shell command via `bash -c`. Stdout and stderr are combined in the order written. Exit codes are reported as `[exit N]`. In chat, `run_in_background: true` starts a command and returns at once; a chat command that reaches its timeout also keeps running in the background. Read or Grep its `bash://<id>` output while it runs. Finished commands are announced before your next request, so there is no need to poll. Use `kill -- -<pgid>` to stop a process group. Outside chat, commands exceeding the timeout are killed and return `[timeout]` followed by the output so far. Runs in the gremlin's working directory with no stdin. Path arguments are checked against the sandbox before execution — escapes return an error without running the command. Default timeout is 600 seconds, or 120 in session chat, where a command that reaches its timeout keeps running in the background. Large output is shown as a head and tail preview with its total size and a `bash://<id>` reference that Read and Grep accept for the rest of the run, including later chat turns.",
+        description: "Execute a shell command via `bash -c`. Stdout and stderr are combined in the order written. Exit codes are reported as `[exit N]`. In chat, `run_in_background: true` starts a command and returns at once; a chat command that reaches its timeout also keeps running in the background. Read or Grep its `bash://<id>` output while it runs. Finished commands are announced before your next request, so there is no need to poll. Use StopJob with its `bash://<id>` to stop it. Outside chat, commands exceeding the timeout are killed and return `[timeout]` followed by the output so far. Runs in the gremlin's working directory with no stdin. Path arguments are checked against the sandbox before execution — escapes return an error without running the command. Default timeout is 600 seconds, or 120 in session chat, where a command that reaches its timeout keeps running in the background. Large output is shown as a head and tail preview with its total size and a `bash://<id>` reference that Read and Grep accept for the rest of the run, including later chat turns.",
         fields: &[
             FieldSpec { name: "command", description: "Shell command to execute (run via bash -c)", ty: "string", required: true, validated: true },
             FieldSpec { name: "timeout", description: "Timeout in seconds (optional, default 600, or 120 in session chat, where a command that reaches its timeout keeps running in the background)", ty: "integer", required: false, validated: false },
@@ -133,6 +133,14 @@ pub(crate) static TOOL_SPECS: &[ToolSpec] = &[
             FieldSpec { name: "model", description: "Name of a task model to run this worker on. Use only a name your instructions give you; otherwise omit it.", ty: "string", required: false, validated: false },
             FieldSpec { name: "run_in_background", description: "Run this worker in the background and return its job ID at once. Its report arrives in a later message. Background workers share your working directory: give each one files nobody else is editing.", ty: "boolean", required: false, validated: false },
             FieldSpec { name: "prompt", description: "Full task briefing for the worker. Non-Fork kinds start with a clean conversation context and see nothing from your conversation — include all relevant file contents, diffs, plans, and instructions the worker needs directly in this field. The Fork kind inherits the parent conversation history before this prompt.", ty: "string", required: true, validated: true },
+        ],
+        chat_only: false,
+    },
+    ToolSpec {
+        name: "StopJob",
+        description: "Stop a background job you started, a Bash command or a Task worker, and return its final state. A job you stop is not reported to you again.",
+        fields: &[
+            FieldSpec { name: "id", description: "ID of a background job, such as `bash://<id>` or `task://<id>`", ty: "string", required: true, validated: true },
         ],
         chat_only: false,
     },

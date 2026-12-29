@@ -1046,7 +1046,27 @@ fn tool_definitions_filter() {
     assert!(!names.contains(&"WebSearch"), "got: {names:?}");
     assert!(!names.contains(&"Mischief"), "got: {names:?}");
 
-    let runtime = ctx(Path::new("."));
+    let mut runtime = ctx(Path::new("."));
+    for restricted in [false, true] {
+        runtime.policy.allowed_tools = restricted.then(|| vec!["Read".into()]);
+        for task_jobs in [
+            None,
+            Some(TaskJobs::Owned(JobTable::for_run("stage-availability"))),
+            Some(TaskJobs::borrowed(
+                JobTable::for_run("chat-availability"),
+                Default::default(),
+            )),
+        ] {
+            runtime.task_jobs = task_jobs;
+            let definitions = runtime.tool_definitions(false);
+            assert_eq!(
+                definitions
+                    .iter()
+                    .any(|tool| tool.name.as_str() == "StopJob"),
+                runtime.task_jobs.is_some(),
+            );
+        }
+    }
     for named_task_models in [false, true] {
         let definitions = definitions_for_policy(&runtime.policy, false, false, named_task_models);
         let task = definitions

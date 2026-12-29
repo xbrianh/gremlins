@@ -226,6 +226,32 @@ impl JobTable {
         Ok(format!("{label}: {}", entries[&id].state()))
     }
 
+    pub(crate) async fn stop_and_report(
+        &self,
+        prefix: &str,
+    ) -> Result<(String, NoticeReceipt), String> {
+        let prefix = prefix
+            .strip_prefix("bash://")
+            .or_else(|| prefix.strip_prefix("task://"))
+            .unwrap_or(prefix);
+        let id = {
+            let entries = self.table.entries.lock().unwrap_or_else(|e| e.into_inner());
+            resolve(&entries, prefix)?
+        };
+        let result = self.stop(&id).await?;
+        {
+            let mut entries = self.table.entries.lock().unwrap_or_else(|e| e.into_inner());
+            entries.get_mut(&id).expect("resolved job").reported = true;
+        }
+        Ok((
+            result,
+            NoticeReceipt {
+                table: self.clone(),
+                ids: vec![id],
+            },
+        ))
+    }
+
     pub(super) fn start(&self, job: JobSpec) -> String {
         let JobSpec {
             id,

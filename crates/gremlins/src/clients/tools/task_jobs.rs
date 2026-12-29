@@ -2,6 +2,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::clients::error::ClientError;
 
+use super::runtime::{ToolOutcome, ToolResult};
 use super::{JobTable, NoticeReceipt};
 
 #[derive(Clone, Default)]
@@ -51,6 +52,19 @@ impl TaskJobs {
             Self::Borrowed { receipts, .. } => receipts.push(receipt),
         }
         Ok((!text.is_empty()).then_some(text))
+    }
+
+    pub(crate) async fn stop_and_report(&self, id: &str) -> ToolResult {
+        let (text, receipt) = match self.table().stop_and_report(id).await {
+            Ok(result) => result,
+            Err(message) => return Ok(ToolOutcome::from(Err(message))),
+        };
+        if matches!(self, Self::Owned(_)) {
+            if let Some(error) = receipt.take_error() {
+                return Err(error);
+            }
+        }
+        Ok(ToolOutcome::from(Ok(text)))
     }
 
     pub(crate) fn borrowed(table: JobTable, receipts: NoticeReceipts) -> Self {
