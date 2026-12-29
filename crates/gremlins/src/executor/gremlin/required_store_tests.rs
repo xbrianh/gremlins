@@ -25,7 +25,7 @@ fn assert_checkpoint_replaced(
 fn seed_test() {
     let initial = serde_json::from_str(SEED).unwrap();
     state::Namespace::capture()
-        .create("gr-test", &initial)
+        .create("gr-test-0001", &initial)
         .unwrap();
 }
 

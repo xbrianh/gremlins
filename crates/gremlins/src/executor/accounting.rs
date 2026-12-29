@@ -28,7 +28,6 @@ type Store = Arc<dyn StateStore + Send + Sync>;
 enum Pending {
     Prepare(Box<AccountingEvent>),
     Append { line: Vec<u8>, request: String },
-    Project(Option<String>),
 }
 
 struct Accounting {
@@ -37,6 +36,7 @@ struct Accounting {
     log: RunLog,
     journal: Option<NativeJournal>,
     kept: VecDeque<Pending>,
+    notifications: usize,
     failure: Option<Arc<AccountingError>>,
 }
 
@@ -48,6 +48,7 @@ impl Accounting {
             log,
             journal: None,
             kept: VecDeque::new(),
+            notifications: 0,
             failure: None,
         }
     }
@@ -107,50 +108,72 @@ impl Accounting {
     }
 
     async fn checkpoint(&mut self) -> Result<(), AccountingError> {
+        self.project(true, None).await
+    }
+
+    async fn project(
+        &mut self,
+        checkpoint: bool,
+        request: Option<&str>,
+    ) -> Result<(), AccountingError> {
         let store = self.store.clone();
-        let result = async {
-            self.journal().await?.project(store, true, None).await?;
-            Ok(())
+        let result = self.journal().await;
+        let result = match result {
+            Ok(journal) => {
+                journal
+                    .project_with_outcome(store, checkpoint, request)
+                    .await
+            }
+            Err(error) => return self.fail(error, None),
+        };
+        match result {
+            Ok(usage) => {
+                for _ in 0..std::mem::take(&mut self.notifications) {
+                    crate::events::emit_usage_committed(&CorrId::new().with_run(&self.run), usage);
+                }
+                Ok(())
+            }
+            Err(journal::ProjectionError::Fold(error)) => self.fail(error, None),
+            Err(journal::ProjectionError::Publish(error)) => {
+                if matches!(error, AccountingError::Storage(_)) {
+                    Err(error)
+                } else {
+                    self.failure.get_or_insert_with(|| Arc::new(error));
+                    Ok(())
+                }
+            }
         }
-        .await;
-        result.or_else(|error| self.fail(error, None))
     }
 
     async fn capture(&mut self, mut pending: Pending) -> Result<(), AccountingError> {
         match self.advance(&mut pending).await {
-            Ok(()) => Ok(()),
+            Ok(request) => {
+                self.notifications += 1;
+                // Derived writes must never hold up the durable append queue.
+                let _ = self.project(false, request.as_deref()).await;
+                Ok(())
+            }
             Err(error) => self.fail(error, Some(pending)),
         }
     }
 
-    async fn advance(&mut self, pending: &mut Pending) -> Result<(), AccountingError> {
+    async fn advance(&mut self, pending: &mut Pending) -> Result<Option<String>, AccountingError> {
         let store = self.store.clone();
         loop {
             match &mut *pending {
                 Pending::Prepare(event) => {
                     let (record, line) =
                         self.journal().await?.prepare(store.clone(), event).await?;
-                    *pending = match line {
-                        Some(line) => Pending::Append {
-                            line,
-                            request: record.usage.request_id,
-                        },
-                        None => Pending::Project(None),
+                    let Some(line) = line else { return Ok(None) };
+                    *pending = Pending::Append {
+                        line,
+                        request: record.usage.request_id,
                     };
                 }
                 Pending::Append { line, request } => {
                     // Retry the exact prepared bytes even after an uncertain append.
                     self.log.durable_append(line.clone()).await?;
-                    *pending = Pending::Project(Some(std::mem::take(request)));
-                }
-                Pending::Project(request) => {
-                    let usage = self
-                        .journal()
-                        .await?
-                        .project(store, false, request.as_deref())
-                        .await?;
-                    crate::events::emit_usage_committed(&CorrId::new().with_run(&self.run), usage);
-                    return Ok(());
+                    return Ok(Some(std::mem::take(request)));
                 }
             }
         }
@@ -210,22 +233,20 @@ impl AccountingCollector {
                 tokio::select! {
                     request = requests.recv() => {
                         let Some(Command::Flush(reply)) = request else { break };
-                        let mut result = accounting.retry().await;
+                        let _ = accounting.retry().await;
                         // Producers have returned before this barrier. Drain everything
                         // already queued, not just events selected before the command.
                         // A cooperative yield is not proof that the queue is empty.
                         while subscribed {
                             match tokio::task::unconstrained(receiver.recv()).now_or_never() {
                                 Some(Recv::Event(event)) => {
-                                    let captured = accounting.receive(event).await;
-                                    if result.is_ok() {
-                                        result = captured;
-                                    }
+                                    let _ = accounting.receive(event).await;
                                 }
                                 None => break,
                                 Some(_) => subscription_failed(&mut subscribed, &mut accounting),
                             }
                         }
+                        let mut result = accounting.retry().await;
                         if result.is_ok() {
                             result = accounting.checkpoint().await;
                         }

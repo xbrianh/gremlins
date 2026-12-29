@@ -24,7 +24,7 @@ pub struct GremlinView<S = GremlinStatus> {
 impl GremlinView {
     /// Open an existing run through the configured storage backend, without writes.
     pub fn from(id: &str) -> Result<Self, RunError> {
-        let (id, store, tree) = open_run_state(id)?;
+        let (id, store, _, tree) = open_run_state(id)?;
         let status = persisted_status(id.as_str(), store.as_ref(), &tree);
         Ok(Self {
             id,
@@ -212,15 +212,16 @@ pub(super) fn persisted_status(
 type OpenedRunState = (
     GremlinId,
     Box<dyn StateStore + Send + Sync>,
+    (state::Namespace, String),
     Map<String, Value>,
 );
 
 pub(super) fn open_run_state(id: &str) -> Result<OpenedRunState, RunError> {
     let gremlin_id = validate_gremlin_id(id).map_err(RunError::Message)?;
-    let store = super::discovery::required(gremlin_id.as_str())?;
+    let (store, location) = super::discovery::required_location(gremlin_id.as_str())?;
     let tree = super::strict_checkpoint(store.as_ref())?;
     validate_state_tree(gremlin_id.as_str(), &tree)?;
-    Ok((gremlin_id, store, tree))
+    Ok((gremlin_id, store, location, tree))
 }
 
 fn validate_state_tree(id: &str, tree: &Map<String, Value>) -> Result<(), RunError> {

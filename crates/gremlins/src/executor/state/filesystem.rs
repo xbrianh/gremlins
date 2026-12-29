@@ -1,4 +1,4 @@
-//! Filesystem-backed state storage and attempt lifecycle.
+//! Filesystem-backed storage and literal-key sibling publication.
 use super::blob_names::{validate_blob_name, validate_blob_write_name};
 use super::contracts::{
     check_writer, validate_replacements, ArtifactSource, BlockingWriters, CheckpointAppend,
@@ -6,10 +6,8 @@ use super::contracts::{
     StateStore, StreamChunk, StreamWriter, SuccessorWrite, WriterLease, HISTORY_STREAM,
 };
 use super::durable::sync_blob_directory;
-use super::durable::{
-    acquire_lock, attempt_dir_path, copy_dir_sync, durable_replace, strip_attempt_suffix,
-    RemoveOnDrop,
-};
+use super::durable::{acquire_lock, copy_dir_sync, durable_replace, RemoveOnDrop};
+use super::namespace::CreateError;
 use crate::artifacts::uri::Uri;
 use serde_json::{Map, Value};
 use std::collections::HashSet;
@@ -32,10 +30,7 @@ fn cleanup_destination_temps(destination: &Path) -> Result<(), StateError> {
     let parent = destination
         .parent()
         .ok_or_else(|| StateError::Other("replacement blob has no parent".into()))?;
-    let stem = destination
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .ok_or_else(|| StateError::Other("replacement blob has no file stem".into()))?;
+    let prefix = super::durable::replacement_temp_prefix(destination)?;
     let entries = match std::fs::read_dir(parent) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -46,8 +41,7 @@ fn cleanup_destination_temps(destination: &Path) -> Result<(), StateError> {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
         let random = name
-            .strip_prefix(stem)
-            .and_then(|name| name.strip_prefix('.'))
+            .strip_prefix(&prefix)
             .and_then(|name| name.strip_suffix(".tmp"));
         if random.is_some_and(|random| {
             random.len() == 24 && random.bytes().all(|b| b.is_ascii_hexdigit())
@@ -74,13 +68,9 @@ fn prepare_blob_parent(root: &Path, path: &Path) -> Result<(), StateError> {
     Ok(())
 }
 
-fn require_absent_checkpoint(path: &Path) -> Result<(), StateError> {
+fn require_absent_checkpoint(path: &Path) -> Result<(), CreateError> {
     if path.try_exists()? {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::AlreadyExists,
-            "namespace checkpoint already exists",
-        )
-        .into());
+        return Err(CreateError::Conflict);
     }
     Ok(())
 }
@@ -196,7 +186,7 @@ impl FileSystemStateStore {
     pub(super) fn persisted(
         path: PathBuf,
         initial: &Map<String, Value>,
-    ) -> Result<Self, StateError> {
+    ) -> Result<Self, CreateError> {
         use super::durable::{durable_replace_phased, ReplaceError};
         use crate::core::durable::sync;
         use std::fs::File;
@@ -216,14 +206,14 @@ impl FileSystemStateStore {
         )?)?;
         match durable_replace_phased(&checkpoint, &bytes) {
             Ok(()) => Ok(store),
-            Err(ReplaceError::BeforeRename(error)) => Err(error),
+            Err(ReplaceError::BeforeRename(error)) => Err(error.into()),
             Err(ReplaceError::AfterRename(error)) => {
                 let cleanup = std::fs::remove_file(&checkpoint)
                     .and_then(|()| sync(&File::open(store.root.path())?));
                 if let Err(cleanup_error) = cleanup {
                     log::warn!("failed to remove initial checkpoint after publication failure: {cleanup_error}");
                 }
-                Err(error)
+                Err(error.into())
             }
         }
     }
@@ -271,13 +261,6 @@ impl FileSystemStateStore {
             writers: self.writers.clone(),
             root: StateRoot::Temp(Arc::new(temporary)),
         })
-    }
-
-    /// The numeric attempt suffix of this store's directory, if present.
-    fn attempt_number(&self) -> Option<u32> {
-        let name = self.root.path().file_name()?.to_string_lossy();
-        let (_, suffix) = name.rsplit_once('-')?;
-        suffix.parse().ok()
     }
 }
 
@@ -514,7 +497,17 @@ impl StateStore for FileSystemStateStore {
                 let root = if source.root.is_temp() {
                     StateRoot::Temp(Arc::new(tempfile::TempDir::new()?))
                 } else {
-                    let destination = attempt_dir_path(&name, 1);
+                    let destination = source
+                        .root
+                        .path()
+                        .parent()
+                        .ok_or_else(|| {
+                            std::io::Error::new(
+                                std::io::ErrorKind::InvalidInput,
+                                "source has no parent",
+                            )
+                        })?
+                        .join(&name);
                     reject_source_alias(source.root.path(), &destination)?;
                     StateRoot::Path(destination)
                 };
@@ -546,6 +539,7 @@ impl StateStore for FileSystemStateStore {
 
     async fn publish_successor(
         &self,
+        destination_key: &str,
         expected: &CheckpointVersion,
         keys: &[String],
         checkpoint: &[u8],
@@ -555,7 +549,19 @@ impl StateStore for FileSystemStateStore {
         for name in copies {
             validate_blob_name(name)?;
         }
-        let (_, child_dir) = self.successor_dir()?;
+        super::validate_namespace_key(destination_key)?;
+        if self.root.is_temp() {
+            return Err("namespace source must be persisted".into());
+        }
+        let child_dir = self
+            .root
+            .path()
+            .parent()
+            .ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "source has no parent")
+            })?
+            .join(destination_key);
+        reject_source_alias(self.root.path(), &child_dir)?;
         // Hidden staging cleans up on error or cancellation, and stays on the
         // same filesystem so promotion is one atomic rename.
         let child = self.hidden_fork(&child_dir)?;
@@ -587,38 +593,6 @@ impl StateStore for FileSystemStateStore {
 }
 
 impl FileSystemStateStore {
-    /// The run ID and directory of the next attempt after this persisted one.
-    fn successor_dir(&self) -> std::io::Result<(String, PathBuf)> {
-        let invalid =
-            |message: String| std::io::Error::new(std::io::ErrorKind::InvalidInput, message);
-        if self.root.is_temp() {
-            return Err(invalid(
-                "namespace source must be a persisted state directory".into(),
-            ));
-        }
-        let dir_name = self
-            .root
-            .path()
-            .file_name()
-            .and_then(|s| s.to_str())
-            .ok_or_else(|| invalid("state directory has no name".into()))?;
-        let gremlin_id = strip_attempt_suffix(dir_name).ok_or_else(|| {
-            invalid(format!(
-                "directory {dir_name:?} does not use padded attempt naming"
-            ))
-        })?;
-        let current = self.attempt_number().ok_or_else(|| {
-            invalid("namespace source must use a padded attempt directory name".into())
-        })?;
-        // Discovery requires exactly four digits; 10000 is invisible.
-        let next = current
-            .checked_add(1)
-            .filter(|next| *next <= 9999)
-            .ok_or_else(|| invalid("namespace attempt numbering exhausted at 9999".into()))?;
-        let child_dir = attempt_dir_path(&gremlin_id, next);
-        Ok((gremlin_id, child_dir))
-    }
-
     fn copy_successor_blob(&self, child: &Self, name: &str) -> Result<(), StateError> {
         let mut source = match std::fs::File::open(self.root.path().join(name)) {
             Ok(file) => file,
@@ -844,7 +818,9 @@ mod replacement_durability_tests {
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path().join("state.json");
         std::fs::write(&state, OLD).unwrap();
-        let orphan = dir.path().join("state.0123456789abcdef01234567.tmp");
+        let orphan = dir
+            .path()
+            .join(".blob_..replace.state.json.0123456789abcdef01234567.tmp");
         std::fs::write(&orphan, b"retain").unwrap();
         let store = FileSystemStateStore::from_path(dir.path().to_owned());
         let lock = acquire_lock(&state).unwrap();

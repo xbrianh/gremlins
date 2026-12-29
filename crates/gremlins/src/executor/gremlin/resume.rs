@@ -87,6 +87,7 @@ const SUCCESSOR_COPIES: [&str; 3] = [
 
 pub(in crate::executor) async fn publish_rewind(
     source: &dyn state::contracts::StateStore,
+    destination_key: &str,
     expected: &serde_json::Map<String, Value>,
     keys: &[String],
     checkpoint: &[u8],
@@ -101,7 +102,13 @@ pub(in crate::executor) async fn publish_rewind(
         .chain(scripts.iter().map(String::as_str))
         .collect();
     match source
-        .publish_successor(snapshot.version(), keys, checkpoint, &copies)
+        .publish_successor(
+            destination_key,
+            snapshot.version(),
+            keys,
+            checkpoint,
+            &copies,
+        )
         .await?
     {
         SuccessorWrite::Published(successor) => Ok(successor),
@@ -185,7 +192,24 @@ impl Gremlin {
             Ok(destination) => destination,
             Err(error) => return Err((Box::new(self), error)),
         };
-        let backing = match publish_rewind(self.state.as_ref(), expected, keys, &destination).await
+        let next_location = match self
+            .location
+            .as_ref()
+            .ok_or_else(|| "rewind requires persisted state".to_owned())
+            .and_then(|(namespace, key)| {
+                super::discovery::next_key(key).map(|key| (namespace.clone(), key))
+            }) {
+            Ok(location) => location,
+            Err(error) => return Err((Box::new(self), error.to_owned())),
+        };
+        let backing = match publish_rewind(
+            self.state.as_ref(),
+            &next_location.1,
+            expected,
+            keys,
+            &destination,
+        )
+        .await
         {
             Ok(backing) => backing,
             Err(error) => return Err((Box::new(self), error.to_string())),
@@ -198,6 +222,7 @@ impl Gremlin {
             scratchpad,
             project_root,
             state: predecessor,
+            location: _,
             env,
             scripts,
             loop_iter,
@@ -225,6 +250,7 @@ impl Gremlin {
             scratchpad,
             project_root,
             state: Arc::from(backing),
+            location: Some(next_location),
             env,
             scripts,
             loop_iter,
@@ -559,7 +585,7 @@ mod snapshot_tests {
             .clone();
         assert!(publish_resume(store.as_ref(), &expected, &fields).is_err());
         let destination = prepare_rewind_destination(&expected, &[]).unwrap();
-        let error = publish_rewind(store.as_ref(), &expected, &[], &destination)
+        let error = publish_rewind(store.as_ref(), "rewind-0002", &expected, &[], &destination)
             .await
             .unwrap_err();
         assert_eq!(error.to_string(), RESUME_CONFLICT);

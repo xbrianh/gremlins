@@ -9,21 +9,44 @@ use super::filesystem::FileSystemStateStore;
 
 type Store = Box<dyn StateStore + Send + Sync>;
 
+#[derive(Debug, thiserror::Error)]
+pub(in crate::executor::ownership) enum CreateError {
+    #[error("namespace checkpoint already exists")]
+    Conflict,
+    #[error(transparent)]
+    Storage(#[from] StateError),
+}
+
+impl From<std::io::Error> for CreateError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Storage(error.into())
+    }
+}
+
+impl From<serde_json::Error> for CreateError {
+    fn from(error: serde_json::Error) -> Self {
+        Self::Storage(error.into())
+    }
+}
+
 /// A configured namespace captured once, without creating or probing it.
 #[derive(Clone)]
-pub(in crate::executor) struct Namespace {
+pub(in crate::executor::ownership) struct Namespace {
     root: PathBuf,
 }
 
 impl Namespace {
-    pub(in crate::executor) fn capture() -> Self {
+    pub(in crate::executor::ownership) fn capture() -> Self {
         Self {
             root: crate::config::state_root(),
         }
     }
 
     /// List literal physical keys holding checkpoints, excluding staging entries.
-    pub(in crate::executor) fn list(&self, prefix: &str) -> Result<Vec<String>, StateError> {
+    pub(in crate::executor::ownership) fn list(
+        &self,
+        prefix: &str,
+    ) -> Result<Vec<String>, StateError> {
         if !prefix.is_empty() {
             super::validate_namespace_key(prefix)?;
         }
@@ -49,27 +72,54 @@ impl Namespace {
         Ok(keys)
     }
 
+    /// List occupied literal keys, including incomplete entries.
+    pub(in crate::executor::ownership) fn occupied_keys(
+        &self,
+        prefix: &str,
+    ) -> std::io::Result<Vec<String>> {
+        let entries = match std::fs::read_dir(&self.root) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error),
+        };
+        let mut keys = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            let Ok(key) = entry.file_name().into_string() else {
+                continue;
+            };
+            if key.starts_with(prefix)
+                && super::validate_namespace_key(&key).is_ok()
+                && std::fs::metadata(entry.path())?.is_dir()
+            {
+                keys.push(key);
+            }
+        }
+        keys.sort();
+        Ok(keys)
+    }
+
     /// Open exactly this physical key; never select a different entry.
-    pub(in crate::executor) fn open(&self, key: &str) -> Result<Store, StateError> {
+    pub(in crate::executor::ownership) fn open(&self, key: &str) -> Result<Store, StateError> {
         Ok(Box::new(FileSystemStateStore::selected(checked_location(
             self, key,
         )?)))
     }
 
-    /// Seed the first attempt for an ID, permitting a checkpointless directory.
+    /// Create a literal key, permitting a checkpointless directory.
     /// An existing checkpoint is never overwritten.
-    pub(in crate::executor) fn create(
+    pub(in crate::executor::ownership) fn create(
         &self,
         id: &str,
         initial: &Map<String, Value>,
-    ) -> Result<Store, StateError> {
+    ) -> Result<Store, CreateError> {
         super::validate_namespace_key(id)?;
-        let path = self.root.join(super::durable::attempt_dir_name(id, 1));
+        let path = self.root.join(id);
         Ok(Box::new(FileSystemStateStore::persisted(path, initial)?))
     }
 
     /// A private backing removed when its last retained owner is dropped.
-    pub(in crate::executor) fn create_ephemeral(
+    pub(in crate::executor::ownership) fn create_ephemeral(
         &self,
         id: &str,
         initial: &Map<String, Value>,
@@ -79,7 +129,7 @@ impl Namespace {
     }
 
     /// Remove exactly one literal key.
-    pub(in crate::executor) fn delete(&self, key: &str) -> Result<(), StateError> {
+    pub(in crate::executor::ownership) fn delete(&self, key: &str) -> Result<(), StateError> {
         super::validate_namespace_key(key)?;
         std::fs::remove_dir_all(self.root.join(key))?;
         crate::core::durable::sync(&std::fs::File::open(&self.root)?)?;
@@ -120,7 +170,9 @@ mod tests {
         std::fs::create_dir_all(&first).unwrap();
         assert!(namespace.list("").unwrap().is_empty());
         let initial = serde_json::json!({"id": "different", "attempt": 900});
-        let store = namespace.create("a", initial.as_object().unwrap()).unwrap();
+        let store = namespace
+            .create("a-0001", initial.as_object().unwrap())
+            .unwrap();
         let bytes = store.read_checkpoint().unwrap().bytes().to_vec();
         let later = namespace.root.join("a-0010");
         std::fs::create_dir(&later).unwrap();
@@ -135,15 +187,16 @@ mod tests {
         std::fs::write(staging.join("state.json"), b"{}").unwrap();
         assert_eq!(
             namespace.list("").unwrap(),
-            ["a-0001", "a-0010", "a-prefix-0001"]
+            ["a-0001", "a-0010", "a-prefix"]
         );
         assert_eq!(
             namespace.list("a-").unwrap(),
-            ["a-0001", "a-0010", "a-prefix-0001"]
+            ["a-0001", "a-0010", "a-prefix"]
         );
-        assert!(
-            matches!(namespace.create("a", &Map::new()), Err(StateError::Io(error)) if error.kind() == std::io::ErrorKind::AlreadyExists)
-        );
+        assert!(matches!(
+            namespace.create("a-0001", &Map::new()),
+            Err(CreateError::Conflict)
+        ));
         assert_eq!(std::fs::read(first.join("state.json")).unwrap(), bytes);
         assert_eq!(
             namespace
@@ -155,7 +208,7 @@ mod tests {
             bytes
         );
         namespace.delete("a-0010").unwrap();
-        assert_eq!(namespace.list("").unwrap(), ["a-0001", "a-prefix-0001"]);
+        assert_eq!(namespace.list("").unwrap(), ["a-0001", "a-prefix"]);
         assert_eq!(
             namespace
                 .open("a-0001")
@@ -165,7 +218,77 @@ mod tests {
                 .bytes(),
             bytes
         );
-        assert!(namespace.open("a-prefix-0001").is_ok());
+        assert!(namespace.open("a-prefix").is_ok());
         assert!(staging.join("state.json").is_file());
+    }
+}
+
+#[cfg(test)]
+mod occupied_key_tests {
+    use super::*;
+
+    #[test]
+    fn scan_collects_literal_occupied_directory_keys() {
+        let root = tempfile::tempdir().unwrap();
+        let namespace = Namespace {
+            root: root.path().to_owned(),
+        };
+        for name in [
+            "chat-0001-0001",
+            "chat-0001-0002",
+            "chat-000a-9999",
+            "other-0001",
+            "chat-0002-001",
+            "chat-0003-abcd",
+        ] {
+            std::fs::create_dir(root.path().join(name)).unwrap();
+        }
+        std::fs::write(root.path().join("chat-0004-0001"), b"").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("chat-0001-0001", root.path().join("chat-000b-0001")).unwrap();
+        assert_eq!(
+            namespace.occupied_keys("chat-").unwrap(),
+            vec![
+                "chat-0001-0001",
+                "chat-0001-0002",
+                "chat-0002-001",
+                "chat-0003-abcd",
+                "chat-000a-9999",
+                #[cfg(unix)]
+                "chat-000b-0001",
+            ]
+        );
+        assert!(namespace.list("chat-").unwrap().is_empty());
+    }
+
+    #[test]
+    fn missing_root_is_empty_but_other_root_errors_propagate() {
+        let root = tempfile::tempdir().unwrap();
+        let namespace = Namespace {
+            root: root.path().join("missing"),
+        };
+        assert!(namespace.occupied_keys("chat-").unwrap().is_empty());
+        let file = root.path().join("file");
+        std::fs::write(&file, b"").unwrap();
+        assert!(Namespace { root: file }.occupied_keys("chat-").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn entry_metadata_errors_propagate() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let namespace = Namespace {
+            root: root.path().to_owned(),
+        };
+        symlink("missing", root.path().join("other-0001-0001")).unwrap();
+        assert!(namespace.occupied_keys("chat-").unwrap().is_empty());
+        std::fs::create_dir(root.path().join("chat-0001-0002")).unwrap();
+        let link = root.path().join("chat-0001-0001");
+        symlink("missing", &link).unwrap();
+        assert!(namespace.occupied_keys("chat-").is_err());
+        std::fs::remove_file(&link).unwrap();
+        symlink("chat-0001-0001", &link).unwrap();
+        assert!(namespace.occupied_keys("chat-").is_err());
     }
 }

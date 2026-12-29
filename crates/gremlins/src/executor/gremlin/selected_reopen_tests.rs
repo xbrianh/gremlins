@@ -57,7 +57,7 @@ fn failed_self_copy_preserves_source_through_state_store() {
             let before = materialize_history(store.as_ref()).unwrap();
             let blobs = blob_image(store.as_ref());
 
-            super::prepare_binding_namespace(store.as_ref(), id)
+            super::prepare_binding_namespace(store.as_ref(), &discovery::first_key(id))
                 .await
                 .unwrap_err();
             assert_eq!(materialize_history(store.as_ref()).unwrap(), before);
@@ -102,7 +102,9 @@ fn successor_success_cases() {
                 serde_json::json!({"name": initial_stage, "type": "agent", "done": false}),
             );
             initial.insert("status".into(), Value::String("stopped".into()));
-            let store = state::Namespace::capture().create(id, &initial).unwrap();
+            let store = state::Namespace::capture()
+                .create(&format!("{id}-0001"), &initial)
+                .unwrap();
 
             let snapshot = store.read_checkpoint().expect("read fork checkpoint");
             let mut candidate = snapshot.decode_object().expect("decode fork checkpoint");
@@ -153,9 +155,15 @@ fn successor_success_cases() {
         prepared = [b" \n\t".as_slice(), &prepared, b"\r\n "].concat();
 
         rt.block_on(async {
-            let forked = super::publish_rewind(store.as_ref(), &source, &keys, &prepared)
-                .await
-                .unwrap();
+            let forked = super::publish_rewind(
+                store.as_ref(),
+                &format!("{id}-0002"),
+                &source,
+                &keys,
+                &prepared,
+            )
+            .await
+            .unwrap();
 
             let child = forked
                 .read_checkpoint()

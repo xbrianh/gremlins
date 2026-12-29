@@ -17,8 +17,10 @@ Runners orchestrate execution through those operations; they do not accept a sto
 to reconstruct worker policy. Leaf helpers retain narrow `ArtifactRead`/checkout
 inputs for interpolation and output verification.
 
-`gremlin` and `state` are direct executor modules. `state::Namespace` and
-`state::contracts::StateStore` are the only storage interfaces: Namespace supplies
+`gremlin` and `state` live inside a private `ownership` module and are re-exported
+at their existing executor paths. `state::Namespace` is restricted to that ownership
+module: executor siblings cannot name or acquire it, and Gremlin exposes no namespace
+handles. `state::contracts::StateStore` remains the selected-backing interface. Namespace supplies
 opaque-key entry listing, observation, opening, creation and deletion; StateStore
 supplies physical operations on an exact selected backing. Gremlin owns logical
 run identity, backing-key selection and the retained store. Storage never selects
@@ -290,8 +292,9 @@ such as S3 were the backing:
   promised (atomic visibility, ordering, conflict on a stale version), not how
   the filesystem achieves it. Filesystem mechanics belong in `state/filesystem.rs`,
   `state/durable.rs` and their docs.
-- **Tests go through the seam too.** Gremlin and supervisor tests drive storage
-  through Namespace, `StateStore`, Gremlin operations and `gremlin::Attempt`. Physical
+- **Tests go through the seam too.** Gremlin tests may use the ownership-private
+  Namespace; supervisor tests use Gremlin operations and `gremlin::Attempt`.
+  Selected-backing tests use `StateStore`. Physical
   setup and fault injection that need the filesystem stay in `state` behind
   hooks keyed by run ID and attempt key, never paths.
 

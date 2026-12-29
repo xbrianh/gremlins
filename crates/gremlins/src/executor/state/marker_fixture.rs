@@ -8,7 +8,7 @@ fn write_completion(directory: &Path, name: &str, bytes: &[u8]) -> io::Result<()
 }
 
 #[cfg(test)]
-pub(in crate::executor::state) fn write_finished_bytes(
+pub(in crate::executor::ownership::state) fn write_finished_bytes(
     directory: &Path,
     name: &str,
     bytes: &[u8],
@@ -17,7 +17,7 @@ pub(in crate::executor::state) fn write_finished_bytes(
 }
 
 #[cfg(feature = "store-test-support")]
-pub(in crate::executor::state) fn write_finished_marker(
+pub(in crate::executor::ownership::state) fn write_finished_marker(
     directory: &Path,
     name: &str,
 ) -> io::Result<()> {
@@ -25,13 +25,19 @@ pub(in crate::executor::state) fn write_finished_marker(
 }
 
 #[cfg(all(test, unix))]
-pub(in crate::executor::state) fn self_referential_finished_symlink(directory: &Path, name: &str) {
+pub(in crate::executor::ownership::state) fn self_referential_finished_symlink(
+    directory: &Path,
+    name: &str,
+) {
     let marker = directory.join(name);
     std::os::unix::fs::symlink(name, &marker).unwrap();
     assert!(marker.try_exists().is_err());
 }
 
 #[cfg(test)]
-pub(in crate::executor::state) fn write_closed(directory: &Path, name: &str) -> io::Result<()> {
+pub(in crate::executor::ownership::state) fn write_closed(
+    directory: &Path,
+    name: &str,
+) -> io::Result<()> {
     fs::write(directory.join(name), b"")
 }

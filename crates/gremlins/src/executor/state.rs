@@ -1,4 +1,5 @@
-//! Storage through Namespace and StateStore. Gremlin owns attempt-key conventions
+//! Storage through an ownership-private Namespace and public StateStore.
+//! Only Gremlin can acquire namespace handles. Gremlin owns attempt-key conventions
 //! and selection; other executor modules acquire attempts only through Gremlin
 //! under the run's ID lock.
 //!
@@ -21,7 +22,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value};
 
 mod namespace;
-pub(in crate::executor) use namespace::Namespace;
+pub(in crate::executor::ownership) use namespace::{CreateError, Namespace};
 mod blob_names;
 mod command_storage;
 pub(in crate::executor) use blob_names::checkpoint_entry_present;
@@ -71,7 +72,7 @@ pub(crate) mod watch_fixture;
 use durable::attempt_dir_path;
 #[cfg(feature = "store-test-support")]
 use durable::write_state;
-pub(in crate::executor) use durable::{create_first_entry, occupied_families};
+
 #[cfg(test)]
 pub(in crate::executor) use durable::{seed_checkpoint_attempt, seed_empty_attempt};
 #[cfg(feature = "store-test-support")]
@@ -145,7 +146,9 @@ pub(in crate::executor) fn persistent_fixture(
     id: &str,
     initial: &Map<String, Value>,
 ) -> Box<dyn StateStore + Send + Sync> {
-    Namespace::capture().create(id, initial).unwrap()
+    Namespace::capture()
+        .create(&format!("{id}-0001"), initial)
+        .unwrap()
 }
 
 #[cfg(test)]
@@ -382,14 +385,19 @@ mod native_storage_tests {
         std::fs::write(&state, b"{}").unwrap();
         std::fs::write(dir.path().join(SUMMARY), b"checkpoint").unwrap();
         std::fs::write(dir.path().join(ROWS), b"old rows").unwrap();
-        let orphans = ["state", "summary", "rows"].map(|stem| {
-            let path = dir
-                .path()
-                .join(format!("{stem}.0123456789abcdef01234567.tmp"));
+        let orphans = ["state.json", SUMMARY, ROWS].map(|name| {
+            let path = dir.path().join(format!(
+                ".blob_..replace.{name}.0123456789abcdef01234567.tmp"
+            ));
             std::fs::write(&path, b"orphan").unwrap();
             path
         });
+        let other_extension = dir
+            .path()
+            .join(".blob_..replace.state.jsonl.0123456789abcdef01234567.tmp");
+        std::fs::write(&other_extension, b"keep private orphan").unwrap();
         let lookalikes = [
+            "state.0123456789abcdef01234567.tmp",
             "state.manual.tmp",
             "state.0123456789abcdef0123456g.tmp",
             "state.extra.0123456789abcdef01234567.tmp",
@@ -437,8 +445,12 @@ mod native_storage_tests {
         assert!(!orphans[0].exists());
         assert_eq!(std::fs::read(&orphans[1]).unwrap(), b"orphan");
         assert!(!orphans[2].exists());
+        assert_eq!(
+            std::fs::read(other_extension).unwrap(),
+            b"keep private orphan"
+        );
         for name in lookalikes {
-            assert_eq!(std::fs::read(dir.path().join(name)).unwrap(), b"keep");
+            assert_eq!(store.read_blob(name).unwrap(), b"keep");
         }
     }
 }

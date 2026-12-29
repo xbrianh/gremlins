@@ -133,6 +133,8 @@ mod scratchpad;
 mod script_tests;
 mod scripts;
 mod stage_errors;
+#[cfg(feature = "store-test-support")]
+mod store_fixtures;
 pub use discovery::{ChatAttemptSummary, ChatPrefetchReader};
 mod status;
 mod view;
@@ -165,7 +167,6 @@ use crate::executor::chat_conversation::{
     chat_turn_from_stage_name, clear_chat_turn_artifact, finalize_chat_conversation_turn,
 };
 use crate::executor::run::RunCompletion;
-#[cfg(test)]
 use crate::executor::state;
 use crate::executor::state::contracts::{ArtifactRead, CheckpointWrite, StateError, StateStore};
 use crate::executor::RunError;
@@ -182,46 +183,6 @@ fn strict_checkpoint(store: &dyn StateStore) -> Result<Map<String, Value>, State
 /// Read for status display, returning an empty map when the checkpoint can't be read.
 fn status_checkpoint(store: &dyn StateStore) -> Map<String, Value> {
     strict_checkpoint(store).unwrap_or_default()
-}
-
-fn discard_failed_initial_checkpoint(
-    id: &GremlinId,
-    _store: &dyn StateStore,
-    initial: &Map<String, Value>,
-) {
-    let mut matches = Vec::new();
-    let namespace = crate::executor::state::Namespace::capture();
-    let keys = match discovery::attempt_keys(&namespace, id.as_str()) {
-        Ok(keys) => keys,
-        Err(error) => {
-            log::warn!("gremlin {id}: could not observe failed creation: {error}");
-            return;
-        }
-    };
-    for key in keys {
-        let checkpoint = match namespace
-            .open(&key)
-            .and_then(|store| store.read_checkpoint())
-        {
-            Ok(checkpoint) => checkpoint,
-            Err(error) => {
-                log::warn!("gremlin {id}: could not observe failed creation: {error}");
-                continue;
-            }
-        };
-        match discovery::confirmed_checkpoint(id, &checkpoint) {
-            Ok(object) if &object == initial => matches.push(key),
-            Ok(_) => {}
-            Err(error) => log::warn!("gremlin {id}: retained unconfirmed creation: {error}"),
-        }
-    }
-    if matches.len() == 1 {
-        if let Err(error) = namespace.delete(&matches.pop().unwrap()) {
-            log::warn!("gremlin {id}: could not remove failed creation: {error}");
-        }
-    } else if matches.len() > 1 {
-        log::warn!("gremlin {id}: retained ambiguous failed creation");
-    }
 }
 
 fn str_field(map: &Map<String, Value>, field: &str) -> String {
@@ -407,6 +368,7 @@ pub struct Gremlin {
     scratchpad: WorkDir,
     pub(in crate::executor) project_root: PathBuf,
     state: Arc<dyn StateStore + Send + Sync>,
+    location: Option<(state::Namespace, String)>,
     pub(in crate::executor) env: HashMap<String, String>,
     pub(in crate::executor) scripts: Option<Arc<tempfile::TempDir>>,
     pub(in crate::executor) loop_iter: String,
@@ -567,7 +529,7 @@ impl Gremlin {
 
     pub(in crate::executor) async fn assert_artifact_registered(&self, key: &str, expected: bool) {
         assert_eq!(
-            super::state::contracts::ArtifactRead::contains(
+            crate::executor::state::contracts::ArtifactRead::contains(
                 &ArtifactReader::new(self.state.as_ref()),
                 key
             )
@@ -579,7 +541,7 @@ impl Gremlin {
     }
 
     pub(in crate::executor) async fn assert_artifact_text(&self, uri: &str, expected: &str) {
-        let actual = super::state::contracts::ArtifactRead::content(
+        let actual = crate::executor::state::contracts::ArtifactRead::content(
             &ArtifactReader::new(self.state.as_ref()),
             uri,
             None,
@@ -591,7 +553,7 @@ impl Gremlin {
 
     pub(in crate::executor) async fn saved_chat_conversation(&self, turn: usize) -> String {
         let uri = crate::executor::chat_conversation::conversation_uri(turn);
-        super::state::contracts::ArtifactRead::content(
+        crate::executor::state::contracts::ArtifactRead::content(
             &ArtifactReader::new(self.state.as_ref()),
             &uri,
             None,
@@ -608,7 +570,7 @@ impl DirectRunResult {
         uri_str: &str,
         json_path: Option<&str>,
     ) -> Result<String, Box<dyn std::error::Error>> {
-        super::state::contracts::ArtifactRead::content(
+        crate::executor::state::contracts::ArtifactRead::content(
             &ArtifactReader::new(self.store.as_ref()),
             uri_str,
             json_path,
@@ -708,6 +670,10 @@ fn recorded_model_label(store: &dyn StateStore) -> Result<Option<String>, StateE
 }
 
 impl Gremlin {
+    pub(in crate::executor) fn occupied_chat_ids(
+    ) -> std::io::Result<std::collections::HashSet<String>> {
+        discovery::occupied_ids("chat-")
+    }
     /// Borrow this worker's fixed identity, not authority to open a run.
     pub fn id(&self) -> &GremlinId {
         &self.id
@@ -1276,7 +1242,7 @@ impl Gremlin {
         &mut self,
     ) -> Result<
         Arc<crate::executor::accounting::AccountingCollector>,
-        super::state::contracts::StateError,
+        crate::executor::state::contracts::StateError,
     > {
         if let Some(collector) = self.accounting.get() {
             return Ok(collector.clone());
@@ -1330,16 +1296,16 @@ impl Gremlin {
     /// [`Gremlin::init_runtime`], where a missing or unloadable snapshot becomes
     /// a hard error.
     pub(in crate::executor) fn open(id: &str) -> Result<Gremlin, RunError> {
-        let (_, store, raw) = view::open_run_state(id)?;
+        let (_, store, location, raw) = view::open_run_state(id)?;
         let stage_inputs = raw.get("stage_inputs").cloned();
-        Self::assemble_reopened(id, store, raw, stage_inputs)
+        Self::assemble_reopened(id, store, location, raw, stage_inputs)
     }
 
     fn open_confirmed(id: &str) -> Result<Gremlin, RunError> {
         let requested = validate_gremlin_id(id).map_err(RunError::Message)?;
-        let (store, raw) = discovery::confirmed_store(&requested)?;
+        let (store, location, raw) = discovery::confirmed_store(&requested)?;
         let stage_inputs = raw.get("stage_inputs").cloned();
-        let mut gremlin = Self::assemble_reopened(id, store, raw.clone(), stage_inputs)?;
+        let mut gremlin = Self::assemble_reopened(id, store, location, raw.clone(), stage_inputs)?;
         let attachment = snapshot::read(gremlin.state.as_ref())
             .map_err(RunError::from)
             .and_then(|bytes| gremlin.attach_clean_bytes(&bytes));
@@ -1351,7 +1317,12 @@ impl Gremlin {
         if !gremlin.clean_cmds().is_empty() {
             match scripts::materialize_scripts_with(gremlin.state.as_ref(), |parent| {
                 let id = validate_gremlin_id(parent).map_err(RunError::Message)?;
-                discovery::confirmed_store(&id).map(|(store, _)| store)
+                discovery::required_in(
+                    &gremlin.location.as_ref().expect("persisted worker").0,
+                    id.as_str(),
+                )
+                .map(|(store, _)| store)
+                .map_err(RunError::from)
             }) {
                 Ok(scripts) => gremlin.scripts = Some(scripts),
                 Err(error) => {
@@ -1366,6 +1337,7 @@ impl Gremlin {
     fn assemble_reopened(
         id: &str,
         store: Box<dyn StateStore + Send + Sync>,
+        location: (state::Namespace, String),
         raw: Map<String, Value>,
         stage_inputs: Option<Value>,
     ) -> Result<Gremlin, RunError> {
@@ -1420,6 +1392,7 @@ impl Gremlin {
             workdir,
             project_root,
             state: selected_store,
+            location: Some(location),
             env: HashMap::new(),
             scripts: None,
             loop_iter: "1".to_string(),
@@ -1873,11 +1846,10 @@ mod tests {
         // Discovery requires an identifying checkpoint, not just an attempt directory.
         for case in [BrokenJson, Array, EmptyObject] {
             let _fixture = state::invalid_state_fixture(case);
-            assert!(matches!(
-                GremlinView::from("gr-invalid-state"),
-                Err(RunError::State(StateError::Other(message)))
-                    if message == "no state directory for \"gr-invalid-state\""
-            ));
+            assert!(GremlinView::persisted("gr-invalid-state")
+                .unwrap()
+                .is_none());
+            assert!(GremlinView::from("gr-invalid-state").is_err());
         }
     }
 
@@ -2498,14 +2470,14 @@ mod tests {
             let sandbox = Sandbox::new();
             let initial = serde_json::json!({"id": id});
             let state = state::Namespace::capture()
-                .create(id, initial.as_object().unwrap())
+                .create(&format!("{id}-0001"), initial.as_object().unwrap())
                 .unwrap();
             let workdir = sandbox.path().join(workspace.unwrap_or("unused"));
             if workspace.is_some() {
                 std::fs::create_dir_all(&workdir).unwrap();
             }
             let gremlin = GremlinBuilder::new([]).stub().id(id).cleanup(
-                discovery::required(id).unwrap(),
+                discovery::required_location(id).unwrap(),
                 workspace.map(|_| WorkDir::Persistent(workdir.clone())),
             );
             Self {

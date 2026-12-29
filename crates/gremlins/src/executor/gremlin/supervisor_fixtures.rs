@@ -53,7 +53,7 @@ impl Gremlin {
             "workdir": workspace
         });
         let state = state::Namespace::capture()
-            .create(id, initial.as_object().unwrap())
+            .create(&format!("{id}-0001"), initial.as_object().unwrap())
             .unwrap();
         let pin = Attempt::select(id);
         pin.assert_worker_backing(state.as_ref());

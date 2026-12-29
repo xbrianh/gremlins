@@ -3,7 +3,7 @@
 
 use serde::de::{MapAccess, Visitor};
 use serde::Deserializer;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::{Map, Value};
 
@@ -13,6 +13,7 @@ use crate::executor::state::{
 };
 
 type Store = Box<dyn StateStore + Send + Sync>;
+type ConfirmedStore = (Store, (state::Namespace, String), Map<String, Value>);
 
 /// Best-effort chat observations within one captured namespace.
 pub struct ChatPrefetchReader {
@@ -72,9 +73,14 @@ impl ChatAttemptSummary {
     }
 }
 
-fn attempt_base(key: &str) -> Option<&str> {
+fn split_attempt(key: &str) -> Option<(&str, &str)> {
     let (base, suffix) = key.rsplit_once('-')?;
-    (suffix.len() == 4 && suffix.bytes().all(|byte| byte.is_ascii_digit())).then_some(base)
+    (suffix.len() == 4 && suffix.bytes().all(|byte| byte.is_ascii_digit()))
+        .then_some((base, suffix))
+}
+
+fn attempt_base(key: &str) -> Option<&str> {
+    split_attempt(key).map(|(base, _)| base)
 }
 
 pub(super) fn attempt_keys(
@@ -151,13 +157,85 @@ pub(super) fn confirmed_checkpoint(
     }
 }
 
+pub(super) fn first_key(id: &str) -> String {
+    format!("{id}-0001")
+}
+
+pub(super) fn next_key(key: &str) -> Result<String, String> {
+    let (base, suffix) = split_attempt(key).ok_or("invalid retained attempt key")?;
+    let number: u32 = suffix.parse().map_err(|_| "invalid attempt")?;
+    let next = number
+        .checked_add(1)
+        .filter(|n| *n <= 9999)
+        .ok_or("namespace attempt numbering exhausted at 9999")?;
+    Ok(format!("{base}-{next:04}"))
+}
+
+pub(super) fn occupied_ids(prefix: &str) -> std::io::Result<HashSet<String>> {
+    Ok(state::Namespace::capture()
+        .occupied_keys(prefix)?
+        .into_iter()
+        .filter_map(|key| attempt_base(&key).map(str::to_owned))
+        .collect())
+}
+
+pub(super) fn remove_exact(
+    namespace: &state::Namespace,
+    key: &str,
+    id: &super::GremlinId,
+    proposed: Option<&Map<String, Value>>,
+) {
+    let result = (|| -> Result<(), String> {
+        let snapshot = namespace
+            .open(key)
+            .and_then(|store| store.read_checkpoint())
+            .map_err(|e| e.to_string())?;
+        let checkpoint = confirmed_checkpoint(id, &snapshot)?;
+        if proposed.is_some_and(|proposed| proposed != &checkpoint) {
+            return Ok(());
+        }
+        namespace.delete(key).map_err(|e| e.to_string())
+    })();
+    if let Err(error) = result {
+        log::warn!("gremlin {id}: retained namespace {key:?}: {error}");
+    }
+}
+
+pub(super) fn purge(namespace: &state::Namespace, id: &super::GremlinId) {
+    match attempt_keys(namespace, id.as_str()) {
+        Ok(keys) => {
+            for key in keys {
+                remove_exact(namespace, &key, id, None);
+            }
+        }
+        Err(error) => log::warn!("gremlin {id}: could not list purge namespace: {error}"),
+    }
+}
+
+pub(super) fn required_location(
+    id: &str,
+) -> Result<(Store, (state::Namespace, String)), StateError> {
+    let namespace = state::Namespace::capture();
+    required_in(&namespace, id).map(|(store, key)| (store, (namespace, key)))
+}
+
+pub(super) fn required_in(
+    namespace: &state::Namespace,
+    id: &str,
+) -> Result<(Store, String), StateError> {
+    super::check_gremlin_id(id)?;
+    select(namespace, id)?
+        .map(|(key, store)| (store, key))
+        .ok_or_else(|| StateError::Other(format!("no state directory for {id:?}")))
+}
+
 pub(super) fn confirmed_store(
     id: &super::GremlinId,
-) -> Result<(Store, Map<String, Value>), crate::executor::RunError> {
-    let store = required(id.as_str())?;
+) -> Result<ConfirmedStore, crate::executor::RunError> {
+    let (store, location) = required_location(id.as_str())?;
     let checkpoint = confirmed_checkpoint(id, &store.read_checkpoint()?)
         .map_err(crate::executor::RunError::Message)?;
-    Ok((store, checkpoint))
+    Ok((store, location, checkpoint))
 }
 
 pub(super) fn required(id: &str) -> Result<Store, StateError> {
@@ -239,16 +317,6 @@ pub(super) fn catalogue() -> Vec<CatalogueEntry> {
         .collect()
 }
 
-#[cfg(feature = "store-test-support")]
-impl super::Gremlin {
-    pub(crate) fn assert_info_active_entries_saved(expected: &Value) {
-        let record = required("gr-info-active")
-            .and_then(|store| store.read_checkpoint()?.decode_object())
-            .expect("read info fixture record strictly");
-        assert_eq!(record.get(super::ACTIVE_INVOCATIONS), Some(expected));
-    }
-}
-
 #[cfg(test)]
 pub(super) fn fixture_attempt_key(id: &str) -> String {
     super::check_gremlin_id(id).expect("valid fixture ID");
@@ -256,141 +324,4 @@ pub(super) fn fixture_attempt_key(id: &str) -> String {
         .expect("enumerate persisted fixture attempts")
         .expect("select persisted fixture attempt")
         .0
-}
-
-#[cfg(feature = "store-test-support")]
-impl super::Gremlin {
-    pub(crate) fn append_watch_fixture_log(id: &str, bytes: &[u8]) {
-        state::watch_fixture::append_worker_log(id, crate::executor::run_log::RUN_LOG, bytes);
-    }
-
-    pub(crate) fn overwrite_watch_fixture_history(id: &str, bytes: &[u8]) {
-        state::watch_fixture::overwrite_worker_history(
-            id,
-            crate::executor::run_log::RUN_LOG,
-            bytes,
-        );
-    }
-
-    pub(crate) fn corrupt_watch_fixture_companion(id: &str, bytes: &[u8]) {
-        state::watch_fixture::corrupt_worker_companion(
-            id,
-            crate::executor::accounting::USAGE_CHECKPOINT,
-            bytes,
-        );
-    }
-
-    pub(crate) fn capture_reconnect_fixture() -> state::replay_types::ReplayLog {
-        state::capture_reconnect(crate::executor::run_log::RUN_LOG, super::FINISHED)
-    }
-
-    pub(crate) fn seed_deleted_fixture(
-        bytes: &[u8],
-    ) -> (
-        state::replay_types::ReplayLog,
-        state::replay_types::ReplayCleanup,
-    ) {
-        state::seed_deleted(crate::executor::run_log::RUN_LOG, super::FINISHED, bytes)
-    }
-
-    pub(crate) fn seed_replay_run_fixture(
-        bytes: &[u8],
-    ) -> (
-        state::replay_types::ReplayLog,
-        state::replay_types::ReplayCleanup,
-    ) {
-        state::seed_replay_run(crate::executor::run_log::RUN_LOG, super::FINISHED, bytes)
-    }
-
-    pub(crate) fn seed_replay_fixture(id: &str, bytes: &[u8]) -> state::replay_types::ReplayLog {
-        state::seed_replay(
-            id,
-            crate::executor::run_log::RUN_LOG,
-            super::FINISHED,
-            bytes,
-        )
-    }
-
-    pub(crate) fn capture_run_fixture(id: &str) -> state::replay_types::RunReplayLog {
-        state::capture_run(id, crate::executor::run_log::RUN_LOG)
-    }
-
-    pub(crate) fn install_watch_fixture(
-        id: &str,
-        definition: &[u8],
-        log: Option<&[u8]>,
-        checkpoint: &Map<String, Value>,
-    ) {
-        state::watch_fixture::install_fresh(
-            id,
-            super::snapshot::DEFINITION,
-            definition,
-            crate::executor::run_log::RUN_LOG,
-            log,
-            checkpoint,
-        );
-    }
-
-    pub(crate) fn corrupt_watch_fixture_tree(bytes: &[u8]) {
-        state::watch_fixture::corrupt_saved_watch_tree(super::snapshot::DEFINITION, bytes);
-    }
-
-    pub(crate) fn seed_degraded_prefetch_fixture(
-        checkpoint: &[u8],
-        diagnostic: &[u8],
-        lower: &[u8],
-        mismatched: &[u8],
-    ) {
-        state::prefetch_fixture::seed_chat_prefetch_degraded_by_bad_entry(
-            checkpoint,
-            &super::stage_errors::name("0001"),
-            diagnostic,
-            lower,
-            mismatched,
-        );
-    }
-
-    pub(crate) fn write_listing_fixture_finished(id: &str) {
-        state::write_first_entry_finished_marker(id, super::FINISHED);
-    }
-
-    pub(crate) fn finish_cli_fixture(seed: state::cli_fixture::Seeded<'_>) {
-        seed.finish(super::FINISHED);
-    }
-
-    pub(crate) fn close_cli_fixture(seed: state::cli_fixture::Seeded<'_>) {
-        seed.close(super::CLOSED);
-    }
-
-    pub(crate) fn install_cli_fixture_definition(
-        seed: state::cli_fixture::Seeded<'_>,
-        bytes: &[u8],
-    ) {
-        seed.install_definition(super::snapshot::DEFINITION, bytes);
-    }
-
-    pub(crate) fn cli_fixture_log(
-        location: &state::cli_fixture::Location<'_>,
-    ) -> std::io::Result<String> {
-        location.log(crate::executor::run_log::RUN_LOG)
-    }
-
-    pub(crate) fn cli_fixture_finished(location: &state::cli_fixture::Location<'_>) -> bool {
-        location.finished(super::FINISHED)
-    }
-
-    pub(crate) fn poll_cli_fixture_finished_log(
-        root: &tempfile::TempDir,
-    ) -> Option<state::cli_fixture::FinishedLog<'_>> {
-        state::cli_fixture::poll_finished_log(root, super::FINISHED)
-    }
-
-    pub(crate) fn append_cli_fixture_log(
-        log: state::cli_fixture::FinishedLog<'_>,
-    ) -> (
-        state::cli_fixture::Location<'_>,
-        impl std::io::Write + use<>,
-    ) {
-        log.append_log(crate::executor::run_log::RUN_LOG)
-    }
 }

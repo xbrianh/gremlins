@@ -62,6 +62,7 @@ pub(in crate::executor) struct ChildResult {
 struct WorkspaceTeardown {
     id: GremlinId,
     store: Arc<dyn StateStore + Send + Sync>,
+    location: Option<(crate::executor::state::Namespace, String)>,
     workdir: Option<WorkDir>,
     scratchpad: WorkDir,
     project_root: PathBuf,
@@ -220,6 +221,7 @@ impl Gremlin {
         WorkspaceTeardown {
             id: self.id,
             store: self.state.clone(),
+            location: self.location,
             workdir: self.workdir,
             scratchpad: self.scratchpad,
             project_root: self.project_root,
@@ -480,40 +482,6 @@ impl Gremlin {
     }
 }
 
-fn purge_confirmed(id: &GremlinId) {
-    let namespace = crate::executor::state::Namespace::capture();
-    let keys = match super::discovery::attempt_keys(&namespace, id.as_str()) {
-        Ok(keys) => keys,
-        Err(error) => {
-            log::warn!("gremlin {id}: could not list purge namespaces: {error}");
-            return;
-        }
-    };
-    for key in keys {
-        let store = match namespace.open(&key) {
-            Ok(store) => store,
-            Err(error) => {
-                log::warn!("gremlin {id}: could not open purge namespace {key:?}: {error}");
-                continue;
-            }
-        };
-        let checkpoint = match store.read_checkpoint() {
-            Ok(checkpoint) => checkpoint,
-            Err(error) => {
-                log::warn!("gremlin {id}: retained unreadable namespace {key:?}: {error}");
-                continue;
-            }
-        };
-        if let Err(error) = super::discovery::confirmed_checkpoint(id, &checkpoint) {
-            log::warn!("gremlin {id}: retained ambiguous namespace {key:?}: {error}");
-            continue;
-        }
-        if let Err(error) = namespace.delete(&key) {
-            log::warn!("gremlin {id}: could not remove confirmed namespace {key:?}: {error}");
-        }
-    }
-}
-
 impl WorkspaceTeardown {
     pub(super) async fn clean(self, remove_state_dir: bool) {
         // Mark closed before touching anything: a run that vanished without a
@@ -545,7 +513,9 @@ impl WorkspaceTeardown {
         }
 
         if remove_state_dir {
-            purge_confirmed(&self.id);
+            if let Some((namespace, _)) = &self.location {
+                super::discovery::purge(namespace, &self.id);
+            }
         }
     }
 
@@ -554,12 +524,16 @@ impl WorkspaceTeardown {
     async fn run_clean_cmds(&self, cmds: &[String]) {
         let subst_vars = self.resolve_clean_artifacts(cmds).await;
         let (substituted, substitution_env) = Self::substitute_clean_commands(cmds, &subst_vars);
-        let scripts = match self
-            .scripts
-            .clone()
-            .map(Ok)
-            .unwrap_or_else(|| super::scripts::materialize_scripts(self.store.as_ref()))
-        {
+        let scripts = match self.scripts.clone().map(Ok).unwrap_or_else(|| {
+            super::scripts::materialize_scripts_with(self.store.as_ref(), |parent| {
+                let (namespace, _) = self.location.as_ref().ok_or_else(|| {
+                    RunError::Message("private cleanup has no persisted ancestry".into())
+                })?;
+                super::discovery::required_in(namespace, parent)
+                    .map(|(store, _)| store)
+                    .map_err(RunError::from)
+            })
+        }) {
             Ok(scripts) => scripts,
             Err(error) => {
                 log::warn!("clean: could not write scripts (continuing teardown): {error}");

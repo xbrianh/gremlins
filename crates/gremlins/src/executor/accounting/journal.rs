@@ -34,6 +34,20 @@ pub(crate) struct NativeJournal {
     stages: BTreeMap<(String, String, String), BTreeMap<String, u64>>,
 }
 
+#[derive(Debug)]
+pub(super) enum ProjectionError {
+    Fold(AccountingError),
+    Publish(AccountingError),
+}
+
+impl From<ProjectionError> for AccountingError {
+    fn from(error: ProjectionError) -> Self {
+        match error {
+            ProjectionError::Fold(error) | ProjectionError::Publish(error) => error,
+        }
+    }
+}
+
 struct PreparedProjection {
     checkpoint: Option<Vec<u8>>,
     rows: Vec<u8>,
@@ -198,13 +212,24 @@ impl NativeJournal {
         result
     }
 
-    /// Fold visible records, acknowledging only the newly synced usage prefix.
     pub(crate) async fn project(
         &mut self,
         store: Store,
         checkpoint: bool,
         durable_request: Option<&str>,
     ) -> Result<RunUsage, AccountingError> {
+        self.project_with_outcome(store, checkpoint, durable_request)
+            .await
+            .map_err(AccountingError::from)
+    }
+
+    /// Fold visible records, acknowledging only the newly synced usage prefix.
+    pub(super) async fn project_with_outcome(
+        &mut self,
+        store: Store,
+        checkpoint: bool,
+        durable_request: Option<&str>,
+    ) -> Result<RunUsage, ProjectionError> {
         let durable_request = durable_request.map(str::to_owned);
         let folding_store = store.clone();
         let mut journal = std::mem::take(self);
@@ -216,10 +241,12 @@ impl NativeJournal {
             (journal, result)
         })
         .await
-        .map_err(join_error)?;
+        .map_err(|error| ProjectionError::Fold(join_error(error)))?;
         *self = journal;
-        let prepared = result?;
-        let usage = Self::publish(&store, prepared).await?;
+        let prepared = result.map_err(ProjectionError::Fold)?;
+        let usage = Self::publish(&store, prepared)
+            .await
+            .map_err(ProjectionError::Publish)?;
         self.checkpoint_exists = true;
         Ok(usage)
     }

@@ -1,11 +1,11 @@
 //! Storage contracts shared by executor state backends.
 
 mod writers;
-pub(in crate::executor::state) use writers::check_writer;
+pub(in crate::executor::ownership::state) use writers::check_writer;
 #[cfg(test)]
-pub(in crate::executor::state) use writers::live_test_lease;
+pub(in crate::executor::ownership::state) use writers::live_test_lease;
 pub(in crate::executor) use writers::storage_work_scope;
-pub(in crate::executor::state) use writers::{BlockingWriters, WriterLease};
+pub(in crate::executor::ownership::state) use writers::{BlockingWriters, WriterLease};
 
 use std::collections::HashSet;
 use std::fmt::Debug;
@@ -60,7 +60,7 @@ pub struct CheckpointSnapshot {
 impl CheckpointSnapshot {
     /// Build a coherent snapshot from bytes observed by a backend.
     /// The matching precondition is derived internally from the same immutable bytes.
-    pub(in crate::executor::state) fn from_bytes(bytes: impl Into<Arc<[u8]>>) -> Self {
+    pub(in crate::executor::ownership::state) fn from_bytes(bytes: impl Into<Arc<[u8]>>) -> Self {
         Self {
             version: CheckpointVersion(bytes.into()),
         }
@@ -477,7 +477,8 @@ pub trait StateStore: Send + Sync + Debug {
 
     /// Copy this backing's artifact payloads to an independent child namespace.
     /// Validate the literal physical destination key and removable blob name before
-    /// effects. The child has no checkpoint; callers own inherited publication keys.
+    /// effects. Persisted destinations are siblings in the source backing’s parent;
+    /// private sources receive private copies. The child has no checkpoint; callers own inherited publication keys.
     async fn stage_binding_namespace(
         &self,
         name: &str,
@@ -486,11 +487,13 @@ pub trait StateStore: Send + Sync + Debug {
 
     /// Publish an independent successor, copying exactly the requested keys.
     /// A missing payload is an error. Each named blob is carried unchanged if present.
-    /// Validate all copy names before any effects.
+    /// Validate the literal destination key and all copy names before any effects.
+    /// The source must be persisted; the destination is its sibling, independent of config.
     /// Return Conflict without publication if the source checkpoint no longer
     /// matches `expected` when the successor is ready. Checkpoint fields are opaque.
     async fn publish_successor(
         &self,
+        destination_key: &str,
         expected: &CheckpointVersion,
         keys: &[String],
         checkpoint: &[u8],

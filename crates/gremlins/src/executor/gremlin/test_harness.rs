@@ -73,8 +73,10 @@ impl GremlinBuilder {
         let initial = serde_json::json!({
             "id": self.id, "attempt": "test-0001", "stage": "starting", "model": self.model
         });
-        let state = state::Namespace::capture()
-            .create(&self.id, initial.as_object().unwrap())
+        let namespace = state::Namespace::capture();
+        let key = super::discovery::first_key(&self.id);
+        let state = namespace
+            .create(&key, initial.as_object().unwrap())
             .unwrap();
         let workdir = self.worktree.then(|| {
             let path = sandbox.path().join("worktree");
@@ -84,7 +86,13 @@ impl GremlinBuilder {
         let (shutdown, _) = tokio::sync::watch::channel(false);
         let mut config = RuntimeConfig::snapshot(Arc::new(crate::config::Config::default()));
         config.registry = Some(Arc::new(RunRegistry::new(shutdown)));
-        let gremlin = self.assemble(state, workdir, sandbox.path().to_path_buf(), config);
+        let gremlin = self.assemble(
+            state,
+            Some((namespace, key)),
+            workdir,
+            sandbox.path().to_path_buf(),
+            config,
+        );
         (sandbox, gremlin)
     }
     pub(crate) fn task_correlation(
@@ -94,6 +102,7 @@ impl GremlinBuilder {
         let store = state::temporary_store();
         let gremlin = self.assemble(
             Box::new(store.clone()),
+            None,
             None,
             workdir.path().to_path_buf(),
             RuntimeConfig::default(),
@@ -115,13 +124,14 @@ impl GremlinBuilder {
         store
             .replace_checkpoint(empty.version(), initial.as_bytes())
             .unwrap();
-        let selected = super::discovery::required(&self.id).unwrap();
+        let (selected, location) = super::discovery::required_location(&self.id).unwrap();
         let evidence = BoundaryEvidence {
             obstruction: super::obstruct(&self.id, state::StoredObject::Checkpoint),
             store,
         };
         let worker = self.assemble(
             selected,
+            Some(location),
             None,
             workdir.path().to_path_buf(),
             RuntimeConfig::default(),
@@ -131,10 +141,19 @@ impl GremlinBuilder {
 
     pub(super) fn cleanup(
         self,
-        state: Box<dyn StateStore + Send + Sync>,
+        (state, location): (
+            Box<dyn StateStore + Send + Sync>,
+            (state::Namespace, String),
+        ),
         workdir: Option<WorkDir>,
     ) -> Gremlin {
-        self.assemble(state, workdir, PathBuf::new(), RuntimeConfig::default())
+        self.assemble(
+            state,
+            Some(location),
+            workdir,
+            PathBuf::new(),
+            RuntimeConfig::default(),
+        )
     }
 
     pub(in crate::executor) fn reconstruct(
@@ -143,13 +162,20 @@ impl GremlinBuilder {
         project_root: PathBuf,
     ) -> Gremlin {
         self.id = seed.id().to_string();
-        let store = super::discovery::required(&self.id).expect("fixture state must open");
+        let (store, location) =
+            super::discovery::required_location(&self.id).expect("fixture state must open");
         let checkpoint = store
             .read_checkpoint()
             .expect("fixture checkpoint must be readable")
             .decode_object()
             .expect("fixture checkpoint must be an object");
-        let mut gremlin = self.assemble(store, None, project_root, RuntimeConfig::default());
+        let mut gremlin = self.assemble(
+            store,
+            Some(location),
+            None,
+            project_root,
+            RuntimeConfig::default(),
+        );
         gremlin.resume_cursor = checkpoint.get("cursor").cloned();
         gremlin
     }
@@ -178,6 +204,7 @@ impl GremlinBuilder {
     fn assemble(
         mut self,
         state: Box<dyn StateStore + Send + Sync>,
+        location: Option<(state::Namespace, String)>,
         workdir: Option<WorkDir>,
         project_root: PathBuf,
         runtime_config: RuntimeConfig,
@@ -191,6 +218,7 @@ impl GremlinBuilder {
             workdir,
             project_root,
             state: Arc::from(state),
+            location,
             env: self.env,
             scripts: None,
             loop_iter: "1".into(),
@@ -214,11 +242,14 @@ impl GremlinBuilder {
 
 pub(super) fn log_reader(_sandbox: &Sandbox) -> Gremlin {
     let initial = serde_json::json!({"id": "gr-log-reader"});
-    let state = state::Namespace::capture()
-        .create("gr-log-reader", initial.as_object().unwrap())
+    let namespace = state::Namespace::capture();
+    let key = super::discovery::first_key("gr-log-reader");
+    let state = namespace
+        .create(&key, initial.as_object().unwrap())
         .unwrap();
     GremlinBuilder::new([]).stub().id("gr-log-reader").assemble(
         state,
+        Some((namespace, key)),
         None,
         crate::config::project_root(),
         RuntimeConfig::default(),
@@ -245,6 +276,7 @@ impl LargeLimits<'_> {
     pub(in crate::executor) fn finish(self) -> Gremlin {
         GremlinBuilder::new([]).id("gr-large-limits").assemble(
             self.store,
+            None,
             None,
             self.sandbox.path().to_path_buf(),
             RuntimeConfig::default(),

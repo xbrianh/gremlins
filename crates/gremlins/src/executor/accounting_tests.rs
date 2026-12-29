@@ -772,19 +772,37 @@ async fn accounting_projection_recovers_at_flush() {
         EventKind::ModelCallUsage { usage: event.usage },
     );
     assert!(collector.flush().await.is_err());
+    let second = record("accounting-write-failure", "second-execution", "second", 7);
+    emit_corr_event(
+        &second.corr_id,
+        EventKind::ModelCallUsage {
+            usage: second.usage,
+        },
+    );
     assert!(collector.flush().await.is_err());
+    let requests: Vec<_> = dir
+        .log()
+        .unwrap()
+        .split_inclusive(|byte| *byte == b'\n')
+        .filter_map(|line| crate::log_record::decode_usage_line(line).unwrap())
+        .map(|parts| parts.usage.request_id)
+        .collect();
+    assert_eq!(requests, ["request", "second"]);
     while let Ok(event) = receiver.try_recv() {
         assert!(!matches!(event.kind(), EventKind::UsageCommitted { .. }));
     }
     drop(blocked);
     collector.flush().await.unwrap();
-    assert_eq!(totals(&dir), json!({"prompt_tokens": 5, "turns": 1}));
-    assert_eq!(checkpoint_records(&dir), 1);
+    assert_eq!(totals(&dir), json!({"prompt_tokens": 12, "turns": 2}));
+    assert_eq!(read_summary(dir.store())["usage_revision"], 2);
+    assert_eq!(checkpoint_records(&dir), 2);
     let notifications: Vec<_> = std::iter::from_fn(|| receiver.try_recv().ok())
         .filter(|event| matches!(event.kind(), EventKind::UsageCommitted { .. }))
         .collect();
-    assert_eq!(notifications.len(), 1);
-    assert_committed_snapshot(notifications[0].kind(), &dir);
+    assert_eq!(notifications.len(), 2);
+    for notification in notifications {
+        assert_committed_snapshot(notification.kind(), &dir);
+    }
     collector.flush().await.unwrap();
     assert!(receiver.try_recv().is_err());
 }
@@ -818,15 +836,16 @@ async fn accounting_append_recovers_before_new_usage_at_flush() {
         },
     );
     collector.flush().await.unwrap();
-    let ledger = NativeJournal::load(dir.reopen())
-        .await
-        .unwrap()
-        .into_ledger();
-    assert_eq!(ledger.revision(), 2);
+    assert_eq!(read_summary(dir.store())["usage_revision"], 2);
+    let projected = rows(&dir);
+    assert_eq!(projected.len(), 2);
     for (execution, tokens) in [("first-execution", 5), ("second-execution", 7)] {
-        let usage = ledger.totals(&[CorrId::new().with_run(run).with_stage_run_id(execution)]);
-        assert_eq!(usage.prompt_tokens, Some(tokens));
-        assert_eq!(usage.turns, Some(1));
+        let row = projected
+            .iter()
+            .find(|row| row["stage_run_id"] == execution)
+            .unwrap();
+        assert_eq!(row["prompt_tokens"], tokens);
+        assert_eq!(row["turns"], 1);
     }
     assert_eq!(totals(&dir), json!({"prompt_tokens": 12, "turns": 2}));
     let notifications = std::iter::from_fn(|| receiver.try_recv().ok())

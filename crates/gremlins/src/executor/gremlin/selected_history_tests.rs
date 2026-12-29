@@ -34,9 +34,15 @@ async fn initialize_readable_history(store: &dyn StateStore) -> Map<String, Valu
     assert!(!suppressed.contains_key("progress_history"));
     let planning_error = read_planning_state(store).unwrap_err();
     let destination = prepare_rewind_destination(&suppressed, &[]).unwrap();
-    let error = publish_rewind(store, &suppressed, &[], &destination)
-        .await
-        .unwrap_err();
+    let error = publish_rewind(
+        store,
+        "publication-stale-fork-0002",
+        &suppressed,
+        &[],
+        &destination,
+    )
+    .await
+    .unwrap_err();
     assert_eq!(error.to_string(), planning_error.to_string());
     assert_eq!(store.read_checkpoint().unwrap().bytes(), before.bytes());
     assert_eq!(
@@ -97,9 +103,15 @@ impl CommittedHistory {
     }
 
     async fn reject_stale_plan(&self, store: &dyn StateStore) {
-        let error = publish_rewind(store, &self.expected, &[], &self.padded)
-            .await
-            .unwrap_err();
+        let error = publish_rewind(
+            store,
+            "publication-stale-fork-0002",
+            &self.expected,
+            &[],
+            &self.padded,
+        )
+        .await
+        .unwrap_err();
         assert!(error.to_string().contains("conflict"));
         assert_eq!(store.read_checkpoint().unwrap().bytes(), self.raw);
     }
@@ -107,9 +119,15 @@ impl CommittedHistory {
     async fn restore_and_publish(&self, store: &dyn StateStore) {
         install_history_bytes(store, &self.raw, 0, &self.original);
         install_history_bytes(store, &self.raw, self.end, Self::IGNORED);
-        let successor = publish_rewind(store, &self.expected, &[], &self.padded)
-            .await
-            .unwrap();
+        let successor = publish_rewind(
+            store,
+            "publication-stale-fork-0002",
+            &self.expected,
+            &[],
+            &self.padded,
+        )
+        .await
+        .unwrap();
         assert_eq!(successor.read_checkpoint().unwrap().bytes(), self.padded);
         assert_eq!(store.read_checkpoint().unwrap().bytes(), self.raw);
     }
@@ -129,7 +147,10 @@ fn committed_history_publication_rejects_stale_observations() {
                 "id": id, "progress_history_complete": true, "progress_history": []
             });
             let filesystem = state::Namespace::capture()
-                .create(id, filesystem_initial.as_object().unwrap())
+                .create(
+                    &format!("{id}-0001"),
+                    filesystem_initial.as_object().unwrap(),
+                )
                 .unwrap();
             let clean = initialize_readable_history(filesystem.as_ref()).await;
             let fixture = CommittedHistory::setup(filesystem.as_ref(), clean).await;
