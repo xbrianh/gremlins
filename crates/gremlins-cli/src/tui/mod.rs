@@ -1575,7 +1575,7 @@ fn send_chat_submission<B: ratatui::backend::Backend>(
         live_area.submit_prompt(
             input
                 .clone()
-                .unwrap_or_else(|| "background commands finished".into()),
+                .unwrap_or_else(|| "background jobs finished".into()),
         );
     } else {
         live_area.with_target_transcript(&target, |transcript, reasoning| {

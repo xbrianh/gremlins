@@ -158,6 +158,7 @@ impl Gremlin {
             runtime_config: self.runtime_config.clone(),
             cancel_token: self.cancel_token.clone(),
             jobs: None,
+            turn_notice_receipts: Default::default(),
             interactive_sessions: None,
             is_daemon_run: false,
             execution_inputs: self.execution_inputs.clone(),

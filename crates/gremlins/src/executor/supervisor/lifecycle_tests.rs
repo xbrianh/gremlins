@@ -158,6 +158,18 @@ fn event_fixtures() -> Vec<(EventKind, bool)> {
             message: "warning".into(),
             turn: Some("turn".into()),
         },
+        JobStarted {
+            id: "job".into(),
+            kind: "bash".into(),
+            label: "background work".into(),
+        },
+        JobExited {
+            id: "job".into(),
+            kind: "bash".into(),
+            label: "background work".into(),
+            state: "stopped".into(),
+            duration_secs: 1.5,
+        },
     ];
     for outcome in [
         crate::events::TaskOutcome::Succeeded,
@@ -196,7 +208,7 @@ fn event_fixtures() -> Vec<(EventKind, bool)> {
                 | OperatorMessage { .. }
                 | Error { .. }
                 | SystemWarning { .. } => true,
-                EventKind::BackgroundStarted { .. } | EventKind::BackgroundExited { .. } => true,
+                EventKind::JobStarted { .. } | EventKind::JobExited { .. } => true,
                 EventKind::ModelCallUsage { .. } => false,
             };
             (event, persisted)

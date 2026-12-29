@@ -14,6 +14,7 @@ mod sandbox;
 mod schema;
 mod shell_command;
 mod skill_renderer;
+mod task_jobs;
 mod tool_specs;
 mod util;
 
@@ -32,6 +33,7 @@ pub(crate) use runtime::{
     AgentLoopRuntime, SandboxMode, SessionAccess, TaskFn, TaskLaunch, ToolOutcome, ToolPolicy,
 };
 pub(crate) use skill_renderer::render_skill;
+pub(crate) use task_jobs::{NoticeReceipts, TaskJobs};
 pub(crate) use tool_specs::{ToolMode, MAX_CONCURRENT_TOOLS};
 pub(crate) use util::preview_str;
 

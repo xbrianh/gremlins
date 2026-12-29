@@ -141,8 +141,8 @@ pub(crate) struct AgentLoopRuntime {
     pub(crate) sandbox: SandboxMode,
     pub(crate) policy: ToolPolicy,
     pub(crate) task_fn: Option<TaskFn>,
-    /// Owned background task table; nested task runtimes clear this capability.
-    pub(crate) task_jobs: Option<super::jobs::JobTable>,
+    /// Background task ownership; nested task runtimes clear this capability.
+    pub(crate) task_jobs: Option<super::TaskJobs>,
     /// Turn of the loop currently dispatching tools.
     pub(crate) turn: usize,
     /// Prefix prepended to tool call IDs emitted on the shared event stream.

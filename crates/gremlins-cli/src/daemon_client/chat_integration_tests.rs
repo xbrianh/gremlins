@@ -249,9 +249,8 @@ scenario!(
         let mut f = Fixture::new();
         let prompt = tokio::spawn(f.submit("one"));
         let reply = f.request("one").await;
-        let started =
-            json!({"type":"background_started", "id":"bg-1", "command":"sleep 30", "pgid":123});
-        let exited = json!({"type":"background_exited", "id":"bg-1", "command":"sleep 30", "state":"stopped", "duration_secs":2.5});
+        let started = json!({"type":"job_started", "id":"bg-1", "kind":"bash", "label":"sleep 30"});
+        let exited = json!({"type":"job_exited", "id":"bg-1", "kind":"bash", "label":"sleep 30", "state":"stopped", "duration_secs":2.5});
         for payload in [&started, &exited] {
             append(
                 "reserved",

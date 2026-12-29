@@ -441,7 +441,9 @@ mod tests {
         let mut chat = headless.clone();
         chat.command_context.jobs = Some(tools::JobTable::for_run("task-test"));
         let mut pipeline = headless.clone();
-        pipeline.task_jobs = Some(tools::JobTable::for_run("pipeline-test"));
+        pipeline.task_jobs = Some(tools::TaskJobs::Owned(tools::JobTable::for_run(
+            "pipeline-test",
+        )));
         let mut both = chat.clone();
         both.task_jobs = pipeline.task_jobs.clone();
         let child = child_runtime(both.clone(), "2.a3f1", "launch", TaskKind::Scout, None);

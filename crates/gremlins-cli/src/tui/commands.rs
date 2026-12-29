@@ -50,18 +50,14 @@ static COMMAND_DESCRIPTIONS: &[CommandDescription] = &[
     ),
     command!(
         "bg",
-        (
-            "",
-            "list this session's running background commands",
-            Always
-        ),
-        ("all", "list finished background commands too", Always),
+        ("", "list this session's running background jobs", Always),
+        ("all", "list finished background jobs too", Always),
         (
             "<id>",
             "show captured output (full ID or unique prefix)",
             Always
         ),
-        ("stop <id>", "stop a background command", Always)
+        ("stop <id>", "stop a background job", Always)
     ),
     command!("stop", ("<id>", "stop a gremlin", Always)),
     command!("resume", ("<id>", "resume a gremlin", Always)),
@@ -262,7 +258,7 @@ pub enum CommandResult {
     RunSkill(SkillInvocation),
     /// List discovered skills grouped by source.
     ListSkills,
-    /// Manage Bash background jobs in the current chat session.
+    /// Manage Bash and Task background jobs in the current chat session.
     Background(BackgroundCommand),
 }
 

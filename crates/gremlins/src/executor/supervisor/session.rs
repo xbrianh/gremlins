@@ -349,16 +349,16 @@ async fn handle_session_background_action(
     }
     let id = request.get("id").and_then(Value::as_str).unwrap_or("");
     if action != "list" && id.is_empty() {
-        return error_response("background output and stop require a command ID");
+        return error_response("background output and stop require a job ID");
     }
 
-    // Never accept a request-supplied run id as authority over a command table.
+    // Never accept a request-supplied run id as authority over a job table.
     if action == "list" {
-        let commands = match run_id {
+        let jobs = match run_id {
             Some(run_id) => registry.list_jobs(run_id).await,
             None => Vec::new(),
         };
-        return ok_response(serde_json::json!({"commands": commands}));
+        return ok_response(serde_json::json!({"jobs": jobs}));
     }
     let result = match (run_id, action) {
         (Some(run_id), "output") => registry.job_output(run_id, id).await,
@@ -371,7 +371,7 @@ async fn handle_session_background_action(
         }
         Some(Ok(message)) => ok_response(serde_json::json!({"message": message})),
         Some(Err(error)) => error_response(&error),
-        None => error_response(&format!("unknown command: {id}")),
+        None => error_response(&format!("unknown job: {id}")),
     }
 }
 

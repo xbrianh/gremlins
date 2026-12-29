@@ -151,17 +151,17 @@ pub(super) fn reply<B: ratatui::backend::Backend>(
                 return;
             }
             if list {
-                let Some(commands) = value["commands"].as_array() else {
+                let Some(jobs) = value["jobs"].as_array() else {
                     return;
                 };
                 if current_list {
                     app.background.count =
-                        commands.iter().filter(|c| c["state"] == "running").count();
+                        jobs.iter().filter(|job| job["state"] == "running").count();
                 }
                 if !visible {
                     return;
                 }
-                list_lines(commands, tag["show_finished"] == true)
+                list_lines(jobs, tag["show_finished"] == true)
             } else {
                 vec![value["output"]
                     .as_str()
@@ -184,27 +184,27 @@ pub(super) fn reply<B: ratatui::backend::Backend>(
     });
 }
 
-fn list_lines(commands: &[Value], show_finished: bool) -> Vec<String> {
-    if commands.is_empty() {
-        return vec!["no background commands".to_owned()];
+fn list_lines(jobs: &[Value], show_finished: bool) -> Vec<String> {
+    if jobs.is_empty() {
+        return vec!["no background jobs".to_owned()];
     }
-    let mut lines: Vec<_> = commands
+    let mut lines: Vec<_> = jobs
         .iter()
-        .filter(|c| show_finished || c["state"] == "running")
-        .map(|c| {
+        .filter(|job| show_finished || job["state"] == "running")
+        .map(|job| {
             format!(
                 "{}  {}  {:.1}s  {}",
-                c["id"].as_str().unwrap_or("?"),
-                c["state"].as_str().unwrap_or("?"),
-                c["duration_secs"].as_f64().unwrap_or(0.0),
-                c["command"].as_str().unwrap_or("")
+                job["id"].as_str().unwrap_or("?"),
+                job["state"].as_str().unwrap_or("?"),
+                job["duration_secs"].as_f64().unwrap_or(0.0),
+                job["label"].as_str().unwrap_or("")
             )
         })
         .collect();
     if !show_finished {
-        let finished = commands.len() - lines.len();
+        let finished = jobs.len() - lines.len();
         if lines.is_empty() {
-            lines.push("no running background commands".to_owned());
+            lines.push("no running background jobs".to_owned());
         }
         if finished > 0 {
             lines.push(format!("{finished} finished; /bg all lists them"));
@@ -221,17 +221,17 @@ pub(super) fn event<B: ratatui::backend::Backend>(
 ) -> bool {
     use gremlins::events::EventKind;
     let line = match event {
-        EventKind::BackgroundStarted { id, command, .. } => {
-            format!("background: {id} {command}")
+        EventKind::JobStarted { id, label, .. } => {
+            format!("background: {id} {label}")
         }
-        EventKind::BackgroundExited { command, state, .. } => {
-            format!("background command finished: {command} ({state})")
+        EventKind::JobExited { label, state, .. } => {
+            format!("background job finished: {label} ({state})")
         }
         _ => return false,
     };
     if !app.session_recreating && context.and_then(|c| c.corr_id.run()) == Some(app.chat_run_id()) {
         app.background.invalidate();
-        if matches!(event, EventKind::BackgroundExited { state, .. } if state != "stopped") {
+        if matches!(event, EventKind::JobExited { state, .. } if state != "stopped") {
             app.background.wake_due = true;
         }
         live.with_target_transcript(&app.session_chat_target(), |transcript, _| {
@@ -273,20 +273,20 @@ mod tests {
             .join("\n")
     }
 
-    fn commands() -> Value {
-        json!({"run_id":"home", "commands":[
-            {"id":"one", "state":"running", "duration_secs":1.25, "command":"sleep 10"},
-            {"id":"two", "state":"exit 0", "duration_secs":2.5, "command":"done"},
-            {"id":"three", "state":"running", "duration_secs":3.0, "command":"sleep 20"}
+    fn jobs() -> Value {
+        json!({"run_id":"home", "jobs":[
+            {"id":"one", "kind":"bash", "state":"running", "duration_secs":1.25, "label":"sleep 10"},
+            {"id":"two", "kind":"task", "state":"exit 0", "duration_secs":2.5, "label":"review"},
+            {"id":"three", "kind":"task", "state":"running", "duration_secs":3.0, "label":"implement"}
         ]})
     }
 
     fn notification(run: &str, exited: bool) -> (EventKind, ChatContext) {
         let event = if exited {
-            json!({"type":"background_exited", "id":"one", "command":"sleep 10",
+            json!({"type":"job_exited", "id":"one", "kind":"bash", "label":"sleep 10",
                 "state":"exit 0", "duration_secs":1.25})
         } else {
-            json!({"type":"background_started", "id":"one", "command":"sleep 10"})
+            json!({"type":"job_started", "id":"one", "kind":"bash", "label":"sleep 10"})
         };
         let record = LogRecord::decode(
             &json!({"ts":0, "seq":1,
@@ -318,15 +318,15 @@ mod tests {
     fn background_list_counts_only_running_and_silent_refresh_does_not_print() {
         let (mut app, mut live) = fixture();
         let (tag, _) = take_refresh_request(&mut app).unwrap();
-        reply(&mut app, &mut live, &tag, Ok(commands()));
+        reply(&mut app, &mut live, &tag, Ok(jobs()));
         assert_eq!(app.background.count(), 2);
         assert!(!rendered(&app, &mut live).contains("sleep 10"));
         let (tag, _) = build_request(&mut app, BackgroundCommand::ListRunning, true);
-        reply(&mut app, &mut live, &tag, Ok(commands()));
+        reply(&mut app, &mut live, &tag, Ok(jobs()));
         let text = rendered(&app, &mut live);
         assert!(text.contains("one  running  1.2s  sleep 10"), "{text}");
-        assert!(text.contains("three  running  3.0s  sleep 20"), "{text}");
-        assert!(!text.contains("two  exit 0  2.5s  done"), "{text}");
+        assert!(text.contains("three  running  3.0s  implement"), "{text}");
+        assert!(!text.contains("two  exit 0  2.5s  review"), "{text}");
         assert!(text.contains("1 finished; /bg all lists them"), "{text}");
         assert_eq!(app.background.count(), 2);
 
@@ -336,28 +336,28 @@ mod tests {
             request,
             SessionRequest::Background { action, id: None } if action == "list"
         ));
-        reply(&mut app, &mut live, &tag, Ok(commands()));
+        reply(&mut app, &mut live, &tag, Ok(jobs()));
         let text = rendered(&app, &mut live);
         let one = text.find("one  running  1.2s  sleep 10").unwrap();
-        let two = text.find("two  exit 0  2.5s  done").unwrap();
-        let three = text.find("three  running  3.0s  sleep 20").unwrap();
+        let two = text.find("two  exit 0  2.5s  review").unwrap();
+        let three = text.find("three  running  3.0s  implement").unwrap();
         assert!(one < two && two < three, "{text}");
         assert!(!text.contains("finished; /bg all lists them"), "{text}");
         assert_eq!(app.background.count(), 2);
 
         let (mut app, mut live) = fixture();
         let (tag, _) = build_request(&mut app, BackgroundCommand::ListRunning, true);
-        let mut finished = commands();
-        for command in finished["commands"].as_array_mut().unwrap() {
-            command["state"] = json!("exit 0");
+        let mut finished = jobs();
+        for job in finished["jobs"].as_array_mut().unwrap() {
+            job["state"] = json!("exit 0");
         }
         reply(&mut app, &mut live, &tag, Ok(finished));
         let text = rendered(&app, &mut live);
-        assert!(text.contains("no running background commands"), "{text}");
+        assert!(text.contains("no running background jobs"), "{text}");
         assert!(text.contains("3 finished; /bg all lists them"), "{text}");
-        assert!(!text.contains("no background commands"), "{text}");
+        assert!(!text.contains("no background jobs"), "{text}");
         assert!(
-            !text.contains("sleep 10") && !text.contains("done"),
+            !text.contains("sleep 10") && !text.contains("review") && !text.contains("implement"),
             "{text}"
         );
         assert_eq!(app.background.count(), 0);
@@ -367,10 +367,10 @@ mod tests {
             &mut app,
             &mut live,
             &tag,
-            Ok(json!({"run_id":"home", "commands":[]})),
+            Ok(json!({"run_id":"home", "jobs":[]})),
         );
         assert_eq!(app.background.count(), 0);
-        assert!(rendered(&app, &mut live).contains("no background commands"));
+        assert!(rendered(&app, &mut live).contains("no background jobs"));
     }
 
     #[test]
@@ -379,15 +379,15 @@ mod tests {
         let (older, _) = build_request(&mut app, BackgroundCommand::ListRunning, true);
         app.background.invalidate();
         let (newer, _) = take_refresh_request(&mut app).unwrap();
-        reply(&mut app, &mut live, &newer, Ok(commands()));
+        reply(&mut app, &mut live, &newer, Ok(jobs()));
         reply(
             &mut app,
             &mut live,
             &older,
-            Ok(json!({"run_id":"home", "commands":[]})),
+            Ok(json!({"run_id":"home", "jobs":[]})),
         );
         assert_eq!(app.background.count(), 2);
-        assert!(rendered(&app, &mut live).contains("no background commands"));
+        assert!(rendered(&app, &mut live).contains("no background jobs"));
     }
 
     #[test]
@@ -397,7 +397,7 @@ mod tests {
         let other = Target::from_run("other");
         live.select_conversation(&mut app, other.clone());
         let initial = take_refresh_request(&mut app).unwrap().0;
-        reply(&mut app, &mut live, &initial, Ok(commands()));
+        reply(&mut app, &mut live, &initial, Ok(jobs()));
         let (output, _) = build_request(&mut app, BackgroundCommand::Output("one".into()), true);
         reply(
             &mut app,
@@ -425,7 +425,7 @@ mod tests {
             !text.contains("session-output")
                 && !text.contains("session-failure")
                 && !text.contains("session-stopped")
-                && !text.contains("background command finished:"),
+                && !text.contains("background job finished:"),
             "{text}"
         );
         live.select_conversation(&mut app, home);
@@ -434,7 +434,7 @@ mod tests {
             "session-output",
             "error: session-failure",
             "session-stopped",
-            "background command finished: sleep 10 (exit 0)",
+            "background job finished: sleep 10 (exit 0)",
         ] {
             assert!(text.contains(expected), "missing {expected}: {text}");
         }

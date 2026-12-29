@@ -17,6 +17,7 @@ fn context(jobs: JobTable) -> CommandContext {
 
 #[tokio::test]
 async fn wait_for_report_observes_completion_without_consuming_it() {
+    let (_subscription, mut events) = crate::events::subscribe_run("wait-test");
     let jobs = JobTable::for_run("wait-test");
     assert!(
         !tokio::time::timeout(Duration::from_millis(100), jobs.wait_for_report())
@@ -25,12 +26,29 @@ async fn wait_for_report_observes_completion_without_consuming_it() {
     );
     let ctx = context(jobs.clone());
     run_shell_command(&ctx, "sleep 0.2", None, 10, true).await;
-    assert_eq!(jobs.list()[0]["state"], "running");
+    let rows = jobs.list();
+    assert_eq!(rows[0]["state"], "running");
     assert!(
         tokio::time::timeout(Duration::from_secs(5), jobs.wait_for_report())
             .await
             .unwrap()
     );
+    for expected in ["job_started", "job_exited"] {
+        let received = tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .unwrap();
+        let gremlins_magic_bus::Recv::Event(event) = received else {
+            panic!("expected job event");
+        };
+        assert_eq!(
+            event.corr_id(),
+            &crate::events::CorrId::new().with_run("wait-test")
+        );
+        let wire = serde_json::to_value(event.kind()).unwrap();
+        assert_eq!(wire["type"], expected);
+        assert_eq!(wire["kind"], "bash");
+        assert_eq!(wire["label"], "sleep 0.2");
+    }
     assert!(jobs.notices().0.contains("background finished: exit 0"));
     assert!(
         !tokio::time::timeout(Duration::from_millis(100), jobs.wait_for_report())

@@ -24,11 +24,32 @@ fn conversation() -> Box<dyn Conversation> {
 
 #[tokio::test]
 async fn scout_report_and_prefix_lookup() {
+    let (_subscription, mut events) = crate::events::subscribe_run("task-test");
     let jobs = JobTable::for_run("task-test");
     let runner: TaskFn =
         Arc::new(|_, _| async { Ok(ToolOutcome::from(Ok("evidence".into()))) }.boxed());
     let id = jobs.start(spec(launch(CancelToken::new()), conversation(), runner));
     assert!(jobs.wait_for_report().await);
+    for expected in ["job_started", "job_exited"] {
+        let received = tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .unwrap();
+        let gremlins_magic_bus::Recv::Event(event) = received else {
+            panic!("expected job event");
+        };
+        assert_eq!(
+            event.corr_id(),
+            &crate::events::CorrId::new().with_run("task-test")
+        );
+        let wire = serde_json::to_value(event.kind()).unwrap();
+        assert_eq!(wire["type"], expected);
+        assert_eq!(wire["id"], id);
+        assert_eq!(wire["kind"], "task");
+        assert_eq!(wire["label"], "Scout: inspect");
+    }
+    let rows = jobs.list();
+    assert_eq!(rows[0]["kind"], "task");
+    assert_eq!(rows[0]["label"], "Scout: inspect");
     let prefix = &id[..id.len() - 1];
     assert_eq!(
         jobs.output(prefix).await.unwrap(),

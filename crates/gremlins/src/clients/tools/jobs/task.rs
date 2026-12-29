@@ -91,11 +91,16 @@ impl Job for Task {
         task.abort();
     }
 
-    fn list_row(&self, id: &str, state: &str, duration: f64) -> serde_json::Value {
-        serde_json::json!({
-            "id": id, "kind": self.kind.as_str(), "prompt": self.prompt,
-            "state": state, "duration_secs": duration,
-        })
+    fn kind(&self) -> &'static str {
+        "task"
+    }
+
+    fn description(&self) -> String {
+        format!(
+            "{}: {}",
+            self.kind,
+            self.prompt.chars().take(80).collect::<String>()
+        )
     }
 
     fn output(

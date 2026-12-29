@@ -386,6 +386,7 @@ pub struct Gremlin {
     /// backend so `gremlins stop` cancels in-flight agent loops.
     pub(in crate::executor) cancel_token: Option<Arc<CancelToken>>,
     jobs: Option<crate::clients::tools::JobTable>,
+    turn_notice_receipts: crate::clients::tools::NoticeReceipts,
     /// Installed by the supervisor for this run only (never inherited by forks).
     pub(in crate::executor) interactive_sessions: Option<InteractiveSessionFactory>,
     /// Terminal authority has been transferred to registered membership.
@@ -1057,7 +1058,12 @@ impl Gremlin {
         Ok(self.scratchpad.path().to_path_buf())
     }
 
-    pub(crate) fn clear_scratchpad(&self) -> std::io::Result<()> {
+    pub(crate) fn clear_scratchpad_if_idle(&self) -> std::io::Result<()> {
+        if !self.runtime_config.clear_scratchpad
+            || self.jobs.as_ref().is_some_and(|jobs| jobs.has_running())
+        {
+            return Ok(());
+        }
         scratchpad::clear(&self.scratchpad)
     }
 
@@ -1093,6 +1099,20 @@ impl Gremlin {
 
     pub(in crate::executor) fn registration_cancel_token(&self) -> Arc<CancelToken> {
         self.cancel_token.clone().unwrap_or_else(CancelToken::new)
+    }
+
+    pub(in crate::executor) fn bind_turn_notice_receipts(
+        &mut self,
+        receipts: crate::clients::tools::NoticeReceipts,
+    ) {
+        self.turn_notice_receipts = receipts;
+    }
+
+    pub(in crate::executor) fn chat_task_jobs(&self) -> Option<crate::clients::tools::TaskJobs> {
+        use crate::clients::tools::TaskJobs;
+        self.jobs
+            .clone()
+            .map(|table| TaskJobs::borrowed(table, self.turn_notice_receipts.clone()))
     }
 
     pub(in crate::executor) fn collect_chat_notices(
@@ -1400,6 +1420,7 @@ impl Gremlin {
             runtime_config,
             cancel_token: None,
             jobs: None,
+            turn_notice_receipts: Default::default(),
             interactive_sessions: None,
             is_daemon_run: false,
             execution_inputs: InputRegistry::default(),

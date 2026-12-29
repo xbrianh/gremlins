@@ -187,7 +187,12 @@ async fn hold_background_finish(
     context: &RunResolution<'_>,
     done: Option<&ToolCall>,
 ) -> Result<bool, ClientError> {
-    let Some(jobs) = &context.tool_ctx.task_jobs else {
+    let Some(jobs) = context
+        .tool_ctx
+        .task_jobs
+        .as_ref()
+        .and_then(|jobs| jobs.owned())
+    else {
         return Ok(false);
     };
     if !jobs.has_outstanding() {

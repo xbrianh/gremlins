@@ -1235,7 +1235,7 @@ async fn run_agent_loop_core(run: LoopRun<'_, '_>) -> Result<CompletedRun, Clien
     let jobs = run.tool_ctx.task_jobs.clone();
     let result = run_agent_loop_owned(run).await;
     if result.is_err() {
-        if let Some(jobs) = jobs {
+        if let Some(jobs) = jobs.as_ref().and_then(|jobs| jobs.owned()) {
             jobs.stop_all().await;
         }
     }
@@ -1323,11 +1323,7 @@ async fn drive_turns(
 
         state.await_interactive_turn(cancel).await?;
         if let Some(jobs) = &resolution.tool_ctx.task_jobs {
-            let (text, receipt) = jobs.notices();
-            if let Some(receipt) = receipt {
-                if let Some(error) = receipt.take_error() {
-                    return Err(error);
-                }
+            if let Some(text) = jobs.request_notice()? {
                 state.conv.append_notice(&text);
             }
         }

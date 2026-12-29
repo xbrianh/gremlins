@@ -1,7 +1,6 @@
 use super::super::command_streams::CommandStreams;
 use super::super::running_command::{Control, RunningCommand};
 use super::{Finished, Job, JobSpec};
-use crate::events::EventKind;
 use futures::future::BoxFuture;
 use futures::FutureExt;
 use std::sync::{Arc, OnceLock};
@@ -67,11 +66,12 @@ impl Job for Bash {
         self.control.request_stop()
     }
 
-    fn list_row(&self, id: &str, state: &str, duration: f64) -> serde_json::Value {
-        serde_json::json!({
-            "id": id, "command": self.text,
-            "state": state, "duration_secs": duration,
-        })
+    fn kind(&self) -> &'static str {
+        "bash"
+    }
+
+    fn description(&self) -> String {
+        self.text.clone()
     }
 
     fn output(
@@ -115,22 +115,5 @@ impl Job for Bash {
             text.push_str(&format!("[output incomplete: {reason}; bash://{id}]\n"));
         }
         text
-    }
-
-    fn started_event(&self, id: &str) -> Option<EventKind> {
-        Some(EventKind::BackgroundStarted {
-            id: id.to_owned(),
-            command: self.text.clone(),
-            pgid: self.pgid,
-        })
-    }
-
-    fn exited_event(&self, id: &str, state: &str, duration: f64) -> Option<EventKind> {
-        Some(EventKind::BackgroundExited {
-            id: id.to_owned(),
-            command: self.text.clone(),
-            state: state.to_owned(),
-            duration_secs: duration,
-        })
     }
 }

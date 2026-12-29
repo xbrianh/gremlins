@@ -60,8 +60,8 @@ pub struct RunParams {
     /// to build surfaces as a `Task error: …` string; a task kind
     /// with no configured entry keeps the parent model.
     pub task_models: Option<TaskModelSelector>,
-    /// Owned table for background Task launches, independent of Bash ownership.
-    pub(crate) task_jobs: Option<super::tools::JobTable>,
+    /// Background Task ownership, independent of Bash ownership.
+    pub(crate) task_jobs: Option<super::tools::TaskJobs>,
     /// Supervisor-owned cancel token. When set, the backend uses it instead of
     /// creating its own, so `gremlins stop` cancels in-flight agent loops.
     pub cancel_token: Option<Arc<CancelToken>>,

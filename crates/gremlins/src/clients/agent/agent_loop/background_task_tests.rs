@@ -3,7 +3,7 @@ use crate::clients::agent::scripted::{
     finished_turn, named_mock, read_call, reply_turn, request_tool_results, scripted_turn,
     task_selector, LoopFixture, Scripted, ScriptedModel, Step,
 };
-use crate::clients::tools::JobTable;
+use crate::clients::tools::{JobTable, NoticeReceipts, TaskJobs};
 use crate::config::{Hook, HookFailurePolicy, Hooks, ToolHooks};
 use crate::events::{subscribe_run, EventKind, TaskOutcome};
 use crate::stage_spec::done_check::{DoneCheck, DoneVerdict};
@@ -41,7 +41,9 @@ fn background_call() -> Event {
 #[tokio::test]
 async fn background_task_allows_edit_and_holds_done_until_report_before_assessment() {
     let mut fixture = LoopFixture::new();
-    fixture.ctx.params.task_jobs = Some(JobTable::for_run("scripted-background-done"));
+    fixture.ctx.params.task_jobs = Some(TaskJobs::Owned(JobTable::for_run(
+        "scripted-background-done",
+    )));
     let path = fixture.file("changes.txt", "before\n");
     let assessments = Arc::new(Mutex::new(Vec::new()));
     let observed = assessments.clone();
@@ -124,7 +126,7 @@ async fn turn_limit_cancels_background_worker_and_joins_cleanup_before_error() {
     let run = format!("background-turn-limit-{}", uuid::Uuid::new_v4());
     let mut fixture = LoopFixture::new().identified(&run);
     let jobs = JobTable::for_run(&run);
-    fixture.ctx.params.task_jobs = Some(jobs.clone());
+    fixture.ctx.params.task_jobs = Some(TaskJobs::Owned(jobs.clone()));
     let (_subscription, mut events) = subscribe_run(&run);
     let (child, started, _release) = gated_child(reply_turn("never released", "unused"));
     fixture.task_models(task_selector(TaskKind::Scout, &child, None, None));
@@ -191,7 +193,7 @@ async fn assert_parent_held(
 async fn held_background_text_is_history_not_the_final_answer() {
     let mut fixture = LoopFixture::new();
     fixture.nudge_budget(0);
-    fixture.ctx.params.task_jobs = Some(JobTable::for_run("background-held-text"));
+    fixture.ctx.params.task_jobs = Some(TaskJobs::Owned(JobTable::for_run("background-held-text")));
     let (child, started, release) =
         gated_child(reply_turn("HELD_TEXT_SCOUT_REPORT", "review complete"));
     fixture.task_models(task_selector(TaskKind::Scout, &child, None, None));
@@ -225,7 +227,8 @@ async fn held_background_text_is_history_not_the_final_answer() {
 #[tokio::test]
 async fn background_child_fatal_hook_error_is_delivered_before_another_parent_request() {
     let mut fixture = LoopFixture::new();
-    fixture.ctx.params.task_jobs = Some(JobTable::for_run("background-fatal-hook"));
+    fixture.ctx.params.task_jobs =
+        Some(TaskJobs::Owned(JobTable::for_run("background-fatal-hook")));
     let path = fixture.file("child-only.txt", "only the Scout reads this\n");
     fixture.ctx.params.tool_hooks = Some(ToolHooks {
         failure_policy: HookFailurePolicy::Fail,
@@ -258,4 +261,105 @@ async fn background_child_fatal_hook_error_is_delivered_before_another_parent_re
     );
     fixture.assert_request_count(2, "fatal report delivery precedes the third request");
     assert_eq!(child.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn borrowed_tasks_deliver_midturn_report_and_accept_done_with_another_running() {
+    let _env = EnvGuard::lock();
+    let mut fixture = LoopFixture::new();
+    let jobs = JobTable::for_run("borrowed-midturn-report");
+    let receipts = NoticeReceipts::default();
+    fixture.ctx.params.task_jobs = Some(TaskJobs::borrowed(jobs.clone(), receipts.clone()));
+    let path = fixture.file("parent-work.txt", "parent continued working\n");
+    let first_started = Arc::new(Notify::new());
+    let first_release = Arc::new(Notify::new());
+    let second_started = Arc::new(Notify::new());
+    let second_release = Arc::new(Notify::new());
+    let mut child = named_mock("two-borrowed-workers", []);
+    child.transport = Scripted::steps([
+        vec![
+            Step::Wait {
+                started: first_started.clone(),
+                release: first_release.clone(),
+            },
+            Step::Events(reply_turn(
+                "MIDTURN_BORROWED_REPORT",
+                "first worker finished",
+            )),
+        ],
+        vec![
+            Step::Wait {
+                started: second_started.clone(),
+                release: second_release,
+            },
+            Step::Events(reply_turn("second worker report", "second worker finished")),
+        ],
+    ]);
+    fixture.task_models(task_selector(TaskKind::Scout, &child, None, None));
+    let parent_started = Arc::new(Notify::new());
+    let parent_release = Arc::new(Notify::new());
+    fixture.model.transport = Scripted::steps([
+        vec![Step::Events(scripted_turn([
+            background_call(),
+            Event::tool_call(
+                "second-background-review",
+                "Task",
+                json!({"kind": "Scout", "prompt": "Another review", "run_in_background": true}),
+            ),
+        ]))],
+        vec![
+            Step::Wait {
+                started: parent_started.clone(),
+                release: parent_release.clone(),
+            },
+            Step::Events(scripted_turn([read_call("parent-read", &path)])),
+        ],
+        vec![Step::Events(finished_turn(
+            "accepted",
+            "borrowed work continues",
+        ))],
+    ]);
+    let handle = fixture.spawn("Run two background reviews while continuing the turn");
+    within(5, "first borrowed worker starts", first_started.notified()).await;
+    within(
+        5,
+        "second borrowed worker starts",
+        second_started.notified(),
+    )
+    .await;
+    within(5, "parent is midturn", parent_started.notified()).await;
+    first_release.notify_one();
+    within(5, "first worker publishes report", jobs.wait_for_report()).await;
+    assert_eq!(fixture.model.requests().len(), 2);
+    parent_release.notify_one();
+    let run = within(
+        5,
+        "Done accepts without waiting for borrowed worker",
+        handle,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    fixture.assert_request_count(3, "report is delivered on the next request");
+    fixture.assert_request_text(2, "MIDTURN_BORROWED_REPORT");
+    assert_eq!(run.summary.as_deref(), Some("borrowed work continues"));
+    let rows = jobs.list();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        rows.iter().filter(|row| row["state"] == "running").count(),
+        1
+    );
+    let (pending, _) = jobs.notices();
+    assert!(
+        !pending.contains("MIDTURN_BORROWED_REPORT"),
+        "the delivered report is consumed: {pending}"
+    );
+    assert!(
+        pending.contains("background running; task=Scout"),
+        "the other borrowed worker still publishes running notices: {pending}"
+    );
+    receipts.restore();
+    let (restored, _) = jobs.notices();
+    assert!(restored.contains("MIDTURN_BORROWED_REPORT"));
+    jobs.stop_all().await;
 }

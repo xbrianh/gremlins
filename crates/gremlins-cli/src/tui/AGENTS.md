@@ -10,7 +10,7 @@ Terminal UI for the `gremlins` CLI. Uses **ratatui** and **crossterm** on the ma
 | `app.rs` | Application state: runs, selected target, watch highlight, composer, history, and cursor; no widget ownership. |
 | `app/conversations.rs` | Per-conversation execution ownership, pending submissions, receipts, and session-chat turn identity. |
 | `app/lifecycle.rs` | Exact-invocation live execution membership from lifecycle boundaries. |
-| `background.rs` | Session-chat background commands, counts, replies, and wake state. |
+| `background.rs` | Session-chat background jobs, counts, replies, and wake state. |
 | `bus_events.rs` | Run/stage lifecycle and pipeline state updates from bus records. |
 | `session_chat_events.rs` | Session-chat identity migration and turn-tagged presentation routing. |
 | `protocol.rs` | Stream-frame classification and record invocation identity `(run, stage, stage_run_id)`. |
@@ -154,38 +154,41 @@ The session rejects retired identity acknowledgments before publishing them; the
 
 Reset is allowed only on the session-chat aggregate, not an invocation of that run, and only when recreation is not already pending. Retire old turn state, clear its UI state, and block submissions while replacement is pending. A late successful reset installs the new reservation but selects it only if the old session-chat target is still selected. Errors belong to the old target, never the currently selected conversation.
 
-### Session background commands
+### Session background jobs
 
-`/bg` lists running session-chat commands plus a count of finished ones;
-`/bg all` lists every command. `/bg <id>` reads output; `/bg stop <id>`
-stops a command. IDs may be full or unique prefixes, not `bash://` URIs.
+`/bg` lists running session-chat jobs plus a count of finished ones;
+`/bg all` lists every job. `/bg <id>` reads output; `/bg stop <id>`
+stops a job. IDs may be full or unique prefixes, not `bash://` or `task://` URIs.
 These commands always address session chat, not the selected run. `background.rs`
 uses the session-only `background` op with `action: list/output/stop` through
 `DaemonSession`; results belong to the session-chat transcript.
 
-List JSON contains `commands` rows with `id`, `command`, `state` (`running`,
-`exit N`, `killed`, `stopped`), and numeric `duration_secs`. The info-bar count
+List JSON contains `jobs` rows with `id`, `kind` (`bash` or `task`), `label`
+(the command, or Task kind plus the first 80 prompt characters), `state`, and
+numeric `duration_secs`. Both kinds can be `running` or `stopped`; Bash also
+has `exit N` / `killed`, and Task has `done` / `failed`. The info-bar count
 counts only `running` rows from an authoritative list; never increment/decrement
-it from events. Refresh at startup, on `BackgroundStarted`/`BackgroundExited`,
+it from events. Refresh at startup, on `JobStarted`/`JobExited`,
 and after clear/replacement.
 Clear resets the count. Request generations keep stale lists from updating the
 count without suppressing explicit `/bg` transcript replies for the current run.
 Captured chat run identity rejects retired-run events/replies; replies during
 reset must not mutate the new session's count or transcript.
 
-Background lifecycle events are run-level and turnless. Route them before
+Background lifecycle events are run-level and turnless; they do not directly
+start model turns. Route them before
 turn gating, only for the current chat run, even while another conversation is
 selected. They add notices and request refreshes without changing active-turn
 ownership or completing a turn. Current-run exits (except `stopped`) mark one coalesced wake due;
 when session chat becomes idle the event loop submits `chat` with `wake: true`
 through the shared enriched prompt path. Wakes never consume composer text or
-history. The transcript shows the exact prompt `background commands finished`,
+history. The transcript shows the exact prompt `background jobs finished`,
 not operator input sent to the daemon. `started: false` removes that label and
 retires only the matching tentative UI turn back to idle, without touching
 earlier transcript or drafts.
 Interrupts hold automatic wakes until an explicit operator prompt; `/clear`
-drops both due and held wake state. Background ownership remains
-chat-only; headless and nested Task execution are unchanged.
+drops both due and held wake state. Session chat owns Bash and Task jobs;
+headless and nested Task runtimes cannot start session-owned background jobs.
 
 ### Slash completion
 

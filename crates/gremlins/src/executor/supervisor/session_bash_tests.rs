@@ -52,15 +52,15 @@ async fn session_background_lifecycle() {
             &session,
         )
         .await;
-        assert_eq!(list["commands"], json!([]));
+        assert_eq!(list["jobs"], json!([]));
         let id = registry.reserve_chat_id().await.unwrap();
         assert!(session.reserve_chat_run_id(id.clone()).await);
         let reserved = request(json!({"action":"list", "req_id":"reserved"}), &registry, &session).await;
         assert_eq!(reserved["run_id"], id);
-        assert_eq!(reserved["commands"], json!([]));
+        assert_eq!(reserved["jobs"], json!([]));
         for action in ["output", "stop"] {
             let error = request(json!({"action":action,"id":"bash://missing","req_id":action,"expected_type":"error"}), &registry, &session).await;
-            assert_eq!(error["message"], "unknown command: bash://missing");
+            assert_eq!(error["message"], "unknown job: bash://missing");
         }
         let lock = registry.lock_inactive(&id).await.unwrap();
         let gremlin = crate::executor::gremlin::Gremlin::init_chat(
@@ -71,7 +71,7 @@ async fn session_background_lifecycle() {
             &Default::default(),
          std::sync::Arc::new(crate::config::Config::default()))
         .unwrap();
-        let commands = gremlin.command_context(None).jobs.unwrap();
+        let jobs = gremlin.command_context(None).jobs.unwrap();
         let streams = gremlin.command_context(None).command_streams;
         let handle = super::super::chat::spawn_chat_gremlin(
             gremlin,
@@ -91,7 +91,7 @@ async fn session_background_lifecycle() {
             command_context: crate::clients::tools::CommandContext {
                 cwd: Some(sandbox.path().to_path_buf()),
                 command_streams: streams,
-                jobs: Some(commands.clone()),
+                jobs: Some(jobs.clone()),
                 extra_env: None,
                 base_env: None,
                 max_tool_output_bytes: crate::config::RunLimits::default().max_tool_output_bytes,
@@ -141,16 +141,19 @@ async fn session_background_lifecycle() {
         let natural_id = &ids[0];
         let command_id = &ids[1];
         let list = request(json!({"action":"list", "req_id":1}), &registry, &session).await;
-        assert_eq!(list["commands"].as_array().unwrap().len(), 2);
-        assert_eq!(list["commands"][0]["id"], *command_id);
-        assert_eq!(list["commands"][1]["id"], *natural_id);
-        for row in list["commands"].as_array().unwrap() {
+        assert_eq!(list["jobs"].as_array().unwrap().len(), 2);
+        assert_eq!(list["jobs"][0]["id"], *command_id);
+        assert_eq!(list["jobs"][0]["label"], command);
+        assert_eq!(list["jobs"][1]["id"], *natural_id);
+        assert_eq!(list["jobs"][1]["label"], natural_command);
+        for row in list["jobs"].as_array().unwrap() {
+            assert_eq!(row["kind"], "bash");
             assert_eq!(row["state"], "running");
             assert!(row["duration_secs"].as_f64().unwrap().is_finite());
         }
         for action in ["output", "stop"] {
             let error = request(json!({"action":action,"id":"bash://missing","req_id":action,"expected_type":"error"}), &registry, &session).await;
-            assert_eq!(error["message"], "unknown command: bash://missing");
+            assert_eq!(error["message"], "unknown job: bash://missing");
         }
         let prefix = &command_id[..command_id.len() - 1];
         let output = request(
@@ -166,9 +169,9 @@ async fn session_background_lifecycle() {
         std::fs::write(sandbox.path().join("finish-background"), "").unwrap();
         loop {
             let list = request(json!({"action":"list", "req_id":3}), &registry, &session).await;
-            assert_eq!(list["commands"][0]["id"], *command_id);
-            assert_eq!(list["commands"][0]["state"], "running");
-            if list["commands"][1]["state"] == "exit 7" {
+            assert_eq!(list["jobs"][0]["id"], *command_id);
+            assert_eq!(list["jobs"][0]["state"], "running");
+            if list["jobs"][1]["state"] == "exit 7" {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -181,10 +184,10 @@ async fn session_background_lifecycle() {
         .await;
         assert!(stopped["message"].as_str().unwrap().contains("stopped"));
         let list = request(json!({"action":"list", "req_id":5}), &registry, &session).await;
-        assert_eq!(list["commands"][0]["state"], "stopped");
-        assert_eq!(list["commands"][1]["state"], "exit 7");
+        assert_eq!(list["jobs"][0]["state"], "stopped");
+        assert_eq!(list["jobs"][1]["state"], "exit 7");
         let again = request(json!({"action":"list", "req_id":6}), &registry, &session).await;
-        assert_eq!(list["commands"], again["commands"]);
+        assert_eq!(list["jobs"], again["jobs"]);
         let output = request(
             json!({"action":"output", "id":natural_id, "req_id":7}),
             &registry,

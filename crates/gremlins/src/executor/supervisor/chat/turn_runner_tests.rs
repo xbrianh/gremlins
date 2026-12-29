@@ -161,6 +161,25 @@ async fn background_notices_follow_chat_turn_delivery_and_discard() {
     .await
     .unwrap();
     assert_eq!(outcome.status, crate::events::ToolStatus::Running);
+    for (name, exit) in [("midturn", 8), ("unrelated", 9)] {
+        let args = serde_json::json!({
+            "command": format!("while [ ! -f release-{name} ]; do sleep 0.02; done; printf {name}; exit {exit}"),
+            "timeout": 1,
+        });
+        let outcome = crate::clients::tools::invoke_with_conversation(
+            name,
+            "Bash",
+            &runtime,
+            &args.to_string(),
+            &crate::clients::tools::Invocation::new(
+                conversation.as_ref(),
+                &crate::clients::cancel::CancelToken::new(),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.status, crate::events::ToolStatus::Running);
+    }
     let handle =
         super::super::turn::spawn_chat_gremlin(gremlin, lock, registry.clone(), session.clone())
             .await
@@ -236,6 +255,14 @@ async fn background_notices_follow_chat_turn_delivery_and_discard() {
     }
     assert!(captured[2].contains("[background finished: exit 7;"));
     assert!(captured[3].contains("[background finished: exit 7;"));
+    for exit in [8, 9] {
+        assert!(!captured[2].contains(&format!("[background finished: exit {exit};")));
+        assert!(
+            captured[3].contains(&format!("[background finished: exit {exit};")),
+            "{}",
+            captured[3]
+        );
+    }
     assert!(!captured[4].contains("background finished"));
     assert!(commands.notices().0.is_empty());
     session.teardown(true).await;
@@ -497,6 +524,32 @@ impl Backend for NoticeBackend {
         // Fail after prompt preparation too: the artifact and its notice
         // receipt must both be discarded, then delivered again next turn.
         if params.prompt.contains("notice-turn-3") {
+            let jobs = params.task_jobs.as_ref().expect("chat shares its run jobs");
+            let cwd = params.cwd.as_ref().unwrap();
+            std::fs::write(cwd.join("release-midturn"), "").unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_secs(10), jobs.table().wait_for_report())
+                    .await
+                    .expect("mid-turn job finishes")
+            );
+            let notice = jobs
+                .request_notice()?
+                .expect("mid-turn delivery reserves a receipt");
+            assert!(notice.contains("[background finished: exit 8;"), "{notice}");
+            assert!(
+                !notice.contains("[background finished: exit 7;"),
+                "prompt already reserved exit 7"
+            );
+            // This completion was never delivered; restoring this turn's receipts
+            // must neither consume it nor require it to have a receipt.
+            std::fs::write(cwd.join("release-unrelated"), "").unwrap();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while jobs.table().has_running() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("unrelated job finishes without notice delivery");
             return Err(ClientError::Bail {
                 reason: "discard notice turn".into(),
             });

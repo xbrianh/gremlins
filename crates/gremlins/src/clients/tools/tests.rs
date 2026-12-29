@@ -1072,7 +1072,7 @@ async fn task_background_handler_returns_running_reference() {
 
     let dir = tmp();
     let mut runtime = ctx(&dir);
-    runtime.task_jobs = Some(JobTable::for_run("task-handler-test"));
+    runtime.task_jobs = Some(TaskJobs::Owned(JobTable::for_run("task-handler-test")));
     runtime.task_fn = Some(Arc::new(|_, _| {
         async { Ok(ToolOutcome::from(Ok("child result".into()))) }.boxed()
     }));
@@ -1091,7 +1091,7 @@ async fn task_background_handler_returns_running_reference() {
         .await
         .unwrap();
     assert_eq!(outcome.status, ToolStatus::Running);
-    let jobs = runtime.task_jobs.as_ref().unwrap();
+    let jobs = runtime.task_jobs.as_ref().unwrap().table();
     let listed = jobs.list();
     let id = listed[0]["id"].as_str().unwrap();
     assert_eq!(

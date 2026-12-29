@@ -108,26 +108,33 @@ Two cancel tokens govern a chat gremlin:
 Stop wakes/cancels admitted work before waiting on the lifetime barrier, including
 work still in setup or terminal cleanup; waiting first can deadlock.
 
-### Background Bash commands
+### Background jobs
 
-`Gremlin::init_chat` installs a shared optional `JobTable` table.
-A Bash command reaching its foreground timeout can transfer its
-`RunningCommand` to this table. The persistent pump and `bash://<id>` stream
+`Gremlin::init_chat` installs a shared optional `JobTable` for Bash commands
+and delegated Tasks. A Bash command reaching its foreground timeout can transfer
+its `RunningCommand` to this table. The persistent pump and `bash://<id>` stream
 survive normal turns and soft/hard turn cancellation; background bytes remain
 readable through Read/Grep, without streaming tool lines into a finished turn.
-Headless and nested Task runtimes have no table. Model schemas expose the
-optional boolean `run_in_background` only when background ownership is available.
+Background Tasks return a `task://<id>` reference; their completion notices
+include the worker report. Task URIs are not Read/Grep streams. Bash and Task
+schemas expose optional `run_in_background` only when background ownership is
+available. Headless and nested Task runtimes have no session-owned table.
 
 The owning session inspects and controls the table through the session-only
 `background` op (see `supervisor/AGENTS.md`). The TUI reconciles its running
 count from authoritative lists.
 
-Before each operator prompt, `run_turn` prepends running and newly finished command
+Before each operator prompt, `run_turn` prepends running and newly finished job
 notices. An explicit `chat` request with literal `wake: true` rejects any `text`,
 `target`, or `nonce` field, including empty or null values. `handle_chat` queues
 an optional decision oneshot (present only for wakes) with the normal per-turn inputs; no socket
-writer enters the prompt queue. Notice receipts are reserved only inside
-`run_turn`. Without a completion receipt, `run_turn` re-parks the gremlin before
+writer enters the prompt queue. `run_turn` reserves preamble notice receipts;
+`TaskJobs::request_notice` reserves receipts at model-request boundaries. It
+propagates errors for owned jobs; for borrowed jobs it collects receipts for the
+turn without taking errors.
+Request notices are appended only with a completion receipt, including any
+running siblings in that batch; running-only repeats are suppressed. Without
+a completion receipt, a wake's `run_turn` re-parks the gremlin before
 sending `Empty`, without creating a turn or publishing events. `handle_chat`
 owns exactly one request-scoped reply: `{"type":"ok","started":false}` for
 `Empty`, or the usual enqueue acknowledgment for `Admitted`. Admission carries a
@@ -137,7 +144,7 @@ this wait; admitted execution proceeds independently of client liveness. No deci
 sender is retained while waiting. Dropped undecided wakes receive a handler-owned
 request error; missing gremlins still emit a correlated Error, and queued prompts
 drained on shutdown still publish a terminal event. A successful wake uses
-the normal repository-context/skills preamble plus command notices, without a
+the normal repository-context/skills preamble plus job notices, without a
 separator or synthetic operator text. `TurnRunner` owns receipt delivery and
 restoration once a turn proceeds.
 
@@ -145,10 +152,10 @@ The TUI coalesces current-chat completion events (except `stopped`) into one wak
 due flag and submits a wake when session chat is idle. Interrupts hold automatic
 wakes until an explicit operator prompt; `/clear` drops both due and held state.
 Wakes preserve composer text and history. A `started: false` reply removes only
-the matching tentative turn and its `background commands finished` label, leaving
+the matching tentative turn and its `background jobs finished` label, leaving
 earlier transcript and drafts intact. The daemon never starts a model turn from
 completion events alone.
-Discarding or replacing chat, or closing the session, stops commands through the
+Discarding or replacing chat, or closing the session, stops jobs through the
 registry's stop path before terminal publication.
 
 ### Env resolution

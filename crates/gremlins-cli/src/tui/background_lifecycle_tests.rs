@@ -16,7 +16,7 @@ fn fixture() -> (App, LiveArea<TestBackend>) {
     let mut live = LiveArea::with_backend(TestBackend::new(100, 24), 100, 24);
     live.bind_target(&app.selected_target);
     let tag = refresh(&mut app);
-    background::reply(&mut app, &mut live, &tag, Ok(commands("home", 3)));
+    background::reply(&mut app, &mut live, &tag, Ok(jobs("home", 3)));
     assert!(background::take_refresh_request(&mut app).is_none());
     (app, live)
 }
@@ -27,11 +27,19 @@ fn refresh(app: &mut App) -> Value {
     tag
 }
 
-fn commands(run: &str, count: usize) -> Value {
-    let commands: Vec<_> = (0..count)
-        .map(|id| json!({"id":id.to_string(), "state":"running", "command":"silent-list-output"}))
+fn jobs(run: &str, count: usize) -> Value {
+    let jobs: Vec<_> = (0..count)
+        .map(|id| {
+            json!({
+                "id":id.to_string(),
+                "kind":if id % 2 == 0 { "bash" } else { "task" },
+                "label":"silent-list-output",
+                "state":"running",
+                "duration_secs":1.25
+            })
+        })
         .collect();
-    json!({"run_id":run, "commands":commands})
+    json!({"run_id":run, "jobs":jobs})
 }
 
 fn rendered(app: &App, live: &mut LiveArea<TestBackend>) -> String {
@@ -82,10 +90,10 @@ async fn background_wake_submission_keeps_selected_draft_and_routes_home() {
     assert!(!live.target_active_request(&app.selected_target));
     assert!(live.target_has_current_turn(&app.session_chat_target()));
     assert!(!live.target_has_current_turn(&other));
-    assert!(!rendered(&app, &mut live).contains("background commands finished"));
+    assert!(!rendered(&app, &mut live).contains("background jobs finished"));
     let home = app.session_chat_target();
     live.select_conversation(&mut app, home);
-    assert!(rendered(&app, &mut live).contains("» background commands finished"));
+    assert!(rendered(&app, &mut live).contains("» background jobs finished"));
 }
 
 #[tokio::test]
@@ -103,7 +111,7 @@ async fn background_wake_no_turn_preserves_prior_transcript() {
         .expect("wake token")
         .to_owned();
     assert!(live.target_has_current_turn(&app.session_chat_target()));
-    assert!(rendered(&app, &mut live).contains("» background commands finished"));
+    assert!(rendered(&app, &mut live).contains("» background jobs finished"));
     super::handle_chat_reply(
         &mut app,
         &mut live,
@@ -117,7 +125,7 @@ async fn background_wake_no_turn_preserves_prior_transcript() {
     assert!(!live.target_has_current_turn(&app.session_chat_target()));
     let text = rendered(&app, &mut live);
     assert!(text.contains("prior transcript"));
-    assert!(!text.contains("background commands finished"));
+    assert!(!text.contains("background jobs finished"));
     assert!(!live.target_active_request(&app.selected_target));
     assert_eq!(
         app.conversation_status(&app.session_chat_target(), |target| live
@@ -245,9 +253,10 @@ async fn background_wake_decisions() {
                     &mut app,
                     &mut live,
                     CorrId::new().with_run("home"),
-                    EventKind::BackgroundExited {
+                    EventKind::JobExited {
                         id: format!("job-{seq}"),
-                        command: "true".into(),
+                        kind: "bash".into(),
+                        label: "finished work".into(),
                         state: if matches!(step, Stopped) {
                             "stopped"
                         } else {
@@ -355,38 +364,45 @@ async fn background_wake_decisions() {
 
 #[test]
 fn background_lifecycle_turnless_notifications_use_routed_event_path() {
+    let label = "Scout: inspect project";
     for exited in [false, true] {
         for run in ["retired", "home"] {
             let (mut app, mut live) = fixture();
             let other = Target::from_run("other");
             live.select_conversation(&mut app, other.clone());
             let event = if exited {
-                json!({"type":"background_exited", "id":"job", "command":"sleep 10",
-                    "state":"exit 0", "duration_secs":1.25})
+                EventKind::JobExited {
+                    id: "job".into(),
+                    kind: "task".into(),
+                    label: label.into(),
+                    state: "done".into(),
+                    duration_secs: 1.25,
+                }
             } else {
-                json!({"type":"background_started", "id":"job", "command":"sleep 10"})
+                EventKind::JobStarted {
+                    id: "job".into(),
+                    kind: "task".into(),
+                    label: label.into(),
+                }
             };
-            route(
-                &mut app,
-                &mut live,
-                CorrId::new().with_run(run),
-                serde_json::from_value(event).unwrap(),
-            );
+            route(&mut app, &mut live, CorrId::new().with_run(run), event);
             assert_eq!(app.selected_target, other);
             assert_eq!(app.background.count(), 3);
             assert_eq!(app.conversations.session_chat_turn(), None);
+            assert_eq!(background::take_wake(&mut app), exited && run == "home");
+            assert!(!background::take_wake(&mut app));
             let expected = if exited {
-                "background command finished: sleep 10 (exit 0)"
+                format!("background job finished: {label} (done)")
             } else {
-                "background: job sleep 10"
+                format!("background: job {label}")
             };
             let text = rendered(&app, &mut live);
-            assert!(!text.contains(expected), "{text}");
+            assert!(!text.contains(&expected), "{text}");
             assert!(text.contains("3 in background"), "{text}");
             if run == "home" {
                 let tag = refresh(&mut app);
                 assert!(background::take_refresh_request(&mut app).is_none());
-                background::reply(&mut app, &mut live, &tag, Ok(commands("home", 2)));
+                background::reply(&mut app, &mut live, &tag, Ok(jobs("home", 2)));
                 assert!(rendered(&app, &mut live).contains("2 in background"));
             } else {
                 assert!(background::take_refresh_request(&mut app).is_none());
@@ -394,7 +410,7 @@ fn background_lifecycle_turnless_notifications_use_routed_event_path() {
             let home = app.session_chat_target();
             live.select_conversation(&mut app, home);
             let text = rendered(&app, &mut live);
-            assert_eq!(text.contains(expected), run == "home", "{text}");
+            assert_eq!(text.contains(&expected), run == "home", "{text}");
             assert!(!text.contains("silent-list-output"), "{text}");
         }
     }
@@ -416,7 +432,7 @@ fn background_lifecycle_reset_reply_clears_count_refreshes_and_rejects_old_list(
             assert_eq!(app.background.count(), 0);
             assert!(!rendered(&app, &mut live).contains("in background"));
             assert!(background::take_refresh_request(&mut app).is_none());
-            background::reply(&mut app, &mut live, &old, Ok(commands("home", 4)));
+            background::reply(&mut app, &mut live, &old, Ok(jobs("home", 4)));
             background::reply(&mut app, &mut live, &old, Err("stale-error".into()));
             assert!(!rendered(&app, &mut live).contains("stale-error"));
             if switch_selection {
@@ -445,10 +461,10 @@ fn background_lifecycle_reset_reply_clears_count_refreshes_and_rejects_old_list(
             assert_eq!(app.background.count(), 0);
             let tag = refresh(&mut app);
             assert_eq!(tag["run_id"], surviving);
-            background::reply(&mut app, &mut live, &tag, Ok(commands(surviving, 2)));
+            background::reply(&mut app, &mut live, &tag, Ok(jobs(surviving, 2)));
             assert!(background::take_refresh_request(&mut app).is_none());
             if success {
-                background::reply(&mut app, &mut live, &old, Ok(commands("home", 4)));
+                background::reply(&mut app, &mut live, &old, Ok(jobs("home", 4)));
                 background::reply(&mut app, &mut live, &old, Err("stale-error".into()));
             }
             assert_eq!(app.background.count(), 2);

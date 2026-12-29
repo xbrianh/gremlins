@@ -22,7 +22,8 @@ trait Job: Send + Sync {
     fn drop_running(&self, _task: &tokio::task::AbortHandle) {
         self.request_stop();
     }
-    fn list_row(&self, id: &str, state: &str, duration: f64) -> serde_json::Value;
+    fn kind(&self) -> &'static str;
+    fn description(&self) -> String;
     fn output(
         &self,
         id: &str,
@@ -32,12 +33,6 @@ trait Job: Send + Sync {
     fn running_notice(&self, id: &str, elapsed: f64) -> String;
     fn finished_notice(&self, id: &str, state: &str, finished: &Finished) -> String;
     fn take_error(&self) -> Option<ClientError> {
-        None
-    }
-    fn started_event(&self, _id: &str) -> Option<EventKind> {
-        None
-    }
-    fn exited_event(&self, _id: &str, _state: &str, _duration: f64) -> Option<EventKind> {
         None
     }
 }
@@ -138,17 +133,17 @@ impl NoticeReceipt {
 
 fn resolve(entries: &BTreeMap<String, Entry>, prefix: &str) -> Result<String, String> {
     if prefix.is_empty() {
-        return Err("command ID is required".into());
+        return Err("job ID is required".into());
     }
     if entries.contains_key(prefix) {
         return Ok(prefix.to_owned());
     }
     let matches: Vec<_> = entries.keys().filter(|id| id.starts_with(prefix)).collect();
     match matches.as_slice() {
-        [] => Err(format!("unknown command: {prefix}")),
+        [] => Err(format!("unknown job: {prefix}")),
         [id] => Ok((*id).clone()),
         _ => Err(format!(
-            "ambiguous command ID {prefix}: {}",
+            "ambiguous job ID {prefix}: {}",
             matches.into_iter().cloned().collect::<Vec<_>>().join(", ")
         )),
     }
@@ -160,6 +155,11 @@ impl JobTable {
             table: Default::default(),
             run_id: run_id.to_owned(),
         }
+    }
+
+    pub(crate) fn has_running(&self) -> bool {
+        let entries = self.table.entries.lock().unwrap_or_else(|e| e.into_inner());
+        entries.values().any(|entry| entry.completion.is_none())
     }
 
     /// Running jobs and completed jobs whose notices have not been delivered.
@@ -182,9 +182,13 @@ impl JobTable {
         });
         rows.into_iter()
             .map(|(id, entry)| {
-                entry
-                    .kind
-                    .list_row(id, entry.state(), entry.duration_secs())
+                serde_json::json!({
+                    "id": id,
+                    "kind": entry.kind.kind(),
+                    "label": entry.kind.description(),
+                    "state": entry.state(),
+                    "duration_secs": entry.duration_secs(),
+                })
             })
             .collect()
     }
@@ -232,9 +236,14 @@ impl JobTable {
         let weak = Arc::downgrade(&self.table);
         let run_id = self.run_id.clone();
         let mut entries = self.table.entries.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(event) = kind.started_event(&id) {
-            emit_corr_event(&CorrId::new().with_run(&run_id), event);
-        }
+        emit_corr_event(
+            &CorrId::new().with_run(&run_id),
+            EventKind::JobStarted {
+                id: id.clone(),
+                kind: kind.kind().to_owned(),
+                label: kind.description(),
+            },
+        );
         entries.insert(
             id.clone(),
             Entry {
@@ -254,13 +263,16 @@ impl JobTable {
                 let mut entries = table.entries.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(entry) = entries.get_mut(&task_id) {
                     entry.completion = Some(finished);
-                    if let Some(event) =
-                        entry
-                            .kind
-                            .exited_event(&task_id, entry.state(), entry.duration_secs())
-                    {
-                        emit_corr_event(&CorrId::new().with_run(&run_id), event);
-                    }
+                    emit_corr_event(
+                        &CorrId::new().with_run(&run_id),
+                        EventKind::JobExited {
+                            id: task_id.clone(),
+                            kind: entry.kind.kind().to_owned(),
+                            label: entry.kind.description(),
+                            state: entry.state().to_owned(),
+                            duration_secs: entry.duration_secs(),
+                        },
+                    );
                 }
                 table.changed.notify_waiters();
             }

@@ -100,7 +100,16 @@ impl ToolHandler for TaskTool {
             invocation.conversation().spawn_child(prompt)
         };
         let launch = TaskLaunch {
-            cancel: invocation.child_token(),
+            cancel: if background
+                && ctx
+                    .task_jobs
+                    .as_ref()
+                    .is_some_and(|jobs| jobs.is_borrowed())
+            {
+                crate::clients::cancel::CancelToken::new()
+            } else {
+                invocation.child_token()
+            },
             kind,
             model,
             prompt: prompt.to_string(),
@@ -113,6 +122,7 @@ impl ToolHandler for TaskTool {
                 .task_jobs
                 .as_ref()
                 .expect("checked task ownership")
+                .table()
                 .start(job);
             return Ok(ToolOutcome {
                 text: format!("[running in background]\ntask://{task_id}\n"),

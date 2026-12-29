@@ -132,10 +132,8 @@ pub(crate) async fn run_agent_with_client(
         .restore_agent_conversation(&mut conversation_scope, &agent.name)
         .await?;
 
-    if gremlin.runtime_config.clear_scratchpad
-        && !(gremlin.resume_cursor.is_some() && verbatim_history.is_some())
-    {
-        gremlin.clear_scratchpad()?;
+    if !(gremlin.resume_cursor.is_some() && verbatim_history.is_some()) {
+        gremlin.clear_scratchpad_if_idle()?;
     }
 
     let mut limits = gremlin.runtime_config.limits.clone();
@@ -262,9 +260,9 @@ pub(crate) async fn run_agent_with_client(
         allow_all: prepared.allow_all,
         task_models,
         task_jobs: if is_chat {
-            None
+            gremlin.chat_task_jobs()
         } else {
-            Some(crate::clients::tools::JobTable::for_run(
+            Some(crate::clients::tools::TaskJobs::for_stage(
                 gremlin.id().as_str(),
             ))
         },
@@ -361,13 +359,11 @@ pub(crate) async fn run_agent_with_client(
             })
             .await?;
 
-        if gremlin.runtime_config.clear_scratchpad {
-            if let Err(error) = gremlin.clear_scratchpad() {
-                log::warn!(
-                    "failed to clear scratchpad after stage '{}': {error}",
-                    prepared.name
-                );
-            }
+        if let Err(error) = gremlin.clear_scratchpad_if_idle() {
+            log::warn!(
+                "failed to clear scratchpad after stage '{}': {error}",
+                prepared.name
+            );
         }
 
         // Completion (including attachment output) must follow durable
