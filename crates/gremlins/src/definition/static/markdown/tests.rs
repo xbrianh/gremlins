@@ -223,13 +223,20 @@ fn markdown_header_task_model_profile() {
     let sandbox = Sandbox::with_config(Some(
         "model-profiles:\n  reviewer:\n    model: openai/reviewer\n",
     ));
-    let (path, _) = write(&sandbox, "---\ndescription: Review\nmodel: openai/true\ntask-models.Scout: profile/reviewer\n---\nReview the work.");
-    let definition =
+    let (path, _) = write(&sandbox, "---\ndescription: Review\nmodel: openai/true\ntask-models.Scout: profile/reviewer\n---\n# @agent review\n```config\ntask-models.opus: profile/reviewer\n```\nReview the work.");
+    let mut definition =
         StaticDefinition::from_source_file(&path, None, &crate::config::Config::load().unwrap())
             .unwrap();
     assert_eq!(
         definition.to_expanded_json()["default_task_models"],
         json!({"Scout":"openai/reviewer"})
+    );
+    definition
+        .resolve_models(&crate::config::Config::load().unwrap().stage_models(None))
+        .unwrap();
+    assert_eq!(
+        definition.to_expanded_json()["stages"][0]["task-models"],
+        json!({"Scout":"openai/reviewer", "opus":"openai/reviewer"})
     );
 }
 

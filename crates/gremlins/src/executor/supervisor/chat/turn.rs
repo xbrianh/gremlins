@@ -278,15 +278,6 @@ async fn run_turn(
         &context,
         &trusted_section,
     );
-    if !background_notices.is_empty() {
-        if !dynamic_preamble.is_empty() {
-            dynamic_preamble.push('\n');
-        }
-        dynamic_preamble.push_str(&background_notices);
-    }
-    if wake {
-        text = dynamic_preamble.clone();
-    }
 
     // A fresh per-turn child cancel token.
     let (done_tx, done_rx) = watch::channel(false);
@@ -419,9 +410,34 @@ async fn run_turn(
                 .join("\n\n");
             text = format!("{bodies}\n---\n{text}");
         }
+    }
+    let notice_option = if background_notices.is_empty() {
+        None
+    } else {
+        let mut suffix = 0;
+        let (key, token) = loop {
+            let key = format!("chatjobnotices{suffix}");
+            let token = format!("{{{key}}}");
+            if !dynamic_preamble.contains(&token) && !text.contains(&token) {
+                break (key, token);
+            }
+            suffix += 1;
+        };
         if !dynamic_preamble.is_empty() {
-            text = format!("{dynamic_preamble}\n---\n{text}");
+            dynamic_preamble.push('\n');
         }
+        dynamic_preamble.push_str(&token);
+        let notices = if wake {
+            background_notices.trim_end().to_owned()
+        } else {
+            background_notices
+        };
+        Some((key, notices))
+    };
+    if wake {
+        text = dynamic_preamble;
+    } else if !dynamic_preamble.is_empty() {
+        text = format!("{dynamic_preamble}\n---\n{text}");
     }
     // Queue this turn's prompt so `next_stage()` builds the agent stage on demand.
     if let Err(error) = gremlin.set_pending_with_hooks(
@@ -448,7 +464,7 @@ async fn run_turn(
         return;
     }
     // Build the stage (consumes the pending prompt).
-    let stage = match gremlin.next_stage().await {
+    let mut stage = match gremlin.next_stage().await {
         Ok(stage) => stage,
         Err(e) => {
             let msg = format!("definition error: {e}");
@@ -462,6 +478,11 @@ async fn run_turn(
             .stop_before_stage(gremlin, definition_checkpoint)
             .await;
         return;
+    }
+    if let (Some((key, notices)), crate::definition::ExecutorStage::Agent { stage, .. }) =
+        (notice_option, &mut stage)
+    {
+        stage.options.insert(key, Value::String(notices));
     }
     let client = if matches!(stage, crate::definition::ExecutorStage::Agent { .. }) {
         Some(gremlin.resolve_agent_client(&stage).await)

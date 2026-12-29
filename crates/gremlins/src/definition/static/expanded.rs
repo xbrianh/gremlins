@@ -444,8 +444,8 @@ fn json_string_map_ordered(
         let vs = v.as_str().ok_or_else(|| {
             SchemaError::Generic("'task-models' values must be strings".to_string())
         })?;
-        let kind = TaskKind::parse_configurable(ks).map_err(SchemaError::Generic)?;
-        result.insert(kind.to_string(), vs.to_string());
+        let key = TaskKind::parse_configurable(ks).map_err(SchemaError::Generic)?;
+        result.insert(key.to_string(), vs.to_string());
     }
     Ok(Some(result))
 }
@@ -1240,6 +1240,10 @@ model-profiles:
     task-models:
       Scout: openai/scout
       Implement: openai/implement
+      fast: profile/fast
+      Fast: openai/distinct
+  fast:
+    model: openai/named-fast
 "#;
 
     const DEFINITION_WITH_DEFAULT_PROFILE: &str = r#"
@@ -1408,6 +1412,13 @@ model-profiles:
             .expect("explicit stage task-models must be preserved");
         let stage_scout = stage_model.map(|_| "openai/scout");
         assert_eq!(task_models.get("Scout").map(String::as_str), stage_scout);
+        let named = if stage_model.is_some() {
+            task_models
+        } else {
+            def.default_task_models.as_ref().unwrap()
+        };
+        assert_eq!(named["fast"], "openai/named-fast");
+        assert_eq!(named["Fast"], "openai/distinct");
         if stage_model.is_none() {
             let defaults = def.default_task_models.as_ref().unwrap();
             assert_eq!(
@@ -1436,6 +1447,10 @@ model-profiles:
         assert_eq!(reloaded.default_model().unwrap().to_string(), default_model);
 
         assert_eq!(reloaded.default_task_models, def.default_task_models);
+        assert_eq!(
+            reloaded.stages[0].task_models(),
+            def.stages[0].task_models()
+        );
         let reloaded_stage = &reloaded.stages[0];
         let reloaded_task_models = reloaded_stage
             .task_models()
@@ -1717,6 +1732,8 @@ model-profiles:
                 _ => unreachable!(),
             };
             for (agent, expected) in body.iter().zip(["anthropic/x", "openai/scout"]) {
+                assert_eq!(agent.task_models().unwrap()["fast"], "openai/named-fast");
+                assert_eq!(agent.task_models().unwrap()["Fast"], "openai/distinct");
                 assert_eq!(
                     agent
                         .task_models()

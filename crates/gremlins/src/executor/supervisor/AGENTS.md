@@ -64,7 +64,7 @@ Each `RunHandle` carries:
 - A `watch::Sender<RunState>` for status broadcasts
 - One non-cloneable `TerminalOwner` retaining registered backing and terminal authority
 - An `InteractiveHandle` for observation and exact execution inbox lookup
-- An optional shared `BackgroundCommands` table (session chat only)
+- An optional shared `JobTable` table (session chat only)
 
 Every operation that mutates a run goes through a registry method that holds the
 run's ID lock for the whole operation and calls one Gremlin operation:
@@ -165,19 +165,24 @@ connections accept only `watch` and `input`, using the same attachment handlers.
 
 ### Session background control
 
-`{"op":"background","action":"list"}` returns `commands`, including an
-empty list before chat starts. Each row has `id`, `command`, `state` (`running`,
-`exit N`, `killed`, or `stopped`), and numeric `duration_secs`: elapsed while
-running, fixed at completion. `action: "output"` or `"stop"` requires `id`, a
-full command ID or unique prefix; replies contain `output` or `message`.
-Unknown or ambiguous IDs fail rather than choosing a command.
+`{"op":"background","action":"list"}` returns `jobs`, including an
+empty list before chat starts. Each row has `id`, `kind` (`bash` or `task`),
+`label` (the command, or Task kind plus the first 80 prompt characters), `state`,
+and numeric `duration_secs`: elapsed while running, fixed at completion. Both
+kinds can be `running` or `stopped`; Bash also has `exit N` / `killed`, and Task
+has `done` / `failed`. `action: "output"` or `"stop"` requires `id`, a full job
+ID or unique prefix, not a URI; replies contain `output` or `message`. Unknown
+or ambiguous IDs fail rather than choosing a job.
 
 Only the owning session's current chat table is accessible; a request-supplied
 `run_id` is ignored. The reply carries the chat `run_id` captured before any
 await, so clients can reject results from a replaced chat.
 
-The table publishes turnless `BackgroundStarted` and `BackgroundExited` events.
-They never wake the model. TUI `/bg`, `/bg <id>` and `/bg stop <id>` use this op.
+The table publishes turnless `JobStarted { id, kind, label }` and
+`JobExited { id, kind, label, state, duration_secs }` events. They do not directly
+start model turns: current-run exits except `stopped` cause the TUI to request a
+coalesced wake, labeled `background jobs finished`. TUI `/bg`, `/bg all`,
+`/bg <id>` and `/bg stop <id>` use this op.
 
 ### Passive watch
 

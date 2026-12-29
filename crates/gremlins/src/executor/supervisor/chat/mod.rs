@@ -17,6 +17,9 @@ mod turn_runner;
 #[cfg(test)]
 mod race_tests;
 
+#[cfg(test)]
+mod task_jobs_tests;
+
 pub(crate) use super::chat_handle::ChatGremlinHandle;
 use super::prompt_msg::PromptMsg;
 use crate::skills::SkillInvocation;

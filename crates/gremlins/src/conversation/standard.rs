@@ -470,9 +470,11 @@ impl Conversation for StandardConversation {
         &self.retained_content
     }
 
-    fn record_prose(&mut self, text: &str) {
-        if !text.is_empty() {
-            self.last_text = text.to_string();
+    fn record_prose(&mut self, text: Option<&str>) {
+        match text {
+            Some(text) if !text.is_empty() => self.last_text = text.to_owned(),
+            Some(_) => {}
+            None => self.last_text.clear(),
         }
     }
 
@@ -723,6 +725,10 @@ impl Conversation for StandardConversation {
 
     fn set_preserve_reasoning(&mut self, preserve: bool) {
         self.preserve_reasoning_in_history = preserve;
+    }
+
+    fn append_notice(&mut self, text: &str) {
+        self.next_prompt.append_notice(text);
     }
 
     fn inject_operator(&mut self, text: &str) {
@@ -1289,6 +1295,7 @@ mod tests {
     async fn scout_read_observations_ride_the_task_tool_result() {
         use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
 
+        use crate::task_kind::{TaskKind, TaskModelKey};
         use std::collections::HashMap;
 
         let dir = tempfile::tempdir().unwrap();
@@ -1353,7 +1360,10 @@ mod tests {
                 })
             });
         let selector = crate::clients::agent::task::TaskModelSelector::new(
-            HashMap::from([(crate::task_kind::TaskKind::Scout, "openai/mini".to_string())]),
+            HashMap::from([(
+                TaskModelKey::Kind(TaskKind::Scout),
+                "openai/mini".to_string(),
+            )]),
             factory,
         )
         .expect("configured");

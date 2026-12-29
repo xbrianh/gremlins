@@ -26,7 +26,8 @@ fn child_runtime(
     // The parent's prompt-specific path cache must not short-circuit child discovery.
     ctx.policy = ctx.policy.restricted_child();
     ctx.path_context = PathContext::default();
-    ctx.command_context.background_commands = None;
+    ctx.command_context.jobs = None;
+    ctx.task_jobs = None;
     ctx.route.context = EventContext {
         model: model.map(str::to_owned),
         task_kind: Some(kind.to_string()),
@@ -41,9 +42,9 @@ fn child_runtime(
 }
 
 /// Build a task runner closure. Called once per backend before the agent loop.
-/// The returned closure captures the model, cancel token,
-/// and the original `AgentLoopRuntime` — everything needed to run
-/// a nested agent loop. Structured event context carries task and model identity.
+/// The returned closure captures the model and original `AgentLoopRuntime`.
+/// Each launch supplies its cancellation token for the nested agent loop.
+/// Structured event context carries task and model identity.
 ///
 /// `task_model_selector` carries the `task-models` configuration, so each
 /// invocation resolves its own model from its own `kind`. `None` means
@@ -59,7 +60,6 @@ pub(crate) fn make_task_runner(
     model: DynModel<Completion>,
     provider: String,
     task_model_selector: Option<TaskModelSelector>,
-    cancel: Arc<crate::clients::cancel::CancelToken>,
     ctx: AgentLoopRuntime,
     idle_timeout: f64,
     max_turns: usize,
@@ -74,7 +74,6 @@ pub(crate) fn make_task_runner(
         model,
         provider,
         task_model_selector,
-        cancel,
         ctx,
         idle_timeout,
         max_turns,
@@ -94,7 +93,6 @@ fn make_task_runner_at_depth(
     model: DynModel<Completion>,
     provider: String,
     task_model_selector: Option<TaskModelSelector>,
-    cancel: Arc<crate::clients::cancel::CancelToken>,
     ctx: AgentLoopRuntime,
     idle_timeout: f64,
     max_turns: usize,
@@ -113,14 +111,15 @@ fn make_task_runner_at_depth(
             let tools::TaskLaunch {
                 kind,
                 prompt: task,
+                model: model_name,
                 raw_tool_call_id,
+                cancel,
                 turn,
                 ..
             } = launch;
             let model = model.clone();
             let provider = provider.clone();
             let task_model_selector = task_model_selector.clone();
-            let cancel = cancel.clone();
             let child_ctx = ctx.clone();
             let parent_task_id = parent_task_id.clone();
             let extra = extra.clone();
@@ -154,17 +153,15 @@ fn make_task_runner_at_depth(
                 let selection = if kind == TaskKind::Fork {
                     Ok((parent_selection.clone(), None))
                 } else {
-                    match &task_model_selector {
-                        Some(selector) => selector.model_for(kind, &parent_selection).await.map(
-                            |(mut selected, spec)| {
-                                if selected.preserve_reasoning.is_none() {
-                                    selected.preserve_reasoning =
-                                        Some(preserve_reasoning_in_history);
-                                }
-                                (selected, spec)
-                            },
-                        ),
-                        None => Ok((parent_selection.clone(), None)),
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => Err(ClientError::Cancelled.to_string()),
+                        selection = TaskModelSelector::model_for(
+                            task_model_selector.as_ref(),
+                            kind,
+                            model_name.as_deref(),
+                            &parent_selection,
+                        ) => selection,
                     }
                 };
                 let (selected, selected_spec) = match selection {
@@ -211,7 +208,6 @@ fn make_task_runner_at_depth(
                     selected_model.clone(),
                     selected_provider.clone(),
                     task_model_selector.clone(),
-                    cancel.clone(),
                     child_ctx.clone(),
                     idle_timeout,
                     max_turns,
@@ -254,6 +250,9 @@ fn make_task_runner_at_depth(
                     child_preserve_reasoning,
                     prepopulated_conversation,
                     child_assessment,
+                    task_model_selector
+                        .as_ref()
+                        .is_some_and(TaskModelSelector::has_names),
                 )
                 .await;
 
@@ -307,6 +306,7 @@ mod tests {
     use super::*;
     use crate::conversation::new_blank_conversation;
     use crate::events::{CorrId, EventRoute, Recv, SubscriberRegistration};
+    use crate::task_kind::TaskModelKey;
     use rig_core::completion::Message;
     use std::collections::{HashMap, HashSet};
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -349,27 +349,116 @@ mod tests {
         parent.assert_request_text(1, "child answer");
     }
 
+    #[tokio::test]
+    async fn named_task_model_selects_child_and_unknown_name_stays_private() {
+        use super::super::scripted::{
+            named_mock, reply_turn, request_tool_results, scripted_turn, LoopFixture,
+        };
+        use rig_core::test_utils::MockStreamEvent;
+
+        let mut parent = LoopFixture::new();
+        let child = named_mock(
+            "opus-child",
+            [reply_turn("named child answer", "child done")],
+        );
+        let selected = child.clone();
+        parent.ctx.params.task_models = TaskModelSelector::new(
+            HashMap::from([(
+                TaskModelKey::Name("opus".into()),
+                "openai/built-child".into(),
+            )]),
+            sync_factory(move |spec| {
+                assert_eq!(spec, "openai/built-child");
+                Ok(TaskModel {
+                    model: selected.clone().erase(),
+                    ..gm_mock_task()
+                })
+            }),
+        );
+        let task = |id: &str, name: &str| {
+            scripted_turn([MockStreamEvent::tool_call(
+                id,
+                "Task",
+                serde_json::json!({"kind": "Scout", "model": name, "prompt": "Report the answer."}),
+            )])
+        };
+        parent
+            .run(
+                "go",
+                [
+                    task("named", "opus"),
+                    task("unknown", "missing"),
+                    reply_turn("finished", "parent done"),
+                ],
+            )
+            .await;
+
+        assert_eq!(child.requests().len(), 1);
+        parent.assert_request_text(1, "named child answer");
+        let results = request_tool_results(&parent.model.requests()[2]);
+        let error = results
+            .iter()
+            .find(|text| text.contains("task model 'missing' is not configured"))
+            .unwrap();
+        assert!(!error.contains("opus"));
+    }
+
+    #[tokio::test]
+    async fn task_model_selector_named_precedence_and_unknown_name() {
+        let factory = sync_factory(|spec| {
+            Ok(TaskModel {
+                event_model: Some(spec.to_owned()),
+                ..gm_mock_task()
+            })
+        });
+        let selector = TaskModelSelector::from_overrides(
+            HashMap::from([
+                (TaskModelKey::Name("opus".into()), "openai/named".into()),
+                (TaskModelKey::Kind(TaskKind::Scout), "openai/kind".into()),
+            ]),
+            factory,
+        )
+        .with_fallback_spec("openai/fallback");
+        assert!(selector.has_names());
+        let mut default = gm_mock_task();
+        default.event_model = Some("openai/default".into());
+        let (selected, spec) =
+            TaskModelSelector::model_for(Some(&selector), TaskKind::Scout, Some("opus"), &default)
+                .await
+                .unwrap();
+        assert_eq!(selected.event_model.as_deref(), Some("openai/named"));
+        assert_eq!(spec.as_deref(), Some("openai/named"));
+        assert!(TaskModelSelector::model_for(
+            Some(&selector),
+            TaskKind::Scout,
+            Some("missing"),
+            &default,
+        )
+        .await
+        .is_err());
+    }
+
     #[test]
     fn background_schema_availability_table() {
         let headless = depth_test_ctx();
         let mut chat = headless.clone();
-        chat.command_context.background_commands =
-            Some(tools::BackgroundCommands::for_run("task-test"));
-        let child = child_runtime(chat.clone(), "2.a3f1", "launch", TaskKind::Scout, None);
+        chat.command_context.jobs = Some(tools::JobTable::for_run("task-test"));
+        let mut pipeline = headless.clone();
+        pipeline.task_jobs = Some(tools::TaskJobs::Owned(tools::JobTable::for_run(
+            "pipeline-test",
+        )));
+        let mut both = chat.clone();
+        both.task_jobs = pipeline.task_jobs.clone();
+        let child = child_runtime(both.clone(), "2.a3f1", "launch", TaskKind::Scout, None);
 
-        for (label, runtime, available) in [
-            ("session chat", &chat, true),
-            ("headless", &headless, false),
-            ("nested runtime", &child, false),
+        for (label, runtime, bash_available, task_available) in [
+            ("session chat", &chat, true, false),
+            ("headless without table", &headless, false, false),
+            ("pipeline", &pipeline, false, true),
+            ("independent tables", &both, true, true),
+            ("nested runtime", &child, false, false),
         ] {
-            let defs = tools::definitions_for_policy(
-                &crate::clients::tools::ToolPolicy {
-                    session: Default::default(),
-                    mode: crate::clients::tools::ToolMode::Full,
-                    allowed_tools: None,
-                },
-                runtime.command_context.background_commands.is_some(),
-            );
+            let defs = runtime.tool_definitions(false);
             let bash = defs
                 .iter()
                 .find(|tool| tool.name.as_str() == "Bash")
@@ -378,8 +467,19 @@ mod tests {
                 bash.parameters["properties"]
                     .get("run_in_background")
                     .is_some(),
-                available,
-                "{label}"
+                bash_available,
+                "{label}: Bash"
+            );
+            let task = defs
+                .iter()
+                .find(|tool| tool.name.as_str() == "Task")
+                .unwrap();
+            assert_eq!(
+                task.parameters["properties"]
+                    .get("run_in_background")
+                    .is_some(),
+                task_available,
+                "{label}: Task"
             );
         }
     }
@@ -413,7 +513,7 @@ mod tests {
             Some("child-model"),
         );
 
-        let definitions = tools::definitions_for_policy(&child.policy, false);
+        let definitions = child.tool_definitions(false);
         assert!(definitions.iter().any(|tool| tool.name.as_str() == "Read"));
         assert!(!definitions.iter().any(|tool| tool.name.as_str() == "Bash"));
         assert!(!definitions
@@ -474,15 +574,15 @@ mod tests {
                 Ok(target.clone())
             });
         let selector = TaskModelSelector::new(
-            HashMap::from([(TaskKind::Scout, "openai/mini".into())]),
+            HashMap::from([(TaskModelKey::Kind(TaskKind::Scout), "openai/mini".into())]),
             factory,
         )
         .expect("a non-empty task-models map yields a selector");
 
-        let (selected, spec) = selector
-            .model_for(TaskKind::Scout, &gm_mock_task())
-            .await
-            .unwrap();
+        let (selected, spec) =
+            TaskModelSelector::model_for(Some(&selector), TaskKind::Scout, None, &gm_mock_task())
+                .await
+                .unwrap();
         assert_eq!(spec.as_deref(), Some("openai/mini"));
         assert_eq!(selected.temperature, Some(0.2));
         assert_eq!(selected.max_tokens, Some(123));
@@ -492,10 +592,14 @@ mod tests {
         );
 
         // No match — the default model and its options stand.
-        let (selected, spec) = selector
-            .model_for(TaskKind::Implement, &gm_mock_task())
-            .await
-            .unwrap();
+        let (selected, spec) = TaskModelSelector::model_for(
+            Some(&selector),
+            TaskKind::Implement,
+            None,
+            &gm_mock_task(),
+        )
+        .await
+        .unwrap();
         assert_eq!(spec, None);
         assert_eq!(selected.temperature, None);
         assert_eq!(selected.max_tokens, None);
@@ -514,13 +618,12 @@ mod tests {
             })
         });
         let selector = TaskModelSelector::new(
-            HashMap::from([(TaskKind::Scout, "openai/mini".into())]),
+            HashMap::from([(TaskModelKey::Kind(TaskKind::Scout), "openai/mini".into())]),
             factory,
         )
         .unwrap();
 
-        selector
-            .model_for(TaskKind::Implement, &gm_mock_task())
+        TaskModelSelector::model_for(Some(&selector), TaskKind::Implement, None, &gm_mock_task())
             .await
             .unwrap();
         assert_eq!(
@@ -529,10 +632,10 @@ mod tests {
             "unmatched kind skips factory"
         );
 
-        let err = selector
-            .model_for(TaskKind::Scout, &gm_mock_task())
-            .await
-            .unwrap_err();
+        let err =
+            TaskModelSelector::model_for(Some(&selector), TaskKind::Scout, None, &gm_mock_task())
+                .await
+                .unwrap_err();
         assert!(err.contains("late credential failure"));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
@@ -560,10 +663,14 @@ mod tests {
         let cloned = selector.clone();
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         for selector in [selector, cloned] {
-            let err = selector
-                .model_for(TaskKind::Implement, &gm_mock_task())
-                .await
-                .unwrap_err();
+            let err = TaskModelSelector::model_for(
+                Some(&selector),
+                TaskKind::Implement,
+                None,
+                &gm_mock_task(),
+            )
+            .await
+            .unwrap_err();
             assert_eq!(err, "fallback credential failure");
         }
         assert_eq!(calls.load(Ordering::SeqCst), 2);
@@ -580,7 +687,7 @@ mod tests {
             });
         let selector = build_task_selector(
             factory,
-            &HashMap::from([(TaskKind::Scout, "openai/mini".into())]),
+            &HashMap::from([(TaskModelKey::Kind(TaskKind::Scout), "openai/mini".into())]),
         )
         .expect("a non-empty task-models map yields a selector");
 
@@ -592,7 +699,9 @@ mod tests {
             "selector construction must not resolve entries"
         );
 
-        let result = selector.model_for(TaskKind::Scout, &gm_mock_task()).await;
+        let result =
+            TaskModelSelector::model_for(Some(&selector), TaskKind::Scout, None, &gm_mock_task())
+                .await;
         assert_eq!(
             calls.load(Ordering::SeqCst),
             1,
@@ -601,10 +710,14 @@ mod tests {
         assert!(result.is_err(), "factory error must surface");
 
         // A non-matching kind must not trigger another resolution.
-        let (_selected, spec) = selector
-            .model_for(TaskKind::Implement, &gm_mock_task())
-            .await
-            .unwrap();
+        let (_selected, spec) = TaskModelSelector::model_for(
+            Some(&selector),
+            TaskKind::Implement,
+            None,
+            &gm_mock_task(),
+        )
+        .await
+        .unwrap();
         assert_eq!(spec, None);
         assert_eq!(
             calls.load(Ordering::SeqCst),
@@ -919,7 +1032,7 @@ mod tests {
         let configured_spec = spec.map(str::to_owned);
         let selector = alternate_model.then(|| {
             TaskModelSelector::new(
-                HashMap::from([(task_kind, spec.unwrap().into())]),
+                HashMap::from([(TaskModelKey::Kind(task_kind), spec.unwrap().into())]),
                 crate::clients::agent::task_models::sync_factory(move |requested| {
                     assert_eq!(Some(requested), configured_spec.as_deref());
                     Ok(TaskModel {
@@ -944,7 +1057,6 @@ mod tests {
             },
             String::new(),
             selector,
-            cancel,
             ctx,
             5.0,
             10,
@@ -961,7 +1073,9 @@ mod tests {
             tools::TaskLaunch {
                 kind: task_kind,
                 prompt: "first call".into(),
+                cancel,
                 raw_tool_call_id: "parent-message".into(),
+                model: None,
                 turn: 1,
             },
             new_blank_conversation("", false, None),
@@ -1168,7 +1282,6 @@ mod tests {
             model,
             String::new(),
             None,
-            cancel,
             ctx,
             5.0,
             10,
@@ -1184,7 +1297,9 @@ mod tests {
             tools::TaskLaunch {
                 kind: TaskKind::Scout,
                 prompt: "x".repeat(10_000),
+                cancel,
                 raw_tool_call_id: "task-launch".into(),
+                model: None,
                 turn: 1,
             },
             conversation,
@@ -1227,8 +1342,8 @@ mod tests {
             });
         let selector = TaskModelSelector::new(
             HashMap::from([
-                (TaskKind::Scout, "openai/mini".into()),
-                (TaskKind::Fork, "openai/fork".into()),
+                (TaskModelKey::Kind(TaskKind::Scout), "openai/mini".into()),
+                (TaskModelKey::Kind(TaskKind::Fork), "openai/fork".into()),
             ]),
             factory,
         )
@@ -1239,7 +1354,6 @@ mod tests {
             child.clone().erase(),
             String::new(),
             Some(selector),
-            cancel,
             ctx,
             5.0,
             10,
@@ -1257,7 +1371,9 @@ mod tests {
             tools::TaskLaunch {
                 kind: TaskKind::Fork,
                 prompt: "child task".into(),
+                cancel,
                 raw_tool_call_id: "task-launch".into(),
+                model: None,
                 turn: 1,
             },
             parent_conversation,
@@ -1346,7 +1462,10 @@ mod tests {
                 })
             });
         let selector = TaskModelSelector::new(
-            HashMap::from([(TaskKind::Scout, "openai/mini".to_string())]),
+            HashMap::from([(
+                TaskModelKey::Kind(TaskKind::Scout),
+                "openai/mini".to_string(),
+            )]),
             factory,
         )
         .expect("configured");
@@ -1356,7 +1475,6 @@ mod tests {
             parent.clone().erase(),
             String::new(),
             Some(selector),
-            cancel,
             ctx,
             5.0,
             10,
@@ -1372,7 +1490,9 @@ mod tests {
             tools::TaskLaunch {
                 kind: TaskKind::Scout,
                 prompt: "go".into(),
+                cancel,
                 raw_tool_call_id: "task-launch".into(),
+                model: None,
                 turn: 1,
             },
             new_blank_conversation("", false, None),
@@ -1471,7 +1591,10 @@ mod tests {
                 }
             });
         let selector = TaskModelSelector::from_overrides(
-            HashMap::from([(TaskKind::Scout, "configured/scout-alias".into())]),
+            HashMap::from([(
+                TaskModelKey::Kind(TaskKind::Scout),
+                "configured/scout-alias".into(),
+            )]),
             factory,
         );
         let selector = if pinned_fallback {
@@ -1497,7 +1620,6 @@ mod tests {
             stage.clone().erase(),
             String::new(),
             Some(selector),
-            crate::clients::cancel::CancelToken::new(),
             ctx,
             5.0,
             10,
@@ -1512,7 +1634,9 @@ mod tests {
             tools::TaskLaunch {
                 kind: TaskKind::Scout,
                 prompt: "mapped scout prompt sentinel".into(),
+                cancel: crate::clients::cancel::CancelToken::new(),
                 raw_tool_call_id: "outer-task-id".into(),
+                model: None,
                 turn: 1,
             },
             new_blank_conversation("", false, None),
@@ -1672,7 +1796,10 @@ mod tests {
                 Err("backend build failed: missing credential".to_string())
             });
         let selector = TaskModelSelector::new(
-            HashMap::from([(TaskKind::Scout, "openai/mini".to_string())]),
+            HashMap::from([(
+                TaskModelKey::Kind(TaskKind::Scout),
+                "openai/mini".to_string(),
+            )]),
             factory,
         )
         .expect("configured");
@@ -1682,7 +1809,6 @@ mod tests {
             parent.clone().erase(),
             String::new(),
             Some(selector),
-            cancel,
             ctx,
             5.0,
             10,
@@ -1698,7 +1824,9 @@ mod tests {
             tools::TaskLaunch {
                 kind: TaskKind::Scout,
                 prompt: "go".into(),
+                cancel,
                 raw_tool_call_id: "task-launch".into(),
+                model: None,
                 turn: 1,
             },
             new_blank_conversation("", false, None),
@@ -1723,6 +1851,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn make_task_runner_cancels_pending_model_selection() {
+        use crate::clients::cancel::CancelToken;
+        use std::time::Duration;
+        use tokio::sync::Notify;
+
+        let entered = Arc::new(Notify::new());
+        let factory_entered = entered.clone();
+        let factory: TaskModelFactory = Arc::new(move |_spec: &str| {
+            let entered = factory_entered.clone();
+            Box::pin(async move {
+                entered.notify_one();
+                std::future::pending().await
+            })
+        });
+        let selector = TaskModelSelector::new(
+            HashMap::from([(TaskModelKey::Kind(TaskKind::Scout), "openai/mini".into())]),
+            factory,
+        );
+        let runner = make_task_runner(
+            gm_mock_task().model,
+            String::new(),
+            selector,
+            depth_test_ctx(),
+            5.0,
+            10,
+            0,
+            None,
+            None,
+            None,
+            false,
+            None,
+        );
+        let cancel = CancelToken::new();
+        let mut launch = runner(
+            tools::TaskLaunch {
+                kind: TaskKind::Scout,
+                prompt: "go".into(),
+                cancel: cancel.clone(),
+                raw_tool_call_id: "task-launch".into(),
+                model: None,
+                turn: 1,
+            },
+            new_blank_conversation("", false, None),
+        );
+        assert!(futures::poll!(launch.as_mut()).is_pending());
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("task must enter model selection");
+
+        cancel.cancel();
+        let output = tokio::time::timeout(Duration::from_secs(5), launch)
+            .await
+            .expect("cancellation must not wait for model selection")
+            .unwrap();
+        assert_eq!(output.status, ToolStatus::Failed);
+        assert_eq!(output.text, "Task error: cancelled");
+    }
+
+    #[tokio::test]
     async fn make_task_runner_rejects_at_max_depth() {
         let ctx = depth_test_ctx();
         let model = rig_core::test_utils::MockCompletionModel::from_turns([]).erase();
@@ -1731,7 +1918,6 @@ mod tests {
             model,
             String::new(),
             None,
-            cancel,
             ctx,
             0.2,
             10,
@@ -1749,7 +1935,9 @@ mod tests {
             tools::TaskLaunch {
                 kind: TaskKind::Scout,
                 prompt: "too deep".into(),
+                cancel,
                 raw_tool_call_id: "task-launch".into(),
+                model: None,
                 turn: 1,
             },
             new_blank_conversation("", false, None),
@@ -1785,7 +1973,6 @@ mod tests {
             model,
             String::new(),
             None,
-            cancel,
             ctx,
             5.0,
             10,
@@ -1801,7 +1988,9 @@ mod tests {
             tools::TaskLaunch {
                 kind: TaskKind::Scout,
                 prompt: "transient".into(),
+                cancel,
                 raw_tool_call_id: "task-launch".into(),
+                model: None,
                 turn: 1,
             },
             new_blank_conversation("", false, None),
@@ -1833,7 +2022,6 @@ mod tests {
             model.clone().erase(),
             String::new(),
             None,
-            cancel,
             ctx,
             5.0,
             10,
@@ -1849,7 +2037,9 @@ mod tests {
             tools::TaskLaunch {
                 kind: TaskKind::Scout,
                 prompt: "exhaust".into(),
+                cancel,
                 raw_tool_call_id: "task-launch".into(),
+                model: None,
                 turn: 1,
             },
             new_blank_conversation("", false, None),
@@ -1863,6 +2053,120 @@ mod tests {
             6,
             "turn-level retries exhaust after five backoff slots"
         );
+    }
+
+    #[tokio::test]
+    async fn scripted_sibling_launch_cancellation_is_isolated_and_root_cancels_both() {
+        use super::super::scripted::{finished_turn, Scripted, Step};
+        use crate::clients::cancel::CancelToken;
+        use crate::events::{EventKind, TaskOutcome};
+        use std::time::Duration;
+        use tokio::sync::Notify;
+
+        for cancel_root in [false, true] {
+            let root = CancelToken::new();
+            let tokens = [root.child_token(), root.child_token()];
+            let started = [Arc::new(Notify::new()), Arc::new(Notify::new())];
+            let release = [Arc::new(Notify::new()), Arc::new(Notify::new())];
+            let model = Scripted::steps((0..2).map(|i| {
+                vec![
+                    Step::Wait {
+                        started: started[i].clone(),
+                        release: release[i].clone(),
+                    },
+                    Step::Events(finished_turn("done", "sibling answer")),
+                ]
+            }));
+            let run = uuid::Uuid::new_v4().to_string();
+            let (_subscription, mut events) = crate::events::subscribe_run(&run);
+            let mut ctx = depth_test_ctx();
+            ctx.route.corr_id = CorrId::new().with_run(&run);
+            let runner = make_task_runner(
+                model.clone().erase("siblings"),
+                String::new(),
+                None,
+                ctx,
+                5.0,
+                2,
+                0,
+                None,
+                None,
+                None,
+                false,
+                None,
+            );
+            let launch = |i: usize| {
+                runner(
+                    tools::TaskLaunch {
+                        kind: TaskKind::Scout,
+                        prompt: "work".into(),
+                        model: None,
+                        raw_tool_call_id: format!("sibling-{i}"),
+                        turn: 1,
+                        cancel: tokens[i].clone(),
+                    },
+                    new_blank_conversation("", false, None),
+                )
+            };
+            let mut first = launch(0);
+            let mut second = launch(1);
+            assert!(futures::poll!(first.as_mut()).is_pending());
+            assert!(futures::poll!(second.as_mut()).is_pending());
+            for signal in &started {
+                tokio::time::timeout(Duration::from_secs(5), signal.notified())
+                    .await
+                    .expect("sibling must reach its scripted wait");
+            }
+            assert_eq!(model.requests().len(), 2);
+            if cancel_root {
+                root.cancel();
+            } else {
+                tokens[0].cancel();
+                assert!(futures::poll!(second.as_mut()).is_pending());
+                release[1].notify_one();
+            }
+            let first = tokio::time::timeout(Duration::from_secs(5), first)
+                .await
+                .unwrap()
+                .unwrap();
+            let second = tokio::time::timeout(Duration::from_secs(5), second)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(first.status, ToolStatus::Failed);
+            assert_eq!(
+                second.status,
+                if cancel_root {
+                    ToolStatus::Failed
+                } else {
+                    ToolStatus::Succeeded
+                }
+            );
+            if !cancel_root {
+                assert_eq!(second.text, "sibling answer");
+            }
+            let terminals: Vec<_> = crate::test_support::drain_events(&mut events)
+                .into_iter()
+                .filter_map(|event| match event.kind() {
+                    EventKind::TaskFinished { outcome } => {
+                        Some((event.corr_id().launch().unwrap().to_owned(), *outcome))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(terminals.len(), 2, "one terminal event per sibling");
+            let terminals: HashMap<_, _> = terminals.into_iter().collect();
+            assert_eq!(terminals.len(), 2, "distinct sibling launch identities");
+            assert_eq!(terminals["sibling-0"], TaskOutcome::Cancelled);
+            assert_eq!(
+                terminals["sibling-1"],
+                if cancel_root {
+                    TaskOutcome::Cancelled
+                } else {
+                    TaskOutcome::Succeeded
+                }
+            );
+        }
     }
 
     /// A transport whose frames never resolve — the stream hangs forever.
@@ -1896,7 +2200,6 @@ mod tests {
             model,
             String::new(),
             None,
-            cancel,
             ctx,
             0.2,
             10,
@@ -1916,7 +2219,9 @@ mod tests {
                     tools::TaskLaunch {
                         kind: TaskKind::Scout,
                         prompt: format!("call {i}"),
+                        cancel: cancel.clone(),
                         raw_tool_call_id: format!("task-launch-{i}"),
+                        model: None,
                         turn: 1,
                     },
                     new_blank_conversation("", false, None),
@@ -1990,7 +2295,6 @@ mod tests {
                 rig_core::test_utils::MockCompletionModel::from_stream_turns(turns).erase(),
                 String::new(),
                 None,
-                crate::clients::cancel::CancelToken::new(),
                 ctx,
                 5.0,
                 10,
@@ -2029,7 +2333,9 @@ mod tests {
                     tools::TaskLaunch {
                         kind: TaskKind::Scout,
                         prompt: "one".into(),
+                        cancel: crate::clients::cancel::CancelToken::new(),
                         raw_tool_call_id: "task-launch-one".into(),
+                        model: None,
                         turn: 7,
                     },
                     new_blank_conversation("", false, None),
@@ -2040,7 +2346,9 @@ mod tests {
                     tools::TaskLaunch {
                         kind: TaskKind::Scout,
                         prompt: "two".into(),
+                        cancel: crate::clients::cancel::CancelToken::new(),
                         raw_tool_call_id: "task-launch-two".into(),
+                        model: None,
                         turn: 8,
                     },
                     new_blank_conversation("", false, None),
@@ -2154,6 +2462,7 @@ mod tests {
                 false,
                 new_blank_conversation("", false, None),
                 None,
+                false,
             )
             .await;
             result.expect("nested loop must succeed");

@@ -48,7 +48,7 @@ impl ToolHandler for BashTool {
         &self,
         id: &str,
         ctx: &AgentLoopRuntime,
-        _conv: &dyn crate::clients::conversation::Conversation,
+        _invocation: &crate::clients::tools::Invocation<'_>,
         args_json: &str,
     ) -> ToolResult {
         Ok(bash_invoke(ctx, args_json, id).await)
@@ -65,7 +65,7 @@ pub(crate) async fn bash_invoke(ctx: &AgentLoopRuntime, args_json: &str, id: &st
                 .as_bool()
                 .ok_or("Error: run_in_background must be a boolean")?,
         };
-        if explicit && ctx.command_context.background_commands.is_none() {
+        if explicit && ctx.command_context.jobs.is_none() {
             return Err("Error: background commands are only available in chat".to_owned());
         }
         let timeout = args

@@ -88,14 +88,15 @@ pub enum EventKind {
     },
     #[serde(rename = "run_stopped")]
     RunStopped {},
-    BackgroundStarted {
+    JobStarted {
         id: String,
-        command: String,
-        pgid: Option<u32>,
+        kind: String,
+        label: String,
     },
-    BackgroundExited {
+    JobExited {
         id: String,
-        command: String,
+        kind: String,
+        label: String,
         state: String,
         duration_secs: f64,
     },
@@ -246,8 +247,8 @@ impl EventKind {
         matches!(
             self,
             EventKind::TurnStarted { .. }
-                | EventKind::BackgroundStarted { .. }
-                | EventKind::BackgroundExited { .. }
+                | EventKind::JobStarted { .. }
+                | EventKind::JobExited { .. }
                 | EventKind::StreamChunk { .. }
                 | EventKind::ReasoningChunk { .. }
                 | EventKind::ToolOutputChunk { .. }
@@ -291,6 +292,21 @@ impl EventKind {
 mod tests {
     use super::{EventKind, LogLevel};
     use crate::events::ModelCallUsage;
+
+    #[test]
+    fn job_events_round_trip_as_turnless_chat_events() {
+        for kind in ["bash", "task"] {
+            for wire in [
+                serde_json::json!({"type":"job_started", "id":"job-1", "kind":kind, "label":"work"}),
+                serde_json::json!({"type":"job_exited", "id":"job-1", "kind":kind, "label":"work", "state":"done", "duration_secs":1.5}),
+            ] {
+                let event: EventKind = serde_json::from_value(wire.clone()).unwrap();
+                assert_eq!(serde_json::to_value(&event).unwrap(), wire);
+                assert!(event.is_chat_event());
+                assert!(!event.is_stream_event());
+            }
+        }
+    }
 
     #[test]
     fn log_levels_convert_in_both_directions() {

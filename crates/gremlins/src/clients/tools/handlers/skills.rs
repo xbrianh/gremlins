@@ -4,6 +4,7 @@ use crate::clients::conversation::{Conversation, RetainedContent};
 use crate::clients::tools::registry::ToolHandler;
 use crate::clients::tools::runtime::{AgentLoopRuntime, ToolOutcome, ToolResult};
 use crate::clients::tools::util::parse_args;
+use crate::clients::tools::Invocation;
 use crate::events::ToolStatus;
 
 pub(crate) struct LoadSkillTool;
@@ -14,12 +15,12 @@ impl ToolHandler for LoadSkillTool {
         &self,
         _id: &str,
         ctx: &AgentLoopRuntime,
-        conv: &dyn Conversation,
+        invocation: &Invocation<'_>,
         args_json: &str,
     ) -> ToolResult {
         let result = async {
             let args = parse_args(args_json)?;
-            load_skill_invoke(ctx, conv, &args).await
+            load_skill_invoke(ctx, invocation.conversation(), &args).await
         }
         .await;
         Ok(result.unwrap_or_else(|error| ToolOutcome::from(Err(error))))

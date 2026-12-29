@@ -569,12 +569,14 @@ impl LoopState {
         // Borrow self.conv as &dyn Conversation so concurrent async blocks
         // can seed child task loops without needing a mutable borrow.
         let conv: &dyn Conversation = &*self.conv;
+        let invocation = tools::Invocation::new(conv, cancel);
         let route = &self.route;
         let pending: FuturesUnordered<_> = jobs
             .iter()
             .enumerate()
             .map(|(index, j)| {
                 let ctx = &ctx;
+                let invocation = &invocation;
                 let sem = sem.clone();
                 async move {
                     let outcome = if let Some(msg) = &j.over_cap {
@@ -586,7 +588,8 @@ impl LoopState {
                     } else {
                         let _permit = sem.acquire_owned().await;
                         ctx.emit_output(&j.id, &j.name, &j.call, "").await;
-                        tools::invoke_with_conversation(&j.id, &j.name, ctx, &j.args, conv).await?
+                        tools::invoke_with_conversation(&j.id, &j.name, ctx, &j.args, invocation)
+                            .await?
                     };
                     route
                         .emit_started(EventKind::ToolResult {
@@ -856,9 +859,11 @@ pub(crate) async fn run_agent_loop(
     let idle_timeout = ctx.idle_timeout;
     let max_turns = crate::config::max_agent_turns();
     let mut tool_ctx = assemble_runtime(&model, &ctx, &opts);
-    let tool_defs = tools::definitions_for_policy(
-        &tool_ctx.policy,
-        tool_ctx.command_context.background_commands.is_some(),
+    let tool_defs = tool_ctx.tool_definitions(
+        ctx.params
+            .task_models
+            .as_ref()
+            .is_some_and(|selector| selector.has_names()),
     );
 
     let done = ctx
@@ -867,15 +872,7 @@ pub(crate) async fn run_agent_loop(
         .clone()
         .or_else(|| DoneAssessment::from_paths(&ctx.expected_artifact_paths));
     let assess_text = done.as_ref().is_some_and(DoneAssessment::assess_text_turn);
-    install_task_runner(
-        &model,
-        &ctx,
-        &opts,
-        &cancel,
-        &mut tool_ctx,
-        done.as_ref(),
-        max_turns,
-    );
+    install_task_runner(&model, &ctx, &opts, &mut tool_ctx, done.as_ref(), max_turns);
 
     run_agent_loop_core(LoopRun {
         state: assemble_loop_state(
@@ -938,7 +935,6 @@ fn install_task_runner(
     model: &DynModel<Completion>,
     ctx: &RunContext,
     opts: &LoopOpts<'_>,
-    cancel: &Arc<CancelToken>,
     tool_ctx: &mut AgentLoopRuntime,
     done: Option<&DoneAssessment>,
     max_turns: usize,
@@ -948,6 +944,7 @@ fn install_task_runner(
     // launch context needs the launcher's full URI for recursive inheritance;
     // backend event metadata may contain just a bare request-model ID.
     let mut task_ctx = tool_ctx.clone();
+    task_ctx.task_jobs = None;
     task_ctx.route.context.model = ctx.params.event_model.clone();
     tool_ctx.task_fn = Some(super::task::make_task_runner(
         model.clone(),
@@ -956,7 +953,6 @@ fn install_task_runner(
             .unwrap_or(opts.provider)
             .to_owned(),
         ctx.params.task_models.clone(),
-        cancel.clone(),
         task_ctx,
         idle_timeout,
         max_turns,
@@ -999,7 +995,7 @@ fn assemble_runtime(
                     .unwrap_or_else(|| tools::CommandContext {
                         cwd: cwd.clone(),
                         command_streams: None,
-                        background_commands: None,
+                        jobs: None,
                         extra_env,
                         base_env: ctx.params.base_env.clone(),
                         max_tool_output_bytes: ctx
@@ -1019,6 +1015,7 @@ fn assemble_runtime(
             allowed_tools: opts.tool_filter.map(<[String]>::to_vec),
         },
         task_fn: None,
+        task_jobs: ctx.params.task_jobs.clone(),
         turn: 0,
         id_prefix: String::new(),
         event_payload_id: event_payload_id.clone(),
@@ -1094,6 +1091,7 @@ pub(crate) async fn run_agent_loop_nested(
     preserve_reasoning_in_history: bool,
     prepopulated_conversation: Box<dyn Conversation>,
     done: Option<DoneAssessment>,
+    named_task_models: bool,
 ) -> Result<CompletedRun, ClientError> {
     struct TaskTerminal<'a> {
         route: Option<crate::events::EventRoute>,
@@ -1133,7 +1131,7 @@ pub(crate) async fn run_agent_loop_nested(
         compaction: false,
     };
     // child_runtime has already restricted the policy for both admission and schemas.
-    let tool_defs = tools::definitions_for_policy(&tool_ctx.policy, false);
+    let tool_defs = tool_ctx.tool_definitions(named_task_models);
     let mut nested_tool_ctx = tool_ctx.clone();
     // Prefix tool call IDs with the task id so two tasks that reuse a
     // raw provider ID (e.g. `call_0`) don't collide on the parent TUI's per-ID
@@ -1234,6 +1232,17 @@ struct LoopRun<'a, 'o> {
 }
 
 async fn run_agent_loop_core(run: LoopRun<'_, '_>) -> Result<CompletedRun, ClientError> {
+    let jobs = run.tool_ctx.task_jobs.clone();
+    let result = run_agent_loop_owned(run).await;
+    if result.is_err() {
+        if let Some(jobs) = jobs.as_ref().and_then(|jobs| jobs.owned()) {
+            jobs.stop_all().await;
+        }
+    }
+    result
+}
+
+async fn run_agent_loop_owned(run: LoopRun<'_, '_>) -> Result<CompletedRun, ClientError> {
     let LoopRun {
         mut state,
         model,
@@ -1313,6 +1322,11 @@ async fn drive_turns(
         }
 
         state.await_interactive_turn(cancel).await?;
+        if let Some(jobs) = &resolution.tool_ctx.task_jobs {
+            if let Some(text) = jobs.request_notice()? {
+                state.conv.append_notice(&text);
+            }
+        }
 
         // Snapshot before request construction so TTFT includes connection /
         // queue latency, not just server-side time-to-first-token.
@@ -1576,7 +1590,7 @@ pub(crate) fn test_ctx(cwd: Option<std::path::PathBuf>) -> RunContext {
                 base_env: None,
                 extra_env: None,
                 command_streams: Some(CommandStreams::new(temporary_tool_streams())),
-                background_commands: None,
+                jobs: None,
                 max_tool_output_bytes: 0,
             }),
             prepopulated_conversation: conv.clone(),
@@ -1601,7 +1615,7 @@ pub(crate) fn test_tool_ctx() -> crate::clients::tools::AgentLoopRuntime {
         command_context: tools::CommandContext {
             cwd: None,
             command_streams: Some(CommandStreams::new(temporary_tool_streams())),
-            background_commands: None,
+            jobs: None,
             extra_env: None,
             base_env: None,
             max_tool_output_bytes: crate::config::RunLimits::default().max_tool_output_bytes,
@@ -1613,6 +1627,7 @@ pub(crate) fn test_tool_ctx() -> crate::clients::tools::AgentLoopRuntime {
             ..Default::default()
         },
         task_fn: None,
+        task_jobs: None,
         turn: 0,
         id_prefix: String::new(),
         event_payload_id: String::new(),
@@ -3565,7 +3580,7 @@ mod tests {
         let selected = super::super::scripted::task_model(&child, None, None);
         fixture.task_models(super::super::task_models::TaskModelSelector::new(
             std::collections::HashMap::from([(
-                crate::task_kind::TaskKind::Scout,
+                crate::task_kind::TaskModelKey::Kind(crate::task_kind::TaskKind::Scout),
                 "openai/mini".to_string(),
             )]),
             super::super::task_models::sync_factory(move |spec| {
@@ -3839,3 +3854,6 @@ mod record_totals_tests;
 
 #[cfg(test)]
 mod compaction_tests;
+
+#[cfg(test)]
+mod background_task_tests;

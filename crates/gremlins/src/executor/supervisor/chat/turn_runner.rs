@@ -6,7 +6,7 @@ use tokio::sync::{oneshot, watch};
 use tokio::task::JoinError;
 
 use crate::clients::cancel::CancelToken;
-use crate::clients::tools::NoticeReceipt;
+use crate::clients::tools::{NoticeReceipt, NoticeReceipts};
 use crate::definition::ExecutorStage;
 use crate::events::{emit_corr_event, subscribe_run, CorrId, EventKind, ReceiverHalf, Recv};
 use crate::executor::gremlin::{Gremlin, TurnCheckpoint};
@@ -50,6 +50,7 @@ pub(super) struct TurnRunner {
     corr_id: CorrId,
     done: Arc<watch::Sender<bool>>,
     notice_receipt: Option<NoticeReceipt>,
+    notice_receipts: NoticeReceipts,
     producer: Option<Arc<oneshot::Sender<()>>>,
     #[cfg(test)]
     before_accounting_flush: Option<Box<dyn FnOnce() + Send + Sync>>,
@@ -80,6 +81,7 @@ impl TurnRunner {
             corr_id: cfg.corr_id,
             done: cfg.done,
             notice_receipt: cfg.notice_receipt,
+            notice_receipts: NoticeReceipts::default(),
             producer: Some(cfg.producer),
             #[cfg(test)]
             before_accounting_flush: None,
@@ -131,6 +133,7 @@ impl TurnRunner {
             invocation: Some(invocation),
             _lifetime: self.producer.as_ref().expect("admitted turn").clone(),
         };
+        gremlin.bind_turn_notice_receipts(self.notice_receipts.clone());
         gremlin.save_compaction_prompt_tokens();
         let mut task = tokio::spawn(async move {
             let mut production = production;
@@ -164,8 +167,8 @@ impl TurnRunner {
                 .await;
         }
 
-        // Joining stops every producer before the collector's final cut, even
-        // when the stage panicked and cannot return its Gremlin.
+        // Join turn producers before this turn's accounting cut. Run-owned
+        // background jobs may publish later; their usage remains registered.
         #[cfg(test)]
         if let Some(before_flush) = self.before_accounting_flush.take() {
             before_flush();
@@ -225,6 +228,8 @@ impl TurnRunner {
             if hard {
                 self.restore_notices();
                 cleanup.discard_artifact().await;
+            } else {
+                self.notice_receipts.restore();
             }
             end = TurnEnd::Cancelled {
                 reason: if hard { "cancelled" } else { "interrupted" },
@@ -338,12 +343,12 @@ impl TurnRunner {
         let _ = self.done.send(true);
     }
 
-    // Only roll back receipts carried by this prompt. Commands completing while
-    // the turn ran must remain eligible for their first notice next turn.
+    // Restore only notices delivered by this turn, including mid-turn reports.
     fn restore_notices(&mut self) {
         if let Some(receipt) = self.notice_receipt.take() {
             receipt.restore();
         }
+        self.notice_receipts.restore();
     }
 
     async fn restore_run_cancel(&self) -> bool {

@@ -20,6 +20,12 @@ pub(crate) struct ToolOutcome {
     pub retained_content: Option<RetainedContent>,
 }
 
+impl ToolOutcome {
+    pub(super) fn task_report(&self, kind: TaskKind) -> String {
+        format!("# {kind}\n\n{}", self.text)
+    }
+}
+
 impl From<Result<String, String>> for ToolOutcome {
     fn from(result: Result<String, String>) -> Self {
         match result {
@@ -38,7 +44,9 @@ impl From<Result<String, String>> for ToolOutcome {
 }
 
 pub(crate) struct TaskLaunch {
+    pub(crate) cancel: Arc<crate::clients::cancel::CancelToken>,
     pub(crate) kind: TaskKind,
+    pub(crate) model: Option<String>,
     pub(crate) prompt: String,
     /// Original provider tool-call ID, without the display prefix.
     pub(crate) raw_tool_call_id: String,
@@ -104,6 +112,14 @@ impl Default for ToolPolicy {
     }
 }
 impl ToolPolicy {
+    pub(super) fn available(
+        &self,
+        spec: &crate::tool_catalog::ToolSpec,
+        task_background_available: bool,
+    ) -> bool {
+        self.allows(spec) && (spec.name != "StopJob" || task_background_available)
+    }
+
     pub(crate) fn allows(&self, spec: &crate::tool_catalog::ToolSpec) -> bool {
         if self.mode == super::tool_specs::ToolMode::NoTools {
             return false;
@@ -133,6 +149,8 @@ pub(crate) struct AgentLoopRuntime {
     pub(crate) sandbox: SandboxMode,
     pub(crate) policy: ToolPolicy,
     pub(crate) task_fn: Option<TaskFn>,
+    /// Background task ownership; nested task runtimes clear this capability.
+    pub(crate) task_jobs: Option<super::TaskJobs>,
     /// Turn of the loop currently dispatching tools.
     pub(crate) turn: usize,
     /// Prefix prepended to tool call IDs emitted on the shared event stream.

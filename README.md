@@ -1063,6 +1063,29 @@ only from there. Resume never changes a run's models. To rerun work with other m
 the run's definition with `gremlins snapshot <id> <path>`, edit it, and launch
 the edited file as a new run.
 
+#### Named Task models
+
+`task-models` and settings `default-task-models` accept built-in kind keys
+`Scout`/`scout` and `Implement`/`implement`, plus nonempty, case-sensitive names.
+A Task call can select a named entry with `model: "fast"`; this is a configured
+name, not a model URI or profile reference. Explicit names take precedence over
+kind defaults, and unknown names are errors. Without `model`, workers use their
+kind's override or inherit the parent model.
+
+Kind names are reserved case-insensitively: mixed-case variants such as `SCOUT`
+are invalid keys, and `Fork` cannot be configured. Fork tasks always inherit
+the parent model and do not accept a `model` selection.
+
+```yaml
+default-task-models:
+  opus: model://anthropic/claude-opus-5-5
+  sonnet: profile/fast-review
+```
+
+With a `fast-review` profile defined in settings, `Task` with
+`kind: "Implement"`, `model: "sonnet"`, and a `prompt` uses that profile's model.
+Names are preserved through profile resolution and in the run snapshot.
+
 #### Model profile example
 
 In `~/.config/gremlins/settings.yaml` or [project settings](#project-settings):

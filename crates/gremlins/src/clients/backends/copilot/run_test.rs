@@ -17,7 +17,7 @@ use crate::clients::client::{install_test_backend, resolve_model};
 use crate::clients::interactive::InteractiveSession;
 use crate::clients::native::NativeRunState;
 use crate::events::CorrId;
-use crate::task_kind::TaskKind;
+use crate::task_kind::{TaskKind, TaskModelKey};
 
 fn unique_id() -> usize {
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -264,7 +264,7 @@ async fn luna_task_override_resolves_cross_provider_and_replays_reasoning_after_
     let child = build("gpt-6-luna", IndexMap::new(), child_http.clone());
     install_test_backend(&spec, child);
     let selector = TaskModelSelector::new(
-        HashMap::from([(TaskKind::Scout, spec)]),
+        HashMap::from([(TaskModelKey::Kind(TaskKind::Scout), spec)]),
         Arc::new(|spec| {
             let spec = spec.to_owned();
             Box::pin(async move { resolve_model(&spec).await })

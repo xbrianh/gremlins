@@ -128,8 +128,8 @@ pub(super) fn text_body(record: &LogRecord) -> Option<std::borrow::Cow<'_, str>>
         EventKind::OperatorMessage { text } => Owned(format!("operator: {text}")),
         EventKind::Error { message, .. } => Owned(format!("error: {message}")),
         EventKind::SystemWarning { message, .. } => Owned(format!("warning: {message}")),
-        EventKind::BackgroundStarted { .. }
-        | EventKind::BackgroundExited { .. }
+        EventKind::JobStarted { .. }
+        | EventKind::JobExited { .. }
         | EventKind::TokenUsage { .. }
         | EventKind::ModelCallUsage { .. }
         | EventKind::UsageCommitted { .. }

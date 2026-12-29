@@ -678,7 +678,7 @@ impl TranscriptWidget {
 
     /// Label a completion wake without consuming an operator draft.
     pub fn submit_wake(&mut self) {
-        self.submit_prompt("background commands finished".into());
+        self.submit_prompt("background jobs finished".into());
     }
 
     /// Append streaming response text.

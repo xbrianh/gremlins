@@ -99,6 +99,15 @@ impl PendingPrompt {
         self.commit(history, response);
     }
 
+    /// Append harness text without replacing pending instructions or tool results.
+    pub(crate) fn append_notice(&mut self, text: &str) {
+        if let Some(Message::User { content }) = &mut self.0 {
+            content.push(UserContent::text(text));
+        } else {
+            self.0 = Some(Message::user(text));
+        }
+    }
+
     pub(crate) fn inject_operator(&mut self, text: &str) {
         let note = format!("[operator]: {text}");
         if let Some(Message::User { content }) = &mut self.0 {
@@ -305,10 +314,9 @@ pub(crate) trait Conversation: Send + Sync {
             .is_some_and(|old| old == item)
     }
 
-    /// Note assistant prose without committing an assistant turn to history
-    /// (used to update `last_text` before completion classification decides
-    /// whether to record or reject the turn).
-    fn record_prose(&mut self, text: &str);
+    /// Observe a turn's prose with `Some` without committing it to history.
+    /// `None` discards the fallback final-answer candidate.
+    fn record_prose(&mut self, text: Option<&str>);
 
     /// Observe completed-response usage before completion handling, if reported.
     fn observe_prompt_tokens(&mut self, _input_tokens: Option<u64>) {}
@@ -374,6 +382,11 @@ pub(crate) trait Conversation: Send + Sync {
     fn install_task_prompt(&mut self, prompt: &str) {
         self.set_next_prompt(prompt);
     }
+
+    /// Append harness text as a user text part after any pending tool results.
+    /// Preserve the pending prompt and leave committed history unchanged.
+    /// Unlike operator injection, this adds no operator label or formatting.
+    fn append_notice(&mut self, text: &str);
 
     /// Inject operator text from an interactive `Inject` command.
     fn inject_operator(&mut self, text: &str);
@@ -517,6 +530,85 @@ mod transcript_tests {
         assert!(!state.consume_if(|_| true));
         state.observe(20);
         assert!(state.consume_if(|tokens| tokens > 10));
+    }
+
+    #[tokio::test]
+    async fn notices_preserve_pending_prompts_and_commit_with_responses() {
+        use rig_core::completion::message::UserContent;
+
+        let conversations: Vec<Box<dyn Conversation>> = vec![
+            Box::new(NakedConversation::with_history(
+                "task",
+                vec![],
+                crate::config::RunLimits::default(),
+            )),
+            Box::new(StandardConversation::new(
+                "task",
+                false,
+                None,
+                None,
+                crate::config::RunLimits::default(),
+            )),
+        ];
+        for mut conv in conversations {
+            conv.append_notice("harness notice");
+            conv.append_notice("another notice");
+            let expected = Message::User {
+                content: vec![
+                    UserContent::text("task"),
+                    UserContent::text("harness notice"),
+                    UserContent::text("another notice"),
+                ],
+            };
+            assert_eq!(conv.history_len(), 0);
+            assert_suffixes(&*conv, std::slice::from_ref(&expected));
+            let script = conv.render_turn(None).await.unwrap();
+            assert!(script.messages.is_empty());
+            assert_eq!(script.next_user_prompt, expected);
+
+            conv.record_interrupted_response("response".into(), &[]);
+            assert_eq!(conv.history_len(), 2);
+            assert_eq!(conv.messages()[0], expected);
+            conv.append_notice("next notice");
+            assert_eq!(conv.history_len(), 2);
+            assert_eq!(conv.messages_from(2), vec![Message::user("next notice")]);
+        }
+    }
+
+    #[tokio::test]
+    async fn notices_follow_tool_results_without_committing_history() {
+        use rig_core::completion::message::{CallId, ToolName, UserContent};
+
+        let mut conv = StandardConversation::new(
+            "task",
+            false,
+            None,
+            None,
+            crate::config::RunLimits::default(),
+        );
+        conv.record_turn("response", &[], &[], None, None);
+        let result = Message::tool_result(
+            CallId::from_wire("read"),
+            ToolName::new("Read").unwrap(),
+            "evidence",
+        );
+        conv.finish_turn(vec![result.clone()]);
+        let history = conv.messages_from(0)[..conv.history_len()].to_vec();
+        conv.append_notice("harness notice");
+        let Message::User { mut content } = result else {
+            panic!("expected user message");
+        };
+        content.push(UserContent::text("harness notice"));
+        let expected = Message::User { content };
+        let script = conv.render_turn(None).await.unwrap();
+        assert_eq!(conv.history_len(), history.len());
+        assert_eq!(script.messages, history);
+        assert_eq!(script.next_user_prompt, expected);
+        assert_eq!(conv.messages_from(history.len()), vec![expected.clone()]);
+
+        conv.record_turn("next response", &[], &[], None, None);
+        assert_eq!(conv.history_len(), history.len() + 2);
+        assert_eq!(conv.messages()[history.len()], expected);
     }
 
     #[test]

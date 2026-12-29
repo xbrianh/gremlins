@@ -38,7 +38,7 @@ pub(super) async fn run_bound_shell_command(
     explicit: bool,
     bindings: &[(String, String)],
 ) -> CommandResult {
-    if explicit && ctx.background_commands.is_none() {
+    if explicit && ctx.jobs.is_none() {
         return CommandResult::failed(cap_plain(
             "Error: background command table unavailable".to_owned(),
             ctx.max_tool_output_bytes,
@@ -60,7 +60,7 @@ pub(super) async fn run_bound_shell_command(
     };
     match pump {
         Some(pump) => completion_result(pump.close().await, ctx.max_tool_output_bytes).await,
-        None if ctx.background_commands.is_some() => handoff_command(ctx, running, true).await,
+        None if ctx.jobs.is_some() => handoff_command(ctx, running, true).await,
         None => {
             running.control().request_stop();
             let pump = running.into_execution().await;
@@ -87,10 +87,10 @@ async fn handoff_command(
     );
     let stream_id = running.stream_id().to_owned();
     let preview = expired.then(|| running.control().snapshot());
-    ctx.background_commands
+    ctx.jobs
         .as_ref()
         .expect("validated background table")
-        .start(running, cap);
+        .start(super::jobs::bash::job(running, cap));
     let Some(preview) = preview else {
         return CommandResult {
             text: cap_plain(prefix, cap),

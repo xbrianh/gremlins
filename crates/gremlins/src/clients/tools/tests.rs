@@ -93,7 +93,7 @@ fn ctx(cwd: &Path) -> AgentLoopRuntime {
             base_env: None,
             extra_env: None,
             command_streams: Some(CommandStreams::new(temporary_tool_streams())),
-            background_commands: None,
+            jobs: None,
             max_tool_output_bytes: crate::config::RunLimits::default().max_tool_output_bytes,
         },
         sandbox: SandboxMode::Roots(vec![cwd.to_path_buf()]),
@@ -102,6 +102,7 @@ fn ctx(cwd: &Path) -> AgentLoopRuntime {
             ..Default::default()
         },
         task_fn: None,
+        task_jobs: None,
         turn: 0,
         id_prefix: String::new(),
         event_payload_id: "test.".to_string(),
@@ -1023,6 +1024,8 @@ fn tool_definitions_filter() {
             allowed_tools: None,
         },
         false,
+        false,
+        false,
     );
     let all_names: Vec<_> = all.iter().map(|t| t.name.as_str()).collect();
     assert!(all_names.contains(&"Landscape"), "got: {all_names:?}");
@@ -1033,6 +1036,8 @@ fn tool_definitions_filter() {
             allowed_tools: Some(&["Read".into(), "Bash".into()]).map(|names| names.to_vec()),
         },
         false,
+        false,
+        false,
     );
     let names: Vec<_> = filtered.iter().map(|t| t.name.as_str()).collect();
     // Task and Done are always available regardless of the filter.
@@ -1040,6 +1045,80 @@ fn tool_definitions_filter() {
     assert_eq!(names, ["Read", "Bash", "Done", "Task"]);
     assert!(!names.contains(&"WebSearch"), "got: {names:?}");
     assert!(!names.contains(&"Mischief"), "got: {names:?}");
+
+    let mut runtime = ctx(Path::new("."));
+    for restricted in [false, true] {
+        runtime.policy.allowed_tools = restricted.then(|| vec!["Read".into()]);
+        for task_jobs in [
+            None,
+            Some(TaskJobs::Owned(JobTable::for_run("stage-availability"))),
+            Some(TaskJobs::borrowed(
+                JobTable::for_run("chat-availability"),
+                Default::default(),
+            )),
+        ] {
+            runtime.task_jobs = task_jobs;
+            let definitions = runtime.tool_definitions(false);
+            assert_eq!(
+                definitions
+                    .iter()
+                    .any(|tool| tool.name.as_str() == "StopJob"),
+                runtime.task_jobs.is_some(),
+            );
+        }
+    }
+    for named_task_models in [false, true] {
+        let definitions = definitions_for_policy(&runtime.policy, false, false, named_task_models);
+        let task = definitions
+            .iter()
+            .find(|tool| tool.name.as_str() == "Task")
+            .unwrap();
+        let properties = task.parameters["properties"].as_object().unwrap();
+        assert_eq!(properties.contains_key("model"), named_task_models);
+        assert_eq!(
+            task.parameters["required"],
+            serde_json::json!(["kind", "prompt"])
+        );
+        if named_task_models {
+            assert!(properties["model"].get("enum").is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn task_background_handler_returns_running_reference() {
+    use crate::clients::tools::registry::ToolHandler;
+    use futures::FutureExt;
+
+    let dir = tmp();
+    let mut runtime = ctx(&dir);
+    runtime.task_jobs = Some(TaskJobs::Owned(JobTable::for_run("task-handler-test")));
+    runtime.task_fn = Some(Arc::new(|_, _| {
+        async { Ok(ToolOutcome::from(Ok("child result".into()))) }.boxed()
+    }));
+    let conversation = crate::conversation::new_blank_conversation("parent", false, None);
+    let cancel = crate::clients::cancel::CancelToken::new();
+    let invocation = Invocation::new(&*conversation, &cancel);
+    let handler = crate::clients::tools::handlers::task::TaskTool;
+
+    let outcome = handler
+        .invoke(
+            "launch",
+            &runtime,
+            &invocation,
+            r#"{"kind":"Scout","prompt":"inspect","run_in_background":true}"#,
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome.status, ToolStatus::Running);
+    let jobs = runtime.task_jobs.as_ref().unwrap().table();
+    let listed = jobs.list();
+    let id = listed[0]["id"].as_str().unwrap();
+    assert_eq!(
+        outcome.text,
+        format!("[running in background]\ntask://{id}\n")
+    );
+    assert!(jobs.wait_for_report().await);
 }
 
 #[test]
@@ -1050,6 +1129,8 @@ fn task_and_done_always_available() {
             mode: ToolMode::Full,
             allowed_tools: Some(&["Read".to_string()]).map(|names| names.to_vec()),
         },
+        false,
+        false,
         false,
     );
     let names: Vec<_> = filtered.iter().map(|t| t.name.as_str()).collect();
@@ -1069,6 +1150,8 @@ fn mischief_passes_filter_in_chat() {
             mode: ToolMode::Full,
             allowed_tools: Some(&["Read".into(), "Bash".into()]).map(|names| names.to_vec()),
         },
+        false,
+        false,
         false,
     );
     let names: Vec<_> = filtered.iter().map(|t| t.name.as_str()).collect();
@@ -1176,6 +1259,8 @@ fn load_skill_in_tool_definitions_in_chat() {
             allowed_tools: None,
         },
         false,
+        false,
+        false,
     );
     let names: Vec<_> = defs.iter().map(|t| t.name.as_str()).collect();
     assert!(names.contains(&"LoadSkill"), "got: {names:?}");
@@ -1190,6 +1275,8 @@ fn load_skill_not_in_tool_definitions_outside_chat() {
             mode: ToolMode::Full,
             allowed_tools: None,
         },
+        false,
+        false,
         false,
     );
     let names: Vec<_> = defs.iter().map(|t| t.name.as_str()).collect();
@@ -1206,6 +1293,8 @@ fn load_skill_passes_filter_in_chat() {
             mode: ToolMode::Full,
             allowed_tools: Some(&["Read".into(), "Bash".into()]).map(|names| names.to_vec()),
         },
+        false,
+        false,
         false,
     );
     let names: Vec<_> = filtered.iter().map(|t| t.name.as_str()).collect();
@@ -1359,7 +1448,10 @@ async fn load_skill_returns_and_retains_full_content() {
         "LoadSkill",
         &c,
         r#"{"name":"failing"}"#,
-        &*conversation,
+        &crate::clients::tools::Invocation::new(
+            &*conversation,
+            &crate::clients::cancel::CancelToken::new(),
+        ),
     )
     .await
     .unwrap();
@@ -1423,7 +1515,10 @@ async fn compacted_skills_remain_recallable_after_restore() {
         "LoadSkill",
         &runtime,
         r#"{"name":"build"}"#,
-        &conversation,
+        &crate::clients::tools::Invocation::new(
+            &conversation,
+            &crate::clients::cancel::CancelToken::new(),
+        ),
     )
     .await
     .unwrap();
@@ -1506,7 +1601,10 @@ async fn compacted_skills_remain_recallable_after_restore() {
             "LoadSkill",
             &runtime,
             &serde_json::json!({"name":name,"recall":true}).to_string(),
-            &restored,
+            &crate::clients::tools::Invocation::new(
+                &restored,
+                &crate::clients::cancel::CancelToken::new(),
+            ),
         )
         .await
         .unwrap();
@@ -1538,7 +1636,10 @@ async fn compacted_skills_remain_recallable_after_restore() {
             "LoadSkill",
             &runtime,
             &args.to_string(),
-            &restored,
+            &crate::clients::tools::Invocation::new(
+                &restored,
+                &crate::clients::cancel::CancelToken::new(),
+            ),
         )
         .await
         .unwrap();
@@ -1593,7 +1694,10 @@ async fn load_skill_commands_obey_bash_authorization() {
             "LoadSkill",
             &runtime,
             r#"{"name":"instructions"}"#,
-            &*conv,
+            &crate::clients::tools::Invocation::new(
+                &*conv,
+                &crate::clients::cancel::CancelToken::new(),
+            ),
         )
         .await
         .unwrap();
@@ -1631,10 +1735,18 @@ async fn load_skill_quoted_arguments_are_literal_data() {
     let args =
         serde_json::json!({"name": "literal", "arguments": shlex::try_quote(argument).unwrap()});
     let conv = crate::conversation::new_blank_conversation("", false, None);
-    let outcome =
-        invoke_with_conversation("skill", "LoadSkill", &runtime, &args.to_string(), &*conv)
-            .await
-            .unwrap();
+    let outcome = invoke_with_conversation(
+        "skill",
+        "LoadSkill",
+        &runtime,
+        &args.to_string(),
+        &crate::clients::tools::Invocation::new(
+            &*conv,
+            &crate::clients::cancel::CancelToken::new(),
+        ),
+    )
+    .await
+    .unwrap();
     assert_eq!(outcome.status, ToolStatus::Succeeded, "{}", outcome.text);
     assert!(outcome.text.contains(argument), "{}", outcome.text);
     assert_eq!(outcome.retained_content.unwrap().text, outcome.text);
@@ -1806,6 +1918,7 @@ fn validate_tool_args_task_missing_prompt() {
     let err = validate_tool_args("Task", &serde_json::json!({"kind": "Scout"})).unwrap();
     assert!(err.contains("missing 'prompt'"));
     assert!(err.contains("Task"));
+    assert!(!err.contains("model"));
 }
 
 #[test]
@@ -3387,7 +3500,10 @@ async fn invoke_read_budget_policy_table() {
             "Read",
             &c,
             &args.to_string(),
-            &*conversation,
+            &crate::clients::tools::Invocation::new(
+                &*conversation,
+                &crate::clients::cancel::CancelToken::new(),
+            ),
         )
         .await
         .unwrap();
@@ -3470,7 +3586,10 @@ async fn invoke_read_budget_policy_table() {
             "Read",
             &c,
             &args.to_string(),
-            &*conversation,
+            &crate::clients::tools::Invocation::new(
+                &*conversation,
+                &crate::clients::cancel::CancelToken::new(),
+            ),
         )
         .await
         .unwrap();
@@ -3500,7 +3619,10 @@ async fn invoke_read_budget_policy_table() {
             "Read",
             &c,
             &args.to_string(),
-            &*conversation,
+            &crate::clients::tools::Invocation::new(
+                &*conversation,
+                &crate::clients::cancel::CancelToken::new(),
+            ),
         )
         .await
         .unwrap();
@@ -3648,9 +3770,18 @@ async fn allow_all_permits_out_of_roots_bash() {
     // /etc/passwd is outside every root; bash_check must not deny it.
     let args = serde_json::json!({"command": "cat /etc/passwd"}).to_string();
     let conversation = crate::conversation::new_blank_conversation("", false, None);
-    let outcome = invoke_with_conversation("tool-test-id", "Bash", &c, &args, &*conversation)
-        .await
-        .unwrap();
+    let outcome = invoke_with_conversation(
+        "tool-test-id",
+        "Bash",
+        &c,
+        &args,
+        &crate::clients::tools::Invocation::new(
+            &*conversation,
+            &crate::clients::cancel::CancelToken::new(),
+        ),
+    )
+    .await
+    .unwrap();
     assert_eq!(outcome.status, ToolStatus::Succeeded);
     assert!(outcome.text.contains("root:"), "got: {}", outcome.text);
 }
@@ -3771,7 +3902,10 @@ async fn hook_dispatch_outcomes() {
             "Bash",
             &runtime,
             &serde_json::json!({"command": tool_command}).to_string(),
-            &*conversation,
+            &crate::clients::tools::Invocation::new(
+                &*conversation,
+                &crate::clients::cancel::CancelToken::new(),
+            ),
         )
         .await
         .unwrap();
@@ -3868,7 +4002,10 @@ async fn posthook_receives_documented_json_and_environment() {
         "Bash",
         &runtime,
         &input.to_string(),
-        &*conversation,
+        &crate::clients::tools::Invocation::new(
+            &*conversation,
+            &crate::clients::cancel::CancelToken::new(),
+        ),
     )
     .await
     .unwrap();
@@ -3967,14 +4104,21 @@ async fn statuses() {
     for (label, name, args, expected) in cases {
         let mut runtime = runtime.clone();
         if expected == Running {
-            runtime.command_context.background_commands =
-                Some(BackgroundCommands::for_run("statuses"));
+            runtime.command_context.jobs = Some(JobTable::for_run("statuses"));
         }
-        let outcome =
-            invoke_with_conversation(label, name, &runtime, &args.to_string(), &*conversation)
-                .await
-                .unwrap();
-        if let Some(commands) = &runtime.command_context.background_commands {
+        let outcome = invoke_with_conversation(
+            label,
+            name,
+            &runtime,
+            &args.to_string(),
+            &crate::clients::tools::Invocation::new(
+                &*conversation,
+                &crate::clients::cancel::CancelToken::new(),
+            ),
+        )
+        .await
+        .unwrap();
+        if let Some(commands) = &runtime.command_context.jobs {
             commands.stop_all().await;
         }
         assert_eq!(outcome.status, expected, "{label}: {}", outcome.text);

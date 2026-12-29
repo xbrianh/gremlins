@@ -3,16 +3,28 @@ use rig_core::completion::ToolDefinition;
 
 use crate::tool_catalog::{ToolSpec, TOOL_SPECS};
 
+use super::runtime::AgentLoopRuntime;
 use super::tool_specs::{MAX_CONCURRENT_TOOLS, TASK_MAX_PER_TURN};
 
 /// Build the JSON-schema `parameters` object for a tool from its [`ToolSpec`].
 /// Field names, descriptions and the `required` set all come from the table;
 /// Edit's nested `edits` item schema and Task's `kind` enum are bespoke;
-/// Bash's background flag is advertised only with a session command table.
-fn tool_parameters(spec: &ToolSpec, background_available: bool) -> serde_json::Value {
+/// Background flags are advertised only with their respective job tables.
+fn tool_parameters(
+    spec: &ToolSpec,
+    background_available: bool,
+    task_background_available: bool,
+    named_task_models: bool,
+) -> serde_json::Value {
     let mut properties = serde_json::Map::new();
     for field in spec.fields {
         if spec.name == "Bash" && field.name == "run_in_background" && !background_available {
+            continue;
+        }
+        if spec.name == "Task" && field.name == "run_in_background" && !task_background_available {
+            continue;
+        }
+        if spec.name == "Task" && field.name == "model" && !named_task_models {
             continue;
         }
         let value = match (spec.name, field.name) {
@@ -71,13 +83,26 @@ fn tool_parameters(spec: &ToolSpec, background_available: bool) -> serde_json::V
     })
 }
 
-pub(crate) fn definitions_for_policy(
+impl AgentLoopRuntime {
+    pub(crate) fn tool_definitions(&self, named_task_models: bool) -> Vec<ToolDefinition> {
+        definitions_for_policy(
+            &self.policy,
+            self.command_context.jobs.is_some(),
+            self.task_jobs.is_some(),
+            named_task_models,
+        )
+    }
+}
+
+pub(super) fn definitions_for_policy(
     policy: &super::runtime::ToolPolicy,
     background_available: bool,
+    task_background_available: bool,
+    named_task_models: bool,
 ) -> Vec<ToolDefinition> {
     let mut all = Vec::new();
     for spec in TOOL_SPECS {
-        if !policy.allows(spec) {
+        if !policy.available(spec, task_background_available) {
             continue;
         }
         let description = spec
@@ -87,7 +112,12 @@ pub(crate) fn definitions_for_policy(
         all.push(ToolDefinition {
             name: ToolName::new(spec.name.to_string()).expect("tool name must not be empty"),
             description,
-            parameters: tool_parameters(spec, background_available),
+            parameters: tool_parameters(
+                spec,
+                background_available,
+                task_background_available,
+                named_task_models,
+            ),
             annotations: Default::default(),
         });
     }

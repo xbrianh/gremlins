@@ -1,8 +1,8 @@
 use async_trait::async_trait;
 
-use crate::clients::conversation::Conversation;
 use crate::clients::tools::registry::ToolHandler;
 use crate::clients::tools::runtime::{AgentLoopRuntime, ToolOutcome, ToolResult};
+use crate::clients::tools::Invocation;
 
 /// The Mischief tool — the chat-only DSL reference. Its body is bundled text,
 /// so it has no sandbox, cap, or audit concerns beyond the shared gate.
@@ -14,7 +14,7 @@ impl ToolHandler for MischiefTool {
         &self,
         _id: &str,
         _ctx: &AgentLoopRuntime,
-        _conv: &dyn Conversation,
+        _invocation: &Invocation<'_>,
         _args_json: &str,
     ) -> ToolResult {
         Ok(ToolOutcome::from(Ok(

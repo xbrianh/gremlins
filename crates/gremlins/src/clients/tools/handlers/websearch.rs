@@ -38,7 +38,7 @@ impl ToolHandler for WebSearchTool {
         &self,
         id: &str,
         ctx: &AgentLoopRuntime,
-        _conv: &dyn crate::clients::conversation::Conversation,
+        _invocation: &crate::clients::tools::Invocation<'_>,
         args_json: &str,
     ) -> ToolResult {
         Ok(websearch_invoke(ctx, args_json, id).await)

@@ -22,12 +22,13 @@ fn runtime(cwd: &Path) -> AgentLoopRuntime {
             base_env: None,
             extra_env: None,
             command_streams: Some(CommandStreams::new(temporary_tool_streams())),
-            background_commands: None,
+            jobs: None,
             max_tool_output_bytes: limits.max_tool_output_bytes,
         },
         sandbox: SandboxMode::Roots(vec![cwd.to_path_buf()]),
         policy: Default::default(),
         task_fn: None,
+        task_jobs: None,
         turn: 0,
         id_prefix: String::new(),
         event_payload_id: "test.".to_string(),
@@ -78,7 +79,10 @@ async fn continuation_hint_stays_inside_byte_budget() {
         "Read",
         &ctx,
         &serde_json::json!({"file_path": file, "limit": 1}).to_string(),
-        &*conversation,
+        &crate::clients::tools::Invocation::new(
+            &*conversation,
+            &crate::clients::cancel::CancelToken::new(),
+        ),
     )
     .await
     .unwrap();

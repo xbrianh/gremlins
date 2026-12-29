@@ -193,6 +193,7 @@ impl Backend for UsageBackend {
             let inputs = inputs.as_ref();
             use crate::clients::agent::agent_loop::{loop_opts, run_agent_loop, test_ctx};
             use crate::clients::agent::task::TaskModelSelector;
+            use crate::task_kind::{TaskKind, TaskModelKey};
             use rig_core::completion::Usage;
             use rig_core::test_utils::MockStreamEvent as E;
             assert!(params.defer_done, "executor owns native completion");
@@ -233,7 +234,7 @@ impl Backend for UsageBackend {
             ctx.prepopulated_conversation = params.prepopulated_conversation.clone();
             ctx.params = params;
             ctx.idle_timeout = 5.0;
-            let models = [(TaskKind::Scout, "test/child".into())].into();
+            let models = [(TaskModelKey::Kind(TaskKind::Scout), "test/child".into())].into();
             ctx.params.task_models = TaskModelSelector::new(models, factory);
             let result = run_agent_loop(
                 model,

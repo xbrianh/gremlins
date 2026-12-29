@@ -385,7 +385,8 @@ pub struct Gremlin {
     /// Supervisor-owned cancel token. When set, the run loop passes it to the
     /// backend so `gremlins stop` cancels in-flight agent loops.
     pub(in crate::executor) cancel_token: Option<Arc<CancelToken>>,
-    background_commands: Option<crate::clients::tools::BackgroundCommands>,
+    jobs: Option<crate::clients::tools::JobTable>,
+    turn_notice_receipts: crate::clients::tools::NoticeReceipts,
     /// Installed by the supervisor for this run only (never inherited by forks).
     pub(in crate::executor) interactive_sessions: Option<InteractiveSessionFactory>,
     /// Terminal authority has been transferred to registered membership.
@@ -661,7 +662,7 @@ pub(in crate::executor) struct TerminalOwner {
     store: Arc<dyn StateStore + Send + Sync>,
     accounting: Arc<std::sync::OnceLock<Arc<crate::executor::accounting::AccountingCollector>>>,
     mode: TerminalMode,
-    background_commands: Option<crate::clients::tools::BackgroundCommands>,
+    jobs: Option<crate::clients::tools::JobTable>,
 }
 
 fn recorded_model_label(store: &dyn StateStore) -> Result<Option<String>, StateError> {
@@ -689,33 +690,33 @@ fn terminal_error(step: &str, error: StateError) -> StateError {
 }
 
 impl TerminalOwner {
-    pub(in crate::executor) async fn stop_background_commands(&self) {
-        if let Some(commands) = &self.background_commands {
+    pub(in crate::executor) async fn stop_jobs(&self) {
+        if let Some(commands) = &self.jobs {
             commands.stop_all().await;
         }
     }
 
-    pub(in crate::executor) fn list_background_commands(&self) -> Vec<Value> {
-        self.background_commands
+    pub(in crate::executor) fn list_jobs(&self) -> Vec<Value> {
+        self.jobs
             .as_ref()
             .map(|commands| commands.list())
             .unwrap_or_default()
     }
 
-    pub(in crate::executor) fn background_output(
+    pub(in crate::executor) fn job_output(
         &self,
         prefix: &str,
     ) -> Option<impl std::future::Future<Output = Result<String, String>> + Send + 'static> {
-        let commands = self.background_commands.clone()?;
+        let commands = self.jobs.clone()?;
         let prefix = prefix.to_owned();
         Some(async move { commands.output(&prefix).await })
     }
 
-    pub(in crate::executor) fn stop_background_command(
+    pub(in crate::executor) fn stop_job(
         &self,
         prefix: &str,
     ) -> Option<impl std::future::Future<Output = Result<String, String>> + Send + 'static> {
-        let commands = self.background_commands.clone()?;
+        let commands = self.jobs.clone()?;
         let prefix = prefix.to_owned();
         Some(async move { commands.stop(&prefix).await })
     }
@@ -856,7 +857,7 @@ impl Gremlin {
             store: self.state.clone(),
             accounting: Arc::clone(&self.accounting),
             mode: TerminalMode::Registered(run_log),
-            background_commands: self.background_commands.clone(),
+            jobs: self.jobs.clone(),
         }
     }
 
@@ -903,7 +904,7 @@ impl Gremlin {
             id: self.id.clone(),
             store: self.state.clone(),
             accounting: std::mem::take(&mut self.accounting),
-            background_commands: None,
+            jobs: None,
             mode: TerminalMode::Direct {
                 run_log: self.run_log.take(),
                 accounting_result,
@@ -1057,7 +1058,12 @@ impl Gremlin {
         Ok(self.scratchpad.path().to_path_buf())
     }
 
-    pub(crate) fn clear_scratchpad(&self) -> std::io::Result<()> {
+    pub(crate) fn clear_scratchpad_if_idle(&self) -> std::io::Result<()> {
+        if !self.runtime_config.clear_scratchpad
+            || self.jobs.as_ref().is_some_and(|jobs| jobs.has_running())
+        {
+            return Ok(());
+        }
         scratchpad::clear(&self.scratchpad)
     }
 
@@ -1095,10 +1101,24 @@ impl Gremlin {
         self.cancel_token.clone().unwrap_or_else(CancelToken::new)
     }
 
+    pub(in crate::executor) fn bind_turn_notice_receipts(
+        &mut self,
+        receipts: crate::clients::tools::NoticeReceipts,
+    ) {
+        self.turn_notice_receipts = receipts;
+    }
+
+    pub(in crate::executor) fn chat_task_jobs(&self) -> Option<crate::clients::tools::TaskJobs> {
+        use crate::clients::tools::TaskJobs;
+        self.jobs
+            .clone()
+            .map(|table| TaskJobs::borrowed(table, self.turn_notice_receipts.clone()))
+    }
+
     pub(in crate::executor) fn collect_chat_notices(
         &self,
     ) -> (String, Option<crate::clients::tools::NoticeReceipt>) {
-        self.background_commands
+        self.jobs
             .as_ref()
             .map(|commands| commands.notices())
             .unwrap_or_default()
@@ -1130,7 +1150,7 @@ impl Gremlin {
             command_streams: Some(crate::clients::tools::CommandStreams::new(
                 crate::executor::state::ToolStreams::new(self.state.clone()),
             )),
-            background_commands: self.background_commands.clone(),
+            jobs: self.jobs.clone(),
             max_tool_output_bytes: self.runtime_config.limits.max_tool_output_bytes,
         }
     }
@@ -1399,7 +1419,8 @@ impl Gremlin {
             stage_inputs,
             runtime_config,
             cancel_token: None,
-            background_commands: None,
+            jobs: None,
+            turn_notice_receipts: Default::default(),
             interactive_sessions: None,
             is_daemon_run: false,
             execution_inputs: InputRegistry::default(),

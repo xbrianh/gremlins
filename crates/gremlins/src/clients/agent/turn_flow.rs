@@ -179,6 +179,66 @@ async fn stop_reminder(
     Ok(Some(reason))
 }
 
+const BACKGROUND_HELD: &str = "Done was not accepted: background tasks are still running. Their reports follow; continue the work, then call Done again.";
+
+async fn hold_background_finish(
+    state: &mut LoopState,
+    turn: &CompletedTurn,
+    context: &RunResolution<'_>,
+    done: Option<&ToolCall>,
+) -> Result<bool, ClientError> {
+    let Some(jobs) = context
+        .tool_ctx
+        .task_jobs
+        .as_ref()
+        .and_then(|jobs| jobs.owned())
+    else {
+        return Ok(false);
+    };
+    if !jobs.has_outstanding() {
+        return Ok(false);
+    }
+    state.discard_saved_answer();
+    state.conv.record_prose(None);
+    if let Some(done) = done {
+        let mut call = done.clone();
+        call.function.arguments.remove("answer");
+        state.conv.done_rejected(
+            &turn.text,
+            &turn.reasoning_items,
+            std::slice::from_ref(&call),
+            vec![],
+            done_user_message(
+                "",
+                call.id.clone(),
+                call.function.name.clone(),
+                BACKGROUND_HELD,
+            ),
+        );
+    } else {
+        state.conv.record_turn(
+            &turn.text,
+            &turn.reasoning_items,
+            &[],
+            turn.turn_usage
+                .as_ref()
+                .and_then(|usage| usage.input_tokens),
+            None,
+        );
+        state.conv.append_notice(BACKGROUND_HELD);
+    }
+    if state.remaining_turns == 0 {
+        return Ok(true);
+    }
+    tokio::select! {
+        biased;
+        _ = context.cancel.cancelled() => return Err(ClientError::Cancelled),
+        _ = state.interactive.input_requested() => {},
+        _ = jobs.wait_for_report() => {},
+    }
+    Ok(true)
+}
+
 async fn accept_finish(
     state: &mut LoopState,
     turn: &CompletedTurn,
@@ -188,6 +248,9 @@ async fn accept_finish(
     done_answer: Option<&str>,
     saved_answer: Option<&str>,
 ) -> Result<DoneDecision, ClientError> {
+    if hold_background_finish(state, turn, context, done_tc).await? {
+        return Ok(DoneDecision::RetryNeeded);
+    }
     let RunResolution {
         tool_ctx,
         cancel,
@@ -500,6 +563,9 @@ pub(super) async fn handle_empty_turn(
         return Ok(EmptyTurnAction::ContinueLoop);
     }
 
+    if hold_background_finish(state, turn, context, None).await? {
+        return Ok(EmptyTurnAction::ContinueLoop);
+    }
     if let Some(reminder) = stop_reminder(state, context).await? {
         state
             .conv
@@ -576,7 +642,7 @@ pub(super) async fn emit_turn_artifacts(
         .await?;
     }
 
-    state.conv.record_prose(text);
+    state.conv.record_prose(Some(text));
 
     state.emit_turn_metrics(
         state.turn_num,

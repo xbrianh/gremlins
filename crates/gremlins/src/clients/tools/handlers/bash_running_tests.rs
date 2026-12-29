@@ -1,12 +1,12 @@
 use super::*;
-use crate::clients::tools::background_commands::BackgroundCommands;
 use crate::clients::tools::dispatch::{invoke, invoke_with_conversation};
+use crate::clients::tools::jobs::JobTable;
 use crate::clients::tools::runtime::SandboxMode;
-use crate::clients::tools::CommandContext;
+use crate::clients::tools::{CommandContext, Invocation};
 use crate::events::{CorrId, EventContext, EventRoute};
 use crate::executor::state::temporary_tool_streams;
 
-fn runtime(background_commands: Option<BackgroundCommands>) -> AgentLoopRuntime {
+fn runtime(jobs: Option<JobTable>) -> AgentLoopRuntime {
     AgentLoopRuntime {
         max_read_tokens: crate::config::RunLimits::default().max_read_tokens,
         max_landscape_tool_tokens: crate::config::RunLimits::default().max_landscape_tool_tokens,
@@ -20,7 +20,7 @@ fn runtime(background_commands: Option<BackgroundCommands>) -> AgentLoopRuntime 
             base_env: None,
             extra_env: None,
             command_streams: Some(CommandStreams::new(temporary_tool_streams())),
-            background_commands,
+            jobs,
             max_tool_output_bytes: crate::config::RunLimits::default().max_tool_output_bytes,
         },
         sandbox: SandboxMode::AllowAll,
@@ -29,6 +29,7 @@ fn runtime(background_commands: Option<BackgroundCommands>) -> AgentLoopRuntime 
             ..Default::default()
         },
         task_fn: None,
+        task_jobs: None,
         turn: 0,
         id_prefix: String::new(),
         event_payload_id: String::new(),
@@ -72,7 +73,7 @@ async fn wait_for_output(ctx: &AgentLoopRuntime, uri: &str, expected: &str) {
 #[tokio::test]
 async fn background_survives_dropping_turn_future() {
     let dir = tempfile::tempdir().unwrap();
-    let commands = BackgroundCommands::for_run("bash-running-test");
+    let commands = JobTable::for_run("bash-running-test");
     let mut ctx = runtime(Some(commands.clone()));
     ctx.command_context.cwd = Some(dir.path().to_path_buf());
     let turn_ctx = ctx.clone();
@@ -84,7 +85,7 @@ async fn background_survives_dropping_turn_future() {
             "Bash",
             &turn_ctx,
             &serde_json::json!({"command": GATED_COMMAND, "run_in_background": true}).to_string(),
-            &*conv,
+            &Invocation::new(&*conv, &crate::clients::cancel::CancelToken::new()),
         )
         .await
         .unwrap();
@@ -112,7 +113,7 @@ async fn background_survives_dropping_turn_future() {
 #[tokio::test]
 async fn background_output_is_readable_after_pipe_closure_before_exit() {
     let dir = tempfile::tempdir().unwrap();
-    let commands = BackgroundCommands::for_run("bash-running-test");
+    let commands = JobTable::for_run("bash-running-test");
     let mut ctx = runtime(Some(commands.clone()));
     ctx.command_context.cwd = Some(dir.path().to_path_buf());
     ctx.command_context.command_streams = Some(CommandStreams::new(
@@ -140,7 +141,7 @@ async fn background_output_is_readable_after_pipe_closure_before_exit() {
 
 #[tokio::test]
 async fn explicit_background_metadata_honors_five_byte_budget() {
-    let commands = BackgroundCommands::for_run("bash-running-test");
+    let commands = JobTable::for_run("bash-running-test");
     let mut ctx = runtime(Some(commands.clone()));
     ctx.command_context.max_tool_output_bytes = 5;
     let outcome = bash_invoke(
@@ -163,14 +164,20 @@ async fn explicit_background_metadata_honors_five_byte_budget() {
 #[tokio::test]
 async fn chat_timeout_includes_first_output_and_stream_contains_all_output_once() {
     let dir = tempfile::tempdir().unwrap();
-    let commands = BackgroundCommands::for_run("bash-running-test");
+    let commands = JobTable::for_run("bash-running-test");
     let mut ctx = runtime(Some(commands.clone()));
     ctx.command_context.cwd = Some(dir.path().to_path_buf());
     let conv = crate::conversation::new_blank_conversation("", false, None);
     let args = serde_json::json!({"command": GATED_COMMAND, "timeout": 1}).to_string();
     let result = tokio::time::timeout(
         Duration::from_secs(10),
-        invoke_with_conversation("chat-timeout", "Bash", &ctx, &args, &*conv),
+        invoke_with_conversation(
+            "chat-timeout",
+            "Bash",
+            &ctx,
+            &args,
+            &Invocation::new(&*conv, &crate::clients::cancel::CancelToken::new()),
+        ),
     )
     .await
     .expect("chat timeout should hand off without waiting for release")

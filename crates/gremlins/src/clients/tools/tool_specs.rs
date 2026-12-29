@@ -21,7 +21,7 @@ pub(crate) const TASK_MAX_PER_TURN: usize = 8;
 /// Tools that stay available even when a tool filter is set. `task_fn`
 /// re-applies both the tool filter and the sandbox mode to every nested agent,
 /// so bypassing the filter here cannot escape containment.
-const ALWAYS_AVAILABLE: &[&str] = &["Task", "Done"];
+const ALWAYS_AVAILABLE: &[&str] = &["Task", "Done", "StopJob"];
 
 pub(crate) fn always_available(name: &str) -> bool {
     ALWAYS_AVAILABLE.contains(&name)
