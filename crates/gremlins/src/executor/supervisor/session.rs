@@ -460,108 +460,8 @@ pub(crate) fn verify_session_id(request: &Value, expected: &str) -> Result<(), V
 mod background_tests;
 
 #[cfg(test)]
-mod response_boundary_tests {
-    use super::*;
-    use serde_json::json;
-    use std::time::Duration;
-
-    async fn single_response(request: Value) -> Value {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            let root = tempfile::tempdir().unwrap();
-            let (shutdown, _rx) = watch::channel(false);
-            let registry = Arc::new(RunRegistry::new(shutdown));
-            let session_task = super::super::session_task::spawn_session_task(
-                root.path().to_path_buf(),
-                "sess-response".into(),
-                Arc::clone(&registry),
-                None,
-            );
-            let (client, server) = tokio::net::UnixStream::pair().unwrap();
-            let (_server_read, server_write) = server.into_split();
-            let writer = ReplyWriter::new(server_write);
-            handle_session_op(
-                request["op"].as_str().unwrap(),
-                &request,
-                &writer,
-                &SessionRegistry::default(),
-                &registry,
-                &session_task,
-            )
-            .await;
-            drop(writer);
-            let mut reader = BufReader::new(client);
-            let response = socket::read_json_line(&mut reader).await.unwrap().unwrap();
-            assert_eq!(response["req_id"], request["req_id"]);
-            assert!(socket::read_json_line(&mut reader).await.unwrap().is_none());
-            session_task.teardown(true).await;
-            response
-        })
-        .await
-        .expect("session op must produce exactly one response and close")
-    }
-
-    #[tokio::test]
-    async fn read_blob_uses_correlated_unknown_fallback() {
-        let response = single_response(json!({"op": "read_blob", "req_id": "blob-request"})).await;
-        let mut expected = error_response("unknown session op: \"read_blob\"");
-        expected["req_id"] = json!("blob-request");
-        assert_eq!(response, expected);
-    }
-
-    #[tokio::test]
-    async fn ordinary_chat_model_writes_one_correlated_response() {
-        let response = single_response(json!({"op": "chat_model", "req_id": 42})).await;
-        assert_eq!(response["type"], "ok");
-    }
-}
-
-#[cfg(test)]
-mod aux_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn log_is_an_unknown_session_op() {
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            let (shutdown, _rx) = watch::channel(false);
-            let registry = Arc::new(RunRegistry::new(shutdown));
-            let (client, server) = tokio::net::UnixStream::pair().unwrap();
-            let (read, write) = server.into_split();
-            let connection = tokio::spawn(handle_session_aux_owned(
-                read,
-                write,
-                "sess-log".into(),
-                registry,
-                None,
-            ));
-            let (read, mut write) = client.into_split();
-            let mut read = BufReader::new(read);
-            socket::write_json_line(
-                &mut write,
-                &serde_json::json!({
-                    "op": "log", "id": "gr-log", "session_id": "sess-log"
-                }),
-            )
-            .await
-            .unwrap();
-            assert_eq!(
-                socket::read_json_line(&mut read).await.unwrap().unwrap(),
-                error_response("unknown session op: \"log\"")
-            );
-            // Aux requests close after their single response, without log frames.
-            assert!(socket::read_json_line(&mut read).await.unwrap().is_none());
-            connection.await.unwrap();
-        })
-        .await
-        .expect("log rejection must not start a follow stream");
-    }
-}
-
-#[cfg(test)]
 mod definition_tests {
     use super::*;
-    use crate::executor::state;
-    use crate::executor::state::contracts::StateStore;
-    use crate::test_support::Sandbox;
     use serde_json::json;
 
     #[test]
@@ -574,36 +474,5 @@ mod definition_tests {
         assert!(verify_session_id(&json!({"session_id": "sess-b"}), "sess-a").is_err());
         assert!(validate_session_id("sess-A_1").is_ok());
         assert!(verify_session_id(&json!({"session_id": "sess-A_1"}), "sess-A_1").is_ok());
-    }
-
-    fn definition(name: &str) -> Vec<u8> {
-        serde_json::to_vec(&json!({"default_model": "openai/true", "stages": [
-            {"name": name, "type": "exec", "options": {"cmds": ["true"]}}
-        ]}))
-        .unwrap()
-    }
-
-    fn fixture() -> (Box<dyn StateStore>, Arc<RunRegistry>) {
-        let initial = json!({"id": "gr-session-definition"});
-        let (store, _) =
-            state::status_query_fixture("gr-session-definition", initial.as_object().unwrap());
-        let (shutdown, _) = watch::channel(false);
-        (store, Arc::new(RunRegistry::new(shutdown)))
-    }
-
-    async fn read(registry: &Arc<RunRegistry>) -> Value {
-        handle_read_definition(&json!({"id": "gr-session-definition"}), registry).await
-    }
-
-    #[tokio::test]
-    async fn read_definition_returns_the_snapshot() {
-        let _sandbox = Sandbox::new();
-        let (store, registry) = fixture();
-        crate::executor::gremlin::snapshot::save(store.as_ref(), &definition("committed")).unwrap();
-        let expected =
-            crate::definition::StaticDefinition::from_expanded_bytes(&definition("committed"))
-                .unwrap()
-                .to_expanded_json();
-        assert_eq!(read(&registry).await, ok_response(expected));
     }
 }

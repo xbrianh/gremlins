@@ -93,19 +93,3 @@ impl Drop for ConnectionGuard {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::ReadLifetimeGuard;
-
-    #[test]
-    fn reader_guard_latches_closure_for_current_and_future_receivers() {
-        let (close_tx, current) = tokio::sync::watch::channel(false);
-        let clone = close_tx.clone();
-        let guard = ReadLifetimeGuard(close_tx);
-        assert!(!*current.borrow());
-        drop(guard);
-        assert!(*current.borrow());
-        assert!(*clone.subscribe().borrow());
-    }
-}

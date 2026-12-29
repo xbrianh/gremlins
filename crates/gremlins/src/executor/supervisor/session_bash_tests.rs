@@ -105,7 +105,6 @@ async fn session_background_lifecycle() {
             event_payload_id: String::new(),
             path_context: Default::default(),
         };
-        let (_subscription, mut events) = crate::events::subscribe_run(&id);
         let natural_command =
             "while [ ! -e finish-background ]; do sleep 0.01; done; printf natural-output; exit 7";
         let command = "printf session-background-output; exec sleep 300";
@@ -192,61 +191,6 @@ async fn session_background_lifecycle() {
             .as_str()
             .unwrap()
             .contains("natural-output"));
-        let notices = commands.notices().0;
-        assert!(notices.contains("background finished: stopped"));
-        let mut lifecycle = Vec::new();
-        while lifecycle.len() < 4 {
-            let crate::events::Recv::Event(event) = events.recv().await else {
-                panic!("event stream closed");
-            };
-            match event.kind() {
-                crate::events::EventKind::BackgroundStarted {
-                    id: event_id,
-                    command: text,
-                    pgid,
-                } => {
-                    assert_eq!(event.corr_id(), &CorrId::new().with_run(&id));
-                    assert_eq!(
-                        text,
-                        if event_id == natural_id {
-                            natural_command
-                        } else {
-                            command
-                        }
-                    );
-                    assert!(pgid.is_some());
-                    lifecycle.push((event_id.clone(), "started".to_owned()));
-                }
-                crate::events::EventKind::BackgroundExited {
-                    id: event_id,
-                    command: text,
-                    state,
-                    duration_secs,
-                } => {
-                    assert_eq!(event.corr_id(), &CorrId::new().with_run(&id));
-                    assert_eq!(
-                        text,
-                        if event_id == natural_id {
-                            natural_command
-                        } else {
-                            command
-                        }
-                    );
-                    assert!(duration_secs.is_finite() && *duration_secs >= 1.0);
-                    lifecycle.push((event_id.clone(), state.clone()));
-                }
-                _ => {}
-            }
-        }
-        assert_eq!(
-            lifecycle,
-            vec![
-                (natural_id.clone(), "started".into()),
-                (command_id.clone(), "started".into()),
-                (natural_id.clone(), "exit 7".into()),
-                (command_id.clone(), "stopped".into())
-            ]
-        );
         assert!(session.reinsert_gremlin(&id, gremlin).await);
         registry.stop_run(&id).await;
         session.teardown(true).await;

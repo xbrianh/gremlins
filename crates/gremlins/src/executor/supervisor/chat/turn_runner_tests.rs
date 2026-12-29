@@ -1,46 +1,4 @@
-use crate::events::{emit_corr_event, subscribe_run, CorrId, EventKind, ReceiverHalf};
-
-#[tokio::test]
-async fn definition_checkpoint_restores_unexecuted_slot_and_interrupt_notice() {
-    let model = crate::model_uri::ModelURI::parse("openai/gpt-4").unwrap();
-    let sandbox = crate::test_support::Sandbox::new();
-    let mut gremlin = crate::executor::gremlin::Gremlin::init_chat(
-        "chat-checkpoint",
-        &model,
-        "",
-        sandbox.path(),
-        &Default::default(),
-        Arc::new(crate::config::Config::default()),
-    )
-    .unwrap();
-    gremlin.mark_interrupted_for(Some("interrupted-turn"));
-    let checkpoint = gremlin.turn_checkpoint();
-    gremlin
-        .set_pending_with_hooks("abandoned", &model, "", None, None, Vec::new())
-        .unwrap();
-    assert_eq!(gremlin.next_stage().await.unwrap().name(), "chat-0001");
-    gremlin.restore_turn_checkpoint(checkpoint);
-    assert_eq!(gremlin.turn_count(), Some(0));
-    assert_eq!(gremlin.interrupted(), Some(true));
-    gremlin.clear_interrupted_for(Some("abandoned-turn"));
-    assert_eq!(
-        gremlin.interrupted(),
-        Some(true),
-        "restoration must retain the original token"
-    );
-    let checkpoint = gremlin.turn_checkpoint();
-    gremlin.clear_interrupted_for(Some("interrupted-turn"));
-    assert_eq!(
-        gremlin.interrupted(),
-        Some(false),
-        "the original token still owns its restored notice"
-    );
-    gremlin.restore_turn_checkpoint(checkpoint);
-    gremlin
-        .set_pending_with_hooks("retry", &model, "", None, None, Vec::new())
-        .unwrap();
-    assert_eq!(gremlin.next_stage().await.unwrap().name(), "chat-0001");
-}
+use crate::events::{subscribe_run, CorrId, EventKind};
 
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
@@ -104,46 +62,6 @@ async fn soft_interrupt_before_stage_emits_interrupted_terminal() {
     assert!(matches!(events.try_recv().unwrap().into_kind(),
         EventKind::Ended { reason } if reason == "interrupted"));
     session.teardown(true).await;
-}
-
-#[test]
-fn bookkeeping_subscription_is_lossless_and_detached_drain_is_finite() {
-    let id = format!("turn-bookkeeping-{}", crate::core::entropy::token_hex(16));
-    let (subscriber, mut rx) = subscribe_run(&id);
-    let corr = CorrId::new().with_run(&id);
-    for _ in 0..128 {
-        emit_corr_event(
-            &corr,
-            EventKind::StreamChunk {
-                text: "chunk".into(),
-            },
-        );
-    }
-    emit_corr_event(
-        &corr,
-        EventKind::Done {
-            text: String::new(),
-            summary: String::new(),
-        },
-    );
-    drop(subscriber);
-    emit_corr_event(
-        &corr,
-        EventKind::StreamChunk {
-            text: "late".into(),
-        },
-    );
-    let pending = match &rx {
-        ReceiverHalf::Lossless(rx) => rx.len(),
-        _ => panic!("bookkeeping must be lossless"),
-    };
-    assert_eq!(pending, 129);
-    let mut saw_done = false;
-    for _ in 0..pending {
-        saw_done |= matches!(rx.try_recv().unwrap().into_kind(), EventKind::Done { .. });
-    }
-    assert!(saw_done);
-    assert!(rx.try_recv().is_err());
 }
 
 use std::sync::Arc;

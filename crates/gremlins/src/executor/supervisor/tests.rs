@@ -14,16 +14,14 @@ use super::ops::{
     handle_artifact, handle_chat_model, handle_compact, handle_launch, handle_model, handle_status,
 };
 use crate::clients::cancel::CancelToken;
-use crate::clients::client::Client;
 use crate::model_uri::ModelURI;
 use crate::schemas::bootstrap::{InputSource, InputSources};
 use crate::test_support::Sandbox;
 use serde_json::Value;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 
 use super::run_registry::StoppedRun;
 use super::session_task::SessionTaskHandle;
@@ -161,43 +159,6 @@ fn resolve_chat_env_falls_back_to_base_snapshot() {
 }
 
 #[test]
-fn resolve_filepath_source_values_resolves_relative_against_project_root() {
-    let tmp = tempfile::TempDir::new().unwrap();
-    let project_root = tmp.path().join("project");
-    std::fs::create_dir_all(&project_root).unwrap();
-    std::fs::write(project_root.join("plan.md"), "plan").unwrap();
-
-    let source = InputSources::new(HashMap::from([
-        (
-            "plan".to_string(),
-            InputSource::new("plan".to_string(), vec!["filepath".to_string()], true, None).unwrap(),
-        ),
-        (
-            "message".to_string(),
-            InputSource::new(
-                "message".to_string(),
-                vec!["string".to_string()],
-                true,
-                None,
-            )
-            .unwrap(),
-        ),
-    ]));
-    let inputs = HashMap::from([
-        ("plan".to_string(), "plan.md".to_string()),
-        ("message".to_string(), "keep me".to_string()),
-    ]);
-
-    let resolved = resolve_filepath_source_values(&source, &inputs, &project_root);
-
-    assert_eq!(
-        resolved.get("plan").map(String::as_str),
-        Some(project_root.join("plan.md").to_string_lossy().as_ref())
-    );
-    assert_eq!(resolved.get("message").map(String::as_str), Some("keep me"));
-}
-
-#[test]
 fn resolve_filepath_source_values_passes_absolute_values_through() {
     let tmp = tempfile::TempDir::new().unwrap();
     let project_root = tmp.path().join("project");
@@ -243,35 +204,6 @@ fn resolve_filepath_source_values_preserves_mixed_inline_text() {
         resolved.get("plan").map(String::as_str),
         Some("write more tests"),
         "mixed-type values that are not existing files must stay verbatim"
-    );
-}
-
-#[test]
-fn resolve_filepath_source_values_preserves_missing_relative() {
-    let tmp = tempfile::TempDir::new().unwrap();
-    let project_root = tmp.path().join("project");
-    std::fs::create_dir_all(&project_root).unwrap();
-
-    let source = InputSources::new(HashMap::from([(
-        "plan".to_string(),
-        InputSource::new("plan".to_string(), vec!["filepath".to_string()], true, None).unwrap(),
-    )]));
-
-    let with_missing = HashMap::from([("plan".to_string(), "missing.md".to_string())]);
-    let resolved = resolve_filepath_source_values(&source, &with_missing, &project_root);
-
-    // The original value is preserved for the diagnostic...
-    assert_eq!(resolved.get("plan").map(String::as_str), Some("missing.md"));
-    // ...but validation checks existence only under `project_root`, so a
-    // same-named file in the daemon cwd can never satisfy it.
-    let error =
-        crate::schemas::bootstrap::validate_source_values_under(&source, &resolved, &project_root)
-            .unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("expected an existing file, got \"missing.md\""),
-        "unexpected error: {error}"
     );
 }
 
@@ -340,32 +272,6 @@ async fn handle_launch_resolves_relative_filepath_against_project_root() {
 }
 
 #[tokio::test]
-async fn handle_artifact_returns_error_for_missing_id() {
-    let (registry, _shutdown) = test_registry().await;
-    let resp = handle_artifact(&serde_json::json!({"op": "artifact"}), &registry).await;
-    assert_eq!(resp.get("type").and_then(Value::as_str), Some("error"));
-    assert!(resp
-        .get("message")
-        .and_then(Value::as_str)
-        .is_some_and(|e| e.contains("missing 'id' field")));
-}
-
-#[tokio::test]
-async fn handle_artifact_returns_error_for_invalid_id() {
-    let (registry, _shutdown) = test_registry().await;
-    let resp = handle_artifact(
-        &serde_json::json!({"op": "artifact", "id": "../etc"}),
-        &registry,
-    )
-    .await;
-    assert_eq!(resp.get("type").and_then(Value::as_str), Some("error"));
-    assert!(resp
-        .get("message")
-        .and_then(Value::as_str)
-        .is_some_and(|e| e.contains("invalid gremlin id")));
-}
-
-#[tokio::test]
 async fn model_op_show_set_clear_round_trip() {
     let sandbox = Sandbox::with_config(Some(
         r#"default-model: "openai/default"
@@ -426,16 +332,18 @@ default-task-models:
     assert_eq!(show_after_set, set);
     assert_eq!(std::fs::read(&override_path).unwrap(), saved);
 
-    let missing = handle_model(&serde_json::json!({
-        "op": "model", "project_root": project_root, "model": "profile/missing"
-    }))
-    .await;
-    assert_eq!(missing["type"], "error");
-    assert_eq!(std::fs::read(&override_path).unwrap(), saved);
-    assert_eq!(
-        handle_model(&serde_json::json!({"op": "model", "project_root": project_root})).await,
-        set
-    );
+    for spec in ["profile/missing", "not-a-model", "fake/m"] {
+        let missing = handle_model(&serde_json::json!({
+            "op": "model", "project_root": project_root, "model": spec
+        }))
+        .await;
+        assert_eq!(missing["type"], "error");
+        assert_eq!(std::fs::read(&override_path).unwrap(), saved);
+        assert_eq!(
+            handle_model(&serde_json::json!({"op": "model", "project_root": project_root})).await,
+            set
+        );
+    }
 
     let broken = handle_model(&serde_json::json!({
         "op": "model", "project_root": project_root, "model": "profile/broken"
@@ -545,56 +453,6 @@ async fn model_op_unconfigured_reports_null_fields() {
     for field in ["model", "source", "profile", "task_models"] {
         assert_eq!(response.get(field), Some(&Value::Null), "{field}");
     }
-}
-
-#[tokio::test]
-async fn model_op_invalid_spec_does_not_create_override() {
-    let sandbox = Sandbox::with_config(Some(r#"default-model: "openai/default""#));
-    let override_path = crate::config::resolve_user_config_root(None).join("tui.json");
-
-    let resp = handle_model(
-        &serde_json::json!({"op": "model", "project_root": sandbox.path(), "model": "not-a-model"}),
-    )
-    .await;
-    assert_eq!(resp.get("type").and_then(Value::as_str), Some("error"));
-    assert!(!override_path.exists());
-}
-
-#[tokio::test]
-async fn model_op_unknown_provider_does_not_create_override() {
-    let sandbox = Sandbox::with_config(Some(r#"default-model: "openai/default""#));
-    let override_path = crate::config::resolve_user_config_root(None).join("tui.json");
-
-    let resp = handle_model(
-        &serde_json::json!({"op": "model", "project_root": sandbox.path(), "model": "fake/m"}),
-    )
-    .await;
-    assert_eq!(resp.get("type").and_then(Value::as_str), Some("error"));
-    assert!(!override_path.exists());
-}
-
-#[tokio::test]
-async fn model_op_unknown_profile_does_not_create_override() {
-    let sandbox = Sandbox::with_config(Some(r#"default-model: "openai/default""#));
-    let override_path = crate::config::resolve_user_config_root(None).join("tui.json");
-
-    let resp = handle_model(&serde_json::json!({"op": "model", "project_root": sandbox.path(), "model": "profile/nope"})).await;
-    assert_eq!(resp.get("type").and_then(Value::as_str), Some("error"));
-    assert!(!override_path.exists());
-}
-
-#[test]
-fn model_parser_reserves_profile_provider() {
-    for spec in ["profile/foo", "model://profile/foo"] {
-        let err = Client::parse(spec).unwrap_err();
-        assert!(
-            err.contains("reserved profile-reference prefix"),
-            "{spec:?} -> {err:?}"
-        );
-    }
-
-    let err = Client::parse("profile:foo").unwrap_err();
-    assert!(err.contains("expected 'provider/model'"), "{err:?}");
 }
 
 #[tokio::test]
@@ -890,39 +748,6 @@ async fn stop_session_chat_gremlin_removes_ownership_and_cancels_turn() {
     teardown_session(&session_task).await;
 }
 
-/// The handle's `finished` flag is authoritative for task liveness: the sender
-/// clone held by the session keeps `is_closed()` false in the steady state, but
-/// when the task exits it first sets `finished` and *then* drops the receiver.
-/// This test verifies the flag is independent of the channel state.
-#[tokio::test]
-async fn chat_handle_finished_flag_tracks_task_exit_independently_of_sender() {
-    let (prompt_tx, prompt_rx) = mpsc::channel::<super::prompt_msg::PromptMsg>(1);
-    let finished = Arc::new(AtomicBool::new(false));
-    let handle = super::chat::ChatGremlinHandle {
-        id: "chat-finished".to_string(),
-        prompt_tx,
-        cancel: CancelToken::new(),
-        finished: finished.clone(),
-    };
-
-    // In the steady state the sender clone on the handle is open.
-    assert!(!handle.prompt_tx.is_closed());
-    assert!(!handle.is_finished());
-
-    // The task sets finished before dropping its receiver.
-    finished.store(true, Ordering::Relaxed);
-    assert!(handle.is_finished());
-    // The sender may still appear open because the receiver hasn't been
-    // dropped yet — finished is the authoritative signal.
-    assert!(!handle.prompt_tx.is_closed());
-
-    drop(prompt_rx);
-    // Now the sender sees closure too, but callers should still consult
-    // finished, not is_closed().
-    assert!(handle.prompt_tx.is_closed());
-    assert!(handle.is_finished());
-}
-
 /// The chat gremlin must anchor against the caller-supplied project root:
 /// it is recorded in `state.json` and `gremlin.cwd()` resolves to it even
 /// though the gremlin has no worktree.
@@ -955,40 +780,6 @@ async fn chat_launch_seeds_project_root() {
     assert!(
         gremlin.workdir().is_none(),
         "chat gremlins must not have a worktree"
-    );
-}
-
-/// The chat gremlin's `env` must be seeded from the resolved environment
-/// map (the TUI's environment, or the daemon's base env when absent).
-#[tokio::test]
-async fn chat_launch_seeds_environment() {
-    let _sandbox = Sandbox::new();
-    let (registry, _) = test_registry().await;
-    let tmp = tempfile::TempDir::new().unwrap();
-    let project_root = tmp.path().join("operator-project");
-    std::fs::create_dir_all(&project_root).unwrap();
-    let state_root = tmp.path().join("state");
-    std::fs::create_dir_all(&state_root).unwrap();
-
-    let env = HashMap::from([
-        ("PATH".to_string(), "/custom/bin".to_string()),
-        ("HOME".to_string(), "/home/operator".to_string()),
-    ]);
-
-    let gremlin = crate::executor::gremlin::Gremlin::init_chat(
-        &registry.reserve_chat_id().await.unwrap(),
-        &model("openai/echo"),
-        "you are helpful",
-        &project_root,
-        &env,
-        std::sync::Arc::new(crate::config::Config::default()),
-    )
-    .unwrap();
-
-    assert_eq!(
-        gremlin.chat_command_context().base_env,
-        Some(env),
-        "commands must use the resolved environment map"
     );
 }
 

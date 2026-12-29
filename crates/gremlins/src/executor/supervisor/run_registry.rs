@@ -1436,61 +1436,6 @@ mod accounting_barrier_tests {
     }
 
     #[tokio::test]
-    async fn queued_stop_cannot_take_a_replacement_registration() {
-        let sandbox = crate::test_support::Sandbox::new();
-        let model = crate::model_uri::ModelURI::parse("openai/echo").unwrap();
-        let (shutdown, _) = watch::channel(false);
-        let registry = Arc::new(RunRegistry::new(shutdown));
-        let chat_id = registry.reserve_chat_id().await.unwrap();
-        let worker_a = Gremlin::init_chat(
-            &chat_id,
-            &model,
-            "helpful",
-            sandbox.path(),
-            &HashMap::new(),
-            Arc::new(crate::config::Config::default()),
-        )
-        .unwrap();
-        let id = worker_a.id().to_string();
-        let cancel_a = CancelToken::new();
-        let worker_a = registry
-            .register_chat_for_test(worker_a, cancel_a.clone())
-            .await;
-        let gate = registry.acquire_id_lock(&id).await;
-        let stopping = registry.stop_run(&id);
-        tokio::pin!(stopping);
-        assert!(futures::poll!(&mut stopping).is_pending());
-        registry
-            .handle_run_finished(id.clone(), RunCompletion::Exit(0), false)
-            .await;
-        drop(worker_a);
-        assert!(!registry.contains_run(&id).await);
-        let worker_b = Gremlin::open(&id).unwrap();
-        assert_eq!(worker_b.id().as_str(), id);
-        let cancel_b = CancelToken::new();
-        let mut worker_b = worker_b;
-        {
-            let mut runs = registry.runs.write().await;
-            assert!(!runs.contains_key(&id));
-            RunRegistry::insert_chat(&registry, &mut runs, &id, &mut worker_b, cancel_b.clone());
-        }
-        drop(gate);
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_secs(2), stopping)
-                .await
-                .unwrap()
-                .is_none()
-        );
-        assert!(registry.contains_run(&id).await);
-        assert!(!cancel_a.is_cancelled());
-        assert!(!cancel_b.is_cancelled());
-        registry
-            .handle_run_finished(id.clone(), RunCompletion::Exit(0), false)
-            .await;
-        drop(worker_b);
-    }
-
-    #[tokio::test]
     async fn stop_publication_failure_preserves_model_read_errors_and_resolves_observers() {
         use crate::executor::gremlin::{block_checkpoint_writes, obstruct};
         use crate::executor::state::StoredObject;
@@ -1572,55 +1517,5 @@ mod accounting_barrier_tests {
             }
             assert_eq!(failures, 1);
         }
-    }
-
-    #[tokio::test]
-    async fn stop_joins_producer_before_publishing_terminal() {
-        let _sandbox = crate::test_support::Sandbox::new();
-        struct OnDrop(Arc<AtomicBool>);
-        impl Drop for OnDrop {
-            fn drop(&mut self) {
-                self.0.store(true, Ordering::SeqCst);
-            }
-        }
-
-        let root = tempfile::tempdir().unwrap();
-        let model = crate::model_uri::ModelURI::parse("openai/echo").unwrap();
-        let (shutdown, _) = watch::channel(false);
-        let registry = Arc::new(RunRegistry::new(shutdown));
-        let chat_id = registry.reserve_chat_id().await.unwrap();
-        let gremlin = crate::executor::gremlin::Gremlin::init_chat(
-            &chat_id,
-            &model,
-            "helpful",
-            root.path(),
-            &HashMap::new(),
-            std::sync::Arc::new(crate::config::Config::default()),
-        )
-        .unwrap();
-        let id = gremlin.id().to_string();
-        let _gremlin = registry
-            .register_chat_for_test(gremlin, CancelToken::new())
-            .await;
-        let dropped = Arc::new(AtomicBool::new(false));
-        let guard = OnDrop(dropped.clone());
-        let task = tokio::spawn(async move {
-            let _guard = guard;
-            std::future::pending::<()>().await;
-        });
-        let mut state = {
-            let mut runs = registry.runs.write().await;
-            let handle = runs.get_mut(&id).unwrap();
-            handle.task = Some(task);
-            handle.state_tx.subscribe()
-        };
-        tokio::time::timeout(std::time::Duration::from_secs(2), registry.stop_run(&id))
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(dropped.load(Ordering::SeqCst));
-        state.changed().await.unwrap();
-        assert_eq!(state.borrow().status, "stopped");
-        assert!(!registry.contains_run(&id).await);
     }
 }

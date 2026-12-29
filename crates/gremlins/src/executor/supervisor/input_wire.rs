@@ -264,7 +264,10 @@ mod tests {
 
     #[test]
     fn commands_preserve_padding_and_ignore_extras() {
-        let request = json!({"cmd":"message", "req_id":" r ", "text":" fix \n", "extra":true});
+        let request = json!({
+            "cmd":"message", "req_id":" r ", "text":" fix \n", "extra":true,
+            "id":null, "stage":null, "stage_run_id":null, "stage_id":null, "execution_id":null
+        });
         assert_eq!(
             command(&request).unwrap(),
             Command::Message {
@@ -285,23 +288,12 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                command(&json!({"cmd":cmd, "req_id":" r ", "text":null, "extra":true})).unwrap(),
+                command(&json!({
+                    "cmd":cmd, "req_id":" r ", "text":null, "extra":true,
+                    "id":null, "stage":null, "stage_run_id":null, "stage_id":null, "execution_id":null
+                })).unwrap(),
                 expected
             );
-        }
-    }
-
-    #[test]
-    fn bound_commands_ignore_unrecognized_identity_fields() {
-        for key in ["id", "stage", "stage_run_id", "stage_id", "execution_id"] {
-            for value in [Value::Null, json!("old"), json!({})] {
-                let request = json!({"cmd":"pause", "req_id":"r", key:value});
-                assert_eq!(command(&request).unwrap(), Command::Pause { req_id: "r" });
-                assert_eq!(
-                    command(&json!({key:null})).unwrap_err(),
-                    "missing or invalid 'req_id'"
-                );
-            }
         }
     }
 

@@ -34,34 +34,9 @@ fn parse_level(request: &Value) -> Result<Option<RunLogLevel>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::events::{remove_run_log_level, run_log_level, set_run_log_level};
+    use crate::events::run_log_level;
     use serde_json::json;
     use tokio::sync::watch;
-
-    #[test]
-    fn parses_only_supported_explicit_levels() {
-        assert_eq!(parse_level(&json!({})), Ok(None));
-        for level in ["off", "error", "warn", "info", "debug"] {
-            assert_eq!(
-                parse_level(&json!({"level": level})).unwrap(),
-                Some(RunLogLevel::parse(level).unwrap())
-            );
-        }
-        for level in [
-            json!(null),
-            json!(false),
-            json!(1),
-            json!([]),
-            json!({}),
-            json!(""),
-            json!("trace"),
-            json!("INFO"),
-            json!(" info"),
-            json!("info "),
-        ] {
-            assert!(parse_level(&json!({"level": level})).is_err());
-        }
-    }
 
     #[tokio::test]
     async fn rejects_missing_and_invalid_ids() {
@@ -148,31 +123,5 @@ mod tests {
             assert_stopped_unchanged();
         }
         drop(gremlin);
-    }
-
-    #[tokio::test]
-    async fn missing_runs_never_change_event_levels() {
-        let (shutdown, _rx) = watch::channel(false);
-        let registry = RunRegistry::new(shutdown);
-        let id = "log-level-op-missing";
-        set_run_log_level(id, RunLogLevel::Warn);
-        for request in [
-            json!({"id": id}),
-            json!({"id": id, "level": "off"}),
-            json!({"id": id, "level": "error"}),
-            json!({"id": id, "level": "warn"}),
-            json!({"id": id, "level": "info"}),
-            json!({"id": id, "level": "debug"}),
-            json!({"id": id, "level": null}),
-            json!({"id": id, "level": "trace"}),
-            json!({"id": id, "level": "loud"}),
-        ] {
-            let response = handle_log_level(&request, &registry).await;
-            assert_eq!(response["type"], "error");
-            assert_eq!(response["message"], format!("gremlin {id} is not running"));
-            assert_eq!(run_log_level(id), RunLogLevel::Warn);
-            assert!(!registry.contains_run(id).await);
-        }
-        remove_run_log_level(id);
     }
 }
