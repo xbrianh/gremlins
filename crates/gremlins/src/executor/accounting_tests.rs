@@ -6,7 +6,7 @@ use crate::executor::accounting_test_support::{
     read_summary, seeded_ledger as seed, with_ledger_seed, SeededLedger,
 };
 use crate::executor::run_log::RunLog;
-use crate::executor::state::contracts::{AppendSlot, ReservedBlob};
+use crate::executor::run_log::RUN_LOG;
 use serde_json::{json, Value};
 
 fn totals(dir: &SeededLedger) -> Value {
@@ -478,7 +478,7 @@ fn recovery_preserves_usage_after_loss_of_a_flushed_display_tail() {
     store.account_event(&first).unwrap();
     let prefix = dir.log().unwrap();
     fixture_block_on(async {
-        let mut stream = AppendSlot::RUN_LOG.append(store.as_ref()).await.unwrap();
+        let mut stream = store.as_ref().append_stream(RUN_LOG).await.unwrap();
         // This display-only tail is visible, but has not crossed a sync barrier.
         stream
             .write(format!("{}\n", "display".repeat(200)).as_bytes())
@@ -855,24 +855,23 @@ async fn interleaved_executions_keep_paths_and_preserve_cmd_state() {
         .count();
     assert_eq!(notifications, 5);
     let log = String::from_utf8(
-        AppendSlot::RUN_LOG
-            .read(store.as_ref(), 0..u64::MAX)
+        store
+            .as_ref()
+            .read_stream(RUN_LOG, 0..u64::MAX)
             .unwrap()
             .bytes,
     )
     .unwrap();
     assert_eq!(log.lines().count(), 5);
     let journal: Value =
-        serde_json::from_slice(&ReservedBlob::USAGE_CHECKPOINT.read(store.as_ref()).unwrap())
-            .unwrap();
+        serde_json::from_slice(&store.as_ref().read_blob(USAGE_CHECKPOINT).unwrap()).unwrap();
     let records = journal["records"].as_array().unwrap();
     assert_eq!(records.len(), 5);
-    let projected: Vec<Value> =
-        String::from_utf8(ReservedBlob::USAGE_ROWS.read(store.as_ref()).unwrap())
-            .unwrap()
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
+    let projected: Vec<Value> = String::from_utf8(store.as_ref().read_blob(USAGE_ROWS).unwrap())
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
     assert_eq!(projected.len(), 4);
     for (execution, stage, tokens, turns) in [
         ("left", "parallel.left.agent", 7, 2),
@@ -932,10 +931,9 @@ async fn compaction_then_agent_turn_persists_one_turn_and_both_requests() {
         assert_eq!(summary["cached_input_tokens"], 40);
         assert_eq!(summary["cache_creation_input_tokens"], 10);
     }
-    let journal = serde_json::from_slice::<Value>(
-        &ReservedBlob::USAGE_CHECKPOINT.read(store.as_ref()).unwrap(),
-    )
-    .unwrap();
+    let journal =
+        serde_json::from_slice::<Value>(&store.as_ref().read_blob(USAGE_CHECKPOINT).unwrap())
+            .unwrap();
     let records = journal["records"].as_array().unwrap();
     assert_eq!(records.len(), 2);
     assert_ne!(

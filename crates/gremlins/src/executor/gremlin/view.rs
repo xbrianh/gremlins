@@ -7,9 +7,7 @@ use super::{
 use crate::definition::StaticDefinition;
 use crate::executor::accounting::AccountingError;
 use crate::executor::state;
-use crate::executor::state::contracts::{
-    AppendSlot, ArtifactRead, StateError, StateStore, StreamReader,
-};
+use crate::executor::state::contracts::{ArtifactRead, StateError, StateStore, StreamReader};
 use crate::executor::RunError;
 use serde_json::{Map, Value};
 use std::sync::Arc;
@@ -91,7 +89,7 @@ impl<S> GremlinView<S> {
     /// Open the live, seekable run log, or return `None` before its first write.
     /// A removed run returns a run-state error instead.
     pub fn open_log(&self) -> Result<Option<StreamReader>, StateError> {
-        match AppendSlot::RUN_LOG.reader(self.store.clone()) {
+        match StreamReader::new(self.store.clone(), crate::executor::run_log::RUN_LOG) {
             Err(StateError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
                 if state::checkpoint_entry_present(self.store.as_ref()) {
                     Ok(None)

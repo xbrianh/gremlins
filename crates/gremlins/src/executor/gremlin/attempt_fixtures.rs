@@ -4,10 +4,10 @@ use std::{fmt, fs, path::Path};
 
 use serde_json::{json, Map, Value};
 
-use super::{Gremlin, MarkerSlot, ACTIVE_INVOCATIONS};
+use super::{Gremlin, ACTIVE_INVOCATIONS};
 use crate::executor::state::{
     self,
-    contracts::{AppendSlot, CheckpointWrite, StateStore},
+    contracts::{CheckpointWrite, StateStore},
     TerminalObservation,
 };
 
@@ -177,7 +177,7 @@ impl Attempt {
 
     pub(in crate::executor) fn read_definition(&self) -> Vec<u8> {
         self.store
-            .read_blob("definition.json")
+            .read_blob(super::snapshot::DEFINITION)
             .expect("read definition")
     }
 
@@ -221,8 +221,9 @@ impl Attempt {
 
     pub(in crate::executor) fn assert_chat_bytes(&self, log: &[u8], conversation: &[u8]) {
         assert_eq!(
-            AppendSlot::RUN_LOG
-                .read(self.store.as_ref(), 0..u64::MAX)
+            self.store
+                .as_ref()
+                .read_stream(crate::executor::run_log::RUN_LOG, 0..u64::MAX)
                 .unwrap()
                 .bytes,
             log
@@ -246,15 +247,18 @@ impl Attempt {
     }
 
     pub(in crate::executor) fn has_finished_marker(&self) -> bool {
-        MarkerSlot::FINISHED
-            .try_exists(self.store.as_ref())
+        self.store
+            .as_ref()
+            .try_exists(crate::executor::gremlin::FINISHED)
             .expect("look up finished marker")
     }
 
     pub(in crate::executor) fn assert_closed_checkpoint(&self) {
         self.strict_checkpoint_object();
-        assert!(MarkerSlot::CLOSED
-            .try_exists(self.store.as_ref())
+        assert!(self
+            .store
+            .as_ref()
+            .try_exists(crate::executor::gremlin::CLOSED)
             .expect("look up closed marker"));
     }
 
@@ -274,11 +278,11 @@ impl Attempt {
     }
 
     pub(in crate::executor) fn observe_terminal(&self) -> TerminalObservation {
-        state::observe_terminal(&self.key)
+        state::observe_terminal(&self.key, super::FINISHED)
     }
 
     pub(in crate::executor) fn gate_command_close(&self) -> TerminalObservation {
-        state::gate_command_close(&self.key)
+        state::gate_command_close(&self.key, super::FINISHED)
     }
 
     pub(in crate::executor) fn assert_terminal(&self, status: &str, exit: i64) {

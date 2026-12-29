@@ -35,8 +35,7 @@ impl ChatPrefetchReader {
         if !identifies(&value, id) {
             return None;
         }
-        let bail_detail =
-            super::stage_errors::observe_detail(&value, |slot| slot.read(store.as_ref()));
+        let bail_detail = super::stage_errors::observe_detail(&value, |name| store.read_blob(name));
         let string = |key| value.get(key).and_then(Value::as_str).map(str::to_owned);
         Some(ChatAttemptSummary {
             status: string("status"),
@@ -212,18 +211,21 @@ pub(super) fn catalogue() -> Vec<CatalogueEntry> {
     latest
         .into_iter()
         .filter_map(|(id, (_, snapshot, store))| {
-            if super::MarkerSlot::CLOSED.exists(store.as_ref()) || snapshot.is_empty() {
+            if store.as_ref().exists(crate::executor::gremlin::CLOSED) || snapshot.is_empty() {
                 return None;
             }
             let finished_marker_absent = matches!(
-                super::MarkerSlot::FINISHED.try_exists(store.as_ref()),
+                store
+                    .as_ref()
+                    .try_exists(crate::executor::gremlin::FINISHED),
                 Ok(false)
             );
             let display_state_dir = store.state_uri_display();
             let display_artifact_dir = store.artifact_uri_display();
-            let display_blob = state::contracts::AppendSlot::RUN_LOG.display(store.as_ref());
-            let bail_info =
-                super::stage_errors::observe(&snapshot, |slot| slot.read(store.as_ref()));
+            let display_blob = store
+                .as_ref()
+                .blob_uri_display(crate::executor::run_log::RUN_LOG);
+            let bail_info = super::stage_errors::observe(&snapshot, |name| store.read_blob(name));
             Some(CatalogueEntry {
                 id,
                 snapshot,
@@ -254,4 +256,141 @@ pub(super) fn fixture_attempt_key(id: &str) -> String {
         .expect("enumerate persisted fixture attempts")
         .expect("select persisted fixture attempt")
         .0
+}
+
+#[cfg(feature = "store-test-support")]
+impl super::Gremlin {
+    pub(crate) fn append_watch_fixture_log(id: &str, bytes: &[u8]) {
+        state::watch_fixture::append_worker_log(id, crate::executor::run_log::RUN_LOG, bytes);
+    }
+
+    pub(crate) fn overwrite_watch_fixture_history(id: &str, bytes: &[u8]) {
+        state::watch_fixture::overwrite_worker_history(
+            id,
+            crate::executor::run_log::RUN_LOG,
+            bytes,
+        );
+    }
+
+    pub(crate) fn corrupt_watch_fixture_companion(id: &str, bytes: &[u8]) {
+        state::watch_fixture::corrupt_worker_companion(
+            id,
+            crate::executor::accounting::USAGE_CHECKPOINT,
+            bytes,
+        );
+    }
+
+    pub(crate) fn capture_reconnect_fixture() -> state::replay_types::ReplayLog {
+        state::capture_reconnect(crate::executor::run_log::RUN_LOG, super::FINISHED)
+    }
+
+    pub(crate) fn seed_deleted_fixture(
+        bytes: &[u8],
+    ) -> (
+        state::replay_types::ReplayLog,
+        state::replay_types::ReplayCleanup,
+    ) {
+        state::seed_deleted(crate::executor::run_log::RUN_LOG, super::FINISHED, bytes)
+    }
+
+    pub(crate) fn seed_replay_run_fixture(
+        bytes: &[u8],
+    ) -> (
+        state::replay_types::ReplayLog,
+        state::replay_types::ReplayCleanup,
+    ) {
+        state::seed_replay_run(crate::executor::run_log::RUN_LOG, super::FINISHED, bytes)
+    }
+
+    pub(crate) fn seed_replay_fixture(id: &str, bytes: &[u8]) -> state::replay_types::ReplayLog {
+        state::seed_replay(
+            id,
+            crate::executor::run_log::RUN_LOG,
+            super::FINISHED,
+            bytes,
+        )
+    }
+
+    pub(crate) fn capture_run_fixture(id: &str) -> state::replay_types::RunReplayLog {
+        state::capture_run(id, crate::executor::run_log::RUN_LOG)
+    }
+
+    pub(crate) fn install_watch_fixture(
+        id: &str,
+        definition: &[u8],
+        log: Option<&[u8]>,
+        checkpoint: &Map<String, Value>,
+    ) {
+        state::watch_fixture::install_fresh(
+            id,
+            super::snapshot::DEFINITION,
+            definition,
+            crate::executor::run_log::RUN_LOG,
+            log,
+            checkpoint,
+        );
+    }
+
+    pub(crate) fn corrupt_watch_fixture_tree(bytes: &[u8]) {
+        state::watch_fixture::corrupt_saved_watch_tree(super::snapshot::DEFINITION, bytes);
+    }
+
+    pub(crate) fn seed_degraded_prefetch_fixture(
+        checkpoint: &[u8],
+        diagnostic: &[u8],
+        lower: &[u8],
+        mismatched: &[u8],
+    ) {
+        state::prefetch_fixture::seed_chat_prefetch_degraded_by_bad_entry(
+            checkpoint,
+            &super::stage_errors::name("0001"),
+            diagnostic,
+            lower,
+            mismatched,
+        );
+    }
+
+    pub(crate) fn write_listing_fixture_finished(id: &str) {
+        state::write_first_entry_finished_marker(id, super::FINISHED);
+    }
+
+    pub(crate) fn finish_cli_fixture(seed: state::cli_fixture::Seeded<'_>) {
+        seed.finish(super::FINISHED);
+    }
+
+    pub(crate) fn close_cli_fixture(seed: state::cli_fixture::Seeded<'_>) {
+        seed.close(super::CLOSED);
+    }
+
+    pub(crate) fn install_cli_fixture_definition(
+        seed: state::cli_fixture::Seeded<'_>,
+        bytes: &[u8],
+    ) {
+        seed.install_definition(super::snapshot::DEFINITION, bytes);
+    }
+
+    pub(crate) fn cli_fixture_log(
+        location: &state::cli_fixture::Location<'_>,
+    ) -> std::io::Result<String> {
+        location.log(crate::executor::run_log::RUN_LOG)
+    }
+
+    pub(crate) fn cli_fixture_finished(location: &state::cli_fixture::Location<'_>) -> bool {
+        location.finished(super::FINISHED)
+    }
+
+    pub(crate) fn poll_cli_fixture_finished_log(
+        root: &tempfile::TempDir,
+    ) -> Option<state::cli_fixture::FinishedLog<'_>> {
+        state::cli_fixture::poll_finished_log(root, super::FINISHED)
+    }
+
+    pub(crate) fn append_cli_fixture_log(
+        log: state::cli_fixture::FinishedLog<'_>,
+    ) -> (
+        state::cli_fixture::Location<'_>,
+        impl std::io::Write + use<>,
+    ) {
+        log.append_log(crate::executor::run_log::RUN_LOG)
+    }
 }

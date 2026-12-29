@@ -1217,7 +1217,10 @@ mod lifecycle_event_tests {
                 handle.state_tx.subscribe()
             };
             let _fault = close_fails.then(|| {
-                crate::executor::gremlin::obstruct(&id, crate::executor::state::StoredObject::Log)
+                crate::executor::gremlin::obstruct(
+                    &id,
+                    crate::executor::state::StoredObject::Blob(crate::executor::run_log::RUN_LOG),
+                )
             });
             if close_fails {
                 emit_corr_event(&corr_id, EventKind::info("pending display record"));

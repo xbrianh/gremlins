@@ -1,17 +1,12 @@
 //! Test-only obstruction of one stored object of a run's selected backing.
-use super::blob_names::DiagnosticSlot;
-use super::contracts::{ReservedBlob, StateError, RUN_LOG_BLOB};
+use super::contracts::StateError;
 use std::path::PathBuf;
 
 /// A stored object a test can make unreadable and unwritable.
 #[derive(Clone, Copy, Debug)]
-pub(in crate::executor) enum StoredObject {
+pub(in crate::executor) enum StoredObject<'a> {
     Checkpoint,
-    Diagnostic(&'static str),
-    UsageCheckpoint,
-    UsageRows,
-    Log,
-    CommandLogs,
+    Blob(&'a str),
 }
 
 /// Fails every read and write of the object until dropped, then restores it
@@ -33,8 +28,20 @@ impl Drop for Obstruction {
 
 /// Obstruct `object` of attempt `key` until the guard drops. The
 /// backend chooses how; callers name only the attempt and the object.
-pub(in crate::executor) fn obstruct(key: &str, object: StoredObject) -> Obstruction {
-    let path = super::attempt_fixture::location(key).join(name(object).unwrap());
+pub(in crate::executor) fn obstruct(key: &str, object: StoredObject<'_>) -> Obstruction {
+    let blob_name = name(object).unwrap();
+    let path = super::attempt_fixture::location(key).join(blob_name);
+    let mut missing = path.clone();
+    while !missing.parent().unwrap().try_exists().unwrap() {
+        missing = missing.parent().unwrap().to_path_buf();
+    }
+    if missing != path {
+        std::fs::write(&missing, b"obstruction").unwrap();
+        return Obstruction {
+            path: missing,
+            saved: None,
+        };
+    }
     let saved = match std::fs::read(&path) {
         Ok(bytes) => Some(bytes),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -43,11 +50,7 @@ pub(in crate::executor) fn obstruct(key: &str, object: StoredObject) -> Obstruct
     if saved.is_some() {
         std::fs::remove_file(&path).unwrap();
     }
-    if matches!(object, StoredObject::CommandLogs) {
-        std::fs::write(&path, b"obstruction").unwrap();
-    } else {
-        std::fs::create_dir(&path).unwrap();
-    }
+    std::fs::create_dir(&path).unwrap();
     Obstruction { path, saved }
 }
 
@@ -80,20 +83,13 @@ pub(in crate::executor) fn block_checkpoint_writes(key: &str) -> impl Drop {
     Blocked(lock)
 }
 
-fn name(object: StoredObject) -> Result<String, StateError> {
+fn name(object: StoredObject<'_>) -> Result<String, StateError> {
     Ok(match object {
-        StoredObject::Diagnostic(suffix) => {
-            return Ok(DiagnosticSlot::new(suffix).blob_name().into())
+        StoredObject::Checkpoint => super::blob_names::CHECKPOINT,
+        StoredObject::Blob(name) => {
+            super::blob_names::validate_blob_name(name)?;
+            name
         }
-        StoredObject::Checkpoint => "state.json",
-        StoredObject::UsageCheckpoint => {
-            super::blob_names::replacement_blob_name(ReservedBlob::USAGE_CHECKPOINT)?
-        }
-        StoredObject::UsageRows => {
-            super::blob_names::replacement_blob_name(ReservedBlob::USAGE_ROWS)?
-        }
-        StoredObject::Log => RUN_LOG_BLOB,
-        StoredObject::CommandLogs => "command_logs",
     }
     .into())
 }

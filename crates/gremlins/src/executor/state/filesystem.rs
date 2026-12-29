@@ -1,44 +1,75 @@
 //! Filesystem-backed state storage and attempt lifecycle.
-use super::blob_names::{replacement_blob_name, validate_blob_name, validate_blob_write_name};
+use super::blob_names::{validate_blob_name, validate_blob_write_name};
 use super::contracts::{
     check_writer, validate_replacements, ArtifactSource, BlockingWriters, CheckpointAppend,
-    CheckpointReplacement, CheckpointSnapshot, CheckpointVersion, CheckpointWrite,
-    NamespaceCopySlot, StateError, StateStore, StreamChunk, StreamWriter, SuccessorWrite,
-    WriterLease,
+    CheckpointReplacement, CheckpointSnapshot, CheckpointVersion, CheckpointWrite, StateError,
+    StateStore, StreamChunk, StreamWriter, SuccessorWrite, WriterLease, HISTORY_STREAM,
 };
 use super::durable::sync_blob_directory;
 use super::durable::{
     acquire_lock, attempt_dir_path, copy_dir_sync, durable_replace, strip_attempt_suffix,
     RemoveOnDrop,
 };
-use super::history;
 use crate::artifacts::uri::Uri;
 use serde_json::{Map, Value};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-fn cleanup_replacement_temps(root: &Path) -> Result<(), StateError> {
-    let destinations = [
-        "state.json",
-        replacement_blob_name(super::contracts::ReservedBlob::USAGE_CHECKPOINT)?,
-        replacement_blob_name(super::contracts::ReservedBlob::USAGE_ROWS)?,
-    ];
-    for entry in std::fs::read_dir(root)? {
+fn cleanup_replacement_temps(
+    root: &Path,
+    replacements: &[CheckpointReplacement],
+) -> Result<(), StateError> {
+    let destinations =
+        std::iter::once("state.json").chain(replacements.iter().map(CheckpointReplacement::name));
+    for destination in destinations {
+        cleanup_destination_temps(&root.join(destination))?;
+    }
+    Ok(())
+}
+
+fn cleanup_destination_temps(destination: &Path) -> Result<(), StateError> {
+    let parent = destination
+        .parent()
+        .ok_or_else(|| StateError::Other("replacement blob has no parent".into()))?;
+    let stem = destination
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .ok_or_else(|| StateError::Other("replacement blob has no file stem".into()))?;
+    let entries = match std::fs::read_dir(parent) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    for entry in entries {
         let entry = entry?;
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        let random = destinations.iter().find_map(|destination| {
-            let stem = Path::new(destination).file_stem()?.to_str()?;
-            name.strip_prefix(stem)?
-                .strip_prefix('.')?
-                .strip_suffix(".tmp")
-        });
+        let random = name
+            .strip_prefix(stem)
+            .and_then(|name| name.strip_prefix('.'))
+            .and_then(|name| name.strip_suffix(".tmp"));
         if random.is_some_and(|random| {
             random.len() == 24 && random.bytes().all(|b| b.is_ascii_hexdigit())
         }) {
             std::fs::remove_file(entry.path())?;
         }
+    }
+    Ok(())
+}
+
+fn prepare_blob_parent(root: &Path, path: &Path) -> Result<(), StateError> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| StateError::Other("blob has no parent".into()))?;
+    std::fs::create_dir_all(parent)?;
+    let relative = parent
+        .strip_prefix(root)
+        .map_err(|_| StateError::Other("blob parent is outside backing root".into()))?;
+    let mut containing = PathBuf::new();
+    for component in relative.components() {
+        sync_blob_directory(root, &containing)?;
+        containing.push(component);
     }
     Ok(())
 }
@@ -76,13 +107,31 @@ fn replace_checkpoint_locked(
     let _lock = acquire_lock(&sf)?;
     check_writer(lease)?;
     validate_replacements(replacements)?;
+    let lock_path = super::durable::lock_path(&sf);
+    let lock_name = lock_path
+        .file_name()
+        .expect("checkpoint lock has a filename")
+        .to_string_lossy();
+    for companion in replacements {
+        if companion
+            .name()
+            .split('/')
+            .next()
+            .is_some_and(|first| first.eq_ignore_ascii_case(&lock_name))
+        {
+            return Err(StateError::Other(
+                "replacement targets checkpoint writer lock".into(),
+            ));
+        }
+    }
     if !checkpoint_matches(&sf, expected, replacement)? {
         return Ok(CheckpointWrite::Conflict);
     }
-    cleanup_replacement_temps(root.path())?;
+    cleanup_replacement_temps(root.path(), replacements)?;
     for companion in replacements {
-        let name = replacement_blob_name(companion.blob())?;
-        durable_replace(&root.path().join(name), companion.bytes())?;
+        let path = root.path().join(companion.name());
+        prepare_blob_parent(root.path(), &path)?;
+        durable_replace(&path, companion.bytes())?;
     }
     durable_replace(&sf, replacement)?;
     Ok(CheckpointWrite::Applied)
@@ -140,8 +189,7 @@ impl FileSystemStateStore {
         &self,
         append: &CheckpointAppend,
     ) -> Result<(), StateError> {
-        let name = history::journal_name(append.stream())?;
-        super::durable::durable_append(&self.state_file().with_file_name(name), append)
+        super::durable::durable_append(&self.root.path().join(HISTORY_STREAM), append)
     }
 
     /// Prepare a persisted backing, publishing its checkpoint last.
@@ -307,7 +355,6 @@ impl StateStore for FileSystemStateStore {
         append: &CheckpointAppend,
     ) -> Result<CheckpointWrite, StateError> {
         append.checked_end()?;
-        history::journal_name(append.stream())?;
         let path = self.state_file();
         let _lock = acquire_lock(&path)?;
         if !checkpoint_matches(&path, expected, replacement)? {
@@ -502,9 +549,12 @@ impl StateStore for FileSystemStateStore {
         expected: &CheckpointVersion,
         keys: &[String],
         checkpoint: &[u8],
-        copies: &[NamespaceCopySlot],
+        copies: &[&str],
     ) -> Result<SuccessorWrite, Box<dyn std::error::Error>> {
         serde_json::from_slice::<Map<String, Value>>(checkpoint)?;
+        for name in copies {
+            validate_blob_name(name)?;
+        }
         let (_, child_dir) = self.successor_dir()?;
         // Hidden staging cleans up on error or cancellation, and stays on the
         // same filesystem so promotion is one atomic rename.
@@ -569,13 +619,40 @@ impl FileSystemStateStore {
         Ok((gremlin_id, child_dir))
     }
 
-    /// Prepare the successor's selected payloads, saved scripts, copy slots and checkpoint.
+    fn copy_successor_blob(&self, child: &Self, name: &str) -> Result<(), StateError> {
+        let mut source = match std::fs::File::open(self.root.path().join(name)) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        let destination = child.root.path().join(name);
+        prepare_blob_parent(child.root.path(), &destination)?;
+        let mut target = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&destination)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        std::io::copy(&mut source, &mut target)?;
+        crate::core::durable::sync(&target)?;
+        let parent = destination.parent().expect("blob has a parent");
+        let relative = parent
+            .strip_prefix(child.root.path())
+            .map_err(|_| StateError::Other("blob parent is outside backing root".into()))?;
+        sync_blob_directory(child.root.path(), relative)?;
+        Ok(())
+    }
+
+    /// Prepare the successor's selected payloads, named blobs and checkpoint.
     async fn stage_successor(
         &self,
         child: &FileSystemStateStore,
         keys: &[String],
         checkpoint: &[u8],
-        copies: &[NamespaceCopySlot],
+        copies: &[&str],
     ) -> Result<(), Box<dyn std::error::Error>> {
         let root = child.root.clone();
         let child_ad = child.artifact_dir();
@@ -590,18 +667,8 @@ impl FileSystemStateStore {
         for key in keys {
             self.copy_retained_payload(child, key).await?;
         }
-        for name in self.list_blobs(super::command_storage::SAVED_PREFIX)? {
-            child.publish_blob_if_absent(&name, &self.read_blob(&name)?)?;
-        }
-        for slot in copies {
-            let name = slot.blob_name();
-            let source_path = self.root.path().join(name);
-            if source_path.try_exists()? {
-                let mut source = std::fs::File::open(source_path)?;
-                let mut destination = std::fs::File::create(child.root.path().join(name))?;
-                std::io::copy(&mut source, &mut destination)?;
-                crate::core::durable::sync(&destination)?;
-            }
+        for name in copies {
+            self.copy_successor_blob(child, name)?;
         }
         durable_replace(&child.root.path().join("state.json"), checkpoint)?;
         Ok(())
@@ -671,17 +738,18 @@ fn collect_blob_names(
 
 #[cfg(test)]
 mod replacement_durability_tests {
-    use super::super::contracts::ReservedBlob;
     use super::super::durable::{with_replace_probe, ReplaceFault};
     use super::*;
     use std::sync::Mutex;
 
+    const SUMMARY: &str = "summary.json";
+    const ROWS: &str = "rows.jsonl";
     const OLD: &[u8] = br#"{"generation":0}"#;
     const NEW: &[u8] = br#"{"generation":1}"#;
     fn companions(reverse: bool) -> Vec<CheckpointReplacement> {
         let mut items = vec![
-            CheckpointReplacement::new(ReservedBlob::USAGE_CHECKPOINT, b"checkpoint-new".to_vec()),
-            CheckpointReplacement::new(ReservedBlob::USAGE_ROWS, b"rows-new".to_vec()),
+            CheckpointReplacement::new(SUMMARY, b"checkpoint-new".to_vec()),
+            CheckpointReplacement::new(ROWS, b"rows-new".to_vec()),
         ];
         if reverse {
             items.reverse();
@@ -691,9 +759,9 @@ mod replacement_durability_tests {
 
     fn names(reverse: bool) -> [&'static str; 3] {
         if reverse {
-            ["token_usage.jsonl", "usage_checkpoint.json", "state.json"]
+            [ROWS, SUMMARY, "state.json"]
         } else {
-            ["usage_checkpoint.json", "token_usage.jsonl", "state.json"]
+            [SUMMARY, ROWS, "state.json"]
         }
     }
 
@@ -706,11 +774,7 @@ mod replacement_durability_tests {
 
     impl ProbeCase {
         fn assert_contents(&self, checkpoint: &[u8], rows: &[u8], state: &[u8]) {
-            for (name, bytes) in [
-                ("usage_checkpoint.json", checkpoint),
-                ("token_usage.jsonl", rows),
-                ("state.json", state),
-            ] {
+            for (name, bytes) in [(SUMMARY, checkpoint), (ROWS, rows), ("state.json", state)] {
                 assert_eq!(
                     std::fs::read(self.store.root.path().join(name)).unwrap(),
                     bytes
@@ -826,30 +890,19 @@ mod replacement_durability_tests {
 
     #[tokio::test]
     async fn either_companion_barrier_failure_stops_the_suffix() {
-        let first = probe_case(
-            false,
-            Some(("usage_checkpoint.json", ReplaceFault::BeforeDirectorySync)),
-        )
-        .await;
+        let first = probe_case(false, Some((SUMMARY, ReplaceFault::BeforeDirectorySync))).await;
         assert!(first.result.is_err());
-        assert_eq!(
-            first.events,
-            [("usage_checkpoint.json", ReplaceFault::Start)]
-        );
+        assert_eq!(first.events, [(SUMMARY, ReplaceFault::Start)]);
         first.assert_contents(b"checkpoint-new", b"old-companion", OLD);
 
-        let second = probe_case(
-            false,
-            Some(("token_usage.jsonl", ReplaceFault::BeforeDirectorySync)),
-        )
-        .await;
+        let second = probe_case(false, Some((ROWS, ReplaceFault::BeforeDirectorySync))).await;
         assert!(second.result.is_err());
         assert_eq!(
             second.events,
             [
-                ("usage_checkpoint.json", ReplaceFault::Start),
-                ("usage_checkpoint.json", ReplaceFault::AfterDirectorySync),
-                ("token_usage.jsonl", ReplaceFault::Start),
+                (SUMMARY, ReplaceFault::Start),
+                (SUMMARY, ReplaceFault::AfterDirectorySync),
+                (ROWS, ReplaceFault::Start),
             ]
         );
         second.assert_contents(b"checkpoint-new", b"rows-new", OLD);
@@ -862,10 +915,10 @@ mod replacement_durability_tests {
         assert_eq!(
             case.events,
             [
-                ("usage_checkpoint.json", ReplaceFault::Start),
-                ("usage_checkpoint.json", ReplaceFault::AfterDirectorySync),
-                ("token_usage.jsonl", ReplaceFault::Start),
-                ("token_usage.jsonl", ReplaceFault::AfterDirectorySync),
+                (SUMMARY, ReplaceFault::Start),
+                (SUMMARY, ReplaceFault::AfterDirectorySync),
+                (ROWS, ReplaceFault::Start),
+                (ROWS, ReplaceFault::AfterDirectorySync),
                 ("state.json", ReplaceFault::Start),
             ]
         );

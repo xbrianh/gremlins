@@ -60,7 +60,7 @@ pub(in crate::executor) async fn prepare_binding_namespace(
     name: &str,
 ) -> Result<Box<dyn StateStore>, Box<dyn std::error::Error>> {
     super::check_gremlin_id(name)?;
-    super::MarkerSlot::FINISHED
-        .stage_binding_namespace(source, name)
+    source
+        .stage_binding_namespace(name, crate::executor::gremlin::FINISHED)
         .await
 }

@@ -53,7 +53,7 @@ take no lock.
 | `gremlin/progress.rs` | Private frame/path builders, compact history entries, occurrence admission, cursor transition, ordered output selection and checkpoint candidate updates in combined publication planning, checked worker publication and exact-path completion predicate. |
 | `state.rs` | Storage module and Namespace interface. Namespace supplies opaque-key physical operations; private Gremlin discovery owns logical identity and backing-key selection. Published artifact keys belong to Gremlin in the checkpoint’s sorted `artifacts` list; state owns only key-addressed payload storage. Gremlin privately retains the selected backing. |
 | `gremlin/history.rs` | Private progress entry encoding, boundary interpretation, checked planning, best-effort observer reconstruction and occurrence folding. Ordinary reads release their read-only observation before folding; protected rewind retains its separate namespace through publication. |
-| `state/` | Storage behind `state.rs`: `contracts` (the `StateStore` trait and its types), `namespace` (opaque-key namespace operations and scoped test registration), `backend` (physical storage implementation), `filesystem` (`FileSystemStateStore`), private `contracts/writers` (shared blocking-job registration and drain), `durable` (atomic writes and the filesystem's internal write locks), `artifacts` (key-addressed payload I/O), private `history` (opaque reserved stream slot/name mapping). Provides exact-version conditional checkpoint replacement with bounded opaque companions, same-backing namespace copies, ordered durability and registered writer drain. |
+| `state/` | Storage behind `state.rs`: `contracts` (the `StateStore` trait and its types), `namespace` (opaque-key namespace operations and scoped test registration), `backend` (physical storage implementation), `filesystem` (`FileSystemStateStore`), private `contracts/writers` (shared blocking-job registration and drain), `durable` (atomic writes and the filesystem's internal write locks), `artifacts` (key-addressed payload I/O), `blob_names` (checkpoint name and blob-name validation). Owners name their blobs; `HISTORY_STREAM` and the checkpoint are reserved from generic writes. Companions are named by the caller. Provides exact-version conditional checkpoint replacement, same-backing namespace copies, ordered durability and registered writer drain. |
 | `gremlin/artifact_reads.rs` | Private retained-backing reader and owner of the checkpoint’s `artifacts` field; implements narrow `ArtifactRead` without write authority. |
 | `checkout.rs` | Executor-private, non-`StateStore` artifact workspace. Owns temporary files, key admission, private slots and a key → local path map for interpolation; implements `ArtifactRead`. |
 | `run_log.rs` | Cloneable `RunLog`: lazy, batching single owner of the run log append stream for nonusage bus display events and acknowledged durable accounting bytes. |
@@ -395,8 +395,19 @@ Missing required outputs fail by name.
   whose callers were cancelled. `storage_work_scope` keeps the run's ID lock
   alive for detached storage work.
 
-Saved scripts and command-log names live in state's private `command_storage`.
-Tool runtimes get only `ToolStreams`, never a store.
+Domain owners define their persisted blob and stream names beside their serialization
+and lifecycle rules: run logs in `run_log`, usage companions in accounting, markers
+and diagnostics in Gremlin, saved scripts in `gremlin/scripts`, and command logs
+in `gremlin/workspace`. State owns checkpoint and reserved history storage, not a
+central registry of domain names or slot wrappers. Tool runtimes get only
+`ToolStreams`, never a store.
+
+Checkpoint companion replacements carry validated names and complete bytes.
+Storage rejects duplicate names and reserved checkpoint/history names before
+publication, replaces companions in request order, then replaces the checkpoint.
+Cleanup covers only checkpoint temporaries and companions named in that request.
+Successor publication copies only explicitly requested blob names; the caller
+selects saved scripts and other inherited data.
 
 ### Finished-marker guarantee
 

@@ -79,10 +79,10 @@ pub(in crate::executor) fn prepare_rewind_destination(
 const RESUME_CONFLICT: &str = "resume conflict: state changed since planning";
 
 /// The successor carries the run log, token usage and definition snapshot.
-const SUCCESSOR_COPIES: [state::contracts::NamespaceCopySlot; 3] = [
-    state::contracts::NamespaceCopySlot::RUN_LOG,
-    state::contracts::NamespaceCopySlot::USAGE_ROWS,
-    state::contracts::NamespaceCopySlot::DEFINITION,
+const SUCCESSOR_COPIES: [&str; 3] = [
+    crate::executor::run_log::RUN_LOG,
+    crate::executor::accounting::USAGE_ROWS,
+    super::snapshot::DEFINITION,
 ];
 
 pub(in crate::executor) async fn publish_rewind(
@@ -95,8 +95,13 @@ pub(in crate::executor) async fn publish_rewind(
     if &observed != expected {
         return Err(RESUME_CONFLICT.into());
     }
+    let scripts = super::scripts::saved_script_names(source)?;
+    let copies: Vec<_> = SUCCESSOR_COPIES
+        .into_iter()
+        .chain(scripts.iter().map(String::as_str))
+        .collect();
     match source
-        .publish_successor(snapshot.version(), keys, checkpoint, &SUCCESSOR_COPIES)
+        .publish_successor(snapshot.version(), keys, checkpoint, &copies)
         .await?
     {
         SuccessorWrite::Published(successor) => Ok(successor),
@@ -120,8 +125,8 @@ pub(super) fn publish_resume(
     let mut destination = snapshot.decode_object().map_err(|e| e.to_string())?;
     destination.extend(fields.clone());
     let bytes = serde_json::to_vec(&destination).map_err(|e| e.to_string())?;
-    super::MarkerSlot::FINISHED
-        .delete(store)
+    store
+        .delete_blob(crate::executor::gremlin::FINISHED)
         .map_err(|error| error.to_string())?;
     match store
         .replace_checkpoint(snapshot.version(), &bytes)
@@ -484,7 +489,10 @@ mod snapshot_tests {
             .replace_checkpoint(empty.version(), &serde_json::to_vec(&snapshot).unwrap())
             .unwrap();
         assert!(!snapshot_has_bail(store.as_ref(), &snapshot).unwrap());
-        let _obstruction = super::super::obstruct(&id, state::StoredObject::Diagnostic("1"));
+        let _obstruction = super::super::obstruct(
+            &id,
+            state::StoredObject::Blob(&super::super::stage_errors::name("1")),
+        );
         assert!(snapshot_has_bail(store.as_ref(), &snapshot).is_err());
     }
 

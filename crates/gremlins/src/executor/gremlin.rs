@@ -167,12 +167,13 @@ use crate::executor::chat_conversation::{
 use crate::executor::run::RunCompletion;
 #[cfg(test)]
 use crate::executor::state;
-use crate::executor::state::contracts::{
-    ArtifactRead, CheckpointWrite, MarkerSlot, StateError, StateStore,
-};
+use crate::executor::state::contracts::{ArtifactRead, CheckpointWrite, StateError, StateStore};
 use crate::executor::RunError;
 use crate::model_uri::ModelURI;
 use crate::schemas::bootstrap::Bootstrap;
+
+pub(in crate::executor) const FINISHED: &str = "finished";
+pub(in crate::executor) const CLOSED: &str = "closed";
 
 fn strict_checkpoint(store: &dyn StateStore) -> Result<Map<String, Value>, StateError> {
     store.read_checkpoint()?.decode_object()
@@ -995,8 +996,8 @@ impl Gremlin {
         store: &dyn StateStore,
         exit_code: i32,
     ) -> Result<(), StateError> {
-        if MarkerSlot::FINISHED
-            .try_exists(store)
+        if store
+            .try_exists(FINISHED)
             .map_err(|error| terminal_error("terminal publication preflight", error))?
         {
             return Err(StateError::Other(format!(
@@ -1015,8 +1016,8 @@ impl Gremlin {
             Ok::<_, StateError>(checkpoint_edit::Change::Write(()))
         })
         .map_err(|error| terminal_error("terminal state patch", error))?;
-        let published = MarkerSlot::FINISHED
-            .publish_if_absent(store, b"")
+        let published = store
+            .publish_blob_if_absent(FINISHED, b"")
             .map_err(|error| terminal_error("terminal marker publication", error))?;
         if !published {
             return Err(StateError::Other(
@@ -1170,7 +1171,7 @@ impl Gremlin {
 }
 
 fn is_finished(store: &dyn StateStore) -> bool {
-    MarkerSlot::FINISHED.exists(store)
+    store.exists(FINISHED)
 }
 
 fn stored_exit_code(store: &dyn StateStore) -> Option<i64> {
@@ -1239,8 +1240,10 @@ impl Gremlin {
     /// Successful recovery requires publication, not merely terminal fields.
     pub(in crate::executor) fn has_published_success(&self) -> bool {
         self.exit_code() == Some(0)
-            && MarkerSlot::FINISHED
-                .read(self.state.as_ref())
+            && self
+                .state
+                .as_ref()
+                .read_blob(FINISHED)
                 .is_ok_and(|marker| marker.is_empty())
     }
 
@@ -1309,8 +1312,9 @@ impl Gremlin {
 
     /// Admit relaunch on this retained backing.
     pub(in crate::executor) fn admit_relaunch(&mut self) -> Result<(), RunError> {
-        MarkerSlot::FINISHED
-            .delete(self.state.as_ref())
+        self.state
+            .as_ref()
+            .delete_blob(FINISHED)
             .map_err(RunError::State)
     }
 
@@ -1720,7 +1724,10 @@ mod tests {
             let (_sandbox, mut gremlin) = GremlinBuilder::new([]).random_id().build();
             let id = gremlin.id().clone();
             gremlin.install_registered_run_log();
-            let _fault = obstruct(id.as_str(), state::StoredObject::Log);
+            let _fault = obstruct(
+                id.as_str(),
+                state::StoredObject::Blob(crate::executor::run_log::RUN_LOG),
+            );
             crate::events::emit_corr_event(
                 &CorrId::new().with_run(id.as_str()),
                 EventKind::info("pending display record"),
@@ -1790,7 +1797,6 @@ mod tests {
 
     #[tokio::test]
     async fn open_log_and_finished_read_the_store() {
-        use crate::executor::state::contracts::AppendSlot;
         use std::io::{Read, Seek, SeekFrom};
 
         let sandbox = Sandbox::new();
@@ -1798,8 +1804,10 @@ mod tests {
         let view = GremlinView::from("gr-log-reader").unwrap();
         assert_eq!(view.id().as_str(), "gr-log-reader");
         assert!(view.open_log().unwrap().is_none());
-        let mut writer = AppendSlot::RUN_LOG
-            .append(gremlin.state.as_ref())
+        let mut writer = gremlin
+            .state
+            .as_ref()
+            .append_stream(crate::executor::run_log::RUN_LOG)
             .await
             .unwrap();
         writer.write(b"first\nsecond\n").await.unwrap();
@@ -2411,7 +2419,7 @@ mod tests {
             .await
             .unwrap();
         assert_ne!(child.scratchpad.path(), parent.scratchpad.path());
-        state::assert_definition_mirror_present(child.state.as_ref(), true);
+        state::assert_definition_mirror_present(child.state.as_ref(), snapshot::DEFINITION, true);
 
         let child_artifact_display = child.status_view().artifact_dir().display().to_string();
         assert_ne!(
@@ -2531,7 +2539,7 @@ mod tests {
         assert!(!fx.workdir.exists(), "workspace should be gone");
         assert!(state_exists(fx.state.as_ref()), "state should remain");
         assert!(
-            MarkerSlot::CLOSED.exists(fx.state.as_ref()),
+            fx.state.as_ref().exists(CLOSED),
             "closed marker should be present"
         );
     }
@@ -2769,7 +2777,11 @@ mod tests {
         let fx = git_fixture!();
         let mut gremlin =
             init_definition(&fx, "gr-native-ok", &nested_definition(true), true).unwrap();
-        state::assert_definition_mirror_present(gremlin.state.as_ref(), false);
+        state::assert_definition_mirror_present(
+            gremlin.state.as_ref(),
+            snapshot::DEFINITION,
+            false,
+        );
         gremlin.init_runtime(None).await.unwrap();
         native_check(&mut gremlin).await;
     }
@@ -2791,7 +2803,7 @@ mod tests {
             nested_definition(true),
         )
         .await;
-        state::assert_definition_mirror_present(child.state.as_ref(), false);
+        state::assert_definition_mirror_present(child.state.as_ref(), snapshot::DEFINITION, false);
         child.init_runtime(None).await.unwrap();
         let verdict = native_check(&mut child)
             .await

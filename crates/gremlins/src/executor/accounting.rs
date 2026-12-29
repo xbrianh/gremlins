@@ -11,6 +11,9 @@ use super::run_log::RunLog;
 use super::state::contracts::{StateError, StateStore};
 
 pub(super) mod journal;
+#[cfg(any(test, feature = "store-test-support"))]
+pub(in crate::executor) use journal::USAGE_CHECKPOINT;
+pub(in crate::executor) use journal::USAGE_ROWS;
 mod ledger;
 pub(super) mod projection;
 pub use ledger::UsageLedger;

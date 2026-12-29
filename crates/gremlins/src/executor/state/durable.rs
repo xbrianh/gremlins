@@ -274,8 +274,8 @@ pub(crate) fn write_first_entry_record(id: &str, record: &Map<String, Value>) {
 }
 
 #[cfg(feature = "store-test-support")]
-pub(crate) fn write_first_entry_finished_marker(id: &str) {
-    super::marker_fixture::write_finished_marker(&attempt_dir_path(id, 1)).unwrap();
+pub(crate) fn write_first_entry_finished_marker(id: &str, name: &str) {
+    super::marker_fixture::write_finished_marker(&attempt_dir_path(id, 1), name).unwrap();
 }
 
 /// Strip a trailing `-NNNN` attempt suffix from a state directory name.

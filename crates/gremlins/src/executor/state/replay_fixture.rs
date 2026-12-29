@@ -1,44 +1,46 @@
 //! Opaque physical interventions for cross-crate replay fixtures.
 use std::{fs, io::Write, path::PathBuf};
 
-use super::{attempt_dir_path, contracts::RUN_LOG_BLOB, validate_namespace_key};
+use super::{attempt_dir_path, validate_namespace_key};
 
 /// Authority over only one fixture's operational log and completion marker.
 pub struct ReplayLog {
     directory: PathBuf,
+    log_name: String,
+    finished_name: String,
 }
 
 impl ReplayLog {
     pub fn write(&self, bytes: &[u8]) {
-        fs::write(self.directory.join(RUN_LOG_BLOB), bytes).unwrap();
+        fs::write(self.directory.join(&self.log_name), bytes).unwrap();
     }
 
     pub fn byte_len(&self) -> u64 {
-        fs::metadata(self.directory.join(RUN_LOG_BLOB))
+        fs::metadata(self.directory.join(&self.log_name))
             .unwrap()
             .len()
     }
 
     pub fn exists(&self) -> bool {
-        self.directory.join(RUN_LOG_BLOB).exists()
+        self.directory.join(&self.log_name).exists()
     }
 
     pub fn remove(&self) {
-        fs::remove_file(self.directory.join(RUN_LOG_BLOB)).unwrap();
+        fs::remove_file(self.directory.join(&self.log_name)).unwrap();
     }
 
     pub fn obstruct(&self) {
-        fs::create_dir(self.directory.join(RUN_LOG_BLOB)).unwrap();
+        fs::create_dir(self.directory.join(&self.log_name)).unwrap();
     }
 
     pub fn finish(&self) {
-        super::marker_fixture::write_finished_marker(&self.directory).unwrap();
+        super::marker_fixture::write_finished_marker(&self.directory, &self.finished_name).unwrap();
     }
 
     pub fn append_existing(&self) -> impl Write {
         fs::OpenOptions::new()
             .append(true)
-            .open(self.directory.join(RUN_LOG_BLOB))
+            .open(self.directory.join(&self.log_name))
             .unwrap()
     }
 
@@ -46,7 +48,7 @@ impl ReplayLog {
         fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(self.directory.join(RUN_LOG_BLOB))
+            .open(self.directory.join(&self.log_name))
             .unwrap()
     }
 }
@@ -66,8 +68,8 @@ impl ReplayCleanup {
     }
 }
 
-pub(crate) fn seed(id: &str, checkpoint: &[u8]) -> ReplayLog {
-    let log = capture(id);
+pub(crate) fn seed(id: &str, log_name: &str, finished_name: &str, checkpoint: &[u8]) -> ReplayLog {
+    let log = capture(id, log_name, finished_name);
     fs::create_dir_all(&log.directory).unwrap();
     fs::write(log.directory.join("state.json"), checkpoint).unwrap();
     log
@@ -82,20 +84,27 @@ pub(crate) fn require_sandbox() {
     );
 }
 
-fn capture(id: &str) -> ReplayLog {
+fn capture(id: &str, log_name: &str, finished_name: &str) -> ReplayLog {
     require_sandbox();
     validate_namespace_key(id).unwrap();
     ReplayLog {
         directory: std::path::absolute(attempt_dir_path(id, 1)).unwrap(),
+        log_name: log_name.to_owned(),
+        finished_name: finished_name.to_owned(),
     }
 }
 
-pub(crate) fn capture_reconnect() -> ReplayLog {
-    capture("gr-reconnect")
+pub(crate) fn capture_reconnect(log_name: &str, finished_name: &str) -> ReplayLog {
+    capture("gr-reconnect", log_name, finished_name)
 }
 
-fn disposable(id: &str, checkpoint: &[u8]) -> (ReplayLog, ReplayCleanup) {
-    let log = seed(id, checkpoint);
+fn disposable(
+    id: &str,
+    log_name: &str,
+    finished_name: &str,
+    checkpoint: &[u8],
+) -> (ReplayLog, ReplayCleanup) {
+    let log = seed(id, log_name, finished_name, checkpoint);
     let cleanup = ReplayCleanup {
         directory: log.directory.clone(),
         reservation: None,
@@ -103,12 +112,20 @@ fn disposable(id: &str, checkpoint: &[u8]) -> (ReplayLog, ReplayCleanup) {
     (log, cleanup)
 }
 
-pub(crate) fn seed_deleted(checkpoint: &[u8]) -> (ReplayLog, ReplayCleanup) {
-    disposable("gr-deleted", checkpoint)
+pub(crate) fn seed_deleted(
+    log_name: &str,
+    finished_name: &str,
+    checkpoint: &[u8],
+) -> (ReplayLog, ReplayCleanup) {
+    disposable("gr-deleted", log_name, finished_name, checkpoint)
 }
 
-pub(crate) fn seed_replay_run(checkpoint: &[u8]) -> (ReplayLog, ReplayCleanup) {
-    disposable("gr-replay-test", checkpoint)
+pub(crate) fn seed_replay_run(
+    log_name: &str,
+    finished_name: &str,
+    checkpoint: &[u8],
+) -> (ReplayLog, ReplayCleanup) {
+    disposable("gr-replay-test", log_name, finished_name, checkpoint)
 }
 
 pub(crate) fn reserve_arrival() -> (String, ReplayReservation) {
@@ -179,10 +196,10 @@ impl RunReplayLog {
     }
 }
 
-pub(crate) fn capture_run(id: &str) -> RunReplayLog {
+pub(crate) fn capture_run(id: &str, log_name: &str) -> RunReplayLog {
     require_sandbox();
     validate_namespace_key(id).unwrap();
     RunReplayLog {
-        log: std::path::absolute(attempt_dir_path(id, 1).join(RUN_LOG_BLOB)).unwrap(),
+        log: std::path::absolute(attempt_dir_path(id, 1).join(log_name)).unwrap(),
     }
 }

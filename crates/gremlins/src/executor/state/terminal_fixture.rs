@@ -9,22 +9,21 @@ use std::sync::{
 
 use tokio::sync::Notify;
 
-use super::contracts::FINISHED_MARKER;
-
 /// Observe terminal publication of attempt `key`.
-pub(in crate::executor) fn observe_terminal(key: &str) -> TerminalObservation {
-    register(key, false)
+pub(in crate::executor) fn observe_terminal(key: &str, marker: &str) -> TerminalObservation {
+    register(key, marker, false)
 }
 
 /// Hold each command-log close of attempt `key` until the test releases it.
-pub(in crate::executor) fn gate_command_close(key: &str) -> TerminalObservation {
-    register(key, true)
+pub(in crate::executor) fn gate_command_close(key: &str, marker: &str) -> TerminalObservation {
+    register(key, marker, true)
 }
 
-fn register(key: &str, gate: bool) -> TerminalObservation {
+fn register(key: &str, marker: &str, gate: bool) -> TerminalObservation {
     let directory = super::namespace::location(key);
     let state = Arc::new(TerminalState {
         gate,
+        marker: marker.to_owned(),
         marker_attempts: AtomicUsize::new(0),
         pid: AtomicUsize::new(0),
         closing: Notify::new(),
@@ -49,6 +48,7 @@ fn register(key: &str, gate: bool) -> TerminalObservation {
 
 struct TerminalState {
     gate: bool,
+    marker: String,
     marker_attempts: AtomicUsize,
     pid: AtomicUsize,
     closing: Notify,
@@ -139,8 +139,8 @@ impl TerminalState {
 }
 
 pub(super) fn observe_publication(root: &Path, name: &str) {
-    if name == FINISHED_MARKER {
-        if let Some(state) = observation(root) {
+    if let Some(state) = observation(root) {
+        if name == state.marker {
             state.marker_attempts.fetch_add(1, Ordering::SeqCst);
         }
     }

@@ -1,6 +1,8 @@
 use super::*;
 use crate::events::{emit_corr_event, init_bus, CorrId, EventKind, Recv, SubscriberRegistration};
+use crate::executor::run_log::RUN_LOG;
 use crate::executor::state;
+use crate::executor::state::contracts::StateStore;
 use crate::executor::test_harness::GremlinBuilder;
 
 #[tokio::test]
@@ -268,8 +270,9 @@ async fn writer_records_nonusage_events_with_dispatch_metadata_and_dot_descendan
     }
     assert!(persistence_flags.next().is_none(), "missing dispatches");
     let content = String::from_utf8(
-        state::contracts::AppendSlot::RUN_LOG
-            .read(store.as_ref(), 0..u64::MAX)
+        store
+            .as_ref()
+            .read_stream(RUN_LOG, 0..u64::MAX)
             .unwrap()
             .bytes,
     )
@@ -373,8 +376,9 @@ async fn independent_writers_persist_self_and_dot_descendants_once_without_relay
 
     for (level, store) in stores.iter().enumerate() {
         let content = String::from_utf8(
-            state::contracts::AppendSlot::RUN_LOG
-                .read(store.as_ref(), 0..u64::MAX)
+            store
+                .as_ref()
+                .read_stream(RUN_LOG, 0..u64::MAX)
                 .unwrap()
                 .bytes,
         )

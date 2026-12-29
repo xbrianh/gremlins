@@ -2,7 +2,7 @@
 use serde_json::{Map, Value};
 
 use crate::executor::state::contracts::{
-    CheckpointAppend, CheckpointSnapshot, ReservedStream, StateError, StateStore,
+    CheckpointAppend, CheckpointSnapshot, StateError, StateStore, HISTORY_STREAM,
 };
 
 const CHECKPOINT: &str = "progress_history_bytes";
@@ -19,7 +19,7 @@ pub(in crate::executor) fn prepare(
     };
     let mut bytes = serde_json::to_vec(entry)?;
     bytes.push(b'\n');
-    let append = CheckpointAppend::new(ReservedStream::JOURNAL, committed, bytes);
+    let append = CheckpointAppend::new(committed, bytes);
     state.insert(CHECKPOINT.into(), append.checked_end()?.into());
     Ok(append)
 }
@@ -42,7 +42,8 @@ pub(in crate::executor) fn read_planning_pair(
     let snapshot = store.read_checkpoint()?;
     let mut state = snapshot.decode_object()?;
     let bytes = match replay_boundary(&state)? {
-        Some(end) => ReservedStream::JOURNAL.read_prefix(store, end)?,
+        Some(0) => Vec::new(),
+        Some(end) => store.read_stream(HISTORY_STREAM, 0..end)?.bytes,
         None => Vec::new(),
     };
     materialize_bytes(&mut state, &bytes)?;
@@ -64,7 +65,10 @@ pub(in crate::executor) fn materialize(
         return Ok(state);
     }
     let bytes = replay_boundary(&state).and_then(|boundary| match boundary {
-        Some(end) => ReservedStream::JOURNAL.read_prefix(store, end),
+        Some(0) => Ok(Vec::new()),
+        Some(end) => store
+            .read_stream(HISTORY_STREAM, 0..end)
+            .map(|chunk| chunk.bytes),
         None => Ok(Vec::new()),
     });
     if bytes

@@ -1,12 +1,17 @@
-use std::path::Path;
+use std::path::{Component, Path};
 use std::sync::Arc;
 
 use super::Gremlin;
 use crate::config;
 use crate::definition::StaticDefinition;
-use crate::executor::state::contracts::StateStore;
-use crate::executor::state::SavedEntry;
+use crate::executor::state::contracts::{StateError, StateStore};
 use crate::executor::RunError;
+
+const SAVED_PREFIX: &str = "bin/";
+
+pub(super) fn saved_script_names(store: &dyn StateStore) -> Result<Vec<String>, StateError> {
+    store.list_blobs(SAVED_PREFIX)
+}
 
 pub(super) fn save_scripts(path: &Path, store: &dyn StateStore) -> Result<(), RunError> {
     let root = StaticDefinition::overlay_for(path).join("bin");
@@ -41,7 +46,8 @@ fn save_directory(root: &Path, directory: &Path, store: &dyn StateStore) -> Resu
             let relative = relative
                 .to_str()
                 .ok_or_else(|| path_error(&path, "non-UTF-8 path"))?;
-            if !SavedEntry::publish_if_absent(store, relative, &bytes)
+            if !store
+                .publish_blob_if_absent(&format!("{SAVED_PREFIX}{relative}"), &bytes)
                 .map_err(|e| path_error(&path, e))?
             {
                 return Err(path_error(&path, "blob already exists"));
@@ -93,16 +99,29 @@ fn write_scripts(store: &dyn StateStore) -> Result<Arc<tempfile::TempDir>, RunEr
     let directory = tempfile::Builder::new()
         .prefix("gremlins-bin-")
         .tempdir_in(root)?;
-    for entry in SavedEntry::list(store)? {
-        let relative = entry
-            .relative()
+    for entry in saved_script_names(store)? {
+        let relative = relative_script(&entry)
             .map_err(|error| RunError::Message(format!("scripts {error}")))?;
         let path = directory.path().join(relative);
         std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| path_error(&path, e))?;
-        std::fs::write(&path, entry.read(store)?).map_err(|e| path_error(&path, e))?;
+        std::fs::write(&path, store.read_blob(&entry)?).map_err(|e| path_error(&path, e))?;
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
             .map_err(|e| path_error(&path, e))?;
     }
     Ok(Arc::new(directory))
+}
+
+fn relative_script(name: &str) -> Result<&Path, String> {
+    let original = Path::new(name);
+    let relative = original
+        .strip_prefix(SAVED_PREFIX.trim_end_matches('/'))
+        .map_err(|error| format!("{}: {error}", original.display()))?;
+    if relative
+        .components()
+        .any(|component| !matches!(component, Component::Normal(_)))
+    {
+        return Err(format!("{}: invalid script path", original.display()));
+    }
+    Ok(relative)
 }

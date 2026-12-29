@@ -1,7 +1,7 @@
 //! Logical scenarios independently reopening selected disk successors.
 use serde_json::{Map, Value};
 
-use super::{discovery, materialize_history, ArtifactReader, MarkerSlot, ACTIVE_INVOCATIONS};
+use super::{discovery, materialize_history, ArtifactReader, ACTIVE_INVOCATIONS};
 use crate::artifacts::uri::Uri;
 use crate::executor::state;
 use crate::executor::state::contracts::{self, ArtifactRead, CheckpointWrite, StateStore};
@@ -50,8 +50,9 @@ fn failed_self_copy_preserves_source_through_state_store() {
                     .expect("seed terminal checkpoint"),
                 CheckpointWrite::Applied
             );
-            assert!(MarkerSlot::FINISHED
-                .publish_if_absent(store.as_ref(), b"")
+            assert!(store
+                .as_ref()
+                .publish_blob_if_absent(crate::executor::gremlin::FINISHED, b"")
                 .unwrap());
             let before = materialize_history(store.as_ref()).unwrap();
             let blobs = blob_image(store.as_ref());

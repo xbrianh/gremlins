@@ -33,13 +33,13 @@ pub(in crate::executor) fn status_query_fixture(
 
 #[cfg(test)]
 impl QueryDiskEvidence {
-    pub(in crate::executor) fn write_finished(&self) {
-        super::marker_fixture::write_finished_bytes(&self.directory, b"").unwrap();
+    pub(in crate::executor) fn write_finished(&self, name: &str) {
+        super::marker_fixture::write_finished_bytes(&self.directory, name, b"").unwrap();
     }
 
     #[cfg(unix)]
-    pub(in crate::executor) fn obstruct_finished_lookup(&self) {
-        super::marker_fixture::self_referential_finished_symlink(&self.directory);
+    pub(in crate::executor) fn obstruct_finished_lookup(&self, name: &str) {
+        super::marker_fixture::self_referential_finished_symlink(&self.directory, name);
     }
 
     pub(in crate::executor) fn checkpoint_bytes(&self) -> Vec<u8> {
@@ -56,7 +56,7 @@ impl QueryDiskEvidence {
         }
     }
 
-    pub(in crate::executor) fn write_closed(&self) {
-        super::marker_fixture::write_closed(&self.directory).unwrap();
+    pub(in crate::executor) fn write_closed(&self, name: &str) {
+        super::marker_fixture::write_closed(&self.directory, name).unwrap();
     }
 }

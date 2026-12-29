@@ -632,8 +632,10 @@ impl Gremlin {
         let observation = super::Attempt::select(self.id());
         self.assert_attempt(&observation);
         observation.assert_first_attempt();
-        let mut log = state::contracts::AppendSlot::RUN_LOG
-            .append(self.state.as_ref())
+        let mut log = self
+            .state
+            .as_ref()
+            .append_stream(crate::executor::run_log::RUN_LOG)
             .await
             .unwrap();
         log.write(b"persisted log\n").await.unwrap();

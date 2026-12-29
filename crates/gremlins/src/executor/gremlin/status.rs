@@ -8,7 +8,7 @@ use super::{projection, str_field, ACTIVE_INVOCATIONS};
 
 use crate::usage::RunUsage;
 
-use crate::executor::state::contracts::{AppendSlot, StateStore};
+use crate::executor::state::contracts::StateStore;
 
 mod process;
 
@@ -30,7 +30,10 @@ fn persisted_status(tree: &Map<String, Value>, finished_marker_absent: bool) -> 
 /// Probe failures and marker presence both retain running without checking the PID.
 fn classify(tree: &Map<String, Value>, store: &dyn StateStore) -> String {
     let absent = str_field(tree, "status") == "running"
-        && matches!(super::MarkerSlot::FINISHED.try_exists(store), Ok(false));
+        && matches!(
+            store.try_exists(crate::executor::gremlin::FINISHED),
+            Ok(false)
+        );
     persisted_status(tree, absent)
 }
 
@@ -147,7 +150,9 @@ impl GremlinStatus {
             tree,
             store.state_uri_display().into(),
             store.artifact_uri_display().into(),
-            AppendSlot::RUN_LOG.display(store).into(),
+            store
+                .blob_uri_display(crate::executor::run_log::RUN_LOG)
+                .into(),
             classify(tree, store),
             super::stage_errors::current(store),
         )
@@ -205,7 +210,9 @@ impl GremlinStatus {
             tree,
             store.state_uri_display().into(),
             store.artifact_uri_display().into(),
-            AppendSlot::RUN_LOG.display(store).into(),
+            store
+                .blob_uri_display(crate::executor::run_log::RUN_LOG)
+                .into(),
             "running".into(),
             super::stage_errors::current(store),
         )

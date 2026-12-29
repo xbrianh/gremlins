@@ -268,8 +268,10 @@ pub(crate) fn state_store(gremlin: &Gremlin) -> Arc<dyn StateStore + Send + Sync
 }
 
 pub(crate) fn usage_rows(gremlin: &Gremlin) -> Vec<serde_json::Value> {
-    let bytes = state::contracts::ReservedBlob::USAGE_ROWS
-        .read(gremlin.state.as_ref())
+    let bytes = gremlin
+        .state
+        .as_ref()
+        .read_blob(crate::executor::accounting::USAGE_ROWS)
         .unwrap();
     let text = String::from_utf8(bytes).unwrap();
     text.lines()
@@ -300,15 +302,15 @@ impl ResumeFixture {
 
     pub(in crate::executor) fn write_definition(&self, bytes: &[u8]) -> Result<(), StateError> {
         self.store
-            .delete_blob(crate::executor::state::contracts::DEFINITION_BLOB)?;
+            .delete_blob(crate::executor::gremlin::snapshot::DEFINITION)?;
         self.store
-            .publish_blob_if_absent(crate::executor::state::contracts::DEFINITION_BLOB, bytes)
+            .publish_blob_if_absent(crate::executor::gremlin::snapshot::DEFINITION, bytes)
             .map(drop)
     }
 
     pub(in crate::executor) fn read_definition(&self) -> Result<Vec<u8>, StateError> {
         self.store
-            .read_blob(crate::executor::state::contracts::DEFINITION_BLOB)
+            .read_blob(crate::executor::gremlin::snapshot::DEFINITION)
     }
 
     /// Whether the run can still be found by its ID.
@@ -336,14 +338,19 @@ impl ResumeFixture {
     }
 
     pub(in crate::executor) fn write_finished(&self, bytes: &[u8]) -> Result<(), StateError> {
-        super::MarkerSlot::FINISHED.delete(self.store.as_ref())?;
-        super::MarkerSlot::FINISHED
-            .publish_if_absent(self.store.as_ref(), bytes)
+        self.store
+            .as_ref()
+            .delete_blob(crate::executor::gremlin::FINISHED)?;
+        self.store
+            .as_ref()
+            .publish_blob_if_absent(crate::executor::gremlin::FINISHED, bytes)
             .map(drop)
     }
 
     pub(in crate::executor) fn read_finished(&self) -> Result<Vec<u8>, StateError> {
-        super::MarkerSlot::FINISHED.read(self.store.as_ref())
+        self.store
+            .as_ref()
+            .read_blob(crate::executor::gremlin::FINISHED)
     }
 
     pub(in crate::executor) fn write_diagnostic(
@@ -351,9 +358,9 @@ impl ResumeFixture {
         suffix: &str,
         bytes: &[u8],
     ) -> Result<(), StateError> {
-        let slot = state::DiagnosticSlot::new(suffix);
-        slot.delete(self.store.as_ref())?;
-        slot.publish_if_absent(self.store.as_ref(), bytes).map(drop)
+        let name = super::stage_errors::name(suffix);
+        self.store.delete_blob(&name)?;
+        self.store.publish_blob_if_absent(&name, bytes).map(drop)
     }
 
     /// The run's attempts, oldest first.

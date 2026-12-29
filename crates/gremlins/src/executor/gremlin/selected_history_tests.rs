@@ -3,14 +3,12 @@ use super::{
     publish_rewind, read_planning_state, snapshot,
 };
 use crate::executor::state;
-use crate::executor::state::contracts::{
-    CheckpointAppend, CheckpointWrite, ReservedStream, StateStore,
-};
+use crate::executor::state::contracts::{CheckpointAppend, CheckpointWrite, StateStore};
 use serde_json::{Map, Value};
 
 fn install_history_bytes(store: &dyn StateStore, checkpoint: &[u8], offset: u64, bytes: &[u8]) {
     let current = store.read_checkpoint().unwrap();
-    let append = CheckpointAppend::new(ReservedStream::JOURNAL, offset, bytes.to_vec());
+    let append = CheckpointAppend::new(offset, bytes.to_vec());
     store
         .replace_checkpoint_with_append(current.version(), checkpoint, &append)
         .unwrap();

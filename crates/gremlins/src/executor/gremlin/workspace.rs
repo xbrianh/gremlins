@@ -7,9 +7,12 @@ use serde_json::{Map, Value};
 use super::{system_env, Gremlin, GremlinId, WorkDir};
 use crate::core::proc::run_logged_commands;
 use crate::executor::state::contracts::{StateStore, StreamWriter};
-use crate::executor::state::WorkspaceAppend;
 use crate::executor::{vars, RunError};
 use crate::interpolation::{placeholder_keys, resolve_key};
+
+const COMMAND_LOGS: &str = "command_logs";
+const BOOTSTRAP_LOG: &str = "command_logs/bootstrap.log";
+const CLEAN_LOG: &str = "command_logs/clean.log";
 
 enum CommandLog<'a> {
     Exec(&'a str),
@@ -21,15 +24,34 @@ enum CommandLog<'a> {
 
 impl CommandLog<'_> {
     async fn open(self, store: &dyn StateStore) -> Option<Box<dyn StreamWriter>> {
-        let address = match self {
-            Self::Exec(stage) => WorkspaceAppend::exec(stage),
-            Self::Bootstrap => WorkspaceAppend::bootstrap(),
-            Self::Fork(child_key) => WorkspaceAppend::fork(child_key),
-            Self::Join(child_name) => WorkspaceAppend::join(child_name),
-            Self::Clean => WorkspaceAppend::clean(),
+        let name = match self {
+            Self::Exec(stage) => labeled_log("exec", stage),
+            Self::Bootstrap => BOOTSTRAP_LOG.into(),
+            Self::Fork(child_key) => labeled_log("fork", child_key),
+            Self::Join(child_name) => labeled_log("join", child_name),
+            Self::Clean => CLEAN_LOG.into(),
         };
-        address.append(store).await.ok()
+        store.append_stream(&name).await.ok()
     }
+}
+
+/// Escape every byte outside `[A-Za-z0-9_-]` as `%XX`, so distinct labels never
+/// share a log and no label forms a traversal.
+fn encode_label(label: &str) -> String {
+    use std::fmt::Write;
+    let mut encoded = String::with_capacity(label.len());
+    for byte in label.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-') {
+            encoded.push(byte as char);
+        } else {
+            write!(encoded, "%{byte:02X}").expect("format label byte");
+        }
+    }
+    encoded
+}
+
+fn labeled_log(kind: &str, label: &str) -> String {
+    format!("{COMMAND_LOGS}/{kind}-{}.log", encode_label(label))
 }
 
 /// Terminal child ownership, without execution or runtime capabilities.
@@ -496,7 +518,11 @@ impl WorkspaceTeardown {
     pub(super) async fn clean(self, remove_state_dir: bool) {
         // Mark closed before touching anything: a run that vanished without a
         // marker reads as a crash, not an intentional cleanup.
-        if let Err(error) = super::MarkerSlot::CLOSED.publish_if_absent(self.store.as_ref(), &[]) {
+        if let Err(error) = self
+            .store
+            .as_ref()
+            .publish_blob_if_absent(crate::executor::gremlin::CLOSED, &[])
+        {
             log::warn!("clean: could not touch closed marker: {error}");
         }
 
@@ -937,12 +963,11 @@ mod shell_tests {
     async fn test_run_shell_succeeds_when_log_dir_cannot_be_created() {
         let (_sandbox, worker) = GremlinBuilder::new([]).random_id().build();
         let pin = Attempt::select(worker.id().as_str());
+        let prepared = make_prepared("resilient", vec!["echo still-works"]);
         let obstruction = crate::executor::gremlin::obstruct(
             worker.id().as_str(),
-            crate::executor::state::StoredObject::CommandLogs,
+            crate::executor::state::StoredObject::Blob(&super::labeled_log("exec", &prepared.name)),
         );
-
-        let prepared = make_prepared("resilient", vec!["echo still-works"]);
         let writer = worker.exec_log_writer(&prepared.name).await;
         let result = run_shell(&prepared, writer).await.unwrap();
         assert!(result.output.contains("still-works"));
