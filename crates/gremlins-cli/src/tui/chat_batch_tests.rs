@@ -6,12 +6,10 @@ use ratatui::backend::TestBackend;
 #[test]
 fn queued_home_output_preserves_transcript_order() {
     let mut app = App::new("test-project".to_owned());
-    let original = app.session_chat_target();
     app.conversations.begin_session_chat_turn("current".into());
-    app.set_conversation_status(original, ConversationStatus::Running);
-    app.active_request = true;
     let mut live = LiveArea::with_backend(TestBackend::new(48, 10), 48, 10);
-    screen_app::sync_app_state(&mut live, &app);
+    live.bind_target(&app.selected_target);
+    live.set_target_active_request(&app.session_chat_target(), true);
     live.submit_prompt("catch up".into());
     let mut interrupt = SessionChatInterrupt::default();
     let (tx, mut rx) = mpsc::channel(256);
@@ -37,7 +35,7 @@ fn queued_home_output_preserves_transcript_order() {
     .unwrap();
 
     let mut pending = None;
-    while app.active_request {
+    while live.target_active_request(&app.selected_target) {
         let event = pending.take().unwrap_or_else(|| rx.try_recv().unwrap());
         match event {
             SessionEvent::Chat(_) => {
@@ -58,7 +56,8 @@ fn queued_home_output_preserves_transcript_order() {
     assert_eq!(app.session_chat_target(), Target::from_run("registered"));
     assert_eq!(app.conversations.session_chat_turn(), None);
     assert_eq!(
-        app.conversation_status(&app.session_chat_target()),
+        app.conversation_status(&app.session_chat_target(), |target| live
+            .target_active_request(target)),
         ConversationStatus::Idle
     );
     assert!(!live.target_has_current_turn(&app.session_chat_target()));

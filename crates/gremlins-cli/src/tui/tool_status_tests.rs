@@ -41,7 +41,18 @@ fn paint_event(path: DrawingPath, app: &mut App, live: &mut LiveArea<TestBackend
             .unwrap();
         }
         DrawingPath::Execution => {
-            super::render_execution_frame(live, &app.selected_target, &record);
+            {
+                let target = app.selected_target.clone();
+                apply_attachment_frame(
+                    app,
+                    live,
+                    &mut Attachment::default(),
+                    AttachmentFrame {
+                        target,
+                        value: record,
+                    },
+                );
+            };
         }
         DrawingPath::Watch => {
             live.runs_view_mut()
@@ -109,7 +120,7 @@ fn tool_status_is_painted_across_session_execution_and_inline_watch() {
             match path {
                 DrawingPath::SessionChat => {
                     app.conversations.begin_session_chat_turn("current".into());
-                    screen_app::sync_app_state(&mut live, &app);
+                    live.bind_target(&app.selected_target);
                     live.submit_prompt("check tool status".into());
                 }
                 DrawingPath::Execution => {

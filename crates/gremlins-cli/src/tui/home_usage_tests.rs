@@ -58,24 +58,18 @@ struct Home {
 impl Home {
     fn idle() -> Self {
         let app = App::new("test-project".to_owned());
-        let mut live = LiveArea::with_backend(TestBackend::new(120, 24), 120, 24);
-        screen_app::sync_app_state(&mut live, &app);
+        let live = LiveArea::with_backend(TestBackend::new(120, 24), 120, 24);
+
         Self { app, live }
     }
 
     fn id(&self) -> String {
-        self.app.chat_run_id.clone().unwrap()
+        self.app.chat_run_id().to_owned()
     }
 
-    fn snapshot(&mut self, usage: RunUsage, generation: u64) {
+    fn snapshot(&mut self, usage: RunUsage) {
         let row = listing(&self.id(), usage);
-        assert!(store_queries::reconcile_store_snapshot(
-            &mut self.app,
-            generation,
-            generation,
-            &[row],
-        )
-        .is_empty());
+        assert!(store_queries::reconcile_store_snapshot(&mut self.app, &[row]).is_empty());
     }
 
     fn rendered(&mut self) -> String {
@@ -112,9 +106,9 @@ fn idle_home_saved_usage_does_not_change_the_rendered_frame() {
     }
     home.app.replace_input("idle composer draft");
     // Keep the listing/status metadata identical across the accounting update.
-    home.snapshot(RunUsage::default(), 0);
+    home.snapshot(RunUsage::default());
     let idle_frame = home.rendered();
-    home.snapshot(cumulative_usage(), 1);
+    home.snapshot(cumulative_usage());
     for _ in 0..2 {
         let rendered = home.rendered();
         assert_eq!(rendered, idle_frame);

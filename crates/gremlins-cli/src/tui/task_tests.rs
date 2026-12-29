@@ -61,10 +61,11 @@ fn before(rows: &str, first: &str, second: &str) {
 impl Harness {
     fn new(session: bool, parent: Option<&'static str>, key: &'static str) -> Self {
         let mut app = App::new("test-project".to_owned());
+        app.set_chat_run_id("session".into());
         app.conversations.begin_session_chat_turn("turn".into());
         let target = app.session_chat_target();
         let mut live = LiveArea::with_backend(TestBackend::new(160, 80), 160, 80);
-        screen_app::sync_app_state(&mut live, &app);
+        screen_app::select_conversation(&mut live, &mut app, target.clone());
         live.with_target_transcript(&target, |t, _| {
             t.submit_prompt("outer-prompt".into());
             t.push_response("outer-draft");
@@ -95,7 +96,18 @@ impl Harness {
             apply_routed_chat_event(app, live, &mut interrupt, event, turn, None, context).unwrap();
         } else {
             let frame = json!({"ts":1,"seq":1,"corr_id":owner.to_string(),"model":model,"task_kind":kind,"event":event});
-            render_execution_frame(&mut self.live, &self.target, &frame);
+            {
+                let target = self.target.clone();
+                apply_attachment_frame(
+                    &mut self.app,
+                    &mut self.live,
+                    &mut Attachment::default(),
+                    AttachmentFrame {
+                        target,
+                        value: frame,
+                    },
+                );
+            };
         }
     }
     fn task(&mut self, kind: Option<&str>, model: Option<&str>, event: Value) {

@@ -345,7 +345,7 @@ fn assert_row(app: &App, key: &RowKey, status: Status, seconds: i64, duration: &
     let tree = app.watch_tree.as_ref().unwrap();
     let index = tree.rows.iter().position(|row| &row.key == key).unwrap();
     assert_eq!(tree.rows[index].status, status, "{key:?}");
-    let mut context = screen_app::render_context(app, "0");
+    let mut context = screen_app::render_context(app, "0", None, |_| false);
     context.watch_tree = Some(tree);
     context.now = chrono::DateTime::from_timestamp_millis(BASE + seconds * 1000).unwrap();
     let area = Rect::new(0, 0, 180, tree.rows.len() as u16 + 1);
@@ -607,7 +607,6 @@ impl Coordinator {
             &self.session,
             &mut self.follow,
             &self.store_tx,
-            &mut false,
             &mut self.status_reads,
             &mut self.seeds,
         );
@@ -643,7 +642,12 @@ impl Coordinator {
 
     fn assert_totals(&self, tokens: u64) {
         let tree = self.app.watch_tree.as_ref().unwrap();
-        let context = screen_app::render_context(&self.app, "0");
+        let context = screen_app::render_context(
+            &self.app,
+            "0",
+            self.live.target_chat_model(&self.app.selected_target),
+            |target| self.live.target_active_request(target),
+        );
         let area = Rect::new(0, 0, 180, tree.rows.len() as u16 + 1);
         let mut buffer = Buffer::empty(area);
         stage_tree::view::render(area, &mut buffer, &context);

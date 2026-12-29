@@ -9,11 +9,7 @@ mod conversations;
 pub(super) mod lifecycle;
 
 const PENDING_SESSION_ID: &str = "tui-session-pending";
-#[cfg(test)]
-pub use super::render_context::LiveExecution;
 pub use super::render_context::{ActiveRun, ConversationStatus, Target};
-#[cfg(test)]
-use crate::daemon_client::Execution;
 pub(crate) use conversations::{ComposerAction, Conversations, Receipt};
 
 use crate::tui::completion::{self, CompletionState, SkillEntry};
@@ -85,16 +81,10 @@ pub struct App {
     pub live_executions: lifecycle::LiveExecutions,
     /// Cached project name for the info bar.
     pub project_name: String,
-    /// Display-only cache of the active chat gremlin's model, populated by
-    /// the daemon's `chat_model` op. The daemon owns the ground truth.
-    pub chat_model: Option<String>,
-    /// Whether a chat request is currently in-flight (guards against concurrent submissions).
-    pub active_request: bool,
     /// Whether `/clear` is currently recreating the session. Guards against
     /// submitting a prompt (or starting a second reset) before the
     /// replacement session socket is installed.
     pub session_recreating: bool,
-    pub chat_run_id: Option<String>,
     pub retained_chat_usage: Option<gremlins::executor::gremlin::RunUsage>,
     /// Active screen. Chat is the default; the other variants are full-screen
     /// views entered from slash commands and dismissed with `Esc`.
@@ -197,10 +187,7 @@ impl App {
             background: super::background::BackgroundState::default(),
             live_executions: HashMap::new(),
             project_name,
-            chat_model: None,
-            active_request: false,
             session_recreating: false,
-            chat_run_id: Some(PENDING_SESSION_ID.to_owned()),
             retained_chat_usage: None,
             screen: Screen::Chat,
             selected_target: Target::from_run(PENDING_SESSION_ID),
@@ -233,14 +220,13 @@ impl App {
 
     /// Install a new session identity, retiring the previous session's ownership.
     pub fn set_chat_run_id(&mut self, run_id: String) {
-        let changed = self.chat_run_id.as_deref() != Some(&run_id);
+        let changed = self.chat_run_id() != run_id;
         if changed {
             self.background.reset();
             self.retained_chat_usage = None;
         }
         self.conversations
-            .set_session_chat_target(Target::from_run(run_id.clone()));
-        self.chat_run_id = Some(run_id);
+            .set_session_chat_target(Target::from_run(run_id));
     }
 
     /// Install an authoritative enqueue identity without retiring the acknowledged turn.
@@ -252,9 +238,6 @@ impl App {
         }
         self.retained_chat_usage = None;
         self.background.reset();
-        let status = self.conversation_status(&old);
-        self.conversation_statuses.remove(&old);
-        self.conversation_statuses.insert(new.clone(), status);
         if self.selected_target == old {
             if let Some((input, cursor)) = self.parked_inputs.remove(&new) {
                 self.input = input;
@@ -266,32 +249,46 @@ impl App {
                 self.parked_inputs.entry(new.clone()).or_insert(draft);
             }
         }
-        if self.watch_selection.as_deref() == self.chat_run_id.as_deref() {
+        if self.watch_selection.as_deref() == Some(self.chat_run_id()) {
             self.watch_selection = Some(run_id.clone());
         }
-        self.chat_run_id = Some(run_id);
         self.conversations.migrate_session_chat_target(new);
     }
 
-    pub fn set_conversation_status(&mut self, target: Target, status: ConversationStatus) {
-        self.conversation_statuses.insert(target, status);
+    pub fn chat_run_id(&self) -> &str {
+        self.conversations
+            .session_chat_target()
+            .run()
+            .expect("session chat is a run")
     }
 
-    pub fn conversation_status(&self, target: &Target) -> ConversationStatus {
+    pub fn set_conversation_status(&mut self, target: Target, status: ConversationStatus) {
+        if !self.is_session_chat(&target) {
+            self.conversation_statuses.insert(target, status);
+        }
+    }
+
+    pub fn conversation_status(
+        &self,
+        target: &Target,
+        active_request: impl FnOnce(&Target) -> bool,
+    ) -> ConversationStatus {
+        if self.is_session_chat(target) {
+            if active_request(target) {
+                ConversationStatus::Running
+            } else {
+                ConversationStatus::Idle
+            }
+        } else {
+            self.execution_status(target)
+        }
+    }
+
+    pub fn execution_status(&self, target: &Target) -> ConversationStatus {
         self.conversation_statuses
             .get(target)
             .copied()
-            .unwrap_or_else(|| {
-                if self.is_session_chat(target) {
-                    if self.is_session_chat(&self.selected_target) && self.active_request {
-                        ConversationStatus::Running
-                    } else {
-                        ConversationStatus::Idle
-                    }
-                } else {
-                    ConversationStatus::ReadOnly
-                }
-            })
+            .unwrap_or(ConversationStatus::ReadOnly)
     }
 
     pub fn replace_input(&mut self, text: &str) {
@@ -356,7 +353,7 @@ impl App {
     }
 
     pub(crate) fn run_with_retained_usage(&mut self, id: &str) -> &mut ActiveRun {
-        let retained = (self.chat_run_id.as_deref() == Some(id))
+        let retained = (self.chat_run_id() == id)
             .then_some(self.retained_chat_usage.as_ref())
             .flatten();
         self.active_runs.entry(id.to_owned()).or_insert_with(|| {
@@ -407,7 +404,7 @@ impl App {
     /// Update state when a run starts. If a placeholder was already inserted
     /// by an early `TokenUsage` event, merge into it instead of overwriting.
     pub fn on_run_started(&mut self, id: String, definition: String, stage: String) {
-        if self.chat_run_id.as_deref() == Some(&id) && self.retained_chat_usage.is_some() {
+        if self.chat_run_id() == id && self.retained_chat_usage.is_some() {
             self.run_with_retained_usage(&id);
         }
         use std::collections::hash_map::Entry;
@@ -464,7 +461,7 @@ impl App {
     /// Remove a run from the watch table entirely (the gremlin was rm'd).
     pub fn on_run_removed(&mut self, id: &str) {
         if let Some(run) = self.active_runs.remove(id) {
-            if self.chat_run_id.as_deref() == Some(id) {
+            if self.chat_run_id() == id {
                 self.retained_chat_usage = Some(gremlins::executor::gremlin::RunUsage {
                     revision: run.usage_revision.unwrap_or(0),
                     prompt_tokens: run.prompt_tokens,
@@ -504,7 +501,7 @@ impl App {
         last_prompt_tokens: Option<u64>,
         last_cached_input_tokens: Option<u64>,
     ) {
-        if self.chat_run_id.as_deref() == Some(&id) && self.retained_chat_usage.is_some() {
+        if self.chat_run_id() == id && self.retained_chat_usage.is_some() {
             self.run_with_retained_usage(&id);
         }
         use std::collections::hash_map::Entry;
@@ -577,10 +574,9 @@ impl App {
     /// running, so the table never points at nothing.
     pub fn watch_ids(&self) -> Vec<String> {
         let mut ids: Vec<String> = self.active_runs.keys().cloned().collect();
-        if let Some(id) = &self.chat_run_id {
-            if !self.active_runs.contains_key(id) {
-                ids.push(id.clone());
-            }
+        let id = self.chat_run_id();
+        if !self.active_runs.contains_key(id) {
+            ids.push(id.to_owned());
         }
         // Sort by status before building the tree, so roots and siblings
         // retain running-first, then name order regardless of HashMap order.
@@ -620,7 +616,7 @@ impl App {
     fn live_owner<'a>(&self, source: &'a str) -> Option<&'a str> {
         nearest_listed_run(
             source,
-            |id| self.active_runs.contains_key(id) || self.chat_run_id.as_deref() == Some(id),
+            |id| self.active_runs.contains_key(id) || self.chat_run_id() == id,
             true,
         )
     }
@@ -646,7 +642,7 @@ impl App {
 
     pub fn watch_run_id<'a>(&self, id: &'a str) -> Option<&'a str> {
         (self.active_runs.contains_key(id)
-            || self.chat_run_id.as_deref() == Some(id)
+            || self.chat_run_id() == id
             || self.is_temporary_source(id))
         .then_some(id)
     }
@@ -1187,6 +1183,9 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    use crate::daemon_client::Execution;
+    use crate::tui::screen::LiveArea;
+    use ratatui::backend::TestBackend;
     #[test]
     fn hidden_tooltip_stays_hidden_until_command_word_changes() {
         let mut app = super::App::new("test-project".to_owned());
@@ -1403,8 +1402,6 @@ mod tests {
         listing.view.usage.revision = 1;
         let removed = crate::tui::store_queries::reconcile_store_snapshot(
             &mut app,
-            1,
-            1,
             std::slice::from_ref(&listing),
         );
         assert!(removed.is_empty());
@@ -1535,7 +1532,7 @@ mod tests {
         let invocation = Target::invocation("chat", "agent", "turn");
         assert!(!app.is_session_chat(&invocation));
         assert_eq!(
-            app.conversation_status(&invocation),
+            app.execution_status(&invocation),
             ConversationStatus::ReadOnly
         );
         app.select_composer(invocation.clone());
@@ -1556,37 +1553,53 @@ mod tests {
         let mut app = App::new("test-project".to_owned());
         let a = Target::from_run("a");
         let b = Target::invocation("b", "exec", "original");
-        assert_eq!(app.conversation_status(&a), Status::ReadOnly);
+        assert_eq!(app.execution_status(&a), Status::ReadOnly);
         app.set_conversation_status(a.clone(), Status::Paused);
         app.set_conversation_status(b.clone(), Status::Running);
         app.select_composer(a.clone());
-        assert_eq!(app.conversation_status(&a), Status::Paused);
+        assert_eq!(app.execution_status(&a), Status::Paused);
         app.select_composer(b.clone());
         app.set_conversation_status(a.clone(), Status::Ended);
-        assert_eq!(app.conversation_status(&b), Status::Running);
+        assert_eq!(app.execution_status(&b), Status::Running);
         app.select_composer(a.clone());
-        assert_eq!(app.conversation_status(&a), Status::Ended);
+        assert_eq!(app.execution_status(&a), Status::Ended);
         assert_eq!(
-            app.conversation_status(&app.session_chat_target()),
+            app.conversation_status(&app.session_chat_target(), |_| false),
             Status::Idle
         );
     }
 
     #[test]
-    fn session_chat_status_defaults_to_request_state_and_accepts_explicit_updates() {
+    fn session_chat_status_follows_request_state_while_parked() {
         use super::{App, ConversationStatus as Status, Target};
         let mut app = App::new("test-project".to_owned());
+        let mut live = LiveArea::with_backend(TestBackend::new(80, 24), 80, 24);
         let target = app.session_chat_target();
-        assert_eq!(app.conversation_status(&target), Status::Idle);
-        app.active_request = true;
-        assert_eq!(app.conversation_status(&target), Status::Running);
-        app.active_request = false;
-        assert_eq!(app.conversation_status(&target), Status::Idle);
-        app.set_conversation_status(target.clone(), Status::Running);
+        assert_eq!(
+            app.conversation_status(&target, |target| live.target_active_request(target)),
+            Status::Idle
+        );
+        live.set_target_active_request(&app.selected_target, true);
+        assert_eq!(
+            app.conversation_status(&target, |target| live.target_active_request(target)),
+            Status::Running
+        );
+        live.set_target_active_request(&app.selected_target, false);
+        assert_eq!(
+            app.conversation_status(&target, |target| live.target_active_request(target)),
+            Status::Idle
+        );
+        live.set_target_active_request(&target, true);
         app.select_composer(Target::from_run("a"));
-        assert_eq!(app.conversation_status(&target), Status::Running);
-        app.set_conversation_status(target.clone(), Status::Idle);
-        assert_eq!(app.conversation_status(&target), Status::Idle);
+        assert_eq!(
+            app.conversation_status(&target, |target| live.target_active_request(target)),
+            Status::Running
+        );
+        live.set_target_active_request(&target, false);
+        assert_eq!(
+            app.conversation_status(&target, |target| live.target_active_request(target)),
+            Status::Idle
+        );
     }
 
     use super::*;
@@ -1767,7 +1780,7 @@ mod tests {
     fn watch_order_tracks_status_before_name() {
         for reverse in [false, true] {
             let mut app = App::new("test-project".to_owned());
-            app.chat_run_id = None;
+            app.set_chat_run_id("a".into());
             let mut runs = vec![
                 ("a", "done"),
                 ("b", "running"),
@@ -1802,7 +1815,7 @@ mod tests {
     #[test]
     fn watch_nested_runs_use_nearest_ancestor_and_stable_sibling_order() {
         let mut app = App::new("test-project".to_owned());
-        app.chat_run_id = None;
+        app.set_chat_run_id("P".into());
         for (id, status) in [
             ("P", "done"),
             ("P.a", "done"),
@@ -1837,7 +1850,7 @@ mod tests {
     #[test]
     fn watch_run_rows_orphans_and_navigation() {
         let mut app = App::new("test-project".to_owned());
-        app.chat_run_id = None;
+        app.set_chat_run_id("b".into());
         app.on_run_started("b".into(), "def".into(), "run".into());
         app.on_run_started("a".into(), "def".into(), "run".into());
         app.on_run_started("c".into(), "def".into(), "run".into());
@@ -1894,10 +1907,12 @@ mod tests {
         app.active_runs.clear();
         app.live_executions.clear();
         app.ensure_watch_selection();
-        assert_eq!(app.watch_selection, None);
+        assert_eq!(app.watch_selection.as_deref(), Some("b"));
+        assert_eq!(app.watch_ids(), ["b"]);
         app.watch_move(1);
-        assert_eq!(app.watch_selection, None);
-        app.on_run_failed("f".into()); // finished-only fallback
+        assert_eq!(app.watch_selection.as_deref(), Some("b"));
+        app.on_run_failed("f".into());
+        app.watch_move(1);
         assert_eq!(app.watch_selection.as_deref(), Some("f"));
         app.on_run_started("r".into(), "def".into(), "run".into());
         assert_eq!(app.watch_selection.as_deref(), Some("f"));

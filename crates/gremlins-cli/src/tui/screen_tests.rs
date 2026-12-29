@@ -1,9 +1,10 @@
     #[test]
     fn finish_turn_places_completed_header_between_answer_and_input() {
-        let (mut live_area, app) = chat_test_area(160, 12);
+        let (mut live_area, mut app) = chat_test_area(160, 12);
         live_area.submit_prompt("hi".into());
         let stats = "↑400 · ↓50 · ∴10 · Cached input % 60% · Σ↑1.0k · ↻3";
         let expected = format!("clawnked · <1s · {stats}");
+        let at = chrono::Utc::now();
         live_area.with_target_transcript(&app.session_chat_target(), |transcript, reasoning| {
             reasoning.turn_complete(
                 &[],
@@ -15,16 +16,26 @@
                     turns: 3,
                     ..Default::default()
                 }),
-                chrono::Utc::now(),
+                at,
             );
-            reasoning.reasoning("thinking\n", chrono::Utc::now());
+            reasoning.reasoning("thinking\n", at);
             reasoning.flush();
             transcript.push_response("answer");
         });
-        super::super::render_execution_frame(
+        let target = app.session_chat_target();
+        super::super::apply_attachment_frame(
+            &mut app,
             &mut live_area,
-            &app.session_chat_target(),
-            &serde_json::json!({"event": {"type": "done", "text": "answer", "summary": ""}}),
+            &mut super::super::Attachment::default(),
+            super::super::AttachmentFrame {
+                target: target.clone(),
+                value: serde_json::json!({
+                    "ts": (at + chrono::Duration::milliseconds(100)).timestamp_millis(),
+                    "seq": 1,
+                    "corr_id": target.to_string(),
+                    "event": {"type": "done", "text": "answer", "summary": ""},
+                }),
+            },
         );
 
         compose(&mut live_area, &app, None).unwrap();
@@ -141,7 +152,7 @@
         let (mut live, mut app) = chat_test_area(160, 16);
         app.set_chat_run_id("chat".into());
         app.selected_target = app.session_chat_target();
-        super::super::screen_app::sync_app_state(&mut live, &app);
+        live.bind_target(&app.selected_target);
         app.conversations.begin_session_chat_turn("operator".into());
         live.submit_prompt("question".into());
         let totals = serde_json::json!({
@@ -260,7 +271,7 @@
     fn finish_turn_commits_tall_response_to_scrollback() {
         let cols: u16 = 40;
         let rows: u16 = 8;
-        let (mut live_area, app) = chat_test_area(cols, rows);
+        let (mut live_area, mut app) = chat_test_area(cols, rows);
 
         live_area.push_transcript_line("banner".to_string());
         live_area.submit_prompt("hi".to_string());
@@ -283,11 +294,7 @@
 
         // Turn end: commit the transcript response. Tool lines are now part
         // of the transcript FIFO and overflow with it.
-        super::super::render_execution_frame(
-            &mut live_area,
-            &app.session_chat_target(),
-            &serde_json::json!({"event": {"type": "done", "text": body, "summary": "final summary line"}}),
-        );
+        { let target = app.session_chat_target(); super::super::apply_attachment_frame(&mut app, &mut live_area, &mut super::super::Attachment::default(), super::super::AttachmentFrame { target: target.clone(), value: serde_json::json!({"ts":1,"seq":1,"corr_id":target.to_string(),"event": {"type": "done", "text": body, "summary": "final summary line"}}) }); };
         live_area.push_transcript_line("42 tokens".to_string());
 
         compose(&mut live_area, &app, None).unwrap();

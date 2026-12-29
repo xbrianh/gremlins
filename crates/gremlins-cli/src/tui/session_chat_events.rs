@@ -3,11 +3,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::{
-    app::{App, ConversationStatus},
-    screen::LiveArea,
-    screen_app,
-};
+use super::{app::App, screen::LiveArea};
 use chrono::Utc;
 
 /// Ctrl+C is treated as a reset key (exactly like Esc). A second press
@@ -28,11 +24,7 @@ pub(super) enum InterruptAction {
 /// The first press requests a soft interrupt, the second press within
 /// [`PENDING_QUIT_WINDOW`] requests a hard cancel, and any further presses in
 /// the same window are no-ops. After the window expires the count resets.
-pub(super) fn interrupt_press(
-    count: &mut u8,
-    window: &mut Option<Instant>,
-    now: Instant,
-) -> InterruptAction {
+fn interrupt_press(count: &mut u8, window: &mut Option<Instant>, now: Instant) -> InterruptAction {
     let within_window =
         window.is_some_and(|first| now.duration_since(first) <= PENDING_QUIT_WINDOW);
     if within_window {
@@ -53,7 +45,12 @@ pub(super) fn interrupt_press(
 pub(super) struct SessionChatInterrupt {
     count: u8,
     window: Option<Instant>,
-    pub(super) ended_turn: Option<String>,
+    ended_turn: Option<String>,
+}
+
+pub(super) enum EndedTurnInterrupt {
+    SendHard { turn: String },
+    NoOp,
 }
 
 impl SessionChatInterrupt {
@@ -75,20 +72,35 @@ impl SessionChatInterrupt {
     pub(super) fn press(&mut self, now: Instant) -> InterruptAction {
         interrupt_press(&mut self.count, &mut self.window, now)
     }
+
+    pub(super) fn press_after_turn(&mut self, now: Instant) -> EndedTurnInterrupt {
+        if self.ended_turn.is_some()
+            && self.in_window(now)
+            && self.press(now) == InterruptAction::SendHard
+        {
+            return EndedTurnInterrupt::SendHard {
+                turn: self.ended_turn.take().expect("ended turn is present"),
+            };
+        }
+        EndedTurnInterrupt::NoOp
+    }
+
+    fn turn_ended(&mut self, reason: &str, turn: Option<String>, now: Instant) {
+        self.ended_turn = if reason == "interrupted" && self.in_window(now) {
+            turn
+        } else {
+            None
+        };
+    }
 }
 
-/// The live flag mirrors the selected target; session chat also has a parked flag
-/// that must be retired even if its terminal event arrives off screen.
+/// Retire the session request even when its terminal event arrives off screen.
 pub(super) fn finish_session_chat_request<B: ratatui::backend::Backend>(
     app: &mut App,
     live_area: &mut LiveArea<B>,
 ) {
     let target = app.session_chat_target();
-    app.set_conversation_status(target.clone(), ConversationStatus::Idle);
     live_area.set_target_active_request(&target, false);
-    if app.is_session_chat(&app.selected_target) {
-        app.active_request = false;
-    }
     app.conversations.retire_session_chat_turn();
 }
 
@@ -122,12 +134,8 @@ pub(super) fn apply_session_chat_identity<B: ratatui::backend::Backend>(
     {
         let old_target = app.session_chat_target();
         let new_target = super::app::Target::from_run(id);
-        screen_app::sync_app_state(live_area, app);
         live_area.migrate_target(&old_target, new_target.clone());
         app.migrate_chat_run_id(id.to_owned());
-        if app.selected_target == new_target {
-            screen_app::copy_app_state_to(live_area, app);
-        }
     }
 }
 
@@ -305,11 +313,7 @@ pub(super) fn apply_session_chat_event<B: ratatui::backend::Backend>(
                 transcript.push_transcript_line(msg);
             });
             // Preserve the interrupted turn for double-press hard cancellation.
-            if reason == "interrupted" && interrupt.in_window(Instant::now()) {
-                interrupt.ended_turn = ended_turn;
-            } else {
-                interrupt.ended_turn = None;
-            }
+            interrupt.turn_ended(&reason, ended_turn, Instant::now());
             return Ok(true);
         }
         gremlins::events::EventKind::Error { message: msg, .. } => {
@@ -355,6 +359,7 @@ pub(super) fn apply_session_chat_event<B: ratatui::backend::Backend>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tui::{render_context::ConversationStatus, screen_app};
     use gremlins::events::{EventKind, LogLevel};
     use ratatui::backend::TestBackend;
 
@@ -399,10 +404,10 @@ mod tests {
         let mut app = App::new("test-project".to_owned());
         let target = app.session_chat_target();
         app.conversations.begin_session_chat_turn("current".into());
-        app.set_conversation_status(target.clone(), ConversationStatus::Running);
-        app.active_request = true;
         let mut live = LiveArea::with_backend(TestBackend::new(80, 24), 80, 24);
-        screen_app::sync_app_state(&mut live, &app);
+        live.bind_target(&app.selected_target);
+        live.set_target_active_request(&target, true);
+
         live.submit_prompt("prompt".into());
         live.with_target_transcript(&app.session_chat_target(), |transcript, _| {
             transcript.push_response("response in progress");
@@ -424,10 +429,10 @@ mod tests {
         assert!(text.contains("response in progress"));
         assert_eq!(app.conversations.session_chat_turn(), Some("current"));
         assert_eq!(
-            app.conversation_status(&target),
+            app.conversation_status(&target, |target| live.target_active_request(target)),
             ConversationStatus::Running
         );
-        assert!(app.active_request);
+        assert!(live.target_active_request(&app.selected_target));
         assert!(live.target_has_current_turn(&target));
     }
 
@@ -437,7 +442,7 @@ mod tests {
         let target = app.session_chat_target();
         app.conversations.begin_session_chat_turn("current".into());
         let mut live = LiveArea::with_backend(TestBackend::new(80, 24), 80, 24);
-        screen_app::sync_app_state(&mut live, &app);
+
         let other = super::super::app::Target::from_run("other");
         screen_app::select_conversation(&mut live, &mut app, other.clone());
         app.replace_input("other draft");

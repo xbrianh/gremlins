@@ -56,7 +56,8 @@ fn task(id: &str, kind: &str, model: Option<&str>, finished: bool) -> LogRecord 
 
 fn rendered(tree: &StageTree, width: u16) -> Vec<String> {
     let app = App::new("test-project".to_owned());
-    let mut ctx = render_context(&app, "0");
+
+    let mut ctx = render_context(&app, "0", None, |_| false);
     ctx.watch_tree = Some(tree);
     let area = Rect::new(0, 0, width, tree.rows.len() as u16 + 1);
     let mut buf = Buffer::empty(area);

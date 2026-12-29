@@ -385,7 +385,6 @@ async fn store_results() {
     let (mut app, mut live) = fixture();
     app.on_run_started("gr-tree".into(), "saved".into(), String::new());
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let mut pending = false;
     let mut seeds = watch_seed::WatchSeeds::default();
     let mut follow = WatchFollow::default();
     let mut apply = |app: &mut App, live: &mut TestArea, follow: &mut WatchFollow, event| {
@@ -396,7 +395,6 @@ async fn store_results() {
             &session,
             follow,
             &tx,
-            &mut pending,
             &mut store_queries::StatusReads::default(),
             &mut seeds,
         );

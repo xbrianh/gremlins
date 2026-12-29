@@ -95,7 +95,7 @@ async fn finished_attachment() {
     let mut app = App::new("test-project".to_owned());
     let mut live = LiveArea::with_backend(ratatui::backend::TestBackend::new(100, 40), 100, 40);
     let mut attachment = Attachment::default();
-    select_passive_watch(
+    select_watch(
         &mut app,
         &mut live,
         &session,
@@ -114,17 +114,13 @@ async fn finished_attachment() {
             }
             SessionEvent::Subscription { id, frames } => {
                 assert_eq!(id, owner);
-                for mut value in frames {
-                    value["_passive_watch"] = json!(true);
-                    let generation = attachment.generation;
+                for value in frames {
                     apply_attachment_frame(
                         &mut app,
                         &mut live,
                         &mut attachment,
                         AttachmentFrame {
-                            generation,
                             target: Target::from_run("gr-tui-replay"),
-                            execution: None,
                             value,
                         },
                     );

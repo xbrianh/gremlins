@@ -365,19 +365,16 @@ impl<B: Backend> LiveArea<B> {
         self.active_target.as_ref() == Some(target)
     }
 
-    pub(super) fn sync_target_state(&mut self, active_request: bool, chat_model: Option<String>) {
-        let target = self
-            .active_target
-            .as_ref()
-            .expect("target bound before sync");
-        let state = self.target_states.entry(target.clone()).or_default();
-        state.active_request = active_request;
-        state.chat_model = chat_model;
+    pub fn target_active_request(&self, target: &Target) -> bool {
+        self.target_states
+            .get(target)
+            .is_some_and(|state| state.active_request)
     }
 
-    pub(super) fn target_state(&self) -> Option<(bool, Option<String>)> {
-        let state = self.target_states.get(self.active_target.as_ref()?)?;
-        Some((state.active_request, state.chat_model.clone()))
+    pub fn target_chat_model(&self, target: &Target) -> Option<&str> {
+        self.target_states
+            .get(target)
+            .and_then(|state| state.chat_model.as_deref())
     }
 
     /// Compose the bound target using application-independent render data.
@@ -564,11 +561,7 @@ impl<B: Backend> LiveArea<B> {
 
     // ── Widget accessors ─────────────────────────────────────────
 
-    /// Update the `active_request` flag in the stored state for `target`.
-    ///
-    /// When `target` is the active target the live `App` field is authoritative;
-    /// this only writes into the per-target map so the value is restored correctly
-    /// on the next target switch.
+    /// Set whether a request is in flight for this conversation.
     pub fn set_target_active_request(&mut self, target: &Target, active: bool) {
         self.target_states
             .entry(target.clone())
@@ -576,7 +569,7 @@ impl<B: Backend> LiveArea<B> {
             .active_request = active;
     }
 
-    /// Store a model reply for restoration when `target` is selected.
+    /// Cache the daemon model reply for this conversation.
     pub fn set_target_chat_model(&mut self, target: &Target, model: Option<String>) {
         self.target_states
             .entry(target.clone())
@@ -1747,9 +1740,7 @@ impl LiveAreaWidget for RunsView {
 mod tests {
     use super::*;
     use crate::tui::app::{ActiveRun, App, Screen};
-    use crate::tui::screen_app::{
-        compose, render_context, select_conversation, show_receipt, sync_app_state,
-    };
+    use crate::tui::screen_app::{compose, render_context, select_conversation, show_receipt};
     use crate::tui::theme::DEFAULT_THEME;
     use ratatui::{backend::TestBackend, buffer::Buffer, style::Style, text::Line as TuiLine};
 
@@ -1758,7 +1749,7 @@ mod tests {
         use crate::tui::render_context::TooltipRow;
 
         let app = App::new("test-project".to_owned());
-        let mut ctx = render_context(&app, "0");
+        let mut ctx = render_context(&app, "0", None, |_| false);
         let rows: Vec<_> = (0..9)
             .map(|index| TooltipRow {
                 invocation: format!("/tooltip-{index}"),
@@ -2008,7 +1999,7 @@ mod tests {
         for id in ["0", "a", "b", "c", "d", "e", "f"] {
             app.active_runs.insert(id.into(), ActiveRun::new("running"));
         }
-        let mut ctx = render_context(&app, "0");
+        let mut ctx = render_context(&app, "0", None, |_| false);
         ctx.watch_ids = ["0", "a", "b", "c", "d", "e", "f"]
             .map(String::from)
             .to_vec();
@@ -2067,7 +2058,7 @@ mod tests {
         let mut view = RunsView::new();
         let area = Rect::new(0, 0, 240, 8);
         let mut buf = Buffer::empty(area);
-        let mut ctx = render_context(&app, "0");
+        let mut ctx = render_context(&app, "0", None, |_| false);
         ctx.watch_ids = vec!["listed".into(), "orphan".into()];
         ctx.watch_selection = Some("orphan");
         let expected = vec![
@@ -2095,7 +2086,7 @@ mod tests {
                 stage_run_id: "third-turn".into(),
             },
         );
-        let mut ctx = render_context(&app, "0");
+        let mut ctx = render_context(&app, "0", None, |_| false);
         ctx.watch_ids = vec!["listed".into(), "orphan".into(), "third".into()];
         ctx.watch_selection = Some("orphan");
         view.render_table(area, &mut buf, &ctx);
@@ -2109,7 +2100,7 @@ mod tests {
         drop(ctx);
         app.active_runs
             .insert("orphan".into(), ActiveRun::new("running"));
-        let mut ctx = render_context(&app, "0");
+        let mut ctx = render_context(&app, "0", None, |_| false);
         ctx.watch_ids = vec!["listed".into(), "orphan".into()];
         ctx.watch_selection = Some("orphan");
         view.render_table(area, &mut buf, &ctx);
@@ -2132,7 +2123,7 @@ mod tests {
                          tree: &crate::tui::stage_tree::StageTree,
                          area,
                          buf: &mut Buffer| {
-                let mut ctx = render_context(&app, "0");
+                let mut ctx = render_context(&app, "0", None, |_| false);
                 ctx.watch_tree = Some(tree);
                 ctx.watch_following = Some("root");
                 view.render(area, buf, &ctx);
@@ -2183,7 +2174,7 @@ mod tests {
     fn following_composes_tree_instead_of_run_table() {
         let app = App::new("test-project".to_owned());
         let tree = crate::tui::stage_tree::StageTree::new("root".into());
-        let mut ctx = render_context(&app, "0");
+        let mut ctx = render_context(&app, "0", None, |_| false);
         ctx.watch_following = Some("root");
         ctx.watch_tree = Some(&tree);
         let area = Rect::new(0, 0, 40, 8);
@@ -2240,10 +2231,10 @@ mod tests {
     #[test]
     fn run_list_previews_output_at_its_natural_width() {
         let mut app = App::new("test-project".to_owned());
-        app.chat_run_id = None;
         app.on_run_started("run-A".into(), "saved".into(), String::new());
         app.show_runs();
-        let ctx = render_context(&app, "0");
+        let mut ctx = render_context(&app, "0", None, |_| false);
+        ctx.watch_ids = vec!["run-A".into()];
         let natural = 46;
         let mut view = RunsView::new();
         view.push_stream_line("preview output".into());
@@ -2298,7 +2289,7 @@ mod tests {
             assert_eq!(buf[(93, 2)].symbol(), "═");
             assert_eq!(buf[(93, 2)].fg, DEFAULT_THEME.code_border);
 
-            let mut unselected = render_context(&app, "0");
+            let mut unselected = render_context(&app, "0", None, |_| false);
             unselected.watch_selection = None;
             let mut buf = Buffer::empty(area);
             view.render(area, &mut buf, &unselected);
@@ -2341,7 +2332,7 @@ mod tests {
     fn tree_layouts_pin_headers_and_keep_last_selection_visible_at_small_heights() {
         let app = App::new("test-project".to_owned());
         let tree = scrolling_tree();
-        let mut ctx = render_context(&app, "0");
+        let mut ctx = render_context(&app, "0", None, |_| false);
         ctx.watch_tree = Some(&tree);
         ctx.watch_following = Some("root");
         for split in [false, true] {
@@ -2428,7 +2419,7 @@ mod tests {
                 ),
             ],
         );
-        let mut ctx = render_context(&app, "0");
+        let mut ctx = render_context(&app, "0", None, |_| false);
         ctx.watch_tree = Some(&tree);
         ctx.watch_following = Some("root");
         for split in [false, true] {
@@ -2497,7 +2488,7 @@ mod tests {
     fn tree_usage_labels_follow_pane_width_not_terminal_width() {
         let app = App::new("test-project".to_owned());
         let tree = scrolling_tree();
-        let mut ctx = render_context(&app, "0");
+        let mut ctx = render_context(&app, "0", None, |_| false);
         ctx.watch_tree = Some(&tree);
         ctx.watch_following = Some("root");
         for (width, expected) in [(60, "Run / stage ◷ ↑ ↓ ∴ % Σ↑ ↻"), (26, "Run / stage")]
@@ -2532,16 +2523,16 @@ mod tests {
     #[test]
     fn render_context_running_flag_tracks_daemon_run_status() {
         let mut app = App::new("test-project".to_owned());
-        assert!(!render_context(&app, "0").has_running_runs);
+        assert!(!render_context(&app, "0", None, |_| false).has_running_runs);
 
         app.active_runs.insert("run".into(), ActiveRun::new("done"));
-        assert!(!render_context(&app, "1").has_running_runs);
+        assert!(!render_context(&app, "1", None, |_| false).has_running_runs);
 
         app.active_runs.get_mut("run").unwrap().status = "running".into();
-        assert!(render_context(&app, "1").has_running_runs);
+        assert!(render_context(&app, "1", None, |_| false).has_running_runs);
 
         app.active_runs.get_mut("run").unwrap().status = "stopped".into();
-        assert!(!render_context(&app, "1").has_running_runs);
+        assert!(!render_context(&app, "1", None, |_| false).has_running_runs);
     }
 
     fn composed_text(live: &mut LiveArea<TestBackend>, app: &App) -> String {
@@ -2655,7 +2646,8 @@ mod tests {
             let old = app.session_chat_target();
             let new = Target::from_run("identified");
             let other = Target::from_run("other");
-            sync_app_state(&mut live, &app);
+            live.bind_target(&app.selected_target);
+
             live.submit_prompt("prompt".into());
             live.with_target_transcript(&old, |transcript, reasoning| {
                 transcript.push_response("partial response");
@@ -2663,32 +2655,33 @@ mod tests {
                 reasoning.reasoning("live reasoning", chrono::Utc::now());
             });
             identity_draft(&mut app, "next draft", 4);
-            app.active_request = true;
-            app.chat_model = Some("model".into());
-            app.set_conversation_status(old.clone(), ConversationStatus::Running);
+            live.set_target_active_request(&app.selected_target, true);
+            live.set_target_chat_model(&app.selected_target, Some("model".into()));
             if background {
                 select_conversation(&mut live, &mut app, other.clone());
                 identity_draft(&mut app, "other draft", 2);
             }
 
-            sync_app_state(&mut live, &app);
             live.migrate_target(&old, new.clone());
             app.migrate_chat_run_id("identified".into());
             assert!(!live.target_states.contains_key(&old));
-            assert_eq!(app.conversation_status(&new), ConversationStatus::Running);
+            assert_eq!(
+                app.conversation_status(&new, |target| live.target_active_request(target)),
+                ConversationStatus::Running
+            );
             if background {
                 assert_eq!(app.selected_target, other);
                 assert_eq!(app.input.text(), "other draft");
                 assert_eq!(app.input_cursor, 2);
-                assert!(!app.active_request);
+                assert!(!live.target_active_request(&app.selected_target));
                 select_conversation(&mut live, &mut app, new.clone());
             }
             assert_eq!(app.selected_target, new);
             assert_eq!(live.active_target.as_ref(), Some(&new));
             assert_eq!(app.input.text(), "next draft");
             assert_eq!(app.input_cursor, 4);
-            assert!(app.active_request);
-            assert_eq!(app.chat_model.as_deref(), Some("model"));
+            assert!(live.target_active_request(&app.selected_target));
+            assert_eq!(live.target_chat_model(&app.selected_target), Some("model"));
             assert_eq!(live.response_text(), "partial response");
             assert!(live.target_has_current_turn(&new));
             assert!(live.scene.reasoning.active());
@@ -2814,7 +2807,8 @@ mod tests {
 
     #[test]
     fn aggregate_retention_keeps_live_turns_and_exact_target_history() {
-        use crate::tui::app::{LiveExecution, Target};
+        use crate::tui::app::Target;
+        use crate::tui::render_context::LiveExecution;
 
         let mut live = new_live(90, 20);
         let mut app = App::new("test-project".to_owned());
@@ -2827,7 +2821,7 @@ mod tests {
             stage_run_id: "0".into(),
         };
         app.live_executions.insert(execution.key(), execution);
-        sync_app_state(&mut live, &app);
+        live.bind_target(&app.selected_target);
         live.with_target_transcript(&invocation(2), |transcript, _| {
             transcript.submit_prompt("exact draft".into());
             transcript.push_response("exact transcript");
@@ -2965,7 +2959,7 @@ mod tests {
         for success in [true, false] {
             let mut live = new_live(90, 20);
             let mut app = App::new("test-project".to_owned());
-            app.active_request = true;
+            live.set_target_active_request(&app.selected_target, true);
             let session_chat = app.session_chat_target();
             app.conversations.set_execution(
                 session_chat.clone(),
@@ -3003,12 +2997,12 @@ mod tests {
             );
             show_receipt(&mut live, &app, receipt.unwrap());
             assert_eq!(app.input.text(), "stage draft");
-            assert!(!app.active_request);
+            assert!(!live.target_active_request(&app.selected_target));
             compose(&mut live, &app, None).unwrap();
             assert!(!dump_buffer(live.backend().buffer()).contains("session_chat correction"));
             let target = app.session_chat_target();
             select_conversation(&mut live, &mut app, target);
-            assert!(app.active_request);
+            assert!(live.target_active_request(&app.selected_target));
             assert_eq!(app.input.text(), "session_chat correction");
             assert!(app.finish_delivery(id, Ok(())).is_none()); // duplicate receipt is inert
             let visible = composed_text(&mut live, &app);
@@ -3080,7 +3074,7 @@ mod tests {
             [(2, "abc", "»abc"), (3, "abc", "»abc"), (4, "界a", "»界a")]
         {
             let app = App::new("test-project".to_owned());
-            let ctx = render_context(&app, "0");
+            let ctx = render_context(&app, "0", None, |_| false);
             let mut transcript = TranscriptWidget::new();
             transcript.submit_prompt(prompt.into());
             LiveAreaWidget::finalize(&mut transcript, width);
@@ -3261,7 +3255,7 @@ mod tests {
 
     #[test]
     fn compose_in_progress_tall_response_overflows_and_tail_visible() {
-        let (mut live_area, app) = chat_test_area(40, 8);
+        let (mut live_area, mut app) = chat_test_area(40, 8);
         live_area.submit_prompt("question alpha beta gamma delta epsilon zeta".to_string());
 
         let assert_words = |live: &LiveArea<TestBackend>, expected: &[String], stage: &str| {
@@ -3383,10 +3377,18 @@ mod tests {
                 chrono::Utc::now(),
             );
         });
-        super::super::render_execution_frame(
+        let target = app.session_chat_target();
+        let value = serde_json::json!({
+            "ts": 1,
+            "seq": 1,
+            "corr_id": target.to_string(),
+            "event": {"type": "done", "text": answer, "summary": ""},
+        });
+        super::super::apply_attachment_frame(
+            &mut app,
             &mut live_area,
-            &app.session_chat_target(),
-            &serde_json::json!({"event": {"type": "done", "text": answer, "summary": ""}}),
+            &mut super::super::Attachment::default(),
+            super::super::AttachmentFrame { target, value },
         );
         compose(&mut live_area, &app, None).unwrap();
         assert_words(&live_area, &words, "finished with reasoning stats");
@@ -4226,23 +4228,6 @@ mod tests {
     }
 
     #[test]
-    fn empty_watch_table_renders_empty_state() {
-        let mut live = new_live(40, 8);
-        let mut app = App::new("test-project".to_owned());
-        app.chat_run_id = None;
-
-        app.screen = Screen::Runs;
-        live.show_runs();
-        compose(&mut live, &app, None).unwrap();
-
-        let visible = dump_buffer(live.backend().buffer());
-        assert!(
-            visible.contains("no gremlins"),
-            "A watch table with no runs at all should render an empty state.\nBuffer:\n{visible}"
-        );
-    }
-
-    #[test]
     fn reserved_session_chat_renders_before_registration_without_duplicate_rows() {
         let mut live = new_live(160, 20);
         let mut app = App::new("test-project".to_owned());
@@ -4270,7 +4255,6 @@ mod tests {
         use unicode_width::UnicodeWidthStr;
 
         let mut app = App::new("test-project".to_owned());
-        app.chat_run_id = None;
         let stage = "構築🦀e\u{301}長いステージ".repeat(3);
         for (id, started_at, prompt, cached, output, reasoning, turns) in [
             ("g1", "2025-01-01T12:13:26Z", 1_000, 260, 36, 5, 4),
@@ -4292,7 +4276,7 @@ mod tests {
             app.active_runs.insert(id.into(), run);
         }
         app.watch_selection = Some("g1".into());
-        let mut ctx = render_context(&app, "0");
+        let mut ctx = render_context(&app, "0", None, |_| false);
         ctx.now = "2025-01-01T12:15:00Z".parse().unwrap();
         ctx.watch_ids = ["g1", "g2"].map(String::from).to_vec();
         ctx.watch_selection = Some("g1");

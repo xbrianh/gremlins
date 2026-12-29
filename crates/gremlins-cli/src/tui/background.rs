@@ -70,7 +70,7 @@ impl BackgroundState {
         self.refresh = false;
     }
 
-    fn accepts(&self, tag: &Value) -> bool {
+    fn matches_list(&self, tag: &Value) -> bool {
         !self.refresh && tag["generation"].as_u64() == Some(self.generation)
     }
 }
@@ -78,7 +78,6 @@ impl BackgroundState {
 /// Consume one coalesced wake only when session chat has no turn owner.
 pub(super) fn take_wake(app: &mut App) -> bool {
     if app.session_recreating
-        || app.chat_run_id.is_none()
         || app.conversations.session_chat_turn().is_some()
         || app.background.wake_held
         || app.background.retired_turn.is_some()
@@ -121,7 +120,7 @@ fn build_request(
     if action == "list" {
         app.background.begin_list();
     }
-    let tag = json!({"kind":"background", "run_id":app.chat_run_id,
+    let tag = json!({"kind":"background", "run_id":app.chat_run_id(),
         "generation":app.background.generation, "action":action, "visible":visible,
         "show_finished":show_finished});
     (
@@ -139,18 +138,16 @@ pub(super) fn reply<B: ratatui::backend::Backend>(
     tag: &Value,
     result: Result<Value, String>,
 ) {
-    let Some(run_id) = app.chat_run_id.as_deref() else {
-        return;
-    };
+    let run_id = app.chat_run_id();
     if app.session_recreating || tag["run_id"].as_str() != Some(run_id) {
         return;
     }
     let list = tag["action"] == "list";
-    let current_list = app.background.accepts(tag);
+    let current_list = app.background.matches_list(tag);
     let visible = tag["visible"] == true;
     let lines = match result {
         Ok(value) => {
-            if value["run_id"].as_str() != app.chat_run_id.as_deref() {
+            if value["run_id"].as_str() != Some(app.chat_run_id()) {
                 return;
             }
             if list {
@@ -232,10 +229,7 @@ pub(super) fn event<B: ratatui::backend::Backend>(
         }
         _ => return false,
     };
-    if !app.session_recreating
-        && app.chat_run_id.is_some()
-        && context.and_then(|c| c.corr_id.run()) == app.chat_run_id.as_deref()
-    {
+    if !app.session_recreating && context.and_then(|c| c.corr_id.run()) == Some(app.chat_run_id()) {
         app.background.invalidate();
         if matches!(event, EventKind::BackgroundExited { state, .. } if state != "stopped") {
             app.background.wake_due = true;
@@ -260,7 +254,8 @@ mod tests {
         app.set_chat_run_id("home".into());
         app.selected_target = app.session_chat_target();
         let mut live = LiveArea::with_backend(TestBackend::new(100, 24), 100, 24);
-        screen_app::sync_app_state(&mut live, &app);
+        live.bind_target(&app.selected_target);
+
         (app, live)
     }
 
@@ -304,9 +299,8 @@ mod tests {
     }
 
     #[test]
-    fn startup_refresh_is_due_without_a_chat_run_and_deferred_during_recreation() {
+    fn startup_refresh_is_deferred_during_recreation() {
         let mut app = App::new("test-project".to_owned());
-        app.chat_run_id = None;
         app.session_recreating = true;
         assert!(take_refresh_request(&mut app).is_none());
 

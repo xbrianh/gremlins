@@ -603,7 +603,7 @@ async fn ls(here: bool) -> Result<(), String> {
         .unwrap_or_else(|_| PathBuf::from("."));
 
     let now = chrono::Utc::now();
-    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut listings = Vec::new();
 
     for listing in list_runs() {
         let project = listing.view.project_root.to_string_lossy();
@@ -620,10 +620,14 @@ async fn ls(here: bool) -> Result<(), String> {
             }
         }
 
-        rows.push(ls_row(listing, now));
+        listings.push(listing);
     }
 
-    rows.sort_by(|a, b| a[3].cmp(&b[3]));
+    presentation::sort_listings(&mut listings, |run| &run.view);
+    let mut rows: Vec<_> = listings
+        .into_iter()
+        .map(|listing| ls_row(listing, now))
+        .collect();
     print_table(&LIST_COLUMNS, &mut rows);
     Ok(())
 }

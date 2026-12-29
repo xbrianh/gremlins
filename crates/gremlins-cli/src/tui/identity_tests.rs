@@ -14,10 +14,14 @@ fn identity_draft(app: &mut App, text: &str, cursor: usize) {
     app.input_cursor = cursor;
 }
 
-fn identity_running_turn(app: &mut App, target: &Target, turn: &str) {
+fn identity_running_turn(
+    app: &mut App,
+    live: &mut LiveArea<TestBackend>,
+    target: &Target,
+    turn: &str,
+) {
     app.conversations.begin_session_chat_turn(turn.into());
-    app.set_conversation_status(target.clone(), ConversationStatus::Running);
-    app.active_request = true;
+    live.set_target_active_request(target, true);
 }
 
 fn identity_target(id: &str) -> Target {
@@ -26,7 +30,8 @@ fn identity_target(id: &str) -> Target {
 
 fn identity_live_area(app: &App) -> LiveArea<TestBackend> {
     let mut live = LiveArea::with_backend(TestBackend::new(80, 24), 80, 24);
-    screen_app::sync_app_state(&mut live, app);
+
+    live.bind_target(&app.selected_target);
     live
 }
 
@@ -66,15 +71,18 @@ fn identity_event(
 fn reserved_identity_and_acknowledgments_preserve_turn_ownership() {
     for completed in [false, true] {
         let mut app = App::new("test-project".to_owned());
-        let id = app.chat_run_id.as_deref().expect("preinstall identity");
+        let id = app.chat_run_id();
         assert!(!id.is_empty());
         let original = identity_target(id);
         assert_eq!(app.selected_target, original);
         assert_eq!(app.session_chat_target(), original);
         assert_eq!(app.conversations.session_chat_target(), &original);
         assert!(app.is_session_chat(&original));
-        assert_eq!(app.conversation_status(&original), ConversationStatus::Idle);
         let mut live = identity_live_area(&app);
+        assert_eq!(
+            app.conversation_status(&original, |target| live.target_active_request(target)),
+            ConversationStatus::Idle
+        );
         app.conversations.begin_session_chat_turn("latest".into());
         if completed {
             app.conversations.retire_session_chat_turn();
@@ -122,7 +130,7 @@ fn stale_completion_and_failure_preserve_current_turn_then_failure_retires_it() 
     let mut live = identity_live_area(&app);
     app.conversations.begin_session_chat_turn("earlier".into());
     app.conversations.retire_session_chat_turn();
-    identity_running_turn(&mut app, &target, "current");
+    identity_running_turn(&mut app, &mut live, &target, "current");
     live.submit_prompt("current prompt".into());
     live.with_target_transcript(&app.session_chat_target(), |transcript, _| {
         transcript.push_response("current response");
@@ -139,9 +147,9 @@ fn stale_completion_and_failure_preserve_current_turn_then_failure_retires_it() 
     ] {
         identity_event(&mut app, &mut live, event, Some("earlier"));
         assert_eq!(app.conversations.session_chat_turn(), Some("current"));
-        assert!(app.active_request);
+        assert!(live.target_active_request(&app.selected_target));
         assert_eq!(
-            app.conversation_status(&target),
+            app.conversation_status(&target, |target| live.target_active_request(target)),
             ConversationStatus::Running
         );
         assert!(live.target_has_current_turn(&target));
@@ -199,15 +207,15 @@ fn migration_collisions_preserve_drafts_and_rekey_only_session_state() {
         let source = app.session_chat_target();
         let destination = identity_target("replacement");
         let mut live = identity_live_area(&app);
-        identity_running_turn(&mut app, &source, "turn");
-        app.chat_model = Some("source-model".into());
+        identity_running_turn(&mut app, &mut live, &source, "turn");
+        live.set_target_chat_model(&app.selected_target, Some("source-model".into()));
         identity_draft(&mut app, "source draft", 3);
         live.push_transcript_line("source transcript".into());
         screen_app::select_conversation(&mut live, &mut app, destination.clone());
-        app.chat_model = Some("destination-model".into());
+        live.set_target_chat_model(&app.selected_target, Some("destination-model".into()));
         identity_draft(&mut app, "destination draft", 5);
         live.push_transcript_line("destination transcript".into());
-        assert!(!app.active_request);
+        assert!(!live.target_active_request(&app.selected_target));
         match selected {
             "source" => screen_app::select_conversation(&mut live, &mut app, source.clone()),
             "other" => {
@@ -218,7 +226,7 @@ fn migration_collisions_preserve_drafts_and_rekey_only_session_state() {
         }
         let follows_session = selected != "destination";
         app.watch_selection = Some(if follows_session {
-            app.chat_run_id.clone().unwrap()
+            app.chat_run_id().to_owned()
         } else {
             "other".into()
         });
@@ -236,10 +244,10 @@ fn migration_collisions_preserve_drafts_and_rekey_only_session_state() {
             })
         );
         assert_eq!(app.session_chat_target(), destination);
-        assert_eq!(app.chat_run_id.as_deref(), Some("replacement"));
+        assert_eq!(app.chat_run_id(), "replacement");
         assert_eq!(app.conversations.session_chat_turn(), Some("turn"));
         assert_eq!(
-            app.conversation_status(&destination),
+            app.conversation_status(&destination, |target| live.target_active_request(target)),
             ConversationStatus::Running
         );
         assert_eq!(
@@ -263,8 +271,11 @@ fn migration_collisions_preserve_drafts_and_rekey_only_session_state() {
         for _ in 0..2 {
             assert_eq!(app.input.text(), "destination draft");
             assert_eq!(app.input_cursor, 5);
-            assert!(app.active_request);
-            assert_eq!(app.chat_model.as_deref(), Some("source-model"));
+            assert!(live.target_active_request(&app.selected_target));
+            assert_eq!(
+                live.target_chat_model(&app.selected_target),
+                Some("source-model")
+            );
             let text = identity_rendered(&app, &mut live);
             assert!(text.contains("source transcript"));
             assert!(!text.contains("destination transcript"));
@@ -284,21 +295,30 @@ fn parked_chat_model_reply_is_restored_on_conversation_selection() {
     let session = app.session_chat_target();
     let other = identity_target("other");
     let mut live = identity_live_area(&app);
-    app.chat_model = Some("old-model".into());
+    live.set_target_chat_model(&app.selected_target, Some("old-model".into()));
     screen_app::select_conversation(&mut live, &mut app, other.clone());
-    app.chat_model = Some("other-model".into());
+    live.set_target_chat_model(&app.selected_target, Some("other-model".into()));
     identity_draft(&mut app, "other draft", 4);
     live.set_target_chat_model(&session, Some("queried-model".into()));
     assert_eq!(app.selected_target, other);
-    assert_eq!(app.chat_model.as_deref(), Some("other-model"));
+    assert_eq!(
+        live.target_chat_model(&app.selected_target),
+        Some("other-model")
+    );
     assert_eq!(app.input.text(), "other draft");
     screen_app::select_conversation(&mut live, &mut app, session.clone());
-    assert_eq!(app.chat_model.as_deref(), Some("queried-model"));
+    assert_eq!(
+        live.target_chat_model(&app.selected_target),
+        Some("queried-model")
+    );
     screen_app::select_conversation(&mut live, &mut app, other);
-    assert_eq!(app.chat_model.as_deref(), Some("other-model"));
+    assert_eq!(
+        live.target_chat_model(&app.selected_target),
+        Some("other-model")
+    );
     assert_eq!(app.input.text(), "other draft");
     assert_eq!(app.input_cursor, 4);
     live.set_target_chat_model(&session, None);
     screen_app::select_conversation(&mut live, &mut app, session);
-    assert_eq!(app.chat_model, None);
+    assert_eq!(live.target_chat_model(&app.selected_target), None);
 }
