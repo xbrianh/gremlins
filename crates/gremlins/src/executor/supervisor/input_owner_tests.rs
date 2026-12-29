@@ -17,10 +17,10 @@ struct Fixture {
 }
 impl Fixture {
     async fn new() -> Self {
-        Self::with_saved_kind("pipeline").await
+        Self::with_registered_kind("pipeline").await
     }
 
-    async fn with_saved_kind(kind: &str) -> Self {
+    async fn with_registered_kind(kind: &str) -> Self {
         let sandbox = crate::test_support::Sandbox::new();
         let (shutdown, _) = tokio::sync::watch::channel(false);
         let registry = Arc::new(RunRegistry::new(shutdown));
@@ -37,14 +37,20 @@ impl Fixture {
         if kind == "pipeline" {
             gremlin.arrange_pipeline_input_owner();
         }
-        let gremlin = registry
-            .register_chat_for_test(gremlin, CancelToken::new())
-            .await;
+        let gremlin = if kind == "pipeline" {
+            registry
+                .register_pipeline_input_for_test(gremlin, CancelToken::new())
+                .await
+        } else {
+            registry
+                .register_chat_for_test(gremlin, CancelToken::new())
+                .await
+        };
         let inputs = InputRegistry::default();
         let interactive = match (kind, registry.get_live_input(&run_id).await.unwrap()) {
             ("chat", LiveInput::Chat(interactive)) => interactive,
             ("pipeline", LiveInput::NonChat(interactive)) => interactive,
-            _ => panic!("live input must reflect the saved kind"),
+            _ => panic!("live input must reflect the registered kind"),
         };
         interactive.set_input_registry(inputs.clone());
         Self {
@@ -109,7 +115,7 @@ async fn ack_failure_and_timeout_release_without_dispatch() {
         fixture.stop().await;
     }
 
-    let fixture = Fixture::with_saved_kind("chat").await;
+    let fixture = Fixture::with_registered_kind("chat").await;
     let (mut inbox, _revoker) = fixture.inbox();
     let request = fixture.request();
     let error = bind_global(&request, &fixture.registry)

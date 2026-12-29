@@ -52,6 +52,8 @@ pub(super) struct TurnRunner {
     hard: Arc<AtomicBool>,
     notice_receipt: Option<NoticeReceipt>,
     producer: Option<Arc<oneshot::Sender<()>>>,
+    #[cfg(test)]
+    before_accounting_flush: Option<Box<dyn FnOnce() + Send + Sync>>,
 }
 
 pub(super) struct TurnRunnerCfg {
@@ -82,6 +84,8 @@ impl TurnRunner {
             hard: cfg.hard,
             notice_receipt: cfg.notice_receipt,
             producer: Some(cfg.producer),
+            #[cfg(test)]
+            before_accounting_flush: None,
         }
     }
 
@@ -176,6 +180,10 @@ impl TurnRunner {
 
         // Joining stops every producer before the collector's final cut, even
         // when the stage panicked and cannot return its Gremlin.
+        #[cfg(test)]
+        if let Some(before_flush) = self.before_accounting_flush.take() {
+            before_flush();
+        }
         let accounting_error = cleanup.flush_accounting().await.err();
         let (gremlin, mut end) = self.classify_task_result(result, saw_done);
         let lost_worker = gremlin.is_none();
@@ -184,8 +192,16 @@ impl TurnRunner {
         }
         if let Some(error) = accounting_error {
             let message = format!("accounting flush failed: {error}");
-            cleanup.report_run_error(&message);
-            end = TurnEnd::Failed(message);
+            if matches!(end, TurnEnd::Complete) {
+                self.write_event(EventKind::SystemWarning {
+                    message,
+                    turn: self.turn.clone(),
+                })
+                .await;
+            } else {
+                cleanup.report_run_error(&message);
+                end = TurnEnd::Failed(message);
+            }
         }
         if matches!(end, TurnEnd::Complete) {
             cleanup.finalize_replacement().await;
@@ -252,7 +268,7 @@ impl TurnRunner {
                     if hard {
                         chat.clear_interrupted();
                     } else {
-                        chat.mark_interrupted();
+                        chat.mark_interrupted_for(self.turn.as_deref());
                     }
                 }
                 (

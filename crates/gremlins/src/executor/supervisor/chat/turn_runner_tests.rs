@@ -15,7 +15,7 @@ async fn definition_checkpoint_restores_unexecuted_slot_and_interrupt_notice() {
         .unwrap()
         .downcast_mut::<ChatDefinition>()
         .unwrap()
-        .mark_interrupted();
+        .mark_interrupted_for(Some("interrupted-turn"));
     let checkpoint = definition.clone_box();
     definition
         .as_any_mut()
@@ -32,6 +32,17 @@ async fn definition_checkpoint_restores_unexecuted_slot_and_interrupt_notice() {
         .unwrap();
     assert_eq!(chat.turn_count(), 0);
     assert!(chat.interrupted());
+    chat.clear_interrupted_for(Some("abandoned-turn"));
+    assert!(
+        chat.interrupted(),
+        "restoration must retain the original token"
+    );
+    let mut restored = chat.clone();
+    restored.clear_interrupted_for(Some("interrupted-turn"));
+    assert!(
+        !restored.interrupted(),
+        "the original token still owns its restored notice"
+    );
     chat.set_pending("retry", &model, "", None);
     assert_eq!(definition.next_stage().await.unwrap().name(), "chat-0001");
 }
@@ -1273,5 +1284,130 @@ async fn default_chat_text_answer_completes_once() {
         .iter()
         .any(|event| matches!(event.kind(), EventKind::Ended { .. })));
     assert_eq!(script.requests().len(), 1);
+    session.teardown(true).await;
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn accounting_failure_after_done_keeps_completed_turn() {
+    use super::{CancelToken, TurnRunner, TurnRunnerCfg};
+    use crate::executor::gremlin::{obstruct, Gremlin};
+    use crate::executor::stage_boundary::StageInvocation;
+    use crate::executor::state::StoredObject;
+    use crate::executor::supervisor::{
+        run_registry::RunRegistry, session_task::spawn_session_task,
+    };
+    use tokio::sync::watch;
+
+    let sandbox = crate::test_support::Sandbox::new();
+    let suffix = crate::core::entropy::token_hex(8);
+    let model =
+        crate::model_uri::ModelURI::parse(&format!("openai/flush-after-done-{suffix}")).unwrap();
+    crate::clients::client::install_test_backend(
+        &model.to_string(),
+        Arc::new(ScriptedBackend(named_mock(
+            "flush-after-done",
+            [reply_turn("Delivered answer", "done")],
+        ))),
+    );
+    let (shutdown, _) = watch::channel(false);
+    let registry = Arc::new(RunRegistry::new(shutdown));
+    let id = registry.reserve_chat_id().await.unwrap();
+    let lock = registry.lock_inactive(&id).await.unwrap();
+    let mut gremlin = Gremlin::init_chat(
+        &id,
+        &model,
+        "",
+        sandbox.path(),
+        &Default::default(),
+        Arc::new(crate::config::Config::default()),
+    )
+    .unwrap();
+    let mut definition = ChatDefinition::new(
+        id.clone(),
+        sandbox.path().to_path_buf(),
+        model.clone(),
+        String::new(),
+    );
+    definition.set_pending("Keep this conversation", &model, "", None);
+    gremlin.definition = Box::new(definition);
+    let stage = gremlin.definition.next_stage().await.unwrap();
+    let persistent = CancelToken::new();
+    drop(lock);
+    let mut gremlin = registry
+        .register_chat_for_test(gremlin, persistent.clone())
+        .await;
+    let session = spawn_session_task(
+        sandbox.join("sessions"),
+        format!("sess-{suffix}"),
+        registry.clone(),
+        None,
+    );
+    assert!(session.seed_existing_chat_id(&id).await);
+    let turn_cancel = CancelToken::new();
+    gremlin.cancel_token = Some(turn_cancel.clone());
+    let producer = registry
+        .admit_chat_turn(&id, &persistent, turn_cancel.clone())
+        .await
+        .unwrap();
+    let (done, finished) = watch::channel(false);
+    let invocation =
+        StageInvocation::new_with_model(&gremlin, stage.name(), &stage, Some("delivered"), None);
+    let client = gremlin.resolve_agent_client(&stage).await;
+    let mut runner = TurnRunner::new(TurnRunnerCfg {
+        id: id.clone(),
+        turn: Some("delivered".into()),
+        turn_cancel,
+        persistent,
+        registry: registry.clone(),
+        session_task: session.clone(),
+        corr_id: invocation.corr_id(),
+        done: Arc::new(done),
+        hard: Arc::default(),
+        notice_receipt: None,
+        producer,
+    });
+    let obstruction = Arc::new(std::sync::Mutex::new(None));
+    let blocked = obstruction.clone();
+    let obstructed_id = id.clone();
+    runner.before_accounting_flush = Some(Box::new(move || {
+        *blocked.lock().unwrap() = Some(obstruct(&obstructed_id, StoredObject::UsageCheckpoint));
+    }));
+    let (_subscription, mut events) = subscribe_run(&id);
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        runner.run(stage, gremlin, invocation, Some(client)),
+    )
+    .await
+    .expect("delivered turn cleanup must finish");
+    assert!(*finished.borrow());
+    let events = crate::test_support::drain_events(&mut events);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(
+                event.kind(),
+                EventKind::Done { .. } | EventKind::Ended { .. }
+            ))
+            .count(),
+        1
+    );
+    assert!(events.iter().any(
+        |event| matches!(event.kind(), EventKind::Done { text, .. } if text == "Delivered answer")
+    ));
+    assert!(!events
+        .iter()
+        .any(|event| matches!(event.kind(), EventKind::Error { .. })));
+    assert!(events.iter().any(|event| matches!(event.kind(), EventKind::SystemWarning { message, .. } if message.contains("accounting flush failed"))));
+    let gremlin = session.take_gremlin(&id).await.unwrap();
+    gremlin
+        .assert_chat_transcript(|messages, _| {
+            assert!(serde_json::to_string(&messages)
+                .unwrap()
+                .contains("Delivered answer"));
+        })
+        .await;
+    assert!(session.reinsert_gremlin(&id, gremlin).await);
+    drop(obstruction.lock().unwrap().take());
     session.teardown(true).await;
 }

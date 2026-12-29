@@ -73,8 +73,12 @@ async fn real_driver_race(panic: bool) {
                         .send(msg)
                         .unwrap_or_else(|_| panic!("test parking receiver closed"));
                 }
-                SessionTaskMsg::TakeGremlin { id, respond } => {
-                    let _ = respond.send(target.take_gremlin(&id).await);
+                SessionTaskMsg::TakeTurnGremlin {
+                    id,
+                    cancel,
+                    respond,
+                } => {
+                    let _ = respond.send(target.take_turn_gremlin(&id, cancel).await);
                 }
                 SessionTaskMsg::SetCurrentTurn { turn, respond } => {
                     let cancel = turn.cancel.clone();
@@ -699,4 +703,343 @@ async fn replacement_commit_after_close_does_not_publish_reservation() {
     assert!(session.get_chat_run_id().await.is_none());
     assert!(session.get_chat_ids().await.is_empty());
     session.teardown(true).await;
+}
+
+struct AdmissionFixture {
+    session: SessionTaskHandle,
+    registry: Arc<RunRegistry>,
+    handle: ChatGremlinHandle,
+    prompts: mpsc::Receiver<super::super::prompt_msg::PromptMsg>,
+}
+
+impl AdmissionFixture {
+    async fn new(root: &std::path::Path) -> Self {
+        let (shutdown, _) = watch::channel(false);
+        let registry = Arc::new(RunRegistry::new(shutdown));
+        let session = spawn_session_task(
+            root.into(),
+            "sess-admission-races".into(),
+            registry.clone(),
+            None,
+        );
+        let id = registry.reserve_chat_id().await.unwrap();
+        assert!(session.reserve_chat_run_id(id.clone()).await);
+        let lock = registry.lock_inactive(&id).await.unwrap();
+        let worker = Gremlin::init_chat(
+            &id,
+            &ModelURI::parse("openai/echo").unwrap(),
+            "helpful",
+            root,
+            &HashMap::new(),
+            Arc::new(crate::config::Config::default()),
+        )
+        .unwrap();
+        let (handle, prompts) = Self::channel(id);
+        assert!(session
+            .commit_fresh_chat(worker, handle.clone())
+            .unwrap()
+            .await
+            .unwrap());
+        drop(lock);
+        Self {
+            session,
+            registry,
+            handle,
+            prompts,
+        }
+    }
+
+    fn channel(
+        id: String,
+    ) -> (
+        ChatGremlinHandle,
+        mpsc::Receiver<super::super::prompt_msg::PromptMsg>,
+    ) {
+        let (prompt_tx, prompts) = mpsc::channel(1);
+        (
+            ChatGremlinHandle {
+                id,
+                prompt_tx,
+                cancel: CancelToken::new(),
+                finished: Arc::new(AtomicBool::new(false)),
+            },
+            prompts,
+        )
+    }
+
+    fn prompt(&self) -> super::super::prompt_msg::PromptMsg {
+        super::super::prompt_msg::PromptMsg {
+            wake_decision: None,
+            text: "operator prompt".into(),
+            context: String::new(),
+            turn: Some("admission-turn".into()),
+            chat_model: ModelURI::parse("openai/echo").unwrap(),
+            task_models: None,
+            limits: Default::default(),
+            clear_scratchpad: false,
+            tool_hooks: None,
+            system_prompt: "helpful".into(),
+            project_root: std::path::PathBuf::new(),
+            env: HashMap::new(),
+            requested_skills: Vec::new(),
+            all_skills: Arc::new(Vec::new()),
+        }
+    }
+
+    async fn submit(&self) {
+        let admission = self.session.admit_chat().await.unwrap();
+        assert!(
+            self.session
+                .submit_chat(
+                    &self.handle.id,
+                    admission,
+                    self.handle.prepare_submission(self.prompt())
+                )
+                .await
+        );
+    }
+}
+
+#[tokio::test]
+async fn queued_stop_releases_only_the_matching_chat_admission() {
+    let sandbox = crate::test_support::Sandbox::new();
+    let mut fixture = AdmissionFixture::new(sandbox.path()).await;
+    fixture.submit().await;
+    fixture.prompts.recv().await.unwrap();
+    assert!(
+        fixture
+            .session
+            .seed_existing_chat_id("chat-unrelated")
+            .await
+    );
+    assert!(fixture
+        .session
+        .retire_chat("chat-unrelated")
+        .await
+        .is_some());
+    assert!(fixture.session.admit_chat().await.is_none());
+    assert!(!fixture.handle.cancel.is_cancelled());
+    assert!(fixture
+        .session
+        .retire_chat(&fixture.handle.id)
+        .await
+        .is_some());
+    assert!(fixture.handle.cancel.is_cancelled());
+    let admission = fixture.session.admit_chat().await.unwrap();
+    drop(admission);
+    fixture.registry.stop_run(&fixture.handle.id).await;
+    fixture.session.teardown(true).await;
+}
+
+#[tokio::test]
+async fn worker_loss_allows_finished_admission_but_live_setup_stays_busy() {
+    let sandbox = crate::test_support::Sandbox::new();
+    let fixture = AdmissionFixture::new(sandbox.path()).await;
+    let worker = fixture
+        .session
+        .take_turn_gremlin(&fixture.handle.id, fixture.handle.cancel.clone())
+        .await
+        .unwrap();
+    assert!(fixture.session.get_current_turn().await.is_none());
+    assert!(!fixture.session.is_idle_for_chat().await);
+    assert!(fixture.session.admit_chat().await.is_none());
+    drop(worker);
+    fixture.registry.stop_run(&fixture.handle.id).await;
+    fixture.handle.finished.store(true, Ordering::Relaxed);
+    let admission = fixture.session.admit_chat().await.unwrap();
+    let fresh = super::super::chat::resolve_chat_handle(
+        &fixture.registry,
+        &fixture.session,
+        &ModelURI::parse("openai/echo").unwrap(),
+        "helpful",
+        sandbox.path(),
+        &HashMap::new(),
+        Arc::new(crate::config::Config::default()),
+    )
+    .await
+    .unwrap();
+    assert_ne!(fresh.id, fixture.handle.id);
+    assert!(fixture.registry.contains_run(&fresh.id).await);
+    drop(admission);
+    assert!(fixture.session.is_idle_for_chat().await);
+    fixture.session.teardown(true).await;
+
+    let fixture = AdmissionFixture::new(sandbox.path()).await;
+    fixture.handle.cancel.cancel();
+    let admission = fixture.session.admit_chat().await.unwrap();
+    let worker = fixture
+        .session
+        .take_gremlin(&fixture.handle.id)
+        .await
+        .unwrap();
+    let (replacement, _prompts) = AdmissionFixture::channel(fixture.handle.id.clone());
+    assert!(
+        fixture
+            .session
+            .park_redriven_chat(worker, replacement.clone())
+            .await
+    );
+    assert!(!replacement.is_finished());
+    assert!(
+        fixture
+            .session
+            .submit_chat(
+                &replacement.id,
+                admission,
+                replacement.prepare_submission(fixture.prompt())
+            )
+            .await
+    );
+    fixture.session.teardown(true).await;
+}
+
+#[tokio::test]
+async fn rejected_submissions_preserve_replacements_and_full_drivers_but_clear_closed_drivers() {
+    let sandbox = crate::test_support::Sandbox::new();
+    let mut fixture = AdmissionFixture::new(sandbox.path()).await;
+    let stale = fixture.handle.prepare_submission(fixture.prompt());
+    let worker = fixture
+        .session
+        .take_gremlin(&fixture.handle.id)
+        .await
+        .unwrap();
+    let (replacement, mut replacement_prompts) =
+        AdmissionFixture::channel(fixture.handle.id.clone());
+    assert!(
+        fixture
+            .session
+            .park_redriven_chat(worker, replacement.clone())
+            .await
+    );
+    let admission = fixture.session.admit_chat().await.unwrap();
+    assert!(
+        !fixture
+            .session
+            .submit_chat(&replacement.id, admission, stale)
+            .await
+    );
+    assert!(replacement_prompts.try_recv().is_err());
+    assert!(Arc::ptr_eq(
+        &fixture.session.get_chat_handle().await.unwrap().cancel,
+        &replacement.cancel
+    ));
+    fixture.handle = replacement;
+    fixture.submit().await;
+    let (unrelated, _) = watch::channel(());
+    assert!(
+        !fixture
+            .session
+            .submit_chat(
+                &fixture.handle.id,
+                unrelated,
+                fixture.handle.prepare_submission(fixture.prompt())
+            )
+            .await
+    );
+    assert!(fixture.session.admit_chat().await.is_none());
+    assert!(Arc::ptr_eq(
+        &fixture.session.get_chat_handle().await.unwrap().cancel,
+        &fixture.handle.cancel
+    ));
+    drop(replacement_prompts);
+    let (unrelated, _) = watch::channel(());
+    assert!(
+        !fixture
+            .session
+            .submit_chat(
+                &fixture.handle.id,
+                unrelated,
+                fixture.handle.prepare_submission(fixture.prompt())
+            )
+            .await
+    );
+    assert!(fixture.session.get_chat_handle().await.is_none());
+    let admission = fixture.session.admit_chat().await.unwrap();
+    drop(admission);
+    fixture.session.teardown(true).await;
+}
+
+#[tokio::test]
+async fn compaction_serializes_setup_queue_checkout_and_driver_handoff() {
+    let sandbox = crate::test_support::Sandbox::new();
+    let mut fixture = AdmissionFixture::new(sandbox.path()).await;
+    let setup = fixture.session.admit_chat().await.unwrap();
+    assert!(fixture.session.begin_compact().await.is_err());
+    assert_eq!(
+        fixture.session.get_chat_gremlin_keys().await,
+        vec![fixture.handle.id.clone()]
+    );
+    drop(setup);
+    let previous_driver = fixture.handle.cancel.clone();
+    let worker = fixture
+        .session
+        .take_gremlin(&fixture.handle.id)
+        .await
+        .unwrap();
+    let (replacement, prompts) = AdmissionFixture::channel(fixture.handle.id.clone());
+    assert!(
+        fixture
+            .session
+            .park_redriven_chat(worker, replacement.clone())
+            .await
+    );
+    fixture.handle = replacement;
+    fixture.prompts = prompts;
+    fixture.submit().await;
+    fixture.prompts.recv().await.unwrap();
+    assert!(fixture.session.begin_compact().await.is_err());
+    assert!(fixture
+        .session
+        .take_gremlin(&fixture.handle.id)
+        .await
+        .is_none());
+    assert!(fixture
+        .session
+        .take_turn_gremlin(&fixture.handle.id, previous_driver)
+        .await
+        .is_none());
+    assert!(fixture.session.admit_chat().await.is_none());
+    let worker = fixture
+        .session
+        .take_turn_gremlin(&fixture.handle.id, fixture.handle.cancel.clone())
+        .await
+        .unwrap();
+    assert!(
+        fixture
+            .session
+            .reinsert_gremlin(&fixture.handle.id, worker)
+            .await
+    );
+    let (entered, entered_rx) = oneshot::channel();
+    let (release, released) = oneshot::channel();
+    let session = fixture.session.clone();
+    let compacting = tokio::spawn(async move {
+        session
+            .compact_chat(move |worker| async move {
+                entered.send(()).unwrap();
+                released.await.unwrap();
+                (worker, serde_json::json!({"type": "ok"}))
+            })
+            .await
+    });
+    entered_rx.await.unwrap();
+    assert!(fixture.session.admit_chat().await.is_none());
+    assert!(fixture.session.get_chat_gremlin_keys().await.is_empty());
+    fixture.handle.finished.store(true, Ordering::Relaxed);
+    assert!(fixture.session.admit_chat().await.is_none());
+    compacting.abort();
+    release.send(()).unwrap();
+    crate::test_support::within(
+        10,
+        "compaction returns worker after requester disconnect",
+        async {
+            while fixture.session.get_chat_gremlin_keys().await.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        },
+    )
+    .await;
+    let admission = fixture.session.admit_chat().await.unwrap();
+    drop(admission);
+    fixture.session.teardown(true).await;
 }

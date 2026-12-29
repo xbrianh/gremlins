@@ -37,6 +37,11 @@ struct PendingTurn {
     retained_content: Vec<RetainedContent>,
 }
 
+#[derive(Debug, Clone)]
+struct Interruption {
+    turn: Option<String>,
+}
+
 /// A stage-factory definition for the persistent chat-session gremlin.
 ///
 /// State: a pending operator prompt (set by the supervisor before each turn),
@@ -66,7 +71,7 @@ pub struct ChatDefinition {
     pending: Option<PendingTurn>,
     /// Set when a soft interrupt ends the current turn. Cleared when the
     /// next `set_pending` call prepends the interrupt notice.
-    interrupted: bool,
+    interrupted: Option<Interruption>,
 }
 
 impl ChatDefinition {
@@ -86,7 +91,7 @@ impl ChatDefinition {
             _system_prompt: system_prompt,
             turn: 0,
             pending: None,
-            interrupted: false,
+            interrupted: None,
         }
     }
 
@@ -133,8 +138,7 @@ impl ChatDefinition {
         tool_hooks: Option<crate::config::StageHooks>,
         retained_content: Vec<RetainedContent>,
     ) {
-        let text = if self.interrupted {
-            self.interrupted = false;
+        let text = if self.interrupted.take().is_some() {
             format!("Your previous response was interrupted.\n\n{prompt}")
         } else {
             prompt.to_string()
@@ -152,14 +156,32 @@ impl ChatDefinition {
     /// Mark the definition as interrupted so the next [`set_pending`] call
     /// prepends an interrupt notice to the operator's prompt.
     pub fn mark_interrupted(&mut self) {
-        self.interrupted = true;
+        self.mark_interrupted_for(None);
+    }
+
+    /// Retain the caller token so a late hard cancel only clears its own notice.
+    pub(crate) fn mark_interrupted_for(&mut self, turn: Option<&str>) {
+        self.interrupted = Some(Interruption {
+            turn: turn.map(str::to_owned),
+        });
     }
 
     /// Clear the interrupted flag without injecting a notice.
     /// Used when a hard cancel escalates after a soft interrupt to discard
     /// the partial turn entirely.
     pub fn clear_interrupted(&mut self) {
-        self.interrupted = false;
+        self.interrupted = None;
+    }
+
+    /// Untargeted resets clear any notice; targeted resets require its exact token.
+    pub(crate) fn clear_interrupted_for(&mut self, turn: Option<&str>) {
+        if turn.is_none_or(|turn| {
+            self.interrupted
+                .as_ref()
+                .is_some_and(|record| record.turn.as_deref() == Some(turn))
+        }) {
+            self.clear_interrupted();
+        }
     }
 
     /// The zero-based turn counter (how many stages have been produced so far).
@@ -169,7 +191,7 @@ impl ChatDefinition {
 
     /// Whether a soft interrupt left a partial turn parked for the next prompt.
     pub fn interrupted(&self) -> bool {
-        self.interrupted
+        self.interrupted.is_some()
     }
 }
 

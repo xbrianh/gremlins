@@ -15,6 +15,9 @@
 mod turn;
 mod turn_runner;
 
+#[cfg(test)]
+mod race_tests;
+
 pub(crate) use super::chat_handle::ChatGremlinHandle;
 use super::prompt_msg::PromptMsg;
 use crate::skills::SkillInvocation;
@@ -181,12 +184,8 @@ pub(crate) async fn handle_chat(
     };
 
     // ── Concurrent submission check ─────────────────────────────────
-    // Fast-path advisory check: reject a second session chat prompt while a
-    // turn is still in-flight. The real atomic gate is `SetCurrentTurn`
-    // inside `run_turn`, which runs under the session task's single
-    // dispatcher — two concurrent submissions cannot both pass that
-    // compare-and-swap. This check merely avoids the wasted work of
-    // config init / client setup when the session is already busy.
+    // The session actor reserves the idle slot before setup. The admission
+    // stays alive through setup and is handed to the actor during submission.
     //
     // Check `is_closed` first so a dead session gets an accurate message
     // rather than the misleading "session busy" error.
@@ -203,12 +202,12 @@ pub(crate) async fn handle_chat(
         let _ = writer.write_json_line(&resp).await;
         return;
     }
-    if !session_task.is_idle_for_chat().await {
+    let Some(admission) = session_task.admit_chat().await else {
         let resp =
             error_response("session busy: a turn is in progress; use target for corrections");
         let _ = writer.write_json_line(&resp).await;
         return;
-    }
+    };
 
     // 1. Init config
     match config::init_global() {
@@ -329,8 +328,10 @@ pub(crate) async fn handle_chat(
         requested_skills,
         all_skills,
     };
-    if !handle.send(prompt).await {
-        session_task.clear_chat_handle().await;
+    if !session_task
+        .submit_chat(&handle.id, admission, handle.prepare_submission(prompt))
+        .await
+    {
         let resp = error_response("chat gremlin task exited");
         let _ = writer.write_json_line(&resp).await;
         return;

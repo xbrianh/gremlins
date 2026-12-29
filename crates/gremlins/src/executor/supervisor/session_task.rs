@@ -18,6 +18,7 @@
 mod owner_tests;
 
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, Weak};
@@ -32,7 +33,7 @@ use crate::executor::gremlin::{validate_gremlin_id, Gremlin};
 use crate::executor::socket;
 
 use super::chat::CurrentTurn;
-use super::chat_handle::ChatGremlinHandle;
+use super::chat_handle::{ChatGremlinHandle, ChatSubmission};
 use super::input_rules;
 use super::run_registry::{ControllerClaim, LiveInput, RunRegistry};
 
@@ -188,6 +189,8 @@ pub(crate) struct SessionState {
     pub torn_down: bool,
     input_claims: Vec<Weak<InputClaim>>,
     retirement_done: Option<watch::Receiver<bool>>,
+    chat_admission: Option<watch::Receiver<()>>,
+    queued_chat_admission: Option<watch::Sender<()>>,
     /// The session's persistent chat-gremlin task handle, if one has been
     /// spawned. Dropped on teardown, which closes the prompt channel and lets
     /// the task exit.
@@ -211,6 +214,8 @@ impl SessionState {
             torn_down: false,
             input_claims: Vec::new(),
             retirement_done: None,
+            chat_admission: None,
+            queued_chat_admission: None,
             chat_handle: None,
             state_root: PathBuf::new(),
         }
@@ -268,11 +273,137 @@ impl SessionState {
     /// no turn is in-flight. A fresh gremlin can be created if
     /// none is parked yet (first prompt).
     fn is_idle_for_chat(&self) -> bool {
-        self.current_turn.is_none() && self.retirement_done.is_none()
+        self.can_admit_chat()
+            && self.chat_handle.as_ref().is_none_or(|handle| {
+                handle.is_finished() || self.chat_gremlins.contains_key(&handle.id)
+            })
     }
 
-    /// Cancel the current turn, optionally filtered to `id`. Returns the
-    /// turn's `done` receiver so the caller can wait for completion.
+    /// Match cancellation and reset parked state in one actor transition.
+    fn cancel_chat_turn(
+        &mut self,
+        id: Option<&str>,
+        token: Option<&str>,
+        reset: Option<fn(&mut Gremlin, Option<&str>)>,
+    ) -> Option<watch::Receiver<bool>> {
+        if let Some(current) = &self.current_turn {
+            if !id.is_none_or(|id| id == current.id)
+                || !token.is_none_or(|token| Some(token) == current.turn.as_deref())
+            {
+                return None;
+            }
+            if reset.is_some() {
+                current.hard.store(true, Ordering::Relaxed);
+            }
+            current.cancel.cancel();
+            if let Some(reset) = reset {
+                if let Some(gremlin) = self.chat_gremlins.get_mut(&current.id) {
+                    reset(gremlin, token);
+                }
+            }
+            return Some(current.done.clone());
+        }
+        if let Some(reset) = reset {
+            for (worker_id, gremlin) in &mut self.chat_gremlins {
+                if self.chat_ids.contains(worker_id) && id.is_none_or(|id| id == worker_id) {
+                    reset(gremlin, token);
+                }
+            }
+        }
+        None
+    }
+
+    fn clean_chat_admission(&mut self) {
+        if self
+            .chat_handle
+            .as_ref()
+            .is_some_and(|handle| handle.is_finished())
+        {
+            self.queued_chat_admission = None;
+        }
+    }
+
+    fn can_admit_chat(&self) -> bool {
+        self.can_launch_chat()
+            && self.current_turn.is_none()
+            && self
+                .chat_admission
+                .as_ref()
+                .is_none_or(|pending| pending.has_changed().is_err())
+    }
+
+    fn reserve_chat_admission(&mut self) -> watch::Sender<()> {
+        let (sender, receiver) = watch::channel(());
+        self.chat_admission = Some(receiver);
+        sender
+    }
+
+    fn submit_chat(&mut self, id: &str, submission: ChatSubmission) -> bool {
+        if !self.owns_active_chat(id) || self.current_turn.is_some() {
+            return false;
+        }
+        let Some(handle) = self.chat_handle.as_ref() else {
+            return false;
+        };
+        if handle.id != id || !handle.matches_submission(&submission) {
+            return false;
+        }
+        if handle.submission_closed() {
+            self.chat_handle = None;
+            self.queued_chat_admission = None;
+            return false;
+        }
+        if !self.chat_gremlins.contains_key(id) {
+            return false;
+        }
+        let accepted = handle.try_submit(submission);
+        if !accepted && handle.submission_closed() {
+            self.chat_handle = None;
+            self.queued_chat_admission = None;
+        }
+        accepted
+    }
+
+    fn begin_compact(&mut self) -> Result<(Gremlin, watch::Sender<()>), String> {
+        let id = self
+            .chat_handle
+            .as_ref()
+            .map(|handle| handle.id.clone())
+            .or_else(|| self.chat_ids.iter().next().cloned())
+            .ok_or_else(|| "no active chat session to compact".to_string())?;
+        self.clean_chat_admission();
+        if !self.can_admit_chat() {
+            return Err("cannot compact while a chat turn is active".into());
+        }
+        let gremlin = self
+            .chat_gremlins
+            .remove(&id)
+            .ok_or_else(|| "active chat gremlin not found".to_string())?;
+        let admission = self.reserve_chat_admission();
+        Ok((gremlin, admission))
+    }
+
+    fn retire_chat(&mut self, id: &str) -> Option<Option<watch::Receiver<bool>>> {
+        if !self.chat_ids.remove(id) {
+            return None;
+        }
+        if self.reserved_chat_run_id.as_deref() == Some(id) {
+            self.reserved_chat_run_id = None;
+        }
+        self.chat_gremlins.remove(id);
+        if self
+            .chat_handle
+            .as_ref()
+            .is_some_and(|handle| handle.id == id)
+        {
+            self.queued_chat_admission = None;
+            if let Some(handle) = self.chat_handle.take() {
+                handle.cancel.cancel();
+            }
+        }
+        Some(self.cancel_turn(Some(id)))
+    }
+
     fn cancel_turn(&self, id: Option<&str>) -> Option<watch::Receiver<bool>> {
         let cur = self.current_turn.as_ref()?;
         if let Some(id) = id {
@@ -314,6 +445,7 @@ impl SessionState {
     }
 
     fn take_chat_retirement(&mut self) -> ChatRetirement {
+        self.queued_chat_admission = None;
         if let Some(handle) = self.chat_handle.take() {
             handle.cancel.cancel();
         }
@@ -366,7 +498,7 @@ impl Drop for SessionState {
 /// The fields of a session's in-flight turn that callers outside the task
 /// need. Deliberately a snapshot: `CurrentTurn` itself stays task-owned.
 pub(crate) struct TurnSnapshot {
-    pub id: String,
+    #[cfg(test)]
     pub turn: Option<String>,
     pub done: watch::Receiver<bool>,
 }
@@ -398,10 +530,8 @@ pub(super) enum ChatHandleOp {
     Clear,
     /// Fetch a clone without removing.
     Get,
-    /// Take ownership (removes from session, leaves None).
+    /// Stop the persistent task and its installed turn, then take the handle.
     Take,
-    /// Cancel the handle's cancel token *only if* its id matches.
-    CancelIf(String),
 }
 
 /// Reply from a [`ChatHandleOp`].
@@ -409,7 +539,6 @@ pub(super) enum ChatHandleReply {
     ClearAck,
     Get(Option<ChatGremlinHandle>),
     Take(Option<ChatGremlinHandle>),
-    CancelIf(bool),
 }
 
 /// The reply a [`ChatHandleOp`] yields when the session task is gone.
@@ -418,7 +547,6 @@ fn chat_handle_default(op: &ChatHandleOp) -> ChatHandleReply {
         ChatHandleOp::Clear => ChatHandleReply::ClearAck,
         ChatHandleOp::Get => ChatHandleReply::Get(None),
         ChatHandleOp::Take => ChatHandleReply::Take(None),
-        ChatHandleOp::CancelIf(_) => ChatHandleReply::CancelIf(false),
     }
 }
 
@@ -445,6 +573,14 @@ pub(super) enum SessionTaskMsg {
         id: String,
         respond: oneshot::Sender<Option<Gremlin>>,
     },
+    TakeTurnGremlin {
+        id: String,
+        cancel: Arc<CancelToken>,
+        respond: oneshot::Sender<Option<Gremlin>>,
+    },
+    BeginCompact {
+        respond: oneshot::Sender<Result<(Gremlin, watch::Sender<()>), String>>,
+    },
     /// Re-insert a finished turn's gremlin if the session still owns it and
     /// the run-map entry is still live. `false` means the gremlin was dropped.
     ReinsertGremlin {
@@ -464,16 +600,25 @@ pub(super) enum SessionTaskMsg {
         cancel: Arc<CancelToken>,
         respond: oneshot::Sender<bool>,
     },
-    /// Cancel a turn: `id` filters by gremlin id. Returns the turn's `done`
-    /// receiver.
+    /// Match identity, mark hard cancellation and cancel in one transition.
     CancelTurn {
         id: Option<String>,
+        turn: Option<String>,
+        reset: Option<fn(&mut Gremlin, Option<&str>)>,
         respond: oneshot::Sender<Option<watch::Receiver<bool>>>,
     },
-    /// Set the hard-cancel flag on the session's current turn so the turn's
-    /// event loop knows the operator hit double-Esc (hard).
-    SetTurnHard {
-        respond: oneshot::Sender<()>,
+    RetireChat {
+        id: String,
+        respond: oneshot::Sender<Option<Option<watch::Receiver<bool>>>>,
+    },
+    SubmitChat {
+        id: String,
+        submission: ChatSubmission,
+        admission: watch::Sender<()>,
+        respond: oneshot::Sender<bool>,
+    },
+    AdmitChat {
+        respond: oneshot::Sender<Option<watch::Sender<()>>>,
     },
     BindInput {
         request: Value,
@@ -483,6 +628,7 @@ pub(super) enum SessionTaskMsg {
         respond: oneshot::Sender<bool>,
     },
     /// Check whether the session is idle for a new session chat prompt.
+    #[cfg(test)]
     IsIdleForChat {
         respond: oneshot::Sender<bool>,
     },
@@ -520,16 +666,14 @@ pub(super) enum SessionTaskMsg {
         id: String,
         respond: oneshot::Sender<bool>,
     },
+    #[cfg(test)]
     GetChatIds {
         respond: oneshot::Sender<Vec<String>>,
     },
     GetChatGremlinKeys {
         respond: oneshot::Sender<Vec<String>>,
     },
-    /// Operate on the session's persistent chat-gremlin task handle: clear,
-    /// fetch a clone, take ownership, or cancel-if-id-matches (a single atomic
-    /// operation: no caller-side take-then-reinsert window for an interleaved
-    /// `handle_chat` to install a fresh handle).
+    /// Observe, clear, or stop the persistent task through its owner.
     ChatHandleOp {
         op: ChatHandleOp,
         respond: oneshot::Sender<ChatHandleReply>,
@@ -603,6 +747,53 @@ impl SessionTaskHandle {
         rx.await.unwrap_or(None)
     }
 
+    pub(crate) async fn take_turn_gremlin(
+        &self,
+        id: &str,
+        cancel: Arc<CancelToken>,
+    ) -> Option<Gremlin> {
+        let (respond, receive) = oneshot::channel();
+        self.tx
+            .send(SessionTaskMsg::TakeTurnGremlin {
+                id: id.to_string(),
+                cancel,
+                respond,
+            })
+            .ok()?;
+        receive.await.ok().flatten()
+    }
+
+    async fn begin_compact(&self) -> Result<(Gremlin, watch::Sender<()>), String> {
+        let (respond, receive) = oneshot::channel();
+        self.tx
+            .send(SessionTaskMsg::BeginCompact { respond })
+            .map_err(|_| "no active chat session to compact".to_string())?;
+        receive
+            .await
+            .unwrap_or_else(|_| Err("no active chat session to compact".into()))
+    }
+
+    pub(crate) async fn compact_chat<F, Fut>(&self, operation: F) -> Value
+    where
+        F: FnOnce(Gremlin) -> Fut + Send + 'static,
+        Fut: Future<Output = (Gremlin, Value)> + Send + 'static,
+    {
+        let session = self.clone();
+        tokio::spawn(async move {
+            let (gremlin, admission) = match session.begin_compact().await {
+                Ok(started) => started,
+                Err(error) => return super::error_response(&error),
+            };
+            let id = gremlin.id().to_string();
+            let (gremlin, response) = operation(gremlin).await;
+            session.reinsert_gremlin(&id, gremlin).await;
+            drop(admission);
+            response
+        })
+        .await
+        .expect("chat compaction task failed")
+    }
+
     /// Re-insert a finished turn's gremlin. `false` if the session is gone or
     /// no longer owns the id.
     pub(crate) async fn reinsert_gremlin(&self, id: &str, gremlin: Gremlin) -> bool {
@@ -660,12 +851,15 @@ impl SessionTaskHandle {
 
     /// Cancel the current turn, optionally filtered to `id`. Returns the
     /// turn's `done` receiver so the caller can wait for completion.
+    #[cfg(test)]
     pub(crate) async fn cancel_turn(&self, id: Option<&str>) -> Option<watch::Receiver<bool>> {
         let (respond, rx) = oneshot::channel();
         if self
             .tx
             .send(SessionTaskMsg::CancelTurn {
                 id: id.map(str::to_string),
+                turn: None,
+                reset: None,
                 respond,
             })
             .is_err()
@@ -675,16 +869,58 @@ impl SessionTaskHandle {
         rx.await.unwrap_or(None)
     }
 
-    pub(crate) async fn set_turn_hard(&self) {
+    pub(crate) async fn cancel_chat_turn(
+        &self,
+        turn: Option<String>,
+        reset: Option<fn(&mut Gremlin, Option<&str>)>,
+    ) {
         let (respond, rx) = oneshot::channel();
+        let _ = self.tx.send(SessionTaskMsg::CancelTurn {
+            id: None,
+            turn,
+            reset,
+            respond,
+        });
+        let _ = rx.await;
+    }
+
+    pub(crate) async fn retire_chat(&self, id: &str) -> Option<Option<watch::Receiver<bool>>> {
+        let (respond, receive) = oneshot::channel();
+        self.tx
+            .send(SessionTaskMsg::RetireChat {
+                id: id.to_string(),
+                respond,
+            })
+            .ok()?;
+        receive.await.ok().flatten()
+    }
+
+    pub(crate) async fn submit_chat(
+        &self,
+        id: &str,
+        admission: watch::Sender<()>,
+        submission: ChatSubmission,
+    ) -> bool {
+        let (respond, receive) = oneshot::channel();
         if self
             .tx
-            .send(SessionTaskMsg::SetTurnHard { respond })
+            .send(SessionTaskMsg::SubmitChat {
+                id: id.to_string(),
+                submission,
+                admission,
+                respond,
+            })
             .is_err()
         {
-            return;
+            return false;
         }
-        let _ = rx.await;
+        receive.await.unwrap_or(false)
+    }
+
+    pub(crate) async fn admit_chat(&self) -> Option<watch::Sender<()>> {
+        let (respond, receive) = oneshot::channel();
+        self.tx.send(SessionTaskMsg::AdmitChat { respond }).ok()?;
+        receive.await.ok().flatten()
     }
 
     pub(crate) async fn bind_input(&self, request: &Value) -> Result<BoundInput, Value> {
@@ -775,6 +1011,7 @@ impl SessionTaskHandle {
         rx.await.unwrap_or(false)
     }
 
+    #[cfg(test)]
     pub(crate) async fn get_chat_ids(&self) -> Vec<String> {
         let (respond, rx) = oneshot::channel();
         if self
@@ -860,22 +1097,11 @@ impl SessionTaskHandle {
         rx.await.unwrap_or(false)
     }
 
-    /// Take ownership of the session's chat-gremlin handle, leaving `None`.
+    /// Stop the session's chat task and turn together, returning its handle.
     pub(crate) async fn take_chat_handle(&self) -> Option<ChatGremlinHandle> {
         match self.chat_handle_op(ChatHandleOp::Take).await {
             ChatHandleReply::Take(handle) => handle,
             _ => None,
-        }
-    }
-
-    /// Cancel the session's chat-gremlin handle only if its id matches.
-    pub(crate) async fn cancel_chat_handle_if(&self, id: &str) -> bool {
-        match self
-            .chat_handle_op(ChatHandleOp::CancelIf(id.to_string()))
-            .await
-        {
-            ChatHandleReply::CancelIf(cancelled) => cancelled,
-            _ => false,
         }
     }
 
@@ -947,6 +1173,7 @@ impl SessionTaskHandle {
 
     /// `true` when the session is idle (chat gremlin parked, no turn
     /// in-flight) and can accept a new session chat prompt.
+    #[cfg(test)]
     pub(crate) async fn is_idle_for_chat(&self) -> bool {
         let (respond, rx) = oneshot::channel();
         if self
@@ -1021,8 +1248,35 @@ async fn run_session_task(
                 let _ = respond.send(result);
             }
             SessionTaskMsg::TakeGremlin { id, respond } => {
-                let gremlin = state.chat_gremlins.remove(&id);
+                let gremlin = if state.queued_chat_admission.is_none() {
+                    state.chat_gremlins.remove(&id)
+                } else {
+                    None
+                };
                 let _ = respond.send(gremlin);
+            }
+            SessionTaskMsg::TakeTurnGremlin {
+                id,
+                cancel,
+                respond,
+            } => {
+                let matching = state.owns_active_chat(&id)
+                    && state.chat_handle.as_ref().is_some_and(|handle| {
+                        handle.id == id && Arc::ptr_eq(&handle.cancel, &cancel)
+                    });
+                let gremlin = if matching {
+                    state.chat_gremlins.remove(&id)
+                } else {
+                    None
+                };
+                if gremlin.is_some() {
+                    state.queued_chat_admission = None;
+                }
+                let _ = respond.send(gremlin);
+            }
+            SessionTaskMsg::BeginCompact { respond } => {
+                let result = state.begin_compact();
+                let _ = respond.send(result);
             }
 
             SessionTaskMsg::ReinsertGremlin {
@@ -1048,7 +1302,7 @@ async fn run_session_task(
 
             SessionTaskMsg::GetCurrentTurn { respond } => {
                 let turn = state.current_turn.as_ref().map(|cur| TurnSnapshot {
-                    id: cur.id.clone(),
+                    #[cfg(test)]
                     turn: cur.turn.clone(),
                     done: cur.done.clone(),
                 });
@@ -1074,16 +1328,39 @@ async fn run_session_task(
                 let _ = respond.send(matches);
             }
 
-            SessionTaskMsg::CancelTurn { id, respond } => {
-                let done = state.cancel_turn(id.as_deref());
+            SessionTaskMsg::CancelTurn {
+                id,
+                turn,
+                reset,
+                respond,
+            } => {
+                let done = state.cancel_chat_turn(id.as_deref(), turn.as_deref(), reset);
                 let _ = respond.send(done);
             }
-
-            SessionTaskMsg::SetTurnHard { respond } => {
-                if let Some(ref turn) = state.current_turn {
-                    turn.hard.store(true, Ordering::Relaxed);
+            SessionTaskMsg::RetireChat { id, respond } => {
+                let result = state.retire_chat(&id);
+                let _ = respond.send(result);
+            }
+            SessionTaskMsg::SubmitChat {
+                id,
+                submission,
+                admission,
+                respond,
+            } => {
+                let accepted = state.submit_chat(&id, submission);
+                if accepted {
+                    state.queued_chat_admission = Some(admission);
+                } else {
+                    drop(admission);
                 }
-                let _ = respond.send(());
+                let _ = respond.send(accepted);
+            }
+            SessionTaskMsg::AdmitChat { respond } => {
+                state.clean_chat_admission();
+                let admission = state
+                    .is_idle_for_chat()
+                    .then(|| state.reserve_chat_admission());
+                let _ = respond.send(admission);
             }
 
             SessionTaskMsg::BindInput { request, respond } => {
@@ -1103,6 +1380,7 @@ async fn run_session_task(
                 let _ = respond.send(state.closed);
             }
 
+            #[cfg(test)]
             SessionTaskMsg::IsIdleForChat { respond } => {
                 let _ = respond.send(state.is_idle_for_chat());
             }
@@ -1179,6 +1457,7 @@ async fn run_session_task(
                 let _ = respond.send(state.chat_ids.remove(&id));
             }
 
+            #[cfg(test)]
             SessionTaskMsg::GetChatIds { respond } => {
                 let ids = state.chat_ids.iter().cloned().collect();
                 let _ = respond.send(ids);
@@ -1192,22 +1471,19 @@ async fn run_session_task(
             SessionTaskMsg::ChatHandleOp { op, respond } => {
                 let reply = match op {
                     ChatHandleOp::Clear => {
+                        state.queued_chat_admission = None;
                         state.chat_handle = None;
                         ChatHandleReply::ClearAck
                     }
                     ChatHandleOp::Get => ChatHandleReply::Get(state.chat_handle.clone()),
-                    ChatHandleOp::Take => ChatHandleReply::Take(state.chat_handle.take()),
-                    ChatHandleOp::CancelIf(id) => {
-                        let matches = state
-                            .chat_handle
-                            .as_ref()
-                            .is_some_and(|handle| handle.id == id);
-                        if matches {
-                            if let Some(handle) = state.chat_handle.take() {
-                                handle.cancel.cancel();
-                            }
+                    ChatHandleOp::Take => {
+                        state.queued_chat_admission = None;
+                        let handle = state.chat_handle.take();
+                        if let Some(handle) = &handle {
+                            handle.cancel.cancel();
+                            state.cancel_turn(Some(&handle.id));
                         }
-                        ChatHandleReply::CancelIf(matches)
+                        ChatHandleReply::Take(handle)
                     }
                 };
                 let _ = respond.send(reply);

@@ -37,7 +37,32 @@ pub(crate) struct ChatGremlinHandle {
     pub(crate) finished: Arc<AtomicBool>,
 }
 
+/// A prompt bound to the persistent driver that resolved it.
+pub(crate) struct ChatSubmission {
+    driver: Arc<CancelToken>,
+    prompt: Box<PromptMsg>,
+}
+
 impl ChatGremlinHandle {
+    pub(crate) fn prepare_submission(&self, prompt: PromptMsg) -> ChatSubmission {
+        ChatSubmission {
+            driver: self.cancel.clone(),
+            prompt: Box::new(prompt),
+        }
+    }
+
+    pub(crate) fn matches_submission(&self, submission: &ChatSubmission) -> bool {
+        Arc::ptr_eq(&self.cancel, &submission.driver)
+    }
+
+    pub(crate) fn try_submit(&self, submission: ChatSubmission) -> bool {
+        self.matches_submission(&submission) && self.prompt_tx.try_send(*submission.prompt).is_ok()
+    }
+
+    pub(crate) fn submission_closed(&self) -> bool {
+        self.is_finished() || self.prompt_tx.is_closed()
+    }
+
     /// Whether the task has exited or permanently relinquished its session chat.
     pub(crate) fn is_finished(&self) -> bool {
         self.finished.load(Ordering::Relaxed) || self.cancel.is_cancelled()
@@ -48,6 +73,7 @@ impl ChatGremlinHandle {
     /// A `try_send` is attempted first so an idle task never blocks the
     /// session reader; when the channel is full the send awaits, matching the
     /// "a second prompt waits for the in-flight turn" behavior.
+    #[cfg(test)]
     pub(crate) async fn send(&self, msg: PromptMsg) -> bool {
         match self.prompt_tx.try_send(msg) {
             Ok(()) => true,

@@ -220,7 +220,7 @@ async fn run_turn(
 
     // A control-side stop can remove the gremlin before the queued prompt runs.
     // Emit a terminal event even if a wake has not yet been acknowledged.
-    let Some(mut gremlin) = session_task.take_gremlin(id).await else {
+    let Some(mut gremlin) = session_task.take_turn_gremlin(id, persistent.clone()).await else {
         log::debug!("chat turn {id}: gremlin gone, skipping turn");
         if wake {
             emit_corr_event(
@@ -514,12 +514,23 @@ async fn run_turn(
     runner.run(stage, gremlin, invocation, client).await;
 }
 
+fn clear_interruption(gremlin: &mut Gremlin, turn: Option<&str>) {
+    if let Some(chat) = gremlin
+        .definition
+        .as_any_mut()
+        .and_then(|definition| definition.downcast_mut::<ChatDefinition>())
+    {
+        chat.clear_interrupted_for(turn);
+    }
+}
+
 /// Cancel the in-flight chat turn, or (for a permanent stop) the chat task.
 ///
 /// The `mode` field selects the token to cancel. The soft/hard turn modes cancel
 /// the in-flight turn's per-turn child token; `"hard"` (double Esc) additionally
-/// marks the turn for discard, and a late hard cancel clears a lingering
-/// interrupted flag on the parked gremlin. `"permanent"` cancels both the
+/// marks the turn for discard and atomically clears its parked interruption
+/// notice. A supplied turn token must match that notice; an omitted token clears
+/// any notice. `"permanent"` cancels both the
 /// in-flight child token (aborting the current turn instead of letting it drain)
 /// and the persistent token (ending the task; later prompt sends fail).
 ///
@@ -546,11 +557,6 @@ pub(crate) async fn handle_cancel_chat(
     if mode == "permanent" {
         let mut response = ok_response(serde_json::json!({}));
         if let Some(handle) = session_task.take_chat_handle().await {
-            let snapshot = session_task.get_current_turn().await;
-            if snapshot.as_ref().is_some_and(|cur| cur.id == handle.id) {
-                let _ = session_task.cancel_turn(Some(&handle.id)).await;
-            }
-            handle.cancel.cancel();
             let stopped = registry.stop_run(&handle.id).await;
             if let Some(
                 StoppedRun::PublicationFailed { message, .. }
@@ -564,45 +570,8 @@ pub(crate) async fn handle_cancel_chat(
         return;
     }
 
-    let snapshot = session_task.get_current_turn().await;
-    let matches = match &snapshot {
-        Some(cur) => turn
-            .as_deref()
-            .is_none_or(|t| Some(t) == cur.turn.as_deref()),
-        None => false,
-    };
-    if !matches {
-        if mode == "hard" {
-            // Clear any lingering interrupted flag from a prior soft cancel on
-            // parked chat gremlins so the next "start typing" does not see a
-            // stale interruption.
-            let keys = session_task.get_chat_gremlin_keys().await;
-            for id in keys {
-                if let Some(mut gremlin) = session_task.take_gremlin(&id).await {
-                    if let Some(chat) = gremlin
-                        .definition
-                        .as_any_mut()
-                        .and_then(|a| a.downcast_mut::<ChatDefinition>())
-                    {
-                        chat.clear_interrupted();
-                    }
-                    let _ = session_task.reinsert_gremlin(&id, gremlin).await;
-                }
-            }
-        }
-        let _ = writer
-            .write_json_line(&ok_response(serde_json::json!({})))
-            .await;
-        return;
-    }
-    let cur = snapshot.expect("matched turn is present");
-
-    // Hard cancel: communicate the intent to the turn loop through the shared
-    // atomic flag before signalling the cancel token.
-    if mode == "hard" {
-        session_task.set_turn_hard().await;
-    }
-    let _ = session_task.cancel_turn(Some(&cur.id)).await;
+    let reset = (mode == "hard").then_some(clear_interruption as fn(&mut Gremlin, Option<&str>));
+    session_task.cancel_chat_turn(turn, reset).await;
 
     let _ = writer
         .write_json_line(&ok_response(serde_json::json!({})))

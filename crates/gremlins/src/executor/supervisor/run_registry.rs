@@ -55,7 +55,14 @@ impl LaunchOutcome {
     }
 }
 
+#[derive(Clone, Copy)]
+enum RunKind {
+    Chat,
+    NonChat,
+}
+
 pub(crate) struct RunHandle {
+    kind: RunKind,
     /// First launch outcome only; never transferred to a resumed attempt.
     launch_outcome: Option<oneshot::Sender<LaunchOutcome>>,
     pub cancel: Arc<CancelToken>,
@@ -71,7 +78,7 @@ pub(crate) struct RunHandle {
     owner: TerminalOwner,
 }
 
-/// Live input capability classified from its own registered backing.
+/// Live input capability classified by its registration.
 pub(super) enum LiveInput {
     Chat(InteractiveHandle),
     NonChat(InteractiveHandle),
@@ -387,16 +394,12 @@ impl RunRegistry {
     }
 
     pub(super) async fn get_live_input(&self, id: &str) -> Option<LiveInput> {
-        let (interactive, observation) = {
-            let runs = self.runs.read().await;
-            runs.get(id)
-                .map(|run| (run.interactive.clone(), run.owner.capture()))
-        }?;
-        let status = observation.project().status_view();
-        Some(if status.is_ok_and(|status| status.kind == "chat") {
-            LiveInput::Chat(interactive)
-        } else {
-            LiveInput::NonChat(interactive)
+        let runs = self.runs.read().await;
+        let run = runs.get(id)?;
+        let interactive = run.interactive.clone();
+        Some(match run.kind {
+            RunKind::Chat => LiveInput::Chat(interactive),
+            RunKind::NonChat => LiveInput::NonChat(interactive),
         })
     }
 
@@ -801,6 +804,7 @@ impl RunRegistry {
             common.interactive,
             common.owner,
             common.background_commands,
+            RunKind::NonChat,
             initial,
         );
         runs.get_mut(&id).expect("registered launch").launch_outcome = outcome;
@@ -868,6 +872,7 @@ impl RunRegistry {
             common.interactive,
             common.owner,
             common.background_commands,
+            RunKind::NonChat,
             initial,
         );
         drop(runs);
@@ -942,6 +947,7 @@ impl RunRegistry {
             common.interactive,
             common.owner,
             common.background_commands,
+            RunKind::Chat,
             RunState {
                 id: id.to_owned(),
                 status: "running".into(),
@@ -970,6 +976,37 @@ impl RunRegistry {
             .await
             .expect("fixture chat is not yet registered");
         drop(membership);
+        gremlin
+    }
+
+    #[cfg(test)]
+    pub(super) async fn register_pipeline_input_for_test(
+        self: &Arc<Self>,
+        mut gremlin: Gremlin,
+        cancel: Arc<CancelToken>,
+    ) -> Gremlin {
+        let id = gremlin.id().to_string();
+        let _lock = self.acquire_id_lock(&id).await;
+        let mut runs = self.runs.write().await;
+        assert!(!runs.contains_key(&id), "fixture run is not yet registered");
+        let common = launch_common(self, &mut gremlin);
+        insert_run_entry_inner(
+            &mut runs,
+            id.clone(),
+            cancel,
+            None,
+            common.aborted,
+            common.interactive,
+            common.owner,
+            common.background_commands,
+            RunKind::NonChat,
+            RunState {
+                id,
+                status: "running".into(),
+                stage: "build".into(),
+                started_at: crate::core::clock::now_stamp(),
+            },
+        );
         gremlin
     }
 
@@ -1186,12 +1223,14 @@ fn insert_run_entry_inner(
     interactive: InteractiveHandle,
     owner: TerminalOwner,
     background_commands: Option<crate::clients::tools::BackgroundCommands>,
+    kind: RunKind,
     initial_state: RunState,
 ) -> watch::Receiver<RunState> {
     let (state_tx, state_rx) = watch::channel(initial_state);
     runs.insert(
         id,
         RunHandle {
+            kind,
             launch_outcome: None,
             cancel,
             task,

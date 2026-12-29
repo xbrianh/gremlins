@@ -16,6 +16,10 @@ use super::super::run_registry::{ControlStop, RunRegistry, StoppedRun};
 use super::super::session_task::SessionTaskHandle;
 use super::super::{error_response, ok_response, valid_id, SessionRegistry};
 
+#[cfg(test)]
+#[path = "session_stop_tests.rs"]
+mod session_stop_tests;
+
 pub(crate) async fn handle_session_stop(
     request: &Value,
     registry: &Arc<RunRegistry>,
@@ -23,15 +27,12 @@ pub(crate) async fn handle_session_stop(
     sessions: &SessionRegistry,
 ) -> Value {
     if let Some(id) = request.get("id").and_then(|v| v.as_str()) {
-        // Relinquish ownership, drop the parked gremlin, then cancel the
-        // in-flight turn and wait for it to drain.
-        let owned = session_task.remove_chat_id(id).await;
-        session_task.take_gremlin(id).await;
-        if let Some(mut done) = session_task.cancel_turn(Some(id)).await {
-            let _ = done.wait_for(|v| *v).await;
-        }
-        if !owned {
-            stop_session_chat_gremlin(id, registry, sessions).await;
+        match session_task.retire_chat(id).await {
+            Some(Some(mut done)) => {
+                let _ = done.wait_for(|v| *v).await;
+            }
+            Some(None) => {}
+            None => stop_session_chat_gremlin(id, registry, sessions).await,
         }
     }
     handle_stop(request, registry).await
@@ -46,17 +47,10 @@ pub(crate) async fn stop_session_chat_gremlin(
     // Snapshot the handles so the registry lock is not held across an await.
     let handles: Vec<SessionTaskHandle> = sessions.lock().unwrap().values().cloned().collect();
     for session_task in handles {
-        if !session_task.remove_chat_id(id).await {
+        let Some(done) = session_task.retire_chat(id).await else {
             continue;
-        }
-        let live = registry.contains_run(id).await;
-        session_task.take_gremlin(id).await;
-        // Cancel the persistent task driving this gremlin (if it still belongs
-        // to this id) so it exits promptly rather than lingering until the next
-        // chat overwrites the session handle.
-        session_task.cancel_chat_handle_if(id).await;
-        let done = session_task.cancel_turn(Some(id)).await;
-        if live {
+        };
+        if registry.contains_run(id).await {
             if let Some(mut done) = done {
                 let _ = done.wait_for(|v| *v).await;
             }

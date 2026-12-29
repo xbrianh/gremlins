@@ -83,23 +83,12 @@ pub(crate) async fn handle_chat_model(_request: &Value, session_task: &SessionTa
 
 /// Handle the `/compact` TUI command.
 pub(crate) async fn handle_compact(_request: &Value, session_task: &SessionTaskHandle) -> Value {
-    let ids = session_task.get_chat_ids().await;
-    let Some(id) = ids.into_iter().next() else {
-        return error_response("no active chat session to compact");
-    };
+    session_task.compact_chat(compact_parked_chat).await
+}
 
-    let turn_active = session_task
-        .get_current_turn()
-        .await
-        .is_some_and(|cur| cur.id == id);
-    if turn_active {
-        return error_response("cannot compact while a chat turn is active");
-    }
-
-    let Some(mut gremlin) = session_task.take_gremlin(&id).await else {
-        return error_response("active chat gremlin not found");
-    };
-
+async fn compact_parked_chat(
+    mut gremlin: crate::executor::gremlin::Gremlin,
+) -> (crate::executor::gremlin::Gremlin, Value) {
     let chat = gremlin
         .definition
         .as_any_mut()
@@ -107,8 +96,10 @@ pub(crate) async fn handle_compact(_request: &Value, session_task: &SessionTaskH
         .expect("chat gremlin must carry a ChatDefinition");
     let compaction_state = chat.compaction_state();
     if chat.interrupted() {
-        session_task.reinsert_gremlin(&id, gremlin).await;
-        return error_response("cannot compact an interrupted chat turn");
+        return (
+            gremlin,
+            error_response("cannot compact an interrupted chat turn"),
+        );
     }
 
     let result = gremlin
@@ -117,12 +108,12 @@ pub(crate) async fn handle_compact(_request: &Value, session_task: &SessionTaskH
             super::super::chat_system_prompt::chat_system_prompt(),
         )
         .await;
-    session_task.reinsert_gremlin(&id, gremlin).await;
-    match result {
+    let response = match result {
         Ok(Some(report)) => ok_response(serde_json::to_value(&report).unwrap_or_default()),
         Ok(None) => {
             ok_response(serde_json::json!({"compacted": false, "reason": "nothing to compact"}))
         }
         Err(error) => error_response(&error),
-    }
+    };
+    (gremlin, response)
 }
