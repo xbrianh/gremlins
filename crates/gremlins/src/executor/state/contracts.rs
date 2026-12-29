@@ -1,11 +1,11 @@
 //! Storage contracts shared by executor state backends.
 
 mod writers;
-pub(in crate::executor::ownership::state) use writers::check_writer;
+pub(in crate::executor::state) use writers::check_writer;
 #[cfg(test)]
-pub(in crate::executor::ownership::state) use writers::live_test_lease;
+pub(in crate::executor::state) use writers::live_test_lease;
 pub(in crate::executor) use writers::storage_work_scope;
-pub(in crate::executor::ownership::state) use writers::{BlockingWriters, WriterLease};
+pub(in crate::executor::state) use writers::{BlockingWriters, WriterLease};
 
 use std::collections::HashSet;
 use std::fmt::Debug;
@@ -21,8 +21,8 @@ use crate::artifacts::uri::Uri;
 pub type CancellationToken = Arc<crate::clients::CancelToken>;
 
 /// Physical completion entry shared by live and durable storage operations.
-pub(in crate::executor::ownership::state) const FINISHED_MARKER: &str = "finished";
-pub(in crate::executor::ownership::state) const RUN_LOG_BLOB: &str = "log";
+pub(in crate::executor::state) const FINISHED_MARKER: &str = "finished";
+pub(in crate::executor::state) const RUN_LOG_BLOB: &str = "log";
 /// The run's definition, written once when the run is created.
 pub(in crate::executor) const DEFINITION_BLOB: &str = "definition.json";
 
@@ -40,7 +40,7 @@ impl MarkerSlot {
     pub(in crate::executor) const FINISHED: Self = Self(MarkerAddress::Finished);
     pub(in crate::executor) const CLOSED: Self = Self(MarkerAddress::Closed);
 
-    pub(in crate::executor::ownership::state) fn blob_name(self) -> &'static str {
+    pub(in crate::executor::state) fn blob_name(self) -> &'static str {
         match self.0 {
             MarkerAddress::Finished => FINISHED_MARKER,
             MarkerAddress::Closed => "closed",
@@ -120,7 +120,7 @@ pub struct CheckpointSnapshot {
 impl CheckpointSnapshot {
     /// Build a coherent snapshot from bytes observed by a backend.
     /// The matching precondition is derived internally from the same immutable bytes.
-    pub(in crate::executor::ownership::state) fn from_bytes(bytes: impl Into<Arc<[u8]>>) -> Self {
+    pub(in crate::executor::state) fn from_bytes(bytes: impl Into<Arc<[u8]>>) -> Self {
         Self {
             version: CheckpointVersion(bytes.into()),
         }
@@ -478,7 +478,7 @@ pub struct StreamChunk {
 }
 
 /// Name of the replaced JSONL companion that records per-stage token usage.
-pub(in crate::executor::ownership::state) const TOKEN_USAGE_JSONL: &str = "token_usage.jsonl";
+pub(in crate::executor::state) const TOKEN_USAGE_JSONL: &str = "token_usage.jsonl";
 
 // ---------------------------------------------------------------------------
 // Artifact reads
@@ -508,12 +508,6 @@ pub trait ArtifactRead: Send + Sync {
 // StateStore trait — the unified storage backend seam
 // ---------------------------------------------------------------------------
 
-/// One observed attempt and its checkpoint; removal deletes it, dropping has no effect.
-pub trait DeletionCandidate: Send {
-    fn checkpoint(&self) -> &CheckpointSnapshot;
-    fn remove(self: Box<Self>) -> Result<(), StateError>;
-}
-
 /// Physical operations on a selected backing: a versioned object checkpoint,
 /// a reserved stream, blobs and key-addressed artifact payloads. Reads stay on that exact
 /// backing without reselection, journal replay or checkpoint field interpretation.
@@ -523,7 +517,8 @@ pub trait DeletionCandidate: Send {
 /// before any side effects, even when absent. Generic reads and the dedicated
 /// operations for those entries remain available.
 ///
-/// This is the whole storage seam. Every operation must stay implementable by an
+/// Together with `state::Namespace`, this is the storage seam. Every operation
+/// must stay implementable by an
 /// object store such as S3: keyed blobs, conditional whole-object replacement,
 /// append streams and prefix listing. Callers must not assume paths, directories,
 /// renames, links, locks or file modes behind it; a caller that needs more gets a
@@ -706,12 +701,6 @@ pub trait StateStore: Send + Sync + Debug {
         checkpoint: &[u8],
         copies: &[NamespaceCopySlot],
     ) -> Result<SuccessorWrite, Box<dyn std::error::Error>>;
-
-    /// Observe removable physical namespaces retained by this backing.
-    /// Each entry is independent; observing or dropping it never mutates storage.
-    fn deletion_candidates(
-        &self,
-    ) -> Box<dyn Iterator<Item = Result<Box<dyn DeletionCandidate>, StateError>> + '_>;
 
     // --- locality ---
 

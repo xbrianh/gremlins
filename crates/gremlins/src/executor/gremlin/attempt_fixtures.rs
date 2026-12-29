@@ -99,7 +99,7 @@ impl Attempt {
         let key = super::discovery::fixture_attempt_key(id);
         let attempt = Self {
             id: id.to_owned(),
-            store: state::open_attempt(id, &key),
+            store: state::open_attempt(&key),
             key,
         };
         let record = attempt.strict_checkpoint_object();
@@ -138,20 +138,29 @@ impl Attempt {
     }
 
     pub(in crate::executor) fn overwrite_checkpoint(&self, bytes: Option<&[u8]>) {
-        state::overwrite_checkpoint(&self.id, &self.key, bytes);
+        state::overwrite_checkpoint(&self.key, bytes);
     }
 
     /// Persist run `child` as a copy of this attempt holding `checkpoint`.
     pub(in crate::executor) fn copy_to_run(&self, child: &str, checkpoint: &Map<String, Value>) {
-        state::copy_attempt(&self.id, &self.key, child, checkpoint);
+        state::copy_attempt(&self.key, child, checkpoint);
     }
 
     pub(in crate::executor) fn assert_first_attempt(&self) {
-        assert_eq!(state::attempt_keys(&self.id).first(), Some(&self.key));
+        assert_eq!(
+            super::discovery::attempt_keys(&state::Namespace::capture(), &self.id)
+                .expect("enumerate persisted fixture attempts")
+                .first(),
+            Some(&self.key)
+        );
     }
 
     pub(in crate::executor) fn assert_removed(self) {
-        assert!(!state::attempt_keys(&self.id).contains(&self.key));
+        assert!(
+            !super::discovery::attempt_keys(&state::Namespace::capture(), &self.id)
+                .expect("enumerate persisted fixture attempts")
+                .contains(&self.key)
+        );
     }
 
     pub(in crate::executor) fn assert_worker_backing(&self, worker: &dyn StateStore) {
@@ -179,10 +188,11 @@ impl Attempt {
     /// Every attempt of the run, so a rejected request can be shown to add none.
     pub(in crate::executor) fn root_snapshot(&self) -> BlobImage {
         BlobImage(
-            state::attempt_keys(&self.id)
+            super::discovery::attempt_keys(&state::Namespace::capture(), &self.id)
+                .expect("enumerate persisted fixture attempts")
                 .into_iter()
                 .flat_map(|key| {
-                    let store = state::open_attempt(&self.id, &key);
+                    let store = state::open_attempt(&key);
                     blob_image(&format!("{key}/"), store.as_ref())
                 })
                 .collect(),
@@ -264,11 +274,11 @@ impl Attempt {
     }
 
     pub(in crate::executor) fn observe_terminal(&self) -> TerminalObservation {
-        state::observe_terminal(&self.id, &self.key)
+        state::observe_terminal(&self.key)
     }
 
     pub(in crate::executor) fn gate_command_close(&self) -> TerminalObservation {
-        state::gate_command_close(&self.id, &self.key)
+        state::gate_command_close(&self.key)
     }
 
     pub(in crate::executor) fn assert_terminal(&self, status: &str, exit: i64) {

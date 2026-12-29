@@ -17,16 +17,17 @@ Runners orchestrate execution through those operations; they do not accept a sto
 to reconstruct worker policy. Leaf helpers retain narrow `ArtifactRead`/checkout
 inputs for interpolation and output verification.
 
-`gremlin` and `state` are the only children of private `ownership`, a visibility
-boundary with no logic or state. Their public paths remain `executor::gremlin`
-and `executor::state`, including `state::contracts`. Every other executor module
-stays outside that boundary. State owns physical construction, observations,
-resolver selection and consuming handoff; Gremlin owns logical run selection and
-retains backing authority. Backend creation, writable/editable resolution and
-confirmed opening are confined to this subtree, including fixture extractors. Catalogue and summary observations remain read-only.
+`gremlin` and `state` are direct executor modules. `state::Namespace` and
+`state::contracts::StateStore` are the only storage interfaces: Namespace supplies
+opaque-key entry listing, observation, opening, creation and deletion; StateStore
+supplies physical operations on an exact selected backing. Gremlin owns logical
+run identity, backing-key selection and the retained store. Storage never selects
+a run or interprets checkpoint fields. Catalogue and summary observations remain
+read-only.
 
 Executor callers mutate a run only through a writable `Gremlin`, never raw backend
-acquisition, and open or create one only while holding that run's ID lock (see
+acquisition, and open, create or delete a run only through Gremlin while holding
+that run's ID lock (see
 [Run-ID exclusion](#run-id-exclusion)). Views and projections are read-only and
 take no lock.
 
@@ -50,9 +51,9 @@ take no lock.
 | `gremlin/stage_errors.rs` | Private Gremlin-owned stage-error selection, first-writer record policy, best-effort current status, strict explicit-suffix resume reads, and authorized bail retirement over physical storage primitives. |
 | `gremlin/projection.rs` | Pure private cursor interpretation from borrowed checkpoint objects: display-copy projection, root-stage and optional model-path facts. Never reads storage or writes checkpoints. |
 | `gremlin/progress.rs` | Private frame/path builders, compact history entries, occurrence admission, cursor transition, ordered output selection and checkpoint candidate updates in combined publication planning, checked worker publication and exact-path completion predicate. |
-| `state.rs` | Storage creation, physical observation and consuming handoff boundary. State resolves scoped test registrations once and otherwise supplies opaque family/catalogue observations; private Gremlin discovery owns identity and winner selection. Published artifact keys belong to Gremlin in the checkpoint’s sorted `artifacts` list; state owns only key-addressed payload storage. Gremlin privately retains the selected backing. |
+| `state.rs` | Storage module and Namespace interface. Namespace supplies opaque-key physical operations; private Gremlin discovery owns logical identity and backing-key selection. Published artifact keys belong to Gremlin in the checkpoint’s sorted `artifacts` list; state owns only key-addressed payload storage. Gremlin privately retains the selected backing. |
 | `gremlin/history.rs` | Private progress entry encoding, boundary interpretation, checked planning, best-effort observer reconstruction and occurrence folding. Ordinary reads release their read-only observation before folding; protected rewind retains its separate namespace through publication. |
-| `state/` | Storage behind `state.rs`: `contracts` (the `StateStore` trait and its types), `backend` (registration resolution, physical observation composition and exact handoff), `filesystem` (`FileSystemStateStore`), private `contracts/writers` (shared blocking-job registration and drain), `durable` (atomic writes and the filesystem's internal write locks), `artifacts` (key-addressed payload I/O), private `history` (opaque reserved stream slot/name mapping). Provides exact-version conditional checkpoint replacement with bounded opaque companions, same-backing namespace copies, ordered durability and registered writer drain. |
+| `state/` | Storage behind `state.rs`: `contracts` (the `StateStore` trait and its types), `namespace` (opaque-key namespace operations and scoped test registration), `backend` (physical storage implementation), `filesystem` (`FileSystemStateStore`), private `contracts/writers` (shared blocking-job registration and drain), `durable` (atomic writes and the filesystem's internal write locks), `artifacts` (key-addressed payload I/O), private `history` (opaque reserved stream slot/name mapping). Provides exact-version conditional checkpoint replacement with bounded opaque companions, same-backing namespace copies, ordered durability and registered writer drain. |
 | `gremlin/artifact_reads.rs` | Private retained-backing reader and owner of the checkpoint’s `artifacts` field; implements narrow `ArtifactRead` without write authority. |
 | `checkout.rs` | Executor-private, non-`StateStore` artifact workspace. Owns temporary files, key admission, private slots and a key → local path map for interpolation; implements `ArtifactRead`. |
 | `run_log.rs` | Cloneable `RunLog`: lazy, batching single owner of the run log append stream for nonusage bus display events and acknowledged durable accounting bytes. |
@@ -100,7 +101,7 @@ Constructors, all called under the run's ID lock (see
 [Run-ID exclusion](#run-id-exclusion)):
 
 - `Gremlin::init`: standalone fresh pipeline. Gremlin generates candidate IDs
-  and retries `AlreadyExists` from `state::create_first_entry`.
+  and retries `AlreadyExists` from Namespace creation.
 - `Gremlin::prepare_daemon`: daemon fresh pipeline. Each candidate is locked with
   `lock_inactive` before creation. `PreparedPipeline` pairs the worker with its
   lock; only `save_options` yields `ReadyPipeline`. On failure, control awaits
@@ -123,9 +124,9 @@ are rendered by the backing for people; never parse or probe them.
 
 ### Discovery
 
-Private `gremlin/discovery.rs` owns which attempt of a run is used. State
-supplies each attempt's key, best-effort checkpoint object and an opaque
-location. Gremlin keeps only attempts whose checkpoint `id` is exactly the
+Private `gremlin/discovery.rs` owns which attempt of a run is used. Namespace
+supplies opaque entry keys and exact backing observations; Gremlin reads and
+interprets each attempt's checkpoint. Gremlin keeps only attempts whose checkpoint `id` is exactly the
 requested ID, and picks the greatest key. Attempt fields, timestamps and markers
 don't affect the choice. If the winner can't be opened, discovery fails; it
 never falls back to a runner-up.
@@ -264,9 +265,11 @@ eligibility and reinsertion.
 
 ### Storage seam
 
-`StateStore` (with the types in `state::contracts`) is
-the only way to reach run storage. The filesystem store is its only
-implementation, and there is no second backend to catch leaks, so the contract
+`Namespace` and `StateStore` (with the types in `state::contracts`) are
+the only storage interfaces. Gremlin selects backing keys; other callers open,
+create and delete runs only through Gremlin under the run's ID lock. Read-only
+views and projections take no lock. The filesystem is the production
+implementation, and there is no second production backend to catch leaks, so the contract
 has to be kept honest by review. Write every rule here as if an object store
 such as S3 were the backing:
 
@@ -288,7 +291,7 @@ such as S3 were the backing:
   the filesystem achieves it. Filesystem mechanics belong in `state/filesystem.rs`,
   `state/durable.rs` and their docs.
 - **Tests go through the seam too.** Gremlin and supervisor tests drive storage
-  through `StateStore`, Gremlin operations and `gremlin::Attempt`. Physical
+  through Namespace, `StateStore`, Gremlin operations and `gremlin::Attempt`. Physical
   setup and fault injection that need the filesystem stay in `state` behind
   hooks keyed by run ID and attempt key, never paths.
 

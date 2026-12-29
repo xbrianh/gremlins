@@ -1,4 +1,6 @@
-//! Backend-neutral storage contracts, backend selection and private persistence.
+//! Storage through Namespace and StateStore. Gremlin owns attempt-key conventions
+//! and selection; other executor modules acquire attempts only through Gremlin
+//! under the run's ID lock.
 //!
 //! Consumers use the [`contracts`] types; filesystem roots, locks and file I/O stay
 //! within state. State admits literal physical keys from a nonempty ASCII
@@ -7,7 +9,7 @@
 //! creates stores; run selection and every checkpoint field's meaning belong to
 //! Gremlin.
 //!
-//! `backend` resolves registrations and composes physical handoffs. `filesystem`
+//! `namespace` lists, opens, creates and deletes attempts. `filesystem`
 //! implements [`contracts::StateStore`] over `durable` persistence primitives and
 //! `artifacts` key-addressed payload operations. Private `history` maps reserved
 //! stream slots to physical names.
@@ -17,14 +19,11 @@
 #[cfg(test)]
 use std::path::{Path, PathBuf};
 
-#[cfg(test)]
+#[cfg(any(test, feature = "store-test-support"))]
 use serde_json::{Map, Value};
 
-mod backend;
-#[cfg(test)]
-use backend::FamilyObservation;
-pub(in crate::executor) use backend::{catalogue_observations, SummaryRoot};
-pub(super) use backend::{create, resolve_store, StoreResolution};
+mod namespace;
+pub(in crate::executor) use namespace::Namespace;
 mod blob_names;
 mod command_storage;
 #[cfg(test)]
@@ -39,7 +38,7 @@ pub(in crate::executor) use command_storage::{SavedEntry, WorkspaceAppend};
 pub mod contracts;
 #[cfg(any(test, feature = "store-test-support"))]
 mod marker_fixture;
-#[cfg(test)]
+#[cfg(any(test, feature = "store-test-support"))]
 use contracts::StateStore;
 
 mod artifacts;
@@ -120,7 +119,7 @@ pub(in crate::executor) use terminal_fixture::{
 mod attempt_fixture;
 #[cfg(test)]
 pub(in crate::executor) use attempt_fixture::{
-    attempt_keys, copy_attempt, open_attempt, overwrite_checkpoint, seed_attempt,
+    copy_attempt, open_attempt, overwrite_checkpoint, seed_attempt,
 };
 
 fn validate_namespace_key(key: &str) -> Result<(), contracts::StateError> {
@@ -137,45 +136,19 @@ fn validate_namespace_key(key: &str) -> Result<(), contracts::StateError> {
     Ok(())
 }
 
-#[cfg(test)]
-pub(in crate::executor::ownership) fn fixture_family_observations(
-    id: &str,
-) -> Box<dyn Iterator<Item = FamilyObservation>> {
-    backend::family_observations(id).expect("enumerate persisted fixture attempts")
-}
-
 /// Private temporary backing for tests, without exposing its concrete type.
 #[cfg(test)]
 pub(crate) fn temporary_store() -> impl StateStore + Clone + 'static {
     FileSystemStateStore::temporary()
 }
 
-/// Keeps a registered test store discoverable by its run ID until dropped.
-#[cfg(test)]
-pub(in crate::executor) struct TestRegistration {
-    _registration: backend::Registration,
-}
-
 /// A persisted first attempt for `id`, selected by ID like a real run's.
-#[cfg(test)]
+#[cfg(any(test, feature = "store-test-support"))]
 pub(in crate::executor) fn persistent_fixture(
     id: &str,
     initial: &Map<String, Value>,
 ) -> Box<dyn StateStore + Send + Sync> {
-    create(id, initial, false).unwrap()
-}
-
-/// A temporary backing that run discovery opens under `id` while the
-/// registration lives, as if a run with that ID existed.
-#[cfg(test)]
-pub(in crate::executor) fn registered_temporary_store(
-    id: &str,
-) -> (std::sync::Arc<dyn StateStore>, TestRegistration) {
-    let store = FileSystemStateStore::temporary();
-    let registration = TestRegistration {
-        _registration: backend::register_store(id, &store),
-    };
-    (std::sync::Arc::new(store), registration)
+    Namespace::capture().create(id, initial).unwrap()
 }
 
 #[cfg(test)]
@@ -200,11 +173,13 @@ mod view_fixtures {
             InvalidStateCase::EmptyObject => "{}",
         };
         std::fs::write(root.join("state.json"), bytes).unwrap();
-        // Discovery cannot select malformed checkpoints; use the explicit private root.
-        backend::register("view-invalid-state", move |id| {
-            (id == "gr-invalid-state")
-                .then(|| Ok(Some(FileSystemStateStore::from_path(root.clone()))))
-        })
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        Cleanup(root)
     }
 }
 

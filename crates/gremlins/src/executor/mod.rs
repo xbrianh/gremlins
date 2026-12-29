@@ -1,11 +1,10 @@
 //! The executor runtime layer.
 //!
-//! A private `ownership` parent confines writable backing acquisition to its
-//! two children, publicly available as `executor::gremlin` and `executor::state`.
-//! [`state`] owns physical construction, observations, resolver selection and
-//! handoff; [`gremlin`] owns logical run selection and retains backing authority.
-//! Mutating a run requires a writable [`gremlin::Gremlin`], opened or created only
-//! while holding that run ID's lock in the run registry; views and projections
+//! [`state::Namespace`] and [`state::contracts::StateStore`] are the storage
+//! interfaces: namespace entries and operations on an exact selected backing.
+//! [`gremlin`] owns logical run and backing-key selection and retains the store.
+//! Callers open, create or delete runs only through [`gremlin::Gremlin`] while
+//! holding that run ID's lock in the run registry; views and projections
 //! remain read-only. See "Run-ID exclusion" in `executor/AGENTS.md`.
 //!
 //! [`gremlin`] owns the [`gremlin::Gremlin`] handle — id validation, environment resolution,
@@ -192,12 +191,7 @@ mod checkout;
 pub mod daemon_log_level;
 pub(crate) mod dsl_done;
 pub mod exec_runner;
-#[path = "."]
-mod ownership {
-    pub mod gremlin;
-    pub mod state;
-}
-pub use ownership::{gremlin, state};
+pub mod gremlin;
 pub(crate) mod model_resolution;
 mod outputs;
 pub mod parallel;
@@ -212,6 +206,7 @@ pub mod socket;
 pub(crate) mod stage_boundary;
 #[cfg(test)]
 mod stage_invocation_tests;
+pub mod state;
 pub mod supervisor;
 pub mod vars;
 

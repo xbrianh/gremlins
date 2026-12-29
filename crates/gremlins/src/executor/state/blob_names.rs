@@ -21,6 +21,7 @@ impl DiagnosticSlot {
         Self(format!("bail_{suffix}.json"))
     }
 
+    #[cfg(any(test, feature = "store-test-support"))]
     pub(super) fn blob_name(&self) -> &str {
         &self.0
     }

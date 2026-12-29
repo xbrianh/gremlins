@@ -118,7 +118,7 @@ impl CommittedHistory {
 }
 
 fn selected_checkpoint(id: &str) -> Vec<u8> {
-    let selected = crate::executor::state::open_attempt(id, &discovery::fixture_attempt_key(id));
+    let selected = crate::executor::state::open_attempt(&discovery::fixture_attempt_key(id));
     selected.read_checkpoint().unwrap().bytes().to_vec()
 }
 
@@ -130,8 +130,9 @@ fn committed_history_publication_rejects_stale_observations() {
             let filesystem_initial = serde_json::json!({
                 "id": id, "progress_history_complete": true, "progress_history": []
             });
-            let filesystem =
-                state::create(id, filesystem_initial.as_object().unwrap(), false).unwrap();
+            let filesystem = state::Namespace::capture()
+                .create(id, filesystem_initial.as_object().unwrap())
+                .unwrap();
             let clean = initialize_readable_history(filesystem.as_ref()).await;
             let fixture = CommittedHistory::setup(filesystem.as_ref(), clean).await;
             install_history_bytes(filesystem.as_ref(), &fixture.raw, 0, &fixture.changed);

@@ -73,7 +73,9 @@ impl GremlinBuilder {
         let initial = serde_json::json!({
             "id": self.id, "attempt": "test-0001", "stage": "starting", "model": self.model
         });
-        let state = state::create(&self.id, initial.as_object().unwrap(), false).unwrap();
+        let state = state::Namespace::capture()
+            .create(&self.id, initial.as_object().unwrap())
+            .unwrap();
         let workdir = self.worktree.then(|| {
             let path = sandbox.path().join("worktree");
             std::fs::create_dir_all(&path).unwrap();
@@ -107,7 +109,8 @@ impl GremlinBuilder {
             r#"{{"id":"{}","attempt":"test-0001","stage":"pipeline"}}"#,
             self.id
         );
-        let (store, registration) = state::registered_temporary_store(&self.id);
+        let store: Arc<dyn StateStore + Send + Sync> =
+            Arc::from(state::persistent_fixture(&self.id, &serde_json::Map::new()));
         let empty = store.read_checkpoint().unwrap();
         store
             .replace_checkpoint(empty.version(), initial.as_bytes())
@@ -116,7 +119,6 @@ impl GremlinBuilder {
         let evidence = BoundaryEvidence {
             obstruction: super::obstruct(&self.id, state::StoredObject::Checkpoint),
             store,
-            _registration: registration,
         };
         let worker = self.assemble(
             selected,
@@ -212,7 +214,9 @@ impl GremlinBuilder {
 
 pub(super) fn log_reader(_sandbox: &Sandbox) -> Gremlin {
     let initial = serde_json::json!({"id": "gr-log-reader"});
-    let state = state::create("gr-log-reader", initial.as_object().unwrap(), false).unwrap();
+    let state = state::Namespace::capture()
+        .create("gr-log-reader", initial.as_object().unwrap())
+        .unwrap();
     GremlinBuilder::new([]).stub().id("gr-log-reader").assemble(
         state,
         None,
@@ -251,7 +255,6 @@ impl LargeLimits<'_> {
 pub(in crate::executor) struct BoundaryEvidence {
     store: Arc<dyn StateStore>,
     obstruction: state::Obstruction,
-    _registration: state::TestRegistration,
 }
 impl BoundaryEvidence {
     pub(in crate::executor) fn checkpoint_text(self) -> String {
@@ -355,6 +358,7 @@ impl ResumeFixture {
 
     /// The run's attempts, oldest first.
     pub(in crate::executor) fn attempts(&self) -> Vec<String> {
-        state::attempt_keys(&self.id)
+        super::discovery::attempt_keys(&state::Namespace::capture(), &self.id)
+            .expect("enumerate persisted fixture attempts")
     }
 }

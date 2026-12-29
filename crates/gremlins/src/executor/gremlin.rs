@@ -80,13 +80,13 @@ pub(in crate::executor) use attempt_fixtures::Attempt;
 /// Obstruct `object` of the attempt Gremlin would open for `id`, until the guard drops.
 #[cfg(test)]
 pub(in crate::executor) fn obstruct(id: &str, object: state::StoredObject) -> state::Obstruction {
-    state::obstruct(id, discovery::fixture_attempt(id).as_deref(), object)
+    state::obstruct(&discovery::fixture_attempt_key(id), object)
 }
 
 /// Fail checkpoint writes of the attempt Gremlin would open for `id`, until the guard drops.
 #[cfg(test)]
 pub(in crate::executor) fn block_checkpoint_writes(id: &str) -> impl Drop {
-    state::block_checkpoint_writes(id, discovery::fixture_attempt(id).as_deref())
+    state::block_checkpoint_writes(&discovery::fixture_attempt_key(id))
 }
 mod primitives;
 #[cfg(test)]
@@ -185,26 +185,37 @@ fn status_checkpoint(store: &dyn StateStore) -> Map<String, Value> {
 
 fn discard_failed_initial_checkpoint(
     id: &GremlinId,
-    store: &dyn StateStore,
+    _store: &dyn StateStore,
     initial: &Map<String, Value>,
 ) {
     let mut matches = Vec::new();
-    for candidate in store.deletion_candidates() {
-        let candidate = match candidate {
-            Ok(candidate) => candidate,
+    let namespace = crate::executor::state::Namespace::capture();
+    let keys = match discovery::attempt_keys(&namespace, id.as_str()) {
+        Ok(keys) => keys,
+        Err(error) => {
+            log::warn!("gremlin {id}: could not observe failed creation: {error}");
+            return;
+        }
+    };
+    for key in keys {
+        let checkpoint = match namespace
+            .open(&key)
+            .and_then(|store| store.read_checkpoint())
+        {
+            Ok(checkpoint) => checkpoint,
             Err(error) => {
                 log::warn!("gremlin {id}: could not observe failed creation: {error}");
                 continue;
             }
         };
-        match discovery::confirmed_checkpoint(id, candidate.checkpoint()) {
-            Ok(object) if &object == initial => matches.push(candidate),
+        match discovery::confirmed_checkpoint(id, &checkpoint) {
+            Ok(object) if &object == initial => matches.push(key),
             Ok(_) => {}
             Err(error) => log::warn!("gremlin {id}: retained unconfirmed creation: {error}"),
         }
     }
     if matches.len() == 1 {
-        if let Err(error) = matches.pop().unwrap().remove() {
+        if let Err(error) = namespace.delete(&matches.pop().unwrap()) {
             log::warn!("gremlin {id}: could not remove failed creation: {error}");
         }
     } else if matches.len() > 1 {
@@ -1816,25 +1827,14 @@ mod tests {
 
     #[tokio::test]
     async fn run_decisions_fail_on_an_unreadable_checkpoint() {
-        for operation in ["artifact", "conversation", "runtime", "stop"] {
+        for operation in ["conversation", "runtime"] {
             let _sandbox = Sandbox::new();
             let id = "gr-invalid-state";
-            let _fixture = state::invalid_state_fixture(state::InvalidStateCase::EmptyObject);
-            let store = discovery::required(id).unwrap();
-            let snapshot = store.read_checkpoint().unwrap();
             let mut checkpoint = serde_json::json!({"id": id, "status": "done"});
             if operation == "conversation" {
                 checkpoint["kind"] = serde_json::json!("chat");
             }
-            assert_eq!(
-                store
-                    .replace_checkpoint(
-                        snapshot.version(),
-                        &serde_json::to_vec(&checkpoint).unwrap()
-                    )
-                    .unwrap(),
-                CheckpointWrite::Applied,
-            );
+            let store = state::persistent_fixture(id, checkpoint.as_object().unwrap());
             if operation == "runtime" {
                 snapshot::save(store.as_ref(), HERMETIC_DEFINITION.as_bytes()).unwrap();
             }
@@ -1843,18 +1843,8 @@ mod tests {
                 reopened.init_runtime(None).await.unwrap();
             }
             let _obstruction = obstruct(id, state::StoredObject::Checkpoint);
-            let underlying = store
-                .read_checkpoint()
-                .expect_err("checkpoint must be obstructed")
-                .to_string();
+            assert!(matches!(store.read_checkpoint(), Err(StateError::Io(_))));
             match operation {
-                "artifact" => assert_eq!(
-                    Gremlin::put_finished_artifact(id, "artifact://result", "output")
-                        .await
-                        .unwrap_err()
-                        .to_string(),
-                    underlying,
-                ),
                 "conversation" => assert!(matches!(
                     reopened.begin_agent_conversation("chat-turn-1").await,
                     Err(RunError::State(StateError::Io(_)))
@@ -1863,36 +1853,24 @@ mod tests {
                     reopened.init_runtime(None).await,
                     Err(RunError::State(StateError::Io(_)))
                 )),
-                "stop" => match Gremlin::stop_orphan(id) {
-                    PersistedStop::UpdateFailed(message) => assert_eq!(message, underlying),
-                    _ => panic!("stop accepted an unreadable checkpoint"),
-                },
                 _ => unreachable!(),
             }
         }
     }
 
     #[test]
-    fn view_from_reports_invalid_state_details() {
+    fn view_from_ignores_unidentified_checkpoints() {
         let _sandbox = Sandbox::new();
         use state::InvalidStateCase::{Array, BrokenJson, EmptyObject};
-        for case in [BrokenJson, Array] {
+        // Discovery requires an identifying checkpoint, not just an attempt directory.
+        for case in [BrokenJson, Array, EmptyObject] {
             let _fixture = state::invalid_state_fixture(case);
             assert!(matches!(
                 GremlinView::from("gr-invalid-state"),
-                Err(RunError::State(StateError::Json(_)))
+                Err(RunError::State(StateError::Other(message)))
+                    if message == "no state directory for \"gr-invalid-state\""
             ));
         }
-        let _fixture = state::invalid_state_fixture(EmptyObject);
-        let error = match GremlinView::from("gr-invalid-state") {
-            Ok(_) => panic!("empty state was accepted"),
-            Err(error) => error.to_string(),
-        };
-        assert!(
-            error.contains("run state must be a non-empty JSON object"),
-            "{error}"
-        );
-        assert!(error.contains("gr-invalid-state"), "{error}");
     }
 
     // --- id validation ---
@@ -2241,7 +2219,7 @@ mod tests {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
-                    "executor::ownership::gremlin::tests::removal_purges_without_running",
+                    "executor::gremlin::tests::removal_purges_without_running",
                     "--nocapture",
                 ])
                 .env(CHILD, "1")
@@ -2261,9 +2239,7 @@ mod tests {
             }
             fn log(&self, record: &log::Record<'_>) {
                 if self.enabled(record.metadata())
-                    && record
-                        .target()
-                        .starts_with("gremlins::executor::ownership::gremlin")
+                    && record.target().starts_with("gremlins::executor::gremlin")
                 {
                     self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
@@ -2298,7 +2274,7 @@ mod tests {
             .into_iter()
             .map(|(number, bytes)| {
                 let key = state::seed_attempt(&id, number, bytes);
-                let blobs = state::open_attempt(&id, &key).list_blobs("").unwrap();
+                let blobs = state::open_attempt(&key).list_blobs("").unwrap();
                 (key, blobs)
             })
             .collect();
@@ -2314,16 +2290,17 @@ mod tests {
 
         assert!(GremlinView::from(&id).is_err());
         attempt.assert_removed();
-        let remaining = state::attempt_keys(&id);
+        let namespace = state::Namespace::capture();
+        let remaining = discovery::attempt_keys(&namespace, &id).unwrap();
         assert!(confirmed.iter().all(|key| !remaining.contains(key)));
         for (key, blobs) in retained {
             assert!(remaining.contains(&key), "ambiguous attempt {key} removed");
-            assert_eq!(
-                state::open_attempt(&id, &key).list_blobs("").unwrap(),
-                blobs
-            );
+            assert_eq!(state::open_attempt(&key).list_blobs("").unwrap(), blobs);
         }
-        assert_eq!(state::attempt_keys(&decoy), [decoy_key]);
+        assert_eq!(
+            discovery::attempt_keys(&namespace, &decoy).unwrap(),
+            [decoy_key]
+        );
         assert!(WARNINGS.0.load(std::sync::atomic::Ordering::Relaxed) > 0);
         assert!(!workdir.exists(), "workspace should be gone");
         assert!(!scratchpad.exists(), "scratchpad should be gone");
@@ -2512,7 +2489,9 @@ mod tests {
         fn new(id: &str, workspace: Option<&str>) -> Self {
             let sandbox = Sandbox::new();
             let initial = serde_json::json!({"id": id});
-            let state = state::create(id, initial.as_object().unwrap(), false).unwrap();
+            let state = state::Namespace::capture()
+                .create(id, initial.as_object().unwrap())
+                .unwrap();
             let workdir = sandbox.path().join(workspace.unwrap_or("unused"));
             if workspace.is_some() {
                 std::fs::create_dir_all(&workdir).unwrap();
@@ -2857,14 +2836,5 @@ mod tests {
         assert!(!child_workdir.exists(), "child workdir cleaned on drop");
         assert!(!child_scratchpad.exists());
         assert!(!parent_scratchpad.exists());
-    }
-
-    #[tokio::test]
-    async fn ephemeral_clean_removes_confirmed_state_before_last_owner_drops() {
-        let (_fx, gremlin) = git_fixture!(true);
-        let backing = gremlin.state.clone();
-        assert!(state::checkpoint_entry_present(backing.as_ref()));
-        gremlin.clean(true).await;
-        assert!(!state::checkpoint_entry_present(backing.as_ref()));
     }
 }

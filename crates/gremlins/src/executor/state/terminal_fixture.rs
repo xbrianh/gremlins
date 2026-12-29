@@ -11,18 +11,18 @@ use tokio::sync::Notify;
 
 use super::contracts::FINISHED_MARKER;
 
-/// Observe terminal publication of attempt `key` of run `id`.
-pub(in crate::executor) fn observe_terminal(id: &str, key: &str) -> TerminalObservation {
-    register(id, key, false)
+/// Observe terminal publication of attempt `key`.
+pub(in crate::executor) fn observe_terminal(key: &str) -> TerminalObservation {
+    register(key, false)
 }
 
 /// Hold each command-log close of attempt `key` until the test releases it.
-pub(in crate::executor) fn gate_command_close(id: &str, key: &str) -> TerminalObservation {
-    register(id, key, true)
+pub(in crate::executor) fn gate_command_close(key: &str) -> TerminalObservation {
+    register(key, true)
 }
 
-fn register(id: &str, key: &str, gate: bool) -> TerminalObservation {
-    let directory = super::attempt_fixture::location(id, key).into_path();
+fn register(key: &str, gate: bool) -> TerminalObservation {
+    let directory = super::namespace::location(key);
     let state = Arc::new(TerminalState {
         gate,
         marker_attempts: AtomicUsize::new(0),

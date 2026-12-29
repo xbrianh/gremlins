@@ -514,20 +514,13 @@ fn create_initial_state(
     initial: &Map<String, Value>,
     ephemeral: bool,
 ) -> Result<Arc<dyn StateStore + Send + Sync>, state::contracts::StateError> {
-    state::create(id.as_str(), initial, ephemeral)
-        .map(Arc::from)
-        .inspect_err(|_| {
-            if !ephemeral {
-                match super::discovery::confirmed_store(id) {
-                    Ok((store, _)) => {
-                        super::discard_failed_initial_checkpoint(id, store.as_ref(), initial);
-                    }
-                    Err(error) => {
-                        log::warn!("gremlin {id}: could not observe failed creation: {error}")
-                    }
-                }
-            }
-        })
+    let namespace = state::Namespace::capture();
+    let created = if ephemeral {
+        namespace.create_ephemeral(id.as_str(), initial)
+    } else {
+        namespace.create(id.as_str(), initial)
+    };
+    created.map(Arc::from)
 }
 
 /// Save the run's definition snapshot before the handle is returned.
@@ -581,8 +574,11 @@ impl Gremlin {
         .unwrap();
 
         let initial = serde_json::json!({"id": id, "status": "stopped", "model": "openai/echo"});
-        let state: Arc<dyn StateStore + Send + Sync> =
-            Arc::from(state::create(&id, initial.as_object().unwrap(), true).unwrap());
+        let state: Arc<dyn StateStore + Send + Sync> = Arc::from(
+            state::Namespace::capture()
+                .create_ephemeral(&id, initial.as_object().unwrap())
+                .unwrap(),
+        );
         let definition = serde_json::json!({"default_model": "openai/echo", "stages": [
             {"name": "registered-only", "type": "exec", "options": {"cmds": ["true"]}}
         ]});

@@ -289,10 +289,7 @@ fn checked_writer(
 ) {
     let pin = crate::executor::gremlin::Attempt::select(id);
     let key = super::discovery::fixture_attempt_key(id);
-    (
-        Arc::from(crate::executor::state::open_attempt(id, &key)),
-        pin,
-    )
+    (Arc::from(crate::executor::state::open_attempt(&key)), pin)
 }
 
 pub(in crate::executor) struct LedgerFixture {
@@ -406,21 +403,19 @@ pub(in crate::executor) fn with_ledger_seed(initial: Value, body: impl FnOnce(Le
     body(fixture);
 }
 
-/// A run's ledger reached only through the storage seam, reopenable by run ID.
+/// A run's ledger reached through the storage seam, reopening its pinned attempt.
 pub(crate) struct SeededLedger {
-    id: String,
+    key: String,
     store: Arc<dyn StateStore>,
-    _registration: crate::executor::state::TestRegistration,
 }
 
 pub(crate) fn seeded_ledger(initial: Value) -> (SeededLedger, Arc<dyn StateStore + Send + Sync>) {
     let id = format!("gr-test-{}", uuid::Uuid::new_v4().simple());
-    let (store, registration) = crate::executor::state::registered_temporary_store(&id);
-    let ledger = SeededLedger {
-        id,
-        store,
-        _registration: registration,
-    };
+    let store: Arc<dyn StateStore + Send + Sync> = Arc::from(
+        crate::executor::state::persistent_fixture(&id, json!({"id": id}).as_object().unwrap()),
+    );
+    let key = crate::executor::gremlin::discovery::fixture_attempt_key(&id);
+    let ledger = SeededLedger { key, store };
     ledger.overwrite_summary(initial.to_string().as_bytes());
     let opened = ledger.reopen();
     (ledger, opened)
@@ -432,7 +427,7 @@ impl SeededLedger {
     }
 
     pub(crate) fn reopen(&self) -> Arc<dyn StateStore + Send + Sync> {
-        Arc::from(super::discovery::required(&self.id).unwrap())
+        Arc::from(crate::executor::state::open_attempt(&self.key))
     }
 
     pub(crate) fn overwrite_summary(&self, bytes: &[u8]) {
@@ -486,7 +481,7 @@ impl SeededLedger {
 
     #[must_use]
     pub(in crate::executor) fn block_rows(&self) -> Obstruction {
-        obstruct(&self.id, StoredObject::UsageRows)
+        crate::executor::state::obstruct(&self.key, StoredObject::UsageRows)
     }
 
     /// Summary, journal and rows: everything accounting projects.

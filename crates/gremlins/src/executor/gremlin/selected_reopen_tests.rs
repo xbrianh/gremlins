@@ -20,7 +20,7 @@ fn blob_image(store: &dyn StateStore) -> Vec<(String, Vec<u8>)> {
 }
 
 fn selected_attempt(id: &str) -> Box<dyn StateStore + Send + Sync> {
-    state::open_attempt(id, &discovery::fixture_attempt_key(id))
+    state::open_attempt(&discovery::fixture_attempt_key(id))
 }
 
 #[test]
@@ -101,7 +101,7 @@ fn successor_success_cases() {
                 serde_json::json!({"name": initial_stage, "type": "agent", "done": false}),
             );
             initial.insert("status".into(), Value::String("stopped".into()));
-            let store = state::create(id, &initial, false).unwrap();
+            let store = state::Namespace::capture().create(id, &initial).unwrap();
 
             let snapshot = store.read_checkpoint().expect("read fork checkpoint");
             let mut candidate = snapshot.decode_object().expect("decode fork checkpoint");

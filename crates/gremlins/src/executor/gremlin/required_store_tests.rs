@@ -24,7 +24,9 @@ fn assert_checkpoint_replaced(
 
 fn seed_test() {
     let initial = serde_json::from_str(SEED).unwrap();
-    state::create("gr-test", &initial, false).unwrap();
+    state::Namespace::capture()
+        .create("gr-test", &initial)
+        .unwrap();
 }
 
 fn a1_exists(store: &dyn StateStore) -> bool {

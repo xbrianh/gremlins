@@ -458,21 +458,36 @@ impl Gremlin {
     }
 }
 
-fn purge_confirmed(id: &GremlinId, store: &dyn StateStore) {
-    for candidate in store.deletion_candidates() {
-        let candidate = match candidate {
-            Ok(candidate) => candidate,
+fn purge_confirmed(id: &GremlinId) {
+    let namespace = crate::executor::state::Namespace::capture();
+    let keys = match super::discovery::attempt_keys(&namespace, id.as_str()) {
+        Ok(keys) => keys,
+        Err(error) => {
+            log::warn!("gremlin {id}: could not list purge namespaces: {error}");
+            return;
+        }
+    };
+    for key in keys {
+        let store = match namespace.open(&key) {
+            Ok(store) => store,
             Err(error) => {
-                log::warn!("gremlin {id}: could not observe purge namespace: {error}");
+                log::warn!("gremlin {id}: could not open purge namespace {key:?}: {error}");
                 continue;
             }
         };
-        if let Err(error) = super::discovery::confirmed_checkpoint(id, candidate.checkpoint()) {
-            log::warn!("gremlin {id}: retained ambiguous namespace: {error}");
+        let checkpoint = match store.read_checkpoint() {
+            Ok(checkpoint) => checkpoint,
+            Err(error) => {
+                log::warn!("gremlin {id}: retained unreadable namespace {key:?}: {error}");
+                continue;
+            }
+        };
+        if let Err(error) = super::discovery::confirmed_checkpoint(id, &checkpoint) {
+            log::warn!("gremlin {id}: retained ambiguous namespace {key:?}: {error}");
             continue;
         }
-        if let Err(error) = candidate.remove() {
-            log::warn!("gremlin {id}: could not remove confirmed namespace: {error}");
+        if let Err(error) = namespace.delete(&key) {
+            log::warn!("gremlin {id}: could not remove confirmed namespace {key:?}: {error}");
         }
     }
 }
@@ -504,7 +519,7 @@ impl WorkspaceTeardown {
         }
 
         if remove_state_dir {
-            purge_confirmed(&self.id, self.store.as_ref());
+            purge_confirmed(&self.id);
         }
     }
 

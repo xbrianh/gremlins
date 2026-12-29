@@ -108,17 +108,18 @@ fn active_invocations_filter_terminal_and_orphan_status() {
         assert_eq!(history::materialize(store.as_ref()).unwrap(), before);
     }
 
-    const ID: &str = "gr-active-registered";
-    let (store, _registration) = state::registered_temporary_store(ID);
+    let id = format!("gr-active-persisted-{}", uuid::Uuid::new_v4().simple());
+    let id = id.as_str();
+    let store = state::persistent_fixture(id, &serde_json::Map::new());
     let empty = store.read_checkpoint().unwrap();
     let checkpoint = json!({
-        "id": ID, "status": "running", "pid": dead_pid,
+        "id": id, "status": "running", "pid": dead_pid,
         "active_invocations": {"run": {"stage": "test", "stage_type": "exec"}}
     });
     store
         .replace_checkpoint(empty.version(), &serde_json::to_vec(&checkpoint).unwrap())
         .unwrap();
-    let view = GremlinView::from(ID).unwrap();
+    let view = GremlinView::from(id).unwrap();
     assert!(view.active_invocations().is_empty());
     assert!(super::super::MarkerSlot::FINISHED
         .publish_if_absent(store.as_ref(), b"")
@@ -131,7 +132,7 @@ fn active_invocations_filter_terminal_and_orphan_status() {
             stage_type: "exec".into(),
         }]
     );
-    let fresh = GremlinView::from(ID).unwrap().status_view();
+    let fresh = GremlinView::from(id).unwrap().status_view();
     let displays = [
         store.state_uri_display(),
         store.artifact_uri_display(),

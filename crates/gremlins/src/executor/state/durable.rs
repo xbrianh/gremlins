@@ -292,59 +292,11 @@ pub(super) fn strip_attempt_suffix(name: &str) -> Option<String> {
     }
 }
 
-fn physical_entries(
-    root: &Path,
-    admit: impl Fn(&str) -> bool + 'static,
-) -> Box<dyn Iterator<Item = (String, PathBuf)>> {
-    let Ok(entries) = std::fs::read_dir(root) else {
-        return Box::new(std::iter::empty());
-    };
-    Box::new(entries.flatten().filter_map(move |entry| {
-        let name = entry.file_name().into_string().ok()?;
-        if !admit(&name) {
-            return None;
-        }
-        let path = entry.path();
-        (path.is_dir() && path.join("state.json").is_file()).then_some((name, path))
-    }))
-}
-
-pub(super) fn physical_family(id: &str) -> Box<dyn Iterator<Item = (String, PathBuf)>> {
-    physical_family_at(&config::state_root(), id)
-}
-
-pub(super) fn physical_family_at(
-    root: &Path,
-    id: &str,
-) -> Box<dyn Iterator<Item = (String, PathBuf)>> {
-    let prefix = format!("{id}-");
-    physical_entries(root, move |name| {
-        name.strip_prefix(&prefix)
-            .is_some_and(|suffix| suffix.len() == 4 && suffix.bytes().all(|b| b.is_ascii_digit()))
-    })
-}
-
-pub(super) fn physical_catalogue(
-) -> impl Iterator<Item = (String, Option<String>, Vec<u8>, PathBuf)> {
-    physical_entries(&config::state_root(), |name| {
-        !name.starts_with(".fork-to-stage-")
-    })
-    .map(|(key, path)| {
-        let base = strip_attempt_suffix(&key);
-        let raw = read_state_bytes(&path.join("state.json"));
-        (key, base, raw, path)
-    })
-}
-
 #[cfg(test)]
 pub(in crate::executor) fn seed_listing_extra_attempt(raw: &Map<String, Value>) {
     let path = attempt_dir_path("gr-list", 3);
     std::fs::create_dir_all(&path).unwrap();
     write_state(&path, raw).unwrap();
-}
-
-pub(super) fn read_state_bytes(path: &Path) -> Vec<u8> {
-    std::fs::read(path).unwrap_or_default()
 }
 
 #[cfg(any(test, feature = "store-test-support"))]
