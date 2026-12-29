@@ -280,7 +280,9 @@ Wait for its `watched` acknowledgment, then send once:
 printf '%s\n' 'message' | gremlins debug SOURCE INVOCATION
 ```
 
-`watch` emits JSONL, not a TUI. It is live-only and read-only: it accepts no
+`watch` emits JSONL, not a TUI. Each event line is one log record in the same
+shape as `gremlins log SOURCE --json`, and notices carry a top-level `type`.
+It is live-only and read-only: it accepts no
 input commands and shows nothing from before attachment. Use
 `gremlins log SOURCE` for recorded history. `--stage PATH` filters by a
 dot-separated stage path and its subtree across invocations: `inspect` includes
