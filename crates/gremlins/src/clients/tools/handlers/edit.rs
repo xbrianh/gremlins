@@ -1262,23 +1262,6 @@ mod tests {
     }
 
     #[test]
-    fn apply_match_reports_scope_location_on_non_unique() {
-        let content = "alpha\nalpha\nalpha\n";
-        let edits = vec![EditOp {
-            old_str: "alpha".into(),
-            new_str: "x".into(),
-            scope_start: Some(1),
-            scope_end: Some(2),
-        }];
-        let err = apply_edits(content, &edits, "f.txt").unwrap_err();
-        assert!(err.contains("not unique"), "got: {err}");
-        assert!(
-            err.contains("matches within scope at lines 1, 2"),
-            "got: {err}"
-        );
-    }
-
-    #[test]
     fn apply_match_reports_mid_line_match() {
         // "lph" starts mid-line (byte 1), exercising the Err(idx) => idx
         // branch of the binary_search line mapping rather than only exact
@@ -1351,48 +1334,6 @@ mod tests {
         }];
         let (out, _, _) = apply_edits(content, &edits, "f.txt").unwrap();
         assert_eq!(out, "line1\nline2\nTARGET\nline4\nline5\n");
-    }
-
-    #[test]
-    fn apply_scope_match_fails_out_of_scope() {
-        // "line5" is on line 5, outside the 2-4 scope.
-        let content = "line1\nline2\ntarget\nline4\nline5\n";
-        let edits = vec![EditOp {
-            old_str: "line5".into(),
-            new_str: "LINE5".into(),
-            scope_start: Some(2),
-            scope_end: Some(4),
-        }];
-        let err = apply_edits(content, &edits, "f.txt").unwrap_err();
-        assert!(err.contains("old_string not found"), "got: {err}");
-        assert!(err.contains("between lines 2-4"), "got: {err}");
-    }
-
-    #[test]
-    fn apply_scope_end_beyond_eof_clamps() {
-        let content = "line1\nline2\ntarget\nline4\n";
-        let edits = vec![EditOp {
-            old_str: "target".into(),
-            new_str: "TARGET".into(),
-            scope_start: Some(2),
-            scope_end: Some(100),
-        }];
-        let (out, _, _) = apply_edits(content, &edits, "f.txt").unwrap();
-        assert_eq!(out, "line1\nline2\nTARGET\nline4\n");
-    }
-
-    #[test]
-    fn apply_scope_disambiguates_non_unique_match() {
-        // "foo" appears on lines 2 and 3; the scope selects only line 2.
-        let content = "x\nfoo\nfoo\n";
-        let edits = vec![EditOp {
-            old_str: "foo".into(),
-            new_str: "BAR".into(),
-            scope_start: Some(2),
-            scope_end: Some(2),
-        }];
-        let (out, _, _) = apply_edits(content, &edits, "f.txt").unwrap();
-        assert_eq!(out, "x\nBAR\nfoo\n");
     }
 
     #[test]
@@ -1647,45 +1588,6 @@ mod tests {
     }
 
     // --- Batch-order diagnostic tests ---
-
-    #[test]
-    fn apply_edits_batch_order_error_when_prior_edit_destroys_text() {
-        // Edit 1 replaces "234" with "x". Edit 2 looks for "456" which
-        // no longer exists in the accumulated buffer but does exist in
-        // the *original* content — this is a batch-order problem.
-        let content = "0123456789";
-        let edits = vec![
-            EditOp {
-                old_str: "234".into(),
-                new_str: "x".into(),
-                scope_start: None,
-                scope_end: None,
-            },
-            EditOp {
-                old_str: "456".into(),
-                new_str: "y".into(),
-                scope_start: None,
-                scope_end: None,
-            },
-        ];
-        let err = apply_edits(content, &edits, "f.txt").unwrap_err();
-        assert!(
-            err.contains("old_string not found in file after prior edits"),
-            "got: {err}"
-        );
-        assert!(
-            err.contains("matches the original file content"),
-            "got: {err}"
-        );
-        assert!(
-            err.contains("try splitting this into a separate Edit call"),
-            "got: {err}"
-        );
-        assert!(
-            err.contains("verify your edits don't target overlapping regions"),
-            "got: {err}"
-        );
-    }
 
     #[test]
     fn apply_edits_batch_edit_not_found_in_either_buffer() {

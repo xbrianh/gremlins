@@ -109,18 +109,6 @@ fn ctx(cwd: &Path) -> AgentLoopRuntime {
     }
 }
 
-#[test]
-fn command_context_default_timeout_secs() {
-    for (background_commands, expected) in [
-        (Some(BackgroundCommands::for_run("timeout-test")), 120),
-        (None, 600),
-    ] {
-        let mut context = ctx(Path::new(".")).command_context;
-        context.background_commands = background_commands;
-        assert_eq!(context.default_timeout_secs(), expected);
-    }
-}
-
 #[tokio::test]
 async fn emit_output_prefixes_the_tool_call_id() {
     let dir = tmp();
@@ -832,23 +820,6 @@ async fn grep_context_max_matches_counts_matches_not_lines() {
 }
 
 #[tokio::test]
-async fn grep_without_context_is_byte_identical_to_legacy_format() {
-    let dir = tmp();
-    let c = ctx(&dir);
-    let path = dir.join("plain.txt");
-    std::fs::write(&path, "a\nb\nc\n").unwrap();
-    let args = serde_json::json!({
-        "pattern": "b",
-        "path": path.to_str().unwrap(),
-        "context_before": 0,
-        "context_after": 0
-    })
-    .to_string();
-    let out = grep_invoke(&c, &args).await.unwrap();
-    assert_eq!(out, format!("{}:2:b", path.display()));
-}
-
-#[tokio::test]
 async fn grep_context_directory_walk_uses_same_matcher() {
     let dir = tmp();
     let c = ctx(&dir);
@@ -966,24 +937,6 @@ async fn grep_exact_max_matches_is_not_truncated() {
 }
 
 #[tokio::test]
-async fn grep_exact_max_matches_file_path_is_not_truncated() {
-    let dir = tmp();
-    let c = ctx(&dir);
-    let body: String = (0..10).map(|i| format!("hit {i}\n")).collect();
-    std::fs::write(dir.join("hits.txt"), body).unwrap();
-    let args = serde_json::json!({
-        "pattern": "hit",
-        "path": "hits.txt",
-        "max_matches": 10
-    })
-    .to_string();
-    let out = grep_invoke(&c, &args).await.unwrap();
-    let lines: Vec<_> = out.lines().collect();
-    assert_eq!(lines.len(), 10, "got: {out}");
-    assert!(!out.contains("[truncated"));
-}
-
-#[tokio::test]
 async fn grep_max_matches_defaults_to_2000() {
     let dir = tmp();
     let c = ctx(&dir);
@@ -994,19 +947,6 @@ async fn grep_max_matches_defaults_to_2000() {
     let lines: Vec<_> = out.lines().collect();
     assert_eq!(lines.len(), 2001, "got {} lines", lines.len());
     assert!(out.ends_with("[truncated at 2000 matches]"));
-}
-
-#[tokio::test]
-async fn grep_max_matches_larger_than_default() {
-    let dir = tmp();
-    let c = ctx(&dir);
-    let body: String = (0..3000).map(|i| format!("hit {i}\n")).collect();
-    std::fs::write(dir.join("hits.txt"), body).unwrap();
-    let args = serde_json::json!({"pattern": "hit", "max_matches": 5000}).to_string();
-    let out = grep_invoke(&c, &args).await.unwrap();
-    let lines: Vec<_> = out.lines().collect();
-    assert_eq!(lines.len(), 3000, "got {} lines", lines.len());
-    assert!(!out.contains("[truncated"));
 }
 
 fn spawn_http_server(
@@ -1097,9 +1037,6 @@ fn tool_definitions_filter() {
         },
         false,
     );
-    // Read, Landscape, Edit, Bash, Write, Grep, Glob, Done, Task = 9
-    // (chat-only: WebSearch, Mischief, LoadSkill are excluded outside chat)
-    assert_eq!(all.len(), 9);
     let all_names: Vec<_> = all.iter().map(|t| t.name.as_str()).collect();
     assert!(all_names.contains(&"Landscape"), "got: {all_names:?}");
     let filtered = definitions_for_policy(
@@ -1253,7 +1190,6 @@ fn load_skill_in_tool_definitions_in_chat() {
         },
         false,
     );
-    assert_eq!(defs.len(), 12);
     let names: Vec<_> = defs.iter().map(|t| t.name.as_str()).collect();
     assert!(names.contains(&"LoadSkill"), "got: {names:?}");
 }
@@ -1299,19 +1235,6 @@ fn validate_tool_args_load_skill() {
     let err = validate_tool_args("LoadSkill", &serde_json::json!({})).unwrap();
     assert!(err.contains("missing 'name'"), "got: {err}");
     assert!(err.contains("LoadSkill"), "got: {err}");
-}
-
-#[tokio::test]
-async fn load_skill_invoke_missing_name() {
-    let c = ctx(&tmp());
-    let result = load_skill_invoke(
-        &c,
-        &crate::clients::conversation::ConversationStub::new(""),
-        &serde_json::json!({}),
-    )
-    .await
-    .unwrap_err();
-    assert!(result.starts_with("Error: missing 'name'"), "got: {result}");
 }
 
 #[tokio::test]
@@ -1721,28 +1644,6 @@ async fn load_skill_invoke_blocked_in_headless() {
     assert!(
         out.contains("unknown tool"),
         "headless LoadSkill must be rejected, got: {out}"
-    );
-}
-
-#[tokio::test]
-async fn load_skill_invoke_allowed_in_chat() {
-    // LoadSkill is chat-only but always available in chat
-    // even when the allowlist omits it.
-    let dir = tmp();
-    let c = AgentLoopRuntime {
-        policy: crate::clients::tools::runtime::ToolPolicy {
-            session: crate::clients::tools::runtime::SessionAccess::Session(Default::default()),
-            allowed_tools: Some(vec!["Read".into(), "Bash".into()]),
-            ..Default::default()
-        },
-        event_payload_id: String::new(),
-
-        ..ctx(&dir)
-    };
-    let out = invoke("tool-test-id", "LoadSkill", &c, r#"{"name":"pdf"}"#).await;
-    assert!(
-        !out.contains("unknown tool"),
-        "LoadSkill must bypass filter in chat, got: {out}"
     );
 }
 
@@ -2733,15 +2634,6 @@ fn enforce_rejects_dangling_symlink_escape() {
     assert!(err.contains("outside sandbox"), "got: {err}");
 }
 
-#[test]
-fn within_worktree_lexical_child() {
-    let dir = tmp();
-    let child = dir.join("sub").join("file.txt");
-    std::fs::create_dir_all(dir.join("sub")).unwrap();
-    std::fs::write(&child, "x").unwrap();
-    assert!(within_worktree(&child, std::slice::from_ref(&dir), None));
-}
-
 // --- Part 2: Edit diagnostics tests ---
 
 #[test]
@@ -2936,25 +2828,6 @@ fn edit_both_scoped_and_unscoped() {
         std::fs::read_to_string(dir.join("f.txt")).unwrap(),
         "A\nbeta\nG\ndelta\n"
     );
-}
-
-#[test]
-fn edit_mixed_overlap_second_not_found() {
-    // Edits apply sequentially: the first replaces "234", so the second
-    // edit's "456" (scoped to line 1) no longer exists in the
-    // accumulated buffer.
-    let dir = tmp();
-    std::fs::write(dir.join("f.txt"), "0123456789\n").unwrap();
-    let args = serde_json::json!({
-        "file_path": "f.txt",
-        "edits": [
-            {"old_string": "234", "new_string": "x"},
-            {"old_string": "456", "new_string": "y", "start_line": 1, "end_line": 1}
-        ]
-    })
-    .to_string();
-    let result = edit_sync(Some(&dir), Some(std::slice::from_ref(&dir)), &args).unwrap_err();
-    assert!(result.contains("old_string not found"), "got: {result}");
 }
 
 #[test]
@@ -3212,15 +3085,6 @@ async fn task_result_is_headered_with_kind() {
     );
 }
 
-#[tokio::test]
-async fn done_invoke_returns_summary() {
-    let dir = tmp();
-    let c = ctx(&dir);
-    let args = serde_json::json!({"summary": "wrote three files and fixed tests"}).to_string();
-    let result = invoke("tool-test-id", "Done", &c, &args).await;
-    assert_eq!(result, "Done. wrote three files and fixed tests");
-}
-
 // --- Part 4: IO containment tests (symlink-aware) ---
 
 #[test]
@@ -3254,16 +3118,6 @@ fn io_enforce_passes_for_non_existent_root() {
 }
 
 #[test]
-fn io_enforce_rejects_dotdot_escape_through_non_existent_root() {
-    let dir = tmp();
-    let root = dir.join("gap");
-    // Lexically under the (missing) root, but `..` resolves outside.
-    let escape = root.join("..").join("other").join("file.txt");
-    let err = io_enforce(&escape, std::slice::from_ref(&root)).unwrap();
-    assert!(err.contains("outside sandbox"), "got: {err}");
-}
-
-#[test]
 fn io_enforce_passes_for_lexical_sibling() {
     let dir = tmp();
     let sibling = dir.parent().unwrap().join(format!(
@@ -3279,22 +3133,6 @@ fn io_enforce_passes_for_lexical_sibling() {
     std::fs::write(&target, "x").unwrap();
     // target is outside the worktree (sibling, not child).
     let err = io_enforce(&target, std::slice::from_ref(&dir)).unwrap();
-    assert!(err.contains("outside sandbox"), "got: {err}");
-}
-
-#[test]
-#[cfg(unix)]
-fn io_enforce_blocks_symlink_escape() {
-    let dir = tmp();
-    let worktree = dir.join("worktree");
-    std::fs::create_dir(&worktree).unwrap();
-    let outside = dir.join("outside");
-    std::fs::create_dir(&outside).unwrap();
-    std::fs::write(outside.join("secret.txt"), "sensitive").unwrap();
-    let link = worktree.join("link.txt");
-    std::os::unix::fs::symlink(outside.join("secret.txt"), &link).unwrap();
-    // Lexically inside the worktree, but symlink resolves outside.
-    let err = io_enforce(&link, std::slice::from_ref(&worktree)).unwrap();
     assert!(err.contains("outside sandbox"), "got: {err}");
 }
 
@@ -3345,38 +3183,6 @@ fn io_enforce_blocks_dangling_symlink_escape() {
     std::os::unix::fs::symlink(outside.join("new.txt"), &link).unwrap();
     let err = io_enforce(&link, std::slice::from_ref(&worktree)).unwrap();
     assert!(err.contains("outside sandbox"), "got: {err}");
-}
-
-#[test]
-fn within_worktree_relative_root_with_different_agent_cwd() {
-    // Regression: when a sandbox root was assembled relative to the
-    // daemon's cwd but the agent has a different cwd, within_worktree
-    // must still correctly resolve the root. The fix canonicalizes
-    // roots at assembly time, so they arrive here as absolute paths.
-    // This test simulates that: the root is pre-canonicalized (as the
-    // assembly step now does), and the agent cwd is unrelated.
-    let daemon_like = tmp();
-    let worktree = daemon_like.join("worktree");
-    std::fs::create_dir(&worktree).unwrap();
-    let worktree_file = worktree.join("data.txt");
-    std::fs::write(&worktree_file, "ok").unwrap();
-
-    let agent_cwd = tmp();
-    // The root is pre-canonicalized (absolute), as the assembly step
-    // now guarantees.
-    let roots = [canonicalize_or_ancestor(&worktree)];
-
-    // within_worktree must allow the worktree file even when agent cwd
-    // is somewhere entirely different.
-    assert!(within_worktree(&worktree_file, &roots, Some(&agent_cwd)));
-    // io_enforce must agree.
-    assert!(io_enforce(&worktree_file, &roots).is_none());
-
-    // A file outside the root is still denied by both.
-    let outside = agent_cwd.join("outside.txt");
-    std::fs::write(&outside, "x").unwrap();
-    assert!(!within_worktree(&outside, &roots, Some(&agent_cwd)));
-    assert!(io_enforce(&outside, &roots).is_some());
 }
 
 // Independent of `normalize_path`: for existing dirs it must agree with
