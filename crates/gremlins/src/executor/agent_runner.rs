@@ -89,6 +89,7 @@ pub(crate) fn agent_prepare_err(error: AgentError, name: &str) -> RunError {
             source: ResolveError::MissingArtifact(key),
             ..
         } => RunError::Bail {
+            class: super::BailClass::Other,
             reason: format!("artifact not bound: {key:?}"),
         },
         other => RunError::stage_failed(name, other),
@@ -98,6 +99,7 @@ pub(crate) fn agent_prepare_err(error: AgentError, name: &str) -> RunError {
 pub(crate) fn agent_commit_err(error: AgentError, name: &str) -> RunError {
     match error {
         AgentError::MissingArtifact { .. } => RunError::Bail {
+            class: super::BailClass::Other,
             reason: error.to_string(),
         },
         other => RunError::stage_failed(name, other),

@@ -223,6 +223,17 @@ setup failures warn and never fail the stage.
 
 ### Stage-error records
 
+For pipeline agent stages, `run_agent.rs` checks the first nonblank line of
+`CompletedRun.text_result` (the Done `answer`) after the client returns
+successfully and before artifacts are committed. A case-sensitive
+`BAIL: <class>: <detail>` marker on that trimmed line returns
+`RunError::Bail` without committing artifacts. The typed `BailClass` in
+`mod.rs` has four byte-stable tokens: `reviewer_requested_changes`, `security`,
+`secrets`, `other`. Unknown class tokens map to `other` and remain in the
+detail. Chat turns do not parse the marker; the client agent loop does not
+interpret bail classes. Operator and missing-artifact bails use `other`.
+The stage loop records the returned class and reason.
+
 Private `gremlin/stage_errors.rs` owns record policy; state supplies only
 physical reads, publish-if-absent and deletion. A literal nonempty string or any
 JSON number in `attempt` selects the suffix. Records are first-writer-wins
@@ -553,7 +564,7 @@ and spawns `gremlins serve <fd>`; the child reconstructs the lock from the fd.
 
 `RunError` (in `mod.rs`) is deliberately coarse:
 
-- `Bail` — the definition asked to bail; operator-facing reason.
+- `Bail` — stop the run with a typed `BailClass` and operator-facing reason; pipeline agent markers supply the class, while operator and missing-artifact bails use `other`.
 - `BootstrapFailed` — a bootstrap command exited non-zero.
 - `StageFailed` — a stage failed, named for the operator; post-client accounting failures retain a boxed `AccountingError` source, while ordinary stage failures have no source.
 - `Accounting` — accounting's typed request conflict, transparent storage/shared causes, direct JSON error or plain diagnostic. Accounting alone owns request identity; storage retains physical `StateError` causes, including shared RunLog failures.

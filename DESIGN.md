@@ -171,11 +171,17 @@ persistent stage-error recording in private `gremlin/stage_errors.rs`, using
 
 Detection and persistence serve different jobs:
 
-- **Agent bail** is detected when the agent loop's output contains a
-  `BAIL: <class>: <detail>` marker. The agent stage in
-  `stages/agent.rs` parses this marker, extracts the `bail_class` (one of
-  `reviewer_requested_changes`, `security`, `secrets`, `other`), and
-  propagates the error up to halt the definition.
+- **Agent bail** is detected by `executor/run_agent.rs` for pipeline agent
+  stages after the client returns successfully, before committing artifacts.
+  It checks only the first nonblank line of `CompletedRun.text_result` (the
+  Done tool's `answer`). After trimming that line, a case-sensitive
+  `BAIL: <class>: <detail>` marker returns `RunError::Bail` with a typed
+  `BailClass` and the detail as its reason, without committing artifacts.
+  The four byte-stable classes are `reviewer_requested_changes`, `security`,
+  `secrets`, and `other`. An unknown class maps to `other`, retaining the
+  unknown token in the detail. Chat turns do not parse the marker, and the
+  client agent loop does not interpret bail classes.
+- **Operator and missing-artifact bails** return class `other`.
 - **Gremlin's record policy** records a *structured*, *persistent* halt reason
   in `bail_{attempt}.json`. Both `class` and `detail` (a one-line human note)
   live in that file after the process exits. An exec command halts execution
@@ -207,8 +213,9 @@ idempotent deletion, not stage-error operations.
 When a stage returns `RunError::Bail`, Gremlin's `run_announced_stage` emits
 the bail event with the full reason and returns the error unchanged. Its
 `execute_run` loop explicitly catches that bail before the generic error arm,
-attempts to record class `other` with the reason truncated to at most 200 UTF-8
-bytes, and returns `Ok(RunCompletion::Bail)` without dispatching another stage.
+attempts to record the returned class's token with the reason truncated to at
+most 200 UTF-8 bytes, and returns `Ok(RunCompletion::Bail)` without dispatching
+another stage.
 This best-effort recording neither replaces an earlier winner nor determines
 the execution outcome: a collision or failed write still yields bail completion.
 In parallel, a reported child that bailed counts as a stage failure for the

@@ -22,7 +22,7 @@ use crate::executor::agent_runner::{agent_commit_err, commit_agent};
 #[cfg(test)]
 use crate::executor::chat_conversation::messages_from_conversation;
 use crate::executor::gremlin::Gremlin;
-use crate::executor::{stage_failed, RunError};
+use crate::executor::{stage_failed, BailClass, RunError};
 #[cfg(test)]
 use crate::model_uri::ModelURI;
 use crate::task_kind::TaskKind;
@@ -346,6 +346,12 @@ pub(crate) async fn run_agent_with_client(
             return Err(RunError::Cancelled);
         }
 
+        if !is_chat {
+            if let Some(bail) = completed.text_result.as_deref().and_then(final_answer_bail) {
+                return Err(bail);
+            }
+        }
+
         let produced_keys = commit_agent(&prepared, &mut checkout)
             .await
             .map_err(|error| agent_commit_err(error, &prepared.name))?;
@@ -391,6 +397,24 @@ pub(crate) async fn run_agent_with_client(
             .await?;
     }
     result
+}
+
+fn final_answer_bail(answer: &str) -> Option<RunError> {
+    let line = answer
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    let (token, detail) = line.strip_prefix("BAIL:")?.split_once(':')?;
+    let token = token.trim();
+    let detail = detail.trim();
+    if token.is_empty() || detail.is_empty() {
+        return None;
+    }
+    let (class, reason) = match BailClass::from_token(token) {
+        Some(class) => (class, detail.to_owned()),
+        None => (BailClass::Other, format!("{token}: {detail}")),
+    };
+    Some(RunError::Bail { class, reason })
 }
 
 /// The environment of the author's `done_check`: the stage environment with

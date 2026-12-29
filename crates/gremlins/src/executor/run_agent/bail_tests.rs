@@ -233,6 +233,74 @@ async fn assert_bail_boundary(fail_accounting: bool, chat: bool) {
 }
 
 #[tokio::test]
+async fn pipeline_final_answer_bail_records_class_and_detail() {
+    use crate::clients::agent::scripted::{scripted_turn, ScriptedBackend, ScriptedModel};
+    use crate::executor::gremlin::GremlinView;
+    use rig_core::test_utils::MockStreamEvent;
+
+    for (answer, expected) in [
+        (
+            "BAIL: security: leaked key",
+            Some(("security", "leaked key")),
+        ),
+        ("BAIL: nonsense: x", Some(("other", "nonsense"))),
+        ("The assignment is complete.", None),
+    ] {
+        let spec = "openai/pipeline-final-answer-bail";
+        let stage = AgentBuilder::new("review")
+            .prompt("Review the result and finish.")
+            .build()
+            .unwrap();
+        let (_sandbox, mut gremlin) = GremlinBuilder::new([stage]).model(spec).build();
+        gremlin.cancel_token = Some(crate::clients::CancelToken::new());
+        let id = gremlin.id().to_string();
+        let script = ScriptedModel::from_turns(
+            "pipeline-final-answer-bail",
+            [scripted_turn([MockStreamEvent::tool_call(
+                "done",
+                "Done",
+                serde_json::json!({"answer": answer, "summary": "Review complete"}),
+            )])],
+        );
+        install_test_backend(
+            &ModelURI::parse(spec).unwrap().to_string(),
+            Arc::new(ScriptedBackend(script)),
+        );
+        let (_guard, mut rx) = crate::events::subscribe_run(&id);
+
+        let result = tokio::time::timeout(std::time::Duration::from_secs(15), gremlin.run(None))
+            .await
+            .expect("scripted pipeline must finish");
+        assert_eq!(
+            result.into_outcome().unwrap(),
+            i32::from(expected.is_some()),
+            "{answer}"
+        );
+        let bailed = drain_events(&mut rx)
+            .iter()
+            .any(|event| matches!(event.kind(), EventKind::Bail { .. }));
+        assert_eq!(bailed, expected.is_some(), "{answer}");
+        let recorded = GremlinView::from(&id).unwrap().status_view().bail_info;
+        match expected {
+            Some((class, detail)) => {
+                let record = recorded.expect("agent bail must be recorded");
+                assert_eq!(record["class"], class, "{answer}");
+                let actual_detail = record["detail"].as_str().unwrap();
+                if class == "security" {
+                    assert_eq!(actual_detail, detail);
+                } else {
+                    assert!(actual_detail.contains(detail), "{actual_detail}");
+                }
+            }
+            None => assert!(
+                recorded.is_none(),
+                "ordinary completion must not record a bail"
+            ),
+        }
+    }
+}
+
+#[tokio::test]
 async fn handle_bail_waits_for_executor_accounting_and_error_boundary() {
     assert_bail_boundary(false, false).await;
 }

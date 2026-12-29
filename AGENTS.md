@@ -75,9 +75,9 @@ The `Makefile` sets `MAKEFLAGS += -j$(shell sysctl -n hw.ncpu 2>/dev/null || npr
 
 ## Byte-stable strings — DO NOT change
 
-These values are persisted to `state.json` and read by other writers (the fleet manager, the launcher). Renaming any of them silently breaks cross-process consumers.
+These values are persisted in run state and bail records and read by other writers (the fleet manager, the launcher). Renaming any of them silently breaks cross-process consumers.
 
-- **Bail classes** (`state.json.bail_class`): `reviewer_requested_changes`, `security`, `secrets`, `other`. These are convention tokens parsed by the agent stage from the `BAIL: <class>: <detail>` marker (see `crates/gremlins/src/executor/AGENTS.md`).
+- **Bail classes** (`bail_{attempt}.json`'s `class`): `reviewer_requested_changes`, `security`, `secrets`, `other`. For pipeline agent stages, `executor/run_agent.rs` reads `BAIL: <class>: <detail>` from the first nonblank line of the successful client's final answer (`text_result`, the Done `answer`), before committing artifacts. Matching is case-sensitive after trimming the line; an unknown class becomes `other` and its token is kept in the detail. Chat turns do not parse the marker. Operator and missing-artifact bails use `other` (see `crates/gremlins/src/executor/AGENTS.md`).
 - **Stage names** (`state.json.stage`): `gremlins validate <name>` prints the current expanded stage tree, including recipe expansion and collision suffixes. For an existing run, its `definition.json` snapshot records the concrete names used by that run.
 
 ## Where to look for…

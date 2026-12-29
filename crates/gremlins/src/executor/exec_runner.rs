@@ -47,6 +47,7 @@ pub(crate) fn exec_prepare_err(error: ExecError, name: &str) -> RunError {
             source: ResolveError::MissingArtifact(key),
             ..
         } => RunError::Bail {
+            class: super::BailClass::Other,
             reason: format!("artifact not bound: {key:?}"),
         },
         other => RunError::stage_failed(name, other),
@@ -56,6 +57,7 @@ pub(crate) fn exec_prepare_err(error: ExecError, name: &str) -> RunError {
 pub(crate) fn exec_commit_err(error: ExecError, name: &str) -> RunError {
     match error {
         ExecError::MissingArtifact { .. } => RunError::Bail {
+            class: super::BailClass::Other,
             reason: error.to_string(),
         },
         other => RunError::stage_failed(name, other),

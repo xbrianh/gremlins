@@ -32,6 +32,38 @@ pub(crate) fn str_field(map: &Map<String, Value>, field: &str) -> String {
         .to_string()
 }
 
+/// Byte-stable classification stored in a stage's bail record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BailClass {
+    ReviewerRequestedChanges,
+    Security,
+    Secrets,
+    Other,
+}
+
+impl BailClass {
+    fn from_token(token: &str) -> Option<Self> {
+        [
+            Self::ReviewerRequestedChanges,
+            Self::Security,
+            Self::Secrets,
+            Self::Other,
+        ]
+        .into_iter()
+        .find(|class| class.as_str() == token)
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::ReviewerRequestedChanges => "reviewer_requested_changes",
+            Self::Security => "security",
+            Self::Secrets => "secrets",
+            Self::Other => "other",
+        }
+    }
+}
+
 /// Why a gremlin run failed.
 ///
 /// The variants distinguish stage and bootstrap failures, requested bails,
@@ -42,7 +74,7 @@ pub(crate) fn str_field(map: &Map<String, Value>, field: &str) -> String {
 pub enum RunError {
     /// The definition asked to bail; the reason is the operator-facing message.
     #[error("{reason}")]
-    Bail { reason: String },
+    Bail { class: BailClass, reason: String },
 
     /// A bootstrap command exited non-zero.
     #[error("bootstrap failed (exit {exit_code}): {stderr}")]
@@ -126,6 +158,7 @@ impl RunError {
     ) -> Self {
         match error {
             crate::artifacts::resolve::ResolveError::MissingArtifact(key) => Self::Bail {
+                class: BailClass::Other,
                 reason: format!("artifact not bound: {key:?}"),
             },
             other => Self::stage_failed(stage, other),
@@ -134,7 +167,10 @@ impl RunError {
 
     pub(crate) fn client_run(error: ClientError, stage: &str) -> Self {
         match error {
-            ClientError::Bail { reason } => Self::Bail { reason },
+            ClientError::Bail { reason } => Self::Bail {
+                class: BailClass::Other,
+                reason,
+            },
             ClientError::Cancelled => Self::Cancelled,
             other => Self::stage_failed(stage, other),
         }

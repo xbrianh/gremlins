@@ -275,7 +275,7 @@ async fn run_stage_scoped(
     }
     if top_level {
         let line = match &result {
-            Err(RunError::Bail { reason }) => Some(format!("bailed: {reason}")),
+            Err(RunError::Bail { reason, .. }) => Some(format!("bailed: {reason}")),
             Err(RunError::StageFailed {
                 stage: _, message, ..
             })
@@ -399,6 +399,7 @@ async fn run_sequence(
     }
     if !stopped && !skip_guard.is_empty() {
         return Err(RunError::Bail {
+            class: super::BailClass::Other,
             reason: format!(
                 "sequence '{}' exhausted {max_iterations} iterations",
                 seq.name
@@ -545,7 +546,7 @@ impl Gremlin {
 
         let result = run_stage(stage, self).await;
 
-        if let Err(RunError::Bail { reason }) = &result {
+        if let Err(RunError::Bail { reason, .. }) = &result {
             emit_corr_event(
                 &corr,
                 EventKind::Bail {
@@ -639,8 +640,8 @@ impl Gremlin {
 
             match self.run_announced_stage(&stage).await {
                 Ok(()) => {}
-                Err(RunError::Bail { reason }) => {
-                    self.record_stage_error("other", &truncate(&reason, 200));
+                Err(RunError::Bail { class, reason }) => {
+                    self.record_stage_error(class.as_str(), &truncate(&reason, 200));
                     return Ok(RunCompletion::Bail);
                 }
                 Err(error) => {
@@ -912,7 +913,7 @@ mod tests {
 
     fn assert_exhausted(result: Result<(), RunError>) {
         match result {
-            Err(RunError::Bail { reason }) => assert!(reason.contains("exhausted"), "{reason}"),
+            Err(RunError::Bail { reason, .. }) => assert!(reason.contains("exhausted"), "{reason}"),
             other => panic!("expected Bail, got {other:?}"),
         }
     }
