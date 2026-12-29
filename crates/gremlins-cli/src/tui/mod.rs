@@ -3508,7 +3508,16 @@ mod attachment_tests {
 
     pub(super) fn rendered_attachment(live: &mut TestArea, app: &App) -> String {
         live.bind_target(&app.selected_target);
-        screen_app::compose(live, app, None).unwrap();
+        let gremlin_count = app.gremlin_count_str();
+        let model = live
+            .target_chat_model(&app.selected_target)
+            .map(str::to_owned);
+        let mut ctx = screen_app::render_context(app, &gremlin_count, model.as_deref(), |target| {
+            live.target_active_request(target)
+        });
+        // Keep animation and elapsed-time displays stable across assertions.
+        ctx.now = chrono::DateTime::from_timestamp(1_735_689_600, 0).unwrap();
+        live.compose_context(&ctx).unwrap();
         let buffer = live.backend().buffer();
         buffer
             .content

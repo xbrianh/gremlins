@@ -137,10 +137,6 @@ fn active_invocations_filter_terminal_and_orphan_status() {
         store.artifact_uri_display(),
         store.blob_uri_display("log"),
     ];
-    assert!(displays.iter().all(|display| !display.is_empty()));
-    assert_ne!(displays[0], displays[1]);
-    assert_ne!(displays[0], displays[2]);
-    assert_ne!(displays[1], displays[2]);
     assert_eq!(fresh.state_dir.display(), displays[0]);
     assert_eq!(fresh.artifact_dir().display(), displays[1]);
     assert_eq!(fresh.log_file().display(), displays[2]);

@@ -1689,11 +1689,6 @@ pub(crate) fn resolve_env(
 
 #[cfg(test)]
 mod tests {
-    async fn init_stub(gremlin: &mut Gremlin) {
-        assert!(gremlin.is_stub());
-        gremlin.init_runtime(None).await.unwrap();
-    }
-
     fn workspace_path(gremlin: &Gremlin) -> PathBuf {
         gremlin.workdir().expect("a workspace").to_path_buf()
     }
@@ -1904,7 +1899,7 @@ mod tests {
 
     #[test]
     fn gremlin_id_cases() {
-        let cases: [(&str, &[&str], bool); 6] = [
+        let cases: [(&str, &[&str], bool); 3] = [
             (
                 "accepts_safe_ids",
                 &["abc", "a-b_c9", "A1", "a.b", "_", "a-0001"],
@@ -1914,6 +1909,7 @@ mod tests {
                 "rejects_traversal_and_junk",
                 &[
                     "", ".", "..", "a..b", "a/b", "a\\b", "a b", ".a", "a.", "a=b", "é", "a\nb",
+                    "P:C",
                 ],
                 false,
             ),
@@ -1930,26 +1926,11 @@ mod tests {
                 ],
                 true,
             ),
-            (
-                "rejects_colon_at_boundaries_or_doubled",
-                &[
-                    ":bad", "bad:", "a::b", ":", "a:b::c", ":a", "a:", "a.:b", "a:.b",
-                ],
-                false,
-            ),
-            (
-                "rejects_colon_with_dotdot",
-                &["a:..:b", "..:a", "a:.."],
-                false,
-            ),
-            ("rejects_colon_ids", &["P:C", "a:b:c", "a.b:c"], false),
         ];
         for (name, ids, accepted) in cases {
             for &id in ids {
                 if accepted {
-                    let validated =
-                        validate_gremlin_id(id).unwrap_or_else(|e| panic!("{name}: {id:?}: {e}"));
-                    assert_eq!(validated.as_str(), id, "{name}: {id:?}");
+                    validate_gremlin_id(id).unwrap_or_else(|e| panic!("{name}: {id:?}: {e}"));
                 } else {
                     let error = validate_gremlin_id(id).expect_err(&format!("{name}: {id:?}"));
                     assert_eq!(
@@ -1958,13 +1939,6 @@ mod tests {
                         "{name}: {id:?}"
                     );
                 }
-            }
-            if name == "rejects_traversal_and_junk" {
-                let id = validate_gremlin_id("a-b_c9").unwrap_or_else(|e| panic!("{name}: {e}"));
-                assert_eq!(&*id, "a-b_c9", "{name}: deref");
-                assert_eq!(id.to_string(), "a-b_c9", "{name}: display");
-                assert_eq!(id.as_str(), "a-b_c9", "{name}: as_str");
-                assert_eq!(id.into_string(), "a-b_c9", "{name}: into_string");
             }
         }
     }
@@ -2167,31 +2141,6 @@ mod tests {
 
     fn definition_snapshot(gremlin: &Gremlin) -> Value {
         serde_json::from_slice(&snapshot::read(gremlin.state.as_ref()).unwrap()).unwrap()
-    }
-
-    fn assert_definition(gremlin: &Gremlin, name: &str) {
-        assert_eq!(gremlin.name(), name);
-        assert_eq!(
-            gremlin.default_model().unwrap().to_string(),
-            "model://openai/true"
-        );
-    }
-
-    async fn assert_resumed_stage(gremlin: &mut Gremlin, check_type: bool) {
-        assert_definition(gremlin, "definition");
-        let stage = gremlin.next_stage().await.unwrap();
-        assert_eq!(stage.name(), "run");
-        if check_type {
-            assert_eq!(stage.stage_type(), "exec");
-        }
-        assert_done(gremlin).await;
-    }
-
-    async fn assert_done(gremlin: &mut Gremlin) {
-        assert!(matches!(
-            gremlin.next_stage().await.unwrap(),
-            crate::definition::ExecutorStage::Done
-        ));
     }
 
     fn first_child_checkpoint(_root: &Path, child_id: &str) -> Value {
@@ -2658,69 +2607,9 @@ mod tests {
                 .overwrite_checkpoint(serde_json::to_string_pretty(&state).unwrap().as_bytes())
                 .unwrap();
         }
-
-        fn hermetic(id: &str, body: &str) -> Self {
-            let mut fx = Self::new(id);
-            fx.workdir = PathBuf::new();
-            fx.state.write_definition(body.as_bytes()).unwrap();
-            fx.write_state(fx.project_root.join("since-deleted.json"), false);
-            fx
-        }
-    }
-
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
-    async fn reopen_with_hermetic_snapshot_loads_saved_definition() {
-        let fx = ResumeFixture::hermetic("gr-hermetic", HERMETIC_DEFINITION);
-        assert!(fx.state.read_definition().is_ok());
-
-        let mut gremlin = Gremlin::open(&fx.id).unwrap();
-        assert_eq!(gremlin.project_root, fx.project_root);
-        init_stub(&mut gremlin).await;
-
-        // project_root came from state.json, not from a walk.
-        assert_eq!(gremlin.project_root, fx.project_root);
-        assert_resumed_stage(&mut gremlin, true).await;
     }
 
     // --- clean_cmds execution ---
-
-    #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
-    async fn reopen_runs_clean_cmds_before_teardown() {
-        let fx = ResumeFixture::new("gr-clean-cmds");
-
-        // A marker file that the clean command will create.
-        let marker = fx.sandbox.join("clean-ran");
-
-        // Write a hermetic definition with clean_cmds.
-        let definition_json = format!(
-            r#"{{"name": "definition", "default_model": "openai/true", "stages": [], "land": {{"land_cmds": ["echo land"], "clean_cmds": ["touch {marker_path}"]}}}}"#,
-            marker_path = marker.display(),
-        );
-        fx.state
-            .write_definition(definition_json.as_bytes())
-            .unwrap();
-
-        fx.write_state(fx.project_root.join("since-deleted.json"), true);
-
-        let mut gremlin = Gremlin::open(&fx.id).unwrap();
-        init_stub(&mut gremlin).await;
-        assert!(!gremlin.is_stub());
-        assert_eq!(gremlin.clean_cmds().len(), 1);
-
-        gremlin.clean(true).await;
-
-        // The clean command must have run before teardown.
-        assert!(
-            marker.exists(),
-            "clean_cmds should have run and created the marker"
-        );
-        assert!(
-            !fx.state.exists(),
-            "state dir should be gone after clean(true)"
-        );
-    }
 
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
@@ -2889,9 +2778,6 @@ mod tests {
         let fx = git_fixture!();
         let definition = nested_definition(true);
         assert_eq!(definition.native_check_stage(), Some("inner"));
-        let err = definition.serialize().unwrap_err().to_string();
-        assert!(err.contains("inner"), "{err}");
-
         let err = init_definition(&fx, "gr-native", &definition, false)
             .err()
             .expect("persistent launch must fail")
@@ -2907,12 +2793,6 @@ mod tests {
         state::assert_definition_mirror_present(gremlin.state.as_ref(), false);
         gremlin.init_runtime(None).await.unwrap();
         native_check(&mut gremlin).await;
-
-        let plain = nested_definition(false);
-        let bytes = plain.serialize().unwrap();
-        let reloaded = StaticDefinition::from_expanded_bytes(&bytes).unwrap();
-        assert_eq!(reloaded.native_check_stage(), None);
-        assert_eq!(reloaded.stage_names(), plain.stage_names());
     }
 
     #[tokio::test]

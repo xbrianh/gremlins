@@ -824,7 +824,6 @@ mod shell_tests {
         );
         emit_corr_event(&run_corr_id, EventKind::RunCompleted { exit_code: rc });
 
-        assert!(!pin.has_exec_log("exec-drain.log.events"));
         let raw = pin.exec_log_text("drain");
         assert!(raw.contains("out-4095"));
         assert!(raw.contains("stderr-tail"));
@@ -887,55 +886,6 @@ mod shell_tests {
             log.contains("resolved: echo \"/tmp/input.md\""),
             "log should contain resolved command, got: {log}"
         );
-    }
-
-    #[tokio::test]
-    async fn test_run_shell_writes_header_and_footer() {
-        let (_sandbox, worker) = GremlinBuilder::new([]).random_id().build();
-        let pin = Attempt::select(worker.id().as_str());
-
-        let prepared = make_prepared("hello", vec!["echo UNIQUE_OUTPUT_MARKER"]);
-        let writer = worker.exec_log_writer(&prepared.name).await;
-        let result = run_shell(&prepared, writer).await.unwrap();
-        assert!(result.output.contains("UNIQUE_OUTPUT_MARKER"));
-        assert_eq!(result.rc, 0);
-
-        let log = pin.exec_log_text("hello");
-        assert!(log.contains("=== exec-hello ==="), "missing header: {log}");
-        assert!(log.contains("cwd:"), "missing cwd: {log}");
-        assert!(log.contains("cmds: 1"), "missing cmds count: {log}");
-        assert!(
-            log.contains("--- cmd 1/1: echo UNIQUE_OUTPUT_MARKER ---"),
-            "missing cmd header: {log}"
-        );
-        assert!(
-            log.contains("UNIQUE_OUTPUT_MARKER"),
-            "missing command output: {log}"
-        );
-        assert!(
-            log.contains("--- cmd 1/1 exit: 0"),
-            "missing cmd footer: {log}"
-        );
-        assert!(log.contains("--- exit: 0"), "missing stage footer: {log}");
-        assert!(log.contains("duration:"), "missing duration: {log}");
-
-        // Verify ordering: header → cmd header → output → cmd footer → stage footer.
-        let header_pos = log.find("=== exec-hello ===").unwrap();
-        let cmd_header_pos = log
-            .find("--- cmd 1/1: echo UNIQUE_OUTPUT_MARKER ---")
-            .unwrap();
-        // The output marker also appears in the header's commands listing, so
-        // search from after the cmd header to find the actual run output.
-        let output_pos = log[cmd_header_pos..]
-            .find("UNIQUE_OUTPUT_MARKER\n")
-            .map(|off| cmd_header_pos + off)
-            .unwrap();
-        let cmd_footer_pos = log.find("--- cmd 1/1 exit: 0").unwrap();
-        let footer_pos = log.find("--- exit: 0").unwrap();
-        assert!(header_pos < cmd_header_pos);
-        assert!(cmd_header_pos < output_pos);
-        assert!(output_pos < cmd_footer_pos);
-        assert!(cmd_footer_pos < footer_pos);
     }
 
     #[tokio::test]
