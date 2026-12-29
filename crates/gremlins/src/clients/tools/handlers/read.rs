@@ -64,7 +64,7 @@ impl ToolHandler for ReadTool {
         &self,
         _id: &str,
         ctx: &AgentLoopRuntime,
-        _conv: &dyn crate::clients::conversation::Conversation,
+        _invocation: &crate::clients::tools::Invocation<'_>,
         args_json: &str,
     ) -> ToolResult {
         Ok(ToolOutcome::from(read_invoke(ctx, args_json).await))

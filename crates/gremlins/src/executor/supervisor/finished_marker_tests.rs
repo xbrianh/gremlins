@@ -250,7 +250,10 @@ async fn stop_joins_background_command_before_drain_and_finished_marker() {
             "Bash",
             &runtime,
             r#"{"command":"printf '%s\\n' \"$$\"; exec sleep 300","timeout":1}"#,
-            crate::conversation::new_blank_conversation("", false, None).as_ref(),
+            &crate::clients::tools::Invocation::new(
+                crate::conversation::new_blank_conversation("", false, None).as_ref(),
+                &crate::clients::cancel::CancelToken::new(),
+            ),
         )
         .await
         .unwrap();

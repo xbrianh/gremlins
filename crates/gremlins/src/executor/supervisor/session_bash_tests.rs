@@ -120,7 +120,10 @@ async fn session_background_lifecycle() {
                 "Bash",
                 &runtime,
                 args,
-                conversation.as_ref(),
+                &crate::clients::tools::Invocation::new(
+                    conversation.as_ref(),
+                    &crate::clients::cancel::CancelToken::new(),
+                ),
             ).await.unwrap();
             assert_eq!(outcome.status, crate::events::ToolStatus::Running);
             ids.push(

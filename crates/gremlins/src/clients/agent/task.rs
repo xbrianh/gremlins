@@ -41,9 +41,9 @@ fn child_runtime(
 }
 
 /// Build a task runner closure. Called once per backend before the agent loop.
-/// The returned closure captures the model, cancel token,
-/// and the original `AgentLoopRuntime` — everything needed to run
-/// a nested agent loop. Structured event context carries task and model identity.
+/// The returned closure captures the model and original `AgentLoopRuntime`.
+/// Each launch supplies its cancellation token for the nested agent loop.
+/// Structured event context carries task and model identity.
 ///
 /// `task_model_selector` carries the `task-models` configuration, so each
 /// invocation resolves its own model from its own `kind`. `None` means
@@ -59,7 +59,6 @@ pub(crate) fn make_task_runner(
     model: DynModel<Completion>,
     provider: String,
     task_model_selector: Option<TaskModelSelector>,
-    cancel: Arc<crate::clients::cancel::CancelToken>,
     ctx: AgentLoopRuntime,
     idle_timeout: f64,
     max_turns: usize,
@@ -74,7 +73,6 @@ pub(crate) fn make_task_runner(
         model,
         provider,
         task_model_selector,
-        cancel,
         ctx,
         idle_timeout,
         max_turns,
@@ -94,7 +92,6 @@ fn make_task_runner_at_depth(
     model: DynModel<Completion>,
     provider: String,
     task_model_selector: Option<TaskModelSelector>,
-    cancel: Arc<crate::clients::cancel::CancelToken>,
     ctx: AgentLoopRuntime,
     idle_timeout: f64,
     max_turns: usize,
@@ -115,13 +112,13 @@ fn make_task_runner_at_depth(
                 prompt: task,
                 model: model_name,
                 raw_tool_call_id,
+                cancel,
                 turn,
                 ..
             } = launch;
             let model = model.clone();
             let provider = provider.clone();
             let task_model_selector = task_model_selector.clone();
-            let cancel = cancel.clone();
             let child_ctx = ctx.clone();
             let parent_task_id = parent_task_id.clone();
             let extra = extra.clone();
@@ -207,7 +204,6 @@ fn make_task_runner_at_depth(
                     selected_model.clone(),
                     selected_provider.clone(),
                     task_model_selector.clone(),
-                    cancel.clone(),
                     child_ctx.clone(),
                     idle_timeout,
                     max_turns,
@@ -1047,7 +1043,6 @@ mod tests {
             },
             String::new(),
             selector,
-            cancel,
             ctx,
             5.0,
             10,
@@ -1064,6 +1059,7 @@ mod tests {
             tools::TaskLaunch {
                 kind: task_kind,
                 prompt: "first call".into(),
+                cancel,
                 raw_tool_call_id: "parent-message".into(),
                 model: None,
                 turn: 1,
@@ -1272,7 +1268,6 @@ mod tests {
             model,
             String::new(),
             None,
-            cancel,
             ctx,
             5.0,
             10,
@@ -1288,6 +1283,7 @@ mod tests {
             tools::TaskLaunch {
                 kind: TaskKind::Scout,
                 prompt: "x".repeat(10_000),
+                cancel,
                 raw_tool_call_id: "task-launch".into(),
                 model: None,
                 turn: 1,
@@ -1344,7 +1340,6 @@ mod tests {
             child.clone().erase(),
             String::new(),
             Some(selector),
-            cancel,
             ctx,
             5.0,
             10,
@@ -1362,6 +1357,7 @@ mod tests {
             tools::TaskLaunch {
                 kind: TaskKind::Fork,
                 prompt: "child task".into(),
+                cancel,
                 raw_tool_call_id: "task-launch".into(),
                 model: None,
                 turn: 1,
@@ -1465,7 +1461,6 @@ mod tests {
             parent.clone().erase(),
             String::new(),
             Some(selector),
-            cancel,
             ctx,
             5.0,
             10,
@@ -1481,6 +1476,7 @@ mod tests {
             tools::TaskLaunch {
                 kind: TaskKind::Scout,
                 prompt: "go".into(),
+                cancel,
                 raw_tool_call_id: "task-launch".into(),
                 model: None,
                 turn: 1,
@@ -1610,7 +1606,6 @@ mod tests {
             stage.clone().erase(),
             String::new(),
             Some(selector),
-            crate::clients::cancel::CancelToken::new(),
             ctx,
             5.0,
             10,
@@ -1625,6 +1620,7 @@ mod tests {
             tools::TaskLaunch {
                 kind: TaskKind::Scout,
                 prompt: "mapped scout prompt sentinel".into(),
+                cancel: crate::clients::cancel::CancelToken::new(),
                 raw_tool_call_id: "outer-task-id".into(),
                 model: None,
                 turn: 1,
@@ -1799,7 +1795,6 @@ mod tests {
             parent.clone().erase(),
             String::new(),
             Some(selector),
-            cancel,
             ctx,
             5.0,
             10,
@@ -1815,6 +1810,7 @@ mod tests {
             tools::TaskLaunch {
                 kind: TaskKind::Scout,
                 prompt: "go".into(),
+                cancel,
                 raw_tool_call_id: "task-launch".into(),
                 model: None,
                 turn: 1,
@@ -1849,7 +1845,6 @@ mod tests {
             model,
             String::new(),
             None,
-            cancel,
             ctx,
             0.2,
             10,
@@ -1867,6 +1862,7 @@ mod tests {
             tools::TaskLaunch {
                 kind: TaskKind::Scout,
                 prompt: "too deep".into(),
+                cancel,
                 raw_tool_call_id: "task-launch".into(),
                 model: None,
                 turn: 1,
@@ -1904,7 +1900,6 @@ mod tests {
             model,
             String::new(),
             None,
-            cancel,
             ctx,
             5.0,
             10,
@@ -1920,6 +1915,7 @@ mod tests {
             tools::TaskLaunch {
                 kind: TaskKind::Scout,
                 prompt: "transient".into(),
+                cancel,
                 raw_tool_call_id: "task-launch".into(),
                 model: None,
                 turn: 1,
@@ -1953,7 +1949,6 @@ mod tests {
             model.clone().erase(),
             String::new(),
             None,
-            cancel,
             ctx,
             5.0,
             10,
@@ -1969,6 +1964,7 @@ mod tests {
             tools::TaskLaunch {
                 kind: TaskKind::Scout,
                 prompt: "exhaust".into(),
+                cancel,
                 raw_tool_call_id: "task-launch".into(),
                 model: None,
                 turn: 1,
@@ -1984,6 +1980,120 @@ mod tests {
             6,
             "turn-level retries exhaust after five backoff slots"
         );
+    }
+
+    #[tokio::test]
+    async fn scripted_sibling_launch_cancellation_is_isolated_and_root_cancels_both() {
+        use super::super::scripted::{finished_turn, Scripted, Step};
+        use crate::clients::cancel::CancelToken;
+        use crate::events::{EventKind, TaskOutcome};
+        use std::time::Duration;
+        use tokio::sync::Notify;
+
+        for cancel_root in [false, true] {
+            let root = CancelToken::new();
+            let tokens = [root.child_token(), root.child_token()];
+            let started = [Arc::new(Notify::new()), Arc::new(Notify::new())];
+            let release = [Arc::new(Notify::new()), Arc::new(Notify::new())];
+            let model = Scripted::steps((0..2).map(|i| {
+                vec![
+                    Step::Wait {
+                        started: started[i].clone(),
+                        release: release[i].clone(),
+                    },
+                    Step::Events(finished_turn("done", "sibling answer")),
+                ]
+            }));
+            let run = uuid::Uuid::new_v4().to_string();
+            let (_subscription, mut events) = crate::events::subscribe_run(&run);
+            let mut ctx = depth_test_ctx();
+            ctx.route.corr_id = CorrId::new().with_run(&run);
+            let runner = make_task_runner(
+                model.clone().erase("siblings"),
+                String::new(),
+                None,
+                ctx,
+                5.0,
+                2,
+                0,
+                None,
+                None,
+                None,
+                false,
+                None,
+            );
+            let launch = |i: usize| {
+                runner(
+                    tools::TaskLaunch {
+                        kind: TaskKind::Scout,
+                        prompt: "work".into(),
+                        model: None,
+                        raw_tool_call_id: format!("sibling-{i}"),
+                        turn: 1,
+                        cancel: tokens[i].clone(),
+                    },
+                    new_blank_conversation("", false, None),
+                )
+            };
+            let mut first = launch(0);
+            let mut second = launch(1);
+            assert!(futures::poll!(first.as_mut()).is_pending());
+            assert!(futures::poll!(second.as_mut()).is_pending());
+            for signal in &started {
+                tokio::time::timeout(Duration::from_secs(5), signal.notified())
+                    .await
+                    .expect("sibling must reach its scripted wait");
+            }
+            assert_eq!(model.requests().len(), 2);
+            if cancel_root {
+                root.cancel();
+            } else {
+                tokens[0].cancel();
+                assert!(futures::poll!(second.as_mut()).is_pending());
+                release[1].notify_one();
+            }
+            let first = tokio::time::timeout(Duration::from_secs(5), first)
+                .await
+                .unwrap()
+                .unwrap();
+            let second = tokio::time::timeout(Duration::from_secs(5), second)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(first.status, ToolStatus::Failed);
+            assert_eq!(
+                second.status,
+                if cancel_root {
+                    ToolStatus::Failed
+                } else {
+                    ToolStatus::Succeeded
+                }
+            );
+            if !cancel_root {
+                assert_eq!(second.text, "sibling answer");
+            }
+            let terminals: Vec<_> = crate::test_support::drain_events(&mut events)
+                .into_iter()
+                .filter_map(|event| match event.kind() {
+                    EventKind::TaskFinished { outcome } => {
+                        Some((event.corr_id().launch().unwrap().to_owned(), *outcome))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(terminals.len(), 2, "one terminal event per sibling");
+            let terminals: HashMap<_, _> = terminals.into_iter().collect();
+            assert_eq!(terminals.len(), 2, "distinct sibling launch identities");
+            assert_eq!(terminals["sibling-0"], TaskOutcome::Cancelled);
+            assert_eq!(
+                terminals["sibling-1"],
+                if cancel_root {
+                    TaskOutcome::Cancelled
+                } else {
+                    TaskOutcome::Succeeded
+                }
+            );
+        }
     }
 
     /// A transport whose frames never resolve — the stream hangs forever.
@@ -2017,7 +2127,6 @@ mod tests {
             model,
             String::new(),
             None,
-            cancel,
             ctx,
             0.2,
             10,
@@ -2037,6 +2146,7 @@ mod tests {
                     tools::TaskLaunch {
                         kind: TaskKind::Scout,
                         prompt: format!("call {i}"),
+                        cancel: cancel.clone(),
                         raw_tool_call_id: format!("task-launch-{i}"),
                         model: None,
                         turn: 1,
@@ -2112,7 +2222,6 @@ mod tests {
                 rig_core::test_utils::MockCompletionModel::from_stream_turns(turns).erase(),
                 String::new(),
                 None,
-                crate::clients::cancel::CancelToken::new(),
                 ctx,
                 5.0,
                 10,
@@ -2151,6 +2260,7 @@ mod tests {
                     tools::TaskLaunch {
                         kind: TaskKind::Scout,
                         prompt: "one".into(),
+                        cancel: crate::clients::cancel::CancelToken::new(),
                         raw_tool_call_id: "task-launch-one".into(),
                         model: None,
                         turn: 7,
@@ -2163,6 +2273,7 @@ mod tests {
                     tools::TaskLaunch {
                         kind: TaskKind::Scout,
                         prompt: "two".into(),
+                        cancel: crate::clients::cancel::CancelToken::new(),
                         raw_tool_call_id: "task-launch-two".into(),
                         model: None,
                         turn: 8,

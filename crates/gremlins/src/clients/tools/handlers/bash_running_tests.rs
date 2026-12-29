@@ -2,7 +2,7 @@ use super::*;
 use crate::clients::tools::background_commands::BackgroundCommands;
 use crate::clients::tools::dispatch::{invoke, invoke_with_conversation};
 use crate::clients::tools::runtime::SandboxMode;
-use crate::clients::tools::CommandContext;
+use crate::clients::tools::{CommandContext, Invocation};
 use crate::events::{CorrId, EventContext, EventRoute};
 use crate::executor::state::temporary_tool_streams;
 
@@ -84,7 +84,7 @@ async fn background_survives_dropping_turn_future() {
             "Bash",
             &turn_ctx,
             &serde_json::json!({"command": GATED_COMMAND, "run_in_background": true}).to_string(),
-            &*conv,
+            &Invocation::new(&*conv, &crate::clients::cancel::CancelToken::new()),
         )
         .await
         .unwrap();
@@ -170,7 +170,13 @@ async fn chat_timeout_includes_first_output_and_stream_contains_all_output_once(
     let args = serde_json::json!({"command": GATED_COMMAND, "timeout": 1}).to_string();
     let result = tokio::time::timeout(
         Duration::from_secs(10),
-        invoke_with_conversation("chat-timeout", "Bash", &ctx, &args, &*conv),
+        invoke_with_conversation(
+            "chat-timeout",
+            "Bash",
+            &ctx,
+            &args,
+            &Invocation::new(&*conv, &crate::clients::cancel::CancelToken::new()),
+        ),
     )
     .await
     .expect("chat timeout should hand off without waiting for release")

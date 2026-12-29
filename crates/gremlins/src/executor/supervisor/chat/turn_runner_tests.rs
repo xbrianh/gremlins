@@ -152,7 +152,10 @@ async fn background_notices_follow_chat_turn_delivery_and_discard() {
         "Bash",
         &runtime,
         args,
-        conversation.as_ref(),
+        &crate::clients::tools::Invocation::new(
+            conversation.as_ref(),
+            &crate::clients::cancel::CancelToken::new(),
+        ),
     )
     .await
     .unwrap();
@@ -318,7 +321,10 @@ async fn background_notices_follow_wake_delivery() {
         "Bash",
         &runtime,
         args,
-        conversation.as_ref(),
+        &crate::clients::tools::Invocation::new(
+            conversation.as_ref(),
+            &crate::clients::cancel::CancelToken::new(),
+        ),
     )
     .await
     .unwrap();

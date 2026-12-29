@@ -1,21 +1,20 @@
 use super::defaults::global_registry;
+use super::registry::Invocation;
 use super::runtime::{AgentLoopRuntime, ToolOutcome, ToolResult};
 use super::sandbox::check_tool;
 use super::schema::validate_tool_args;
 use super::util::{parse_args, truncate_with_marker};
-use crate::clients::conversation::Conversation;
 use crate::clients::tools::util::req_str;
 use crate::core::paths::resolve;
 use crate::events::ToolStatus;
 
-/// Dispatch a single tool call. `conv` is the parent conversation;
-/// fan-out handlers (`Task`) use it to seed a child loop.
+/// Dispatch a single tool call with borrowed invocation context.
 pub(crate) async fn invoke_with_conversation(
     id: &str,
     name: &str,
     ctx: &AgentLoopRuntime,
     args_json: &str,
-    conv: &dyn Conversation,
+    invocation: &Invocation<'_>,
 ) -> ToolResult {
     let result = guarded_operation(name, ctx, args_json, |handler, args_json| async move {
         // Short-circuit Landscape when PathContext has a pre-resolved outline
@@ -30,7 +29,7 @@ pub(crate) async fn invoke_with_conversation(
         let outcome = match cached {
             Some(outcome) => outcome,
             None => {
-                let mut outcome = handler.invoke(id, ctx, conv, &args_json).await?;
+                let mut outcome = handler.invoke(id, ctx, invocation, &args_json).await?;
                 outcome.text = cap_output(
                     name,
                     outcome.text,
@@ -165,8 +164,14 @@ pub(crate) async fn invoke(
     args_json: &str,
 ) -> String {
     let conv = crate::conversation::new_blank_conversation("", false, None);
-    invoke_with_conversation(id, name, ctx, args_json, &*conv)
-        .await
-        .unwrap()
-        .text
+    invoke_with_conversation(
+        id,
+        name,
+        ctx,
+        args_json,
+        &Invocation::new(&*conv, &crate::clients::cancel::CancelToken::new()),
+    )
+    .await
+    .unwrap()
+    .text
 }

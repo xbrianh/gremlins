@@ -38,6 +38,7 @@ impl From<Result<String, String>> for ToolOutcome {
 }
 
 pub(crate) struct TaskLaunch {
+    pub(crate) cancel: Arc<crate::clients::cancel::CancelToken>,
     pub(crate) kind: TaskKind,
     pub(crate) model: Option<String>,
     pub(crate) prompt: String,

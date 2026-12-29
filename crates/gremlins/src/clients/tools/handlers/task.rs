@@ -5,6 +5,7 @@ use crate::clients::conversation::Conversation;
 use crate::clients::tools::registry::{str_detail, ToolHandler};
 use crate::clients::tools::runtime::{AgentLoopRuntime, TaskLaunch, ToolOutcome, ToolResult};
 use crate::clients::tools::util::{parse_args, preview_str};
+use crate::clients::tools::Invocation;
 
 /// The Task tool. Fans out to a child agent loop and returns the child's
 /// prose output for the parent loop. Seeding happens here: `Fork` gets a copy
@@ -25,7 +26,7 @@ impl ToolHandler for TaskTool {
         &self,
         id: &str,
         ctx: &AgentLoopRuntime,
-        conv: &dyn Conversation,
+        invocation: &Invocation<'_>,
         args_json: &str,
     ) -> ToolResult {
         let args = match parse_args(args_json) {
@@ -77,14 +78,15 @@ impl ToolHandler for TaskTool {
         // need to clone again. Fork inherits parent history (via fork());
         // Scout/Implement get a fresh conversation (via spawn()).
         let conversation: Box<dyn Conversation> = if kind == TaskKind::Fork {
-            let mut c = conv.fork();
+            let mut c = invocation.conversation().fork();
             c.set_next_prompt(prompt);
             c
         } else {
-            conv.spawn_child(prompt)
+            invocation.conversation().spawn_child(prompt)
         };
         let child_outcome = f(
             TaskLaunch {
+                cancel: invocation.child_token(),
                 kind,
                 model,
                 prompt: prompt.to_string(),

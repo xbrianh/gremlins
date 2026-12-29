@@ -2,10 +2,10 @@ use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 
-use crate::clients::conversation::Conversation;
 use crate::clients::tools::registry::ToolHandler;
 use crate::clients::tools::runtime::{AgentLoopRuntime, ToolOutcome, ToolResult};
 use crate::clients::tools::util::{blocking_result, parse_args, req_str};
+use crate::clients::tools::Invocation;
 use crate::core::paths::{enforce, io_enforce, resolve};
 use crate::landscape::{format_landscape_block_tool, format_outline_items, LandscapeExplorer};
 
@@ -48,7 +48,7 @@ impl ToolHandler for LandscapeTool {
         &self,
         _id: &str,
         ctx: &AgentLoopRuntime,
-        _conv: &dyn Conversation,
+        _invocation: &Invocation<'_>,
         args_json: &str,
     ) -> ToolResult {
         // This registry handler only runs when no LandscapeContext served the

@@ -28,6 +28,7 @@ pub(crate) use defaults::{
 pub(crate) use definitions::definitions_for_policy;
 pub(crate) use dispatch::invoke_with_conversation;
 pub(crate) use hooks::run_stop_hooks;
+pub(crate) use registry::Invocation;
 pub(crate) use runtime::{
     AgentLoopRuntime, SandboxMode, SessionAccess, TaskFn, TaskLaunch, ToolOutcome, ToolPolicy,
 };

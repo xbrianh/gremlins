@@ -11,19 +11,39 @@ pub(crate) trait CancelListener: std::fmt::Debug + Send + Sync {
 }
 
 #[derive(Debug)]
-pub struct CancelToken {
+struct CancellationState {
     flag: AtomicBool,
+    parent: Option<Arc<CancellationState>>,
+}
+
+#[derive(Debug)]
+pub struct CancelToken {
+    state: Arc<CancellationState>,
     notify: Notify,
     listeners: Mutex<Vec<Weak<dyn CancelListener>>>,
 }
 
 impl CancelToken {
     pub fn new() -> Arc<Self> {
+        Self::with_parent(None)
+    }
+
+    fn with_parent(parent: Option<Arc<CancellationState>>) -> Arc<Self> {
         Arc::new(Self {
-            flag: AtomicBool::new(false),
+            state: Arc::new(CancellationState {
+                flag: AtomicBool::new(false),
+                parent,
+            }),
             notify: Notify::new(),
             listeners: Mutex::default(),
         })
+    }
+
+    /// Create a weakly registered child cancelled by this token, never the reverse.
+    pub(crate) fn child_token(&self) -> Arc<Self> {
+        let child = Self::with_parent(Some(self.state.clone()));
+        self.listen(child.clone());
+        child
     }
 
     /// Subscribe without extending the lifetime of the execution. Serialize
@@ -40,7 +60,7 @@ impl CancelToken {
     }
 
     pub fn cancel(&self) {
-        self.flag.store(true, Ordering::Relaxed);
+        self.state.flag.store(true, Ordering::Relaxed);
         let listeners =
             std::mem::take(&mut *self.listeners.lock().unwrap_or_else(|e| e.into_inner()));
         for listener in listeners.into_iter().filter_map(|weak| weak.upgrade()) {
@@ -55,15 +75,28 @@ impl CancelToken {
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.flag.load(Ordering::Relaxed)
+        let mut state = Some(self.state.as_ref());
+        while let Some(current) = state {
+            if current.flag.load(Ordering::Relaxed) {
+                return true;
+            }
+            state = current.parent.as_deref();
+        }
+        false
     }
 
     pub async fn cancelled(&self) {
         let notified = self.notify.notified();
-        if self.flag.load(Ordering::Relaxed) {
+        if self.is_cancelled() {
             return;
         }
         notified.await;
+    }
+}
+
+impl CancelListener for CancelToken {
+    fn on_cancel(&self) {
+        self.cancel();
     }
 }
 
@@ -118,6 +151,47 @@ pub(crate) fn is_retryable(err: &ProviderError, classify_error: Option<ErrorClas
 mod tests {
     use super::*;
     use http::StatusCode;
+
+    #[test]
+    fn child_token_cancellation() {
+        let cases = [
+            ("parent to child", false, 0, false, vec![true, true, true]),
+            ("child isolation", false, 1, false, vec![false, true, false]),
+            (
+                "already-fired parent",
+                true,
+                0,
+                false,
+                vec![true, true, true],
+            ),
+            (
+                "root to grandchild",
+                false,
+                0,
+                true,
+                vec![true, true, true, true],
+            ),
+        ];
+        for (name, already_fired, cancel_index, grandchild, expected) in cases {
+            let root = CancelToken::new();
+            if already_fired {
+                root.cancel();
+            }
+            let child = root.child_token();
+            let sibling = root.child_token();
+            let mut tokens = vec![root, child, sibling];
+            if grandchild {
+                tokens.push(tokens[1].child_token());
+            }
+            for token in &tokens {
+                assert_eq!(token.is_cancelled(), already_fired, "{name}: initial state");
+                assert_eq!(Arc::strong_count(token), 1, "{name}: weak retention");
+            }
+            tokens[cancel_index].cancel();
+            let actual: Vec<_> = tokens.iter().map(|token| token.is_cancelled()).collect();
+            assert_eq!(actual, expected, "{name}");
+        }
+    }
 
     fn authentication_failure(code: &str) -> String {
         serde_json::json!({

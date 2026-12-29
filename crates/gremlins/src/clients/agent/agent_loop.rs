@@ -569,12 +569,14 @@ impl LoopState {
         // Borrow self.conv as &dyn Conversation so concurrent async blocks
         // can seed child task loops without needing a mutable borrow.
         let conv: &dyn Conversation = &*self.conv;
+        let invocation = tools::Invocation::new(conv, cancel);
         let route = &self.route;
         let pending: FuturesUnordered<_> = jobs
             .iter()
             .enumerate()
             .map(|(index, j)| {
                 let ctx = &ctx;
+                let invocation = &invocation;
                 let sem = sem.clone();
                 async move {
                     let outcome = if let Some(msg) = &j.over_cap {
@@ -586,7 +588,8 @@ impl LoopState {
                     } else {
                         let _permit = sem.acquire_owned().await;
                         ctx.emit_output(&j.id, &j.name, &j.call, "").await;
-                        tools::invoke_with_conversation(&j.id, &j.name, ctx, &j.args, conv).await?
+                        tools::invoke_with_conversation(&j.id, &j.name, ctx, &j.args, invocation)
+                            .await?
                     };
                     route
                         .emit_started(EventKind::ToolResult {
@@ -871,15 +874,7 @@ pub(crate) async fn run_agent_loop(
         .clone()
         .or_else(|| DoneAssessment::from_paths(&ctx.expected_artifact_paths));
     let assess_text = done.as_ref().is_some_and(DoneAssessment::assess_text_turn);
-    install_task_runner(
-        &model,
-        &ctx,
-        &opts,
-        &cancel,
-        &mut tool_ctx,
-        done.as_ref(),
-        max_turns,
-    );
+    install_task_runner(&model, &ctx, &opts, &mut tool_ctx, done.as_ref(), max_turns);
 
     run_agent_loop_core(LoopRun {
         state: assemble_loop_state(
@@ -942,7 +937,6 @@ fn install_task_runner(
     model: &DynModel<Completion>,
     ctx: &RunContext,
     opts: &LoopOpts<'_>,
-    cancel: &Arc<CancelToken>,
     tool_ctx: &mut AgentLoopRuntime,
     done: Option<&DoneAssessment>,
     max_turns: usize,
@@ -960,7 +954,6 @@ fn install_task_runner(
             .unwrap_or(opts.provider)
             .to_owned(),
         ctx.params.task_models.clone(),
-        cancel.clone(),
         task_ctx,
         idle_timeout,
         max_turns,

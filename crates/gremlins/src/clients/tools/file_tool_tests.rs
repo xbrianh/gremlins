@@ -78,7 +78,10 @@ async fn continuation_hint_stays_inside_byte_budget() {
         "Read",
         &ctx,
         &serde_json::json!({"file_path": file, "limit": 1}).to_string(),
-        &*conversation,
+        &crate::clients::tools::Invocation::new(
+            &*conversation,
+            &crate::clients::cancel::CancelToken::new(),
+        ),
     )
     .await
     .unwrap();
