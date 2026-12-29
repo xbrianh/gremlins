@@ -1,6 +1,6 @@
 use super::*;
 use crate::clients::agent::scripted::{
-    finished_turn, named_mock, read_call, scripted_turn, task_call,
+    finished_turn, named_mock, read_call, scripted_turn, task_call, LoopFixture,
 };
 use crate::clients::agent::task_models::{sync_factory, TaskModel, TaskModelSelector};
 use crate::task_kind::TaskKind;
@@ -186,10 +186,9 @@ async fn dropped_nested_loop_reports_cancellation_only_when_parent_cancelled() {
 
 #[tokio::test]
 async fn nested_tasks_preserve_stage_correlation_and_route_by_launching_turn() {
-    let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("evidence.txt");
-    std::fs::write(&file, "evidence").unwrap();
     let run = uuid::Uuid::new_v4().to_string();
+    let mut fixture = LoopFixture::new().identified(&run);
+    let file = fixture.file("evidence.txt", "evidence");
     let stage = CorrId::new()
         .with_run(&run)
         .with_stage("pipeline.plan")
@@ -272,57 +271,18 @@ async fn nested_tasks_preserve_stage_correlation_and_route_by_launching_turn() {
             })
         }),
     );
-    let model = parent.clone().erase();
-    let cancel = CancelToken::new();
-    let mut runtime = test_tool_ctx();
-    runtime.command_context.cwd = Some(dir.path().to_owned());
-    runtime.event_payload_id = run;
-    runtime.route.corr_id = stage.clone();
-    runtime.route.context.model = Some("stage-model".into());
-    runtime.task_fn = Some(super::super::task::make_task_runner(
-        model.clone(),
-        String::new(),
-        selector,
-        cancel.clone(),
-        runtime.clone(),
-        5.0,
-        2,
-        0,
-        None,
-        None,
-        None,
-        false,
-        None,
+    fixture.conversation(crate::conversation::new_blank_conversation(
+        "hi", false, None,
     ));
+    fixture.configure(|ctx| ctx.params.output_corr_id = stage.clone());
+    fixture.task_models(selector);
     tokio::time::timeout(
         Duration::from_secs(10),
-        run_agent_loop_core(
-            false,
-            Vec::new(),
-            &model,
+        fixture.execute(
+            parent.clone().erase(),
             "delegate",
-            None,
-            None,
-            &runtime,
-            &tools::tool_definitions(
-                &crate::clients::tools::runtime::ToolPolicy {
-                    session: Default::default(),
-                    mode: ToolMode::Full,
-                    allowed_tools: None,
-                },
-                false,
-            ),
-            &cancel,
-            &loop_opts(None),
-            3,
-            5.0,
-            false,
-            None,
-            0,
-            0,
-            InteractiveSession::unattached(),
-            crate::conversation::new_blank_conversation("hi", false, None),
-            "",
+            CancelToken::new(),
+            loop_opts(None),
         ),
     )
     .await

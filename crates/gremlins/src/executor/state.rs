@@ -33,8 +33,7 @@ pub(in crate::executor) use blob_names::{checkpoint_entry_present, DiagnosticSlo
 pub(crate) use command_storage::ToolStreams;
 #[cfg(test)]
 pub(crate) use command_storage::{
-    assert_disk_tool_stream, disk_tool_streams, handler_tool_streams, running_bash_tool_streams,
-    temporary_tool_streams, ProcessStreamFixture,
+    handler_tool_streams, running_bash_tool_streams, temporary_tool_streams, ProcessStreamFixture,
 };
 pub(in crate::executor) use command_storage::{SavedEntry, WorkspaceAppend};
 pub mod contracts;

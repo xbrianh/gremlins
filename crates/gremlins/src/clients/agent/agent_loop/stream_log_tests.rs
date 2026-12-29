@@ -298,6 +298,7 @@ fn hook_debug_without_payload_uses_logger_not_run_route() {
         false,
         "",
         EventRoute::new(CorrId::new().with_run(&run), EventContext::default()),
+        RunEmitter::silent(),
     );
     assert!(state.hook_debug_enabled());
     log::set_max_level(log::LevelFilter::Info);

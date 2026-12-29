@@ -386,7 +386,7 @@ pub(crate) async fn run_naked(
         provider: "",
         extra: task_model.extra,
         tool_filter: Some(&[]),
-        tool_mode: crate::clients::tools::tool_specs::ToolMode::NoTools,
+        tool_mode: crate::clients::tools::ToolMode::NoTools,
         classify_error: None,
         temperature: task_model.temperature,
         max_tokens: task_model.max_tokens,

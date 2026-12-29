@@ -7,7 +7,7 @@ use tokio::sync::{oneshot, watch};
 use tokio::task::JoinError;
 
 use crate::clients::cancel::CancelToken;
-use crate::clients::tools::background_commands::NoticeReceipt;
+use crate::clients::tools::NoticeReceipt;
 use crate::definition::ExecutorStage;
 use crate::events::{emit_corr_event, subscribe_run, CorrId, EventKind, ReceiverHalf, Recv};
 use crate::executor::gremlin::{Gremlin, TurnCheckpoint};

@@ -159,8 +159,8 @@ use crate::clients::protocol::CompletedRun;
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn background_notices_follow_chat_turn_delivery_and_discard() {
-    use crate::clients::tools::runtime::{AgentLoopRuntime, SandboxMode};
     use crate::clients::tools::BackgroundCommands;
+    use crate::clients::tools::{AgentLoopRuntime, SandboxMode};
     use crate::events::{EventContext, EventRoute};
     use crate::executor::supervisor::{
         prompt_msg::PromptMsg, run_registry::RunRegistry, session_task::spawn_session_task,
@@ -215,7 +215,7 @@ async fn background_notices_follow_chat_turn_delivery_and_discard() {
         },
         tool_hooks: None,
         sandbox: SandboxMode::AllowAll,
-        policy: crate::clients::tools::runtime::ToolPolicy {
+        policy: crate::clients::tools::ToolPolicy {
             allowed_tools: None,
             ..Default::default()
         },
@@ -225,11 +225,17 @@ async fn background_notices_follow_chat_turn_delivery_and_discard() {
         event_payload_id: String::new(),
         path_context: Default::default(),
     };
-    let outcome = crate::clients::tools::handlers::bash::bash_invoke(
-        &runtime,
-        r#"{"command":"while [ ! -f release ]; do sleep 0.02; done; printf finished; exit 7","timeout":1}"#,
+    let conversation = crate::conversation::new_blank_conversation("", false, None);
+    let args = r#"{"command":"while [ ! -f release ]; do sleep 0.02; done; printf finished; exit 7","timeout":1}"#;
+    let outcome = crate::clients::tools::invoke_with_conversation(
         "notice-command",
-    ).await;
+        "Bash",
+        &runtime,
+        args,
+        conversation.as_ref(),
+    )
+    .await
+    .unwrap();
     assert_eq!(outcome.status, crate::events::ToolStatus::Running);
     let handle =
         super::super::turn::spawn_chat_gremlin(gremlin, lock, registry.clone(), session.clone())
@@ -314,8 +320,8 @@ async fn background_notices_follow_chat_turn_delivery_and_discard() {
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn background_notices_follow_wake_delivery() {
-    use crate::clients::tools::runtime::{AgentLoopRuntime, SandboxMode};
     use crate::clients::tools::BackgroundCommands;
+    use crate::clients::tools::{AgentLoopRuntime, SandboxMode};
     use crate::events::{EventContext, EventRoute};
     use crate::executor::supervisor::{
         rpc::ReplyWriter, run_registry::RunRegistry, session::handle_session_op,
@@ -375,7 +381,7 @@ async fn background_notices_follow_wake_delivery() {
         },
         tool_hooks: None,
         sandbox: SandboxMode::AllowAll,
-        policy: crate::clients::tools::runtime::ToolPolicy {
+        policy: crate::clients::tools::ToolPolicy {
             allowed_tools: None,
             ..Default::default()
         },
@@ -385,11 +391,17 @@ async fn background_notices_follow_wake_delivery() {
         event_payload_id: String::new(),
         path_context: Default::default(),
     };
-    let outcome = crate::clients::tools::handlers::bash::bash_invoke(
-        &runtime,
-        r#"{"command":"while [ ! -f release ]; do sleep 0.02; done; printf finished; exit 7","timeout":1}"#,
+    let conversation = crate::conversation::new_blank_conversation("", false, None);
+    let args = r#"{"command":"while [ ! -f release ]; do sleep 0.02; done; printf finished; exit 7","timeout":1}"#;
+    let outcome = crate::clients::tools::invoke_with_conversation(
         "notice-command",
-    ).await;
+        "Bash",
+        &runtime,
+        args,
+        conversation.as_ref(),
+    )
+    .await
+    .unwrap();
     assert_eq!(outcome.status, crate::events::ToolStatus::Running);
     let handle =
         super::super::turn::spawn_chat_gremlin(gremlin, lock, registry.clone(), session.clone())

@@ -189,7 +189,7 @@ async fn stop_marker_race() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stop_joins_background_command_before_drain_and_finished_marker() {
-    use crate::clients::tools::{handlers::bash::bash_invoke, AgentLoopRuntime, SandboxMode};
+    use crate::clients::tools::{invoke_with_conversation, AgentLoopRuntime, SandboxMode};
     use crate::events::{EventContext, EventRoute};
 
     tokio::time::timeout(std::time::Duration::from_secs(15), async {
@@ -228,7 +228,7 @@ async fn stop_joins_background_command_before_drain_and_finished_marker() {
             },
             tool_hooks: None,
             sandbox: SandboxMode::AllowAll,
-            policy: crate::clients::tools::runtime::ToolPolicy {
+            policy: crate::clients::tools::ToolPolicy {
                 allowed_tools: None,
                 ..Default::default()
             },
@@ -240,12 +240,15 @@ async fn stop_joins_background_command_before_drain_and_finished_marker() {
         };
         // exec preserves the printed PID, so ESRCH proves the direct child was
         // killed AND reaped, rather than merely left as a zombie.
-        let outcome = bash_invoke(
+        let outcome = invoke_with_conversation(
+            "background-marker",
+            "Bash",
             &runtime,
             r#"{"command":"printf '%s\\n' \"$$\"; exec sleep 300","timeout":1}"#,
-            "background-marker",
+            crate::conversation::new_blank_conversation("", false, None).as_ref(),
         )
-        .await;
+        .await
+        .unwrap();
         assert_eq!(outcome.status, crate::events::ToolStatus::Running);
         let text = outcome.text;
         assert!(

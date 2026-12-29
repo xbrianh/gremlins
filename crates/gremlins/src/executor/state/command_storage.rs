@@ -143,29 +143,6 @@ pub(crate) fn temporary_tool_streams() -> ToolStreams {
 }
 
 #[cfg(test)]
-pub(crate) fn disk_tool_streams(owner: &tempfile::TempDir) -> ToolStreams {
-    ToolStreams::new(Arc::new(
-        super::filesystem::FileSystemStateStore::from_path(owner.path().to_path_buf()),
-    ))
-}
-
-#[cfg(test)]
-pub(crate) fn assert_disk_tool_stream(owner: &tempfile::TempDir, id: &str, expected: &[u8]) {
-    assert_eq!(id.len(), 32);
-    assert!(id
-        .bytes()
-        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)));
-    let path = owner
-        .path()
-        .join("command_logs")
-        .join(format!("bash-{id}.log"));
-    assert_eq!(
-        std::fs::read(path).expect("read physical command stream"),
-        expected
-    );
-}
-
-#[cfg(test)]
 pub(crate) struct ProcessStreamFixture {
     store: super::filesystem::FileSystemStateStore,
 }

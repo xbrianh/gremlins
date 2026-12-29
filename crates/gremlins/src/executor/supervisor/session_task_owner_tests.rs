@@ -387,13 +387,13 @@ async fn nested_stage_input_requires_exact_path() {
                     text: "nested agent ready".into(),
                 },
             );
-            let input = within(
+            within(
                 10,
                 "nested agent receives correction",
-                interactive.next_input(),
+                interactive.input_requested(),
             )
-            .await
-            .expect("live agent input");
+            .await;
+            let input = interactive.try_recv_input().expect("live agent input");
             let InputCommand::Correction(correction) = input else {
                 panic!("expected correction");
             };

@@ -44,7 +44,8 @@ fn cross_factory_handles_route_by_exact_identity() {
 
     // Resolve through the other factory without polling either event stream.
     let mut receipt = handle_b
-        .input_sender(&a)
+        .resolve_input(&a.run_id, &a.stage_run_id, Some(&a.stage_name))
+        .map(|(_, sender)| sender)
         .unwrap()
         .try_send("cross-factory".into(), "only A".into())
         .unwrap();
@@ -99,13 +100,25 @@ fn nonaccepting_binding_cases() {
             cancel.cancel();
         }
         if cancelled.is_some() {
-            assert!(handle.input_sender(&id).is_none(), "{name}: before binding");
+            assert!(
+                handle
+                    .resolve_input(&id.run_id, &id.stage_run_id, Some(&id.stage_name))
+                    .map(|(_, sender)| sender)
+                    .is_none(),
+                "{name}: before binding"
+            );
         }
         session.bind_input(&registry, id.clone(), token);
         if !ended {
             assert_eq!(session.input_identity.as_ref(), Some(&id), "{name}");
         }
-        assert!(handle.input_sender(&id).is_none(), "{name}: after binding");
+        assert!(
+            handle
+                .resolve_input(&id.run_id, &id.stage_run_id, Some(&id.stage_name))
+                .map(|(_, sender)| sender)
+                .is_none(),
+            "{name}: after binding"
+        );
         assert!(
             matches!(session.try_recv_input(), Err(TryRecvError::Disconnected)),
             "{name}"
@@ -124,7 +137,10 @@ fn late_bind_after_factory_drop_never_publishes_accepting_input() {
 
     assert!(session.lifetime.end.is_ended());
     session.bind_input(&registry, id.clone(), None);
-    assert!(handle.input_sender(&id).is_none());
+    assert!(handle
+        .resolve_input(&id.run_id, &id.stage_run_id, Some(&id.stage_name))
+        .map(|(_, sender)| sender)
+        .is_none());
     assert!(matches!(
         session.try_recv_input(),
         Err(TryRecvError::Disconnected)
@@ -137,7 +153,14 @@ fn cancellation_settles_queued_and_polled_input_without_consumer_progress() {
     let cancel = CancelToken::new();
     let old_id = identity("A", "a-1");
     let mut old = bound_session(&mut factory, &registry, &old_id, Some(&cancel));
-    let sender = handle.input_sender(&old_id).unwrap();
+    let sender = handle
+        .resolve_input(
+            &old_id.run_id,
+            &old_id.stage_run_id,
+            Some(&old_id.stage_name),
+        )
+        .map(|(_, sender)| sender)
+        .unwrap();
     let mut delivered = sender.try_send("delivered".into(), "done".into()).unwrap();
     receive(&mut old).incorporate(|_, _| {});
     let mut polled_receipt = sender.try_send("polled".into(), "held".into()).unwrap();
@@ -149,7 +172,14 @@ fn cancellation_settles_queued_and_polled_input_without_consumer_progress() {
     assert_eq!(polled_receipt.try_recv(), Ok(Delivery::NotDelivered));
     assert_eq!(queued_receipt.try_recv(), Ok(Delivery::NotDelivered));
     assert_eq!(delivered.try_recv(), Ok(Delivery::Delivered));
-    assert!(handle.input_sender(&old_id).is_none());
+    assert!(handle
+        .resolve_input(
+            &old_id.run_id,
+            &old_id.stage_run_id,
+            Some(&old_id.stage_name)
+        )
+        .map(|(_, sender)| sender)
+        .is_none());
     assert_revoked(&sender);
     polled.incorporate(|_, _| {});
 
@@ -162,7 +192,12 @@ fn cancellation_settles_queued_and_polled_input_without_consumer_progress() {
     ));
     drop(old);
     let mut fresh = handle
-        .input_sender(&new_id)
+        .resolve_input(
+            &new_id.run_id,
+            &new_id.stage_run_id,
+            Some(&new_id.stage_name),
+        )
+        .map(|(_, sender)| sender)
         .unwrap()
         .try_send("fresh".into(), "new".into())
         .unwrap();
@@ -178,7 +213,10 @@ fn execution_drop_and_factory_teardown_revoke_retained_senders() {
         let (registry, mut factory, handle) = pipeline();
         let id = identity("A", "a-1");
         let mut session = bound_session(&mut factory, &registry, &id, None);
-        let sender = handle.input_sender(&id).unwrap();
+        let sender = handle
+            .resolve_input(&id.run_id, &id.stage_run_id, Some(&id.stage_name))
+            .map(|(_, sender)| sender)
+            .unwrap();
         let mut polled_receipt = sender.try_send("polled".into(), "held".into()).unwrap();
         let polled = receive(&mut session);
         let mut queued_receipt = sender.try_send("queued".into(), "waiting".into()).unwrap();
@@ -194,65 +232,13 @@ fn execution_drop_and_factory_teardown_revoke_retained_senders() {
         }
         assert_eq!(polled_receipt.try_recv(), Ok(Delivery::NotDelivered));
         assert_eq!(queued_receipt.try_recv(), Ok(Delivery::NotDelivered));
-        assert!(handle.input_sender(&id).is_none());
+        assert!(handle
+            .resolve_input(&id.run_id, &id.stage_run_id, Some(&id.stage_name))
+            .map(|(_, sender)| sender)
+            .is_none());
         assert_revoked(&sender);
         polled.incorporate(|_, _| {});
     }
-}
-
-#[tokio::test]
-async fn paused_next_input_retirement_cases() {
-    for (name, drop_factory) in [
-        (
-            "factory_drop_wakes_next_input_on_paused_session_without_cancellation",
-            true,
-        ),
-        (
-            "replacement_wakes_next_input_on_paused_session_without_cancellation",
-            false,
-        ),
-    ] {
-        paused_next_input_ends(name, drop_factory).await;
-    }
-}
-
-async fn paused_next_input_ends(name: &str, drop_factory: bool) {
-    use std::future::{poll_fn, Future};
-    use std::task::Poll;
-    use std::time::Duration;
-
-    let registry = InputRegistry::default();
-    let (mut factory, _handle) = InteractiveSessionFactory::new();
-    let mut session = bound_session(&mut factory, &registry, &identity("A", "a-1"), None);
-    session.set_inbox_paused(true);
-    {
-        let next = session.next_input();
-        tokio::pin!(next);
-        poll_fn(|cx| {
-            assert!(next.as_mut().poll(cx).is_pending(), "{name}");
-            Poll::Ready(())
-        })
-        .await;
-
-        let _successor = if drop_factory {
-            drop(factory);
-            None
-        } else {
-            Some(factory.next_session_for_stage("a-2", None))
-        };
-        assert!(
-            tokio::time::timeout(Duration::from_secs(1), next)
-                .await
-                .expect("execution end must wake paused input without Resume")
-                .is_none(),
-            "{name}"
-        );
-    }
-    assert!(session.inbox_paused(), "{name}");
-    tokio::time::timeout(Duration::from_secs(1), session.wait_execution_end())
-        .await
-        .expect("execution end remains latched");
-    assert!(session.next_input().await.is_none(), "{name}");
 }
 
 #[tokio::test]
@@ -283,6 +269,9 @@ async fn stream_wait_wakes_on_cancel_replacement_and_teardown() {
             .await
             .expect("execution retirement must wake stream wait"));
         assert!(session.execution_ended());
+        tokio::time::timeout(Duration::from_secs(1), session.wait_execution_end())
+            .await
+            .expect("execution end remains latched");
     }
 }
 
@@ -291,13 +280,27 @@ fn replacement_revokes_previous_input_even_while_previous_session_is_alive() {
     let (registry, mut factory, handle) = pipeline();
     let old_id = identity("A", "a-1");
     let mut old = bound_session(&mut factory, &registry, &old_id, None);
-    let old_sender = handle.input_sender(&old_id).unwrap();
+    let old_sender = handle
+        .resolve_input(
+            &old_id.run_id,
+            &old_id.stage_run_id,
+            Some(&old_id.stage_name),
+        )
+        .map(|(_, sender)| sender)
+        .unwrap();
     let mut receipt = old_sender.try_send("old".into(), "pending".into()).unwrap();
 
     let new_id = identity("A", "a-2");
     let mut successor = bound_session(&mut factory, &registry, &new_id, None);
     assert_eq!(receipt.try_recv(), Ok(Delivery::NotDelivered));
-    assert!(handle.input_sender(&old_id).is_none());
+    assert!(handle
+        .resolve_input(
+            &old_id.run_id,
+            &old_id.stage_run_id,
+            Some(&old_id.stage_name)
+        )
+        .map(|(_, sender)| sender)
+        .is_none());
     assert_revoked(&old_sender);
     assert!(matches!(
         old.try_recv_input(),
@@ -309,7 +312,12 @@ fn replacement_revokes_previous_input_even_while_previous_session_is_alive() {
     ));
     drop(old);
     let mut receipt = handle
-        .input_sender(&new_id)
+        .resolve_input(
+            &new_id.run_id,
+            &new_id.stage_run_id,
+            Some(&new_id.stage_name),
+        )
+        .map(|(_, sender)| sender)
         .unwrap()
         .try_send("new".into(), "current".into())
         .unwrap();

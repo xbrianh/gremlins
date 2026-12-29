@@ -21,17 +21,15 @@ async fn loaded_skill_is_available_immediately_and_survives_automatic_compaction
     let mut fixture = LoopFixture::new();
 
     fixture.ctx.params.session_access =
-        crate::clients::tools::runtime::SessionAccess::Session(Arc::new(vec![
-            crate::skills::LoadedSkill {
-                skill: crate::skills::Skill {
-                    name: "pdf".into(),
-                    body: BODY.into(),
-                    dir: fixture.path.join("pdf-skill"),
-                    ..Default::default()
-                },
-                files: vec![std::path::PathBuf::from("scripts/render.py")],
+        crate::clients::tools::SessionAccess::Session(Arc::new(vec![crate::skills::LoadedSkill {
+            skill: crate::skills::Skill {
+                name: "pdf".into(),
+                body: BODY.into(),
+                dir: fixture.path.join("pdf-skill"),
+                ..Default::default()
             },
-        ]));
+            files: vec![std::path::PathBuf::from("scripts/render.py")],
+        }]));
     let mut conversation = StandardConversation::new(
         "use the pdf skill",
         false,
@@ -198,7 +196,13 @@ async fn automatic_compaction_stops_after_rejected_done_reports_no_useful_reduct
                         // honor suppression when the Done check runs.
                         conversation.record_turn("probe", &[], &[], Some(11), None);
                         conversation.finish_turn(vec![]);
-                        conversation.render_turn(false, None).await.unwrap();
+                        conversation
+                            .render_turn(
+                                crate::clients::conversation::TurnRender::Conversation,
+                                None,
+                            )
+                            .await
+                            .unwrap();
                     }
                     if attempt == 0 {
                         DoneVerdict::Retry("verify the remaining work".into())
@@ -383,7 +387,12 @@ async fn mid_run_compaction_absorbs_pending_result_once_and_preserves_fork_promi
         })
         .await;
         let receipt = handle
-            .input_sender(&identity)
+            .resolve_input(
+                &identity.run_id,
+                &identity.stage_run_id,
+                Some(&identity.stage_name),
+            )
+            .map(|(_, sender)| sender)
             .unwrap()
             .try_send("note".into(), "retain operator correction".into())
             .unwrap();

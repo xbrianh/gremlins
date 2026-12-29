@@ -78,7 +78,7 @@ async fn headless_parallel_and_nested_tasks_persist_each_request_once() {
     let (_events_guard, mut events) = crate::events::subscribe_run(&run);
     let (result, parent_probe) = delegated_run(workdir.path(), &run).await;
     collector.flush().await.unwrap();
-    let records = assert_request_records(store.as_ref(), "nested tasks", 5, 110_060, "execution");
+    let records = assert_request_records(store.as_ref(), "nested tasks", 6, 110_100, "execution");
     assert!(records
         .iter()
         .all(|r| r.usage.completed && r.usage.reported));
@@ -86,7 +86,7 @@ async fn headless_parallel_and_nested_tasks_persist_each_request_once() {
         "headless_parallel_and_nested_tasks_persist_each_request_once",
         store.as_ref(),
         "execution",
-        [110_060, 11_006, 65_030, 5],
+        [110_100, 11_010, 65_050, 6],
     );
     let events = crate::test_support::drain_events(&mut events);
     let context_events: Vec<_> = events
@@ -129,6 +129,7 @@ async fn headless_parallel_and_nested_tasks_persist_each_request_once() {
         (10, 5, "nested-model"),
         (20, 10, "implement-model"),
         (30, 15, "scout-model"),
+        (40, 20, "scout-model"),
         (50_000, 25_000, "parent-model"),
         (60_000, 40_000, "parent-model"),
     ] {
@@ -154,7 +155,7 @@ async fn headless_parallel_and_nested_tasks_persist_each_request_once() {
         parents.last().unwrap().usage.usage.prompt_tokens,
         Some(60_000)
     );
-    assert_eq!(children.len(), 3);
+    assert_eq!(children.len(), 4);
     assert!(parents.iter().all(|r| r.usage.model == "parent-model"));
     let agent_ids: HashSet<_> = children.iter().map(|r| &r.usage.agent_id).collect();
     assert_eq!(agent_ids.len(), 3);
@@ -350,9 +351,11 @@ async fn delegated_run(
             ],
         ],
     );
-    // Bound child loops to one turn: the delegating child exits after its Task.
-    // Done cannot share a turn with Task; that would reject the entire batch.
-    let scout = named_mock("scout-model", [vec![task("nested", "Scout"), usage(30)]]).erase();
+    let scout = named_mock(
+        "scout-model",
+        [vec![task("nested", "Scout"), usage(30)], done(40)],
+    )
+    .erase();
     let implement = named_mock("implement-model", [done(20)]).erase();
     let nested = named_mock("nested-model", [done(10)]).erase();
     for (model, expected) in [
@@ -384,59 +387,13 @@ async fn delegated_run(
     let model = parent.erase();
     assert_eq!(model.id().unwrap(), "parent-model");
 
-    let cancel = CancelToken::new();
-    let mut runtime = test_tool_ctx();
-    runtime.command_context.cwd = Some(dir.to_owned());
-    runtime.event_payload_id = run.to_owned();
-    runtime.route.corr_id = CorrId::new()
-        .with_run(run)
-        .with_stage("plan")
-        .with_stage_run_id("execution");
-    runtime.task_fn = Some(super::super::task::make_task_runner(
-        model.clone(),
-        String::new(),
-        selector,
-        cancel.clone(),
-        runtime.clone(),
-        5.0,
-        1,
-        0,
-        None,
-        None,
-        None,
-        false,
-        None,
-    ));
+    let mut ctx = accounting_context(Some(dir.to_owned()), run, "execution");
+    ctx.params.task_models = selector;
+    ctx.idle_timeout = 5.0;
+    ctx.prepopulated_conversation = crate::conversation::new_blank_conversation("hi", false, None);
     let result = tokio::time::timeout(
         Duration::from_secs(10),
-        run_agent_loop_core(
-            false,
-            Vec::new(),
-            &model,
-            "delegate",
-            None,
-            None,
-            &runtime,
-            &tools::tool_definitions(
-                &crate::clients::tools::runtime::ToolPolicy {
-                    session: Default::default(),
-                    mode: ToolMode::Full,
-                    allowed_tools: None,
-                },
-                false,
-            ),
-            &cancel,
-            &loop_opts(None),
-            2,
-            5.0,
-            false,
-            None,
-            0,
-            0,
-            InteractiveSession::unattached(),
-            crate::conversation::new_blank_conversation("hi", false, None),
-            "",
-        ),
+        run_test_loop(model, "delegate", ctx),
     )
     .await
     .expect("scripted headless loop must terminate")

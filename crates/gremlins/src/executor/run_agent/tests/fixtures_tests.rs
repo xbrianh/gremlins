@@ -126,7 +126,13 @@ async fn render_conversation(params: &mut RunParams) -> Vec<Message> {
     let conversation = &mut params.prepopulated_conversation;
     conversation.set_next_prompt(&params.prompt);
     let system = params.system_prompt.clone();
-    let script = conversation.render_turn(false, system).await.unwrap();
+    let script = conversation
+        .render_turn(
+            crate::clients::conversation::TurnRender::Conversation,
+            system,
+        )
+        .await
+        .unwrap();
     let mut messages = script.messages;
     messages.push(script.next_user_prompt);
     messages

@@ -184,6 +184,7 @@ fn append_file_matches(
 
 fn scan_file(
     path: &Path,
+    is_symlink: bool,
     roots: Option<&[PathBuf]>,
     pattern: &Regex,
     options: &GrepOptions,
@@ -195,6 +196,9 @@ fn scan_file(
         if io_enforce(path, roots).is_some() {
             return;
         }
+    }
+    if is_symlink && !path.is_file() {
+        return;
     }
     if is_binary_prefix(path) {
         return;
@@ -234,10 +238,10 @@ fn walk_grep(
             }
             dirs.push(e.path());
         } else if ft.is_file() || ft.is_symlink() {
-            files.push((e.path(), name_str.into_owned()));
+            files.push((e.path(), name_str.into_owned(), ft.is_symlink()));
         }
     }
-    for (path, name) in files {
+    for (path, name, is_symlink) in files {
         if out.truncated {
             return;
         }
@@ -246,13 +250,13 @@ fn walk_grep(
                 continue;
             }
         }
-        scan_file(&path, roots, pattern, options, out);
+        scan_file(&path, is_symlink, roots, pattern, options, out);
     }
     for d in dirs {
         if out.truncated {
             return;
         }
-        // Skip directory symlinks that resolve outside any allowed root.
+        // The base directory can itself resolve outside the allowed roots.
         if let Some(roots) = roots {
             if io_enforce(&d, roots).is_some() {
                 continue;

@@ -2,7 +2,7 @@ use super::*;
 use crate::clients::agent::scripted::{done, done_call, usage, usage_events, Scripted, Step};
 use crate::clients::execution_input::{Delivery, ExecutionIdentity, InputRegistry};
 use crate::clients::interactive::InteractiveSessionFactory;
-use crate::events::UsageStats;
+use crate::events::{ModelCallUsage, UsageStats};
 use rig_core::test_utils::MockStreamEvent as Event;
 use std::time::Duration;
 use tokio::sync::Notify;
@@ -142,7 +142,10 @@ async fn interrupted_correction_folds_local_records_before_stage_end_without_col
     let cancel = CancelToken::new();
     let mut session = factory.next_session_for_stage(&id.stage_run_id, Some(&cancel));
     session.bind_input(&registry, id.clone(), Some(&cancel));
-    let sender = handle.input_sender(&id).unwrap();
+    let sender = handle
+        .resolve_input(&id.run_id, &id.stage_run_id, Some(&id.stage_name))
+        .map(|(_, sender)| sender)
+        .unwrap();
     let interrupted = Arc::new(Notify::new());
     let transport = Scripted::steps([
         vec![

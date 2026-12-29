@@ -11,6 +11,8 @@
 
 use std::time::Instant;
 
+use futures::future::BoxFuture;
+
 use rig_core::completion::message::{Origin, Reasoning, ToolCall};
 use rig_core::completion::Usage;
 
@@ -40,12 +42,22 @@ pub(super) struct CompletedTurn {
     pub(super) turn_usage: Option<Usage>,
 }
 
+pub(super) type StopHook =
+    for<'a> fn(&'a AgentLoopRuntime) -> BoxFuture<'a, Result<Option<String>, ClientError>>;
+
+pub(super) fn run_stop_hook(
+    ctx: &AgentLoopRuntime,
+) -> BoxFuture<'_, Result<Option<String>, ClientError>> {
+    Box::pin(tools::run_stop_hooks(ctx))
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct RunResolution<'a> {
     pub(super) tool_ctx: &'a AgentLoopRuntime,
     pub(super) cancel: &'a CancelToken,
-    pub(super) nested: bool,
+    pub(super) stop_hooks: Option<StopHook>,
     pub(super) done: Option<&'a DoneAssessment>,
+    pub(super) assess_text: bool,
     pub(super) loop_start: Instant,
 }
 
@@ -146,13 +158,13 @@ async fn stop_reminder(
     state: &mut LoopState,
     context: &RunResolution<'_>,
 ) -> Result<Option<String>, ClientError> {
-    if context.nested {
+    let Some(op) = context.stop_hooks else {
         return Ok(None);
-    }
+    };
     let reason = tokio::select! {
         biased;
         _ = context.cancel.cancelled() => return Err(ClientError::Cancelled),
-        reason = tools::run_stop_hooks(context.tool_ctx) => reason?,
+        reason = op(context.tool_ctx) => reason?,
     };
     let Some(reason) = reason else {
         return Ok(None);
@@ -179,8 +191,9 @@ async fn accept_finish(
     let RunResolution {
         tool_ctx,
         cancel,
-        nested,
+        stop_hooks: _,
         done,
+        assess_text: _,
         loop_start,
     } = *context;
     let CompletedTurn {
@@ -190,7 +203,7 @@ async fn accept_finish(
     } = turn;
     let explicit_answer = done_answer.or(saved_answer);
     let answer = explicit_answer.unwrap_or(text);
-    let reminder = if let (false, Some(done)) = (nested, done) {
+    let reminder = if let Some(done) = done {
         match assess(
             done,
             tool_ctx.command_context.cwd.as_deref(),
@@ -255,41 +268,30 @@ async fn accept_finish(
     }
 
     let result_text = if answer.trim().is_empty() && !done_summary.is_empty() {
-        done_summary.to_owned()
+        done_summary
     } else {
-        answer.to_string()
+        answer
     };
     let usage = state.usage.local();
-    if !nested {
-        state.emit_final("");
-        state.emit_summary(
-            loop_start,
-            usage.prompt_tokens,
-            usage.completion_tokens,
-            usage.cached_input_tokens,
-            usage.cache_creation_input_tokens,
-            usage.reasoning_tokens,
-        );
-    }
-    if !nested && !state.defer_done {
+    state.finish("", loop_start);
+    if let Some(route) = state.done_route() {
         log::debug!("agent_loop: broadcasting Done (turn={})", state.turn_num);
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => {
-                return Err(ClientError::Cancelled);
-            }
-            _ = state.route.emit_async(EventKind::Done {
-                text: result_text.clone(),
+        emit_cancellable(
+            route,
+            cancel,
+            EventKind::Done {
+                text: result_text.to_owned(),
                 summary: done_summary.to_owned(),
-            }) => {}
-        }
+            },
+        )
+        .await?;
     }
     let artifact = state
         .conv
         .finalize(state.turn_num, text, reasoning_items, done_tc);
     Ok(DoneDecision::Accepted(Box::new(completed_run(
         Some(if explicit_answer.is_some() {
-            result_text
+            result_text.to_owned()
         } else {
             artifact.final_text
         }),
@@ -391,8 +393,9 @@ pub(super) async fn handle_empty_turn(
     let RunResolution {
         tool_ctx,
         cancel,
-        nested,
+        stop_hooks: _,
         done,
+        assess_text,
         loop_start,
     } = *context;
     let cwd = tool_ctx.command_context.cwd.as_deref();
@@ -440,7 +443,7 @@ pub(super) async fn handle_empty_turn(
         return Ok(EmptyTurnAction::ContinueLoop);
     }
 
-    if !text.trim().is_empty() && done.is_some_and(DoneAssessment::assess_text_turn) {
+    if !text.trim().is_empty() && assess_text {
         return match accept_finish(state, turn, context, None, "", None, None).await? {
             DoneDecision::Accepted(run) => Ok(EmptyTurnAction::ReturnRun(run)),
             DoneDecision::RetryNeeded => Ok(EmptyTurnAction::ContinueLoop),
@@ -448,7 +451,7 @@ pub(super) async fn handle_empty_turn(
         };
     }
 
-    if !nested && state.reminder_budget > 0 && !text.is_empty() {
+    if state.reminder_budget > 0 && !text.is_empty() {
         let reminder = match done {
             Some(done) => {
                 let signal = CancelToken::new();
@@ -513,17 +516,7 @@ pub(super) async fn handle_empty_turn(
         state.completion_nudge_budget,
     );
     let usage = state.usage.local();
-    if !nested {
-        state.emit_final(" (exhausted)");
-        state.emit_summary(
-            loop_start,
-            usage.prompt_tokens,
-            usage.completion_tokens,
-            usage.cached_input_tokens,
-            usage.cache_creation_input_tokens,
-            usage.reasoning_tokens,
-        );
-    }
+    state.finish(" (exhausted)", loop_start);
     let artifact = state
         .conv
         .finalize(state.turn_num, text, reasoning_items, None);

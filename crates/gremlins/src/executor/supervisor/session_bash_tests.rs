@@ -1,5 +1,5 @@
 use super::*;
-use crate::clients::tools::{handlers::bash::bash_invoke, AgentLoopRuntime, SandboxMode};
+use crate::clients::tools::{invoke_with_conversation, AgentLoopRuntime, SandboxMode};
 use crate::events::{CorrId, EventContext, EventRoute};
 use crate::model_uri::ModelURI;
 use crate::test_support::Sandbox;
@@ -98,7 +98,7 @@ async fn session_background_lifecycle() {
             },
             tool_hooks: None,
             sandbox: SandboxMode::AllowAll,
-            policy: crate::clients::tools::runtime::ToolPolicy { allowed_tools: None, ..Default::default() },
+            policy: crate::clients::tools::ToolPolicy { allowed_tools: None, ..Default::default() },
             task_fn: None,
             turn: 0,
             id_prefix: String::new(),
@@ -114,12 +114,15 @@ async fn session_background_lifecycle() {
             ("natural-background", natural_command),
             ("session-background", command),
         ] {
-            let outcome = bash_invoke(
-                &runtime,
-                &json!({"command":text,"timeout":1}).to_string(),
+            let conversation = crate::conversation::new_blank_conversation("", false, None);
+            let args = &json!({"command":text,"timeout":1}).to_string();
+            let outcome = invoke_with_conversation(
                 call,
-            )
-            .await;
+                "Bash",
+                &runtime,
+                args,
+                conversation.as_ref(),
+            ).await.unwrap();
             assert_eq!(outcome.status, crate::events::ToolStatus::Running);
             ids.push(
                 outcome.text

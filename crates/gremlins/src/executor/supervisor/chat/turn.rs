@@ -374,8 +374,7 @@ async fn run_turn(
     // later turn's environment / project root must replace the earlier ones.
     gremlin.project_root = project_root;
     gremlin.env = env;
-    gremlin.session_access =
-        crate::clients::tools::runtime::SessionAccess::Session(Arc::clone(&all_skills));
+    gremlin.session_access = crate::clients::tools::SessionAccess::Session(Arc::clone(&all_skills));
     // Checkpoint before set_pending consumes a prior interruption notice.
     // Restore it if cancellation wins before stage execution, including after
     // next_stage has advanced the conversation artifact slot.

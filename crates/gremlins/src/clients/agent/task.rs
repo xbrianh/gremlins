@@ -362,10 +362,10 @@ mod tests {
             ("headless", &headless, false),
             ("nested runtime", &child, false),
         ] {
-            let defs = tools::tool_definitions(
-                &crate::clients::tools::runtime::ToolPolicy {
+            let defs = tools::definitions_for_policy(
+                &crate::clients::tools::ToolPolicy {
                     session: Default::default(),
-                    mode: crate::clients::tools::tool_specs::ToolMode::Full,
+                    mode: crate::clients::tools::ToolMode::Full,
                     allowed_tools: None,
                 },
                 runtime.command_context.background_commands.is_some(),
@@ -389,7 +389,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join("parent.rs"), "fn parent() {}\n").unwrap();
         let mut parent = depth_test_ctx();
-        parent.policy.session = tools::runtime::SessionAccess::Session(Default::default());
+        parent.policy.session = tools::SessionAccess::Session(Default::default());
         parent.policy.allowed_tools = Some(vec!["Read".into(), "LoadSkill".into()]);
         parent.path_context = PathContext::new("parent.rs");
         parent.path_context.resolve(tmp.path());
@@ -413,7 +413,7 @@ mod tests {
             Some("child-model"),
         );
 
-        let definitions = tools::definitions::definitions_for_policy(&child.policy, false);
+        let definitions = tools::definitions_for_policy(&child.policy, false);
         assert!(definitions.iter().any(|tool| tool.name.as_str() == "Read"));
         assert!(!definitions.iter().any(|tool| tool.name.as_str() == "Bash"));
         assert!(!definitions

@@ -61,7 +61,6 @@ pub(super) async fn consume_stream_events(
     cancel: &CancelToken,
     opts: &LoopOpts<'_>,
     idle_timeout: f64,
-    nested: bool,
     timeout_retry_backoff: &[f64],
     turn_retry_backoff: &[f64],
 ) -> Result<StreamTurnOutcome, ClientError> {
@@ -136,7 +135,7 @@ pub(super) async fn consume_stream_events(
             Ok(Some(Err(e))) => {
                 drop(response);
                 return state
-                    .handle_stream_error(e, first_token, cancel, opts, nested, turn_retry_backoff)
+                    .handle_stream_error(e, first_token, cancel, opts, turn_retry_backoff)
                     .await;
             }
             Ok(Some(Ok(chunk))) => {

@@ -541,7 +541,7 @@ impl Conversation for StandardConversation {
 
     async fn render_turn(
         &mut self,
-        _nested: bool,
+        _render: crate::clients::conversation::TurnRender,
         system_prompt: Option<String>,
     ) -> Result<TurnScript, TurnScriptError> {
         let combined_system = system_prompt;
@@ -865,7 +865,10 @@ mod tests {
                 Box::pin(async { Ok((Message::user("handoff"), None, None)) })
             });
 
-            let turn = conversation.render_turn(false, None).await.unwrap();
+            let turn = conversation
+                .render_turn(crate::clients::conversation::TurnRender::Conversation, None)
+                .await
+                .unwrap();
             let expected = if compact {
                 if operator {
                     Message::user("\n\n[operator]: focus here")
@@ -895,7 +898,10 @@ mod tests {
         conversation.set_local_summarizer(|_, _, _, _, _, _| {
             Box::pin(async { Ok((Message::user("handoff"), None, None)) })
         });
-        let turn = conversation.render_turn(false, None).await.unwrap();
+        let turn = conversation
+            .render_turn(crate::clients::conversation::TurnRender::Conversation, None)
+            .await
+            .unwrap();
         assert_eq!(
             turn.messages,
             vec![Message::user("handoff"), Message::user("original task")]
@@ -906,7 +912,10 @@ mod tests {
             panic!("no useful reduction must disable further automatic compaction")
         });
         let before = conversation.messages();
-        conversation.render_turn(false, None).await.unwrap();
+        conversation
+            .render_turn(crate::clients::conversation::TurnRender::Conversation, None)
+            .await
+            .unwrap();
         assert_eq!(conversation.messages(), before);
         assert_eq!(backend.0.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
@@ -931,7 +940,10 @@ mod tests {
                 ))
             })
         });
-        conversation.render_turn(false, None).await.unwrap();
+        conversation
+            .render_turn(crate::clients::conversation::TurnRender::Conversation, None)
+            .await
+            .unwrap();
         assert_eq!(conversation.messages(), before);
         assert_eq!(conversation.next_prompt.for_request(), pending);
         assert_eq!(backend.0.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -943,7 +955,10 @@ mod tests {
             conversation.finish_turn(vec![]);
             let pending = conversation.next_prompt.for_request();
             let before = conversation.messages();
-            let turn = conversation.render_turn(false, None).await.unwrap();
+            let turn = conversation
+                .render_turn(crate::clients::conversation::TurnRender::Conversation, None)
+                .await
+                .unwrap();
             assert_eq!(conversation.messages(), before);
             assert_eq!(turn.next_user_prompt, pending);
         }
@@ -994,7 +1009,10 @@ mod tests {
         assert_ne!(key, child.prompt_cache_key());
         assert_ne!(fork.prompt_cache_key(), child.prompt_cache_key());
 
-        conversation.render_turn(false, None).await.unwrap();
+        conversation
+            .render_turn(crate::clients::conversation::TurnRender::Conversation, None)
+            .await
+            .unwrap();
         conversation.record_turn("answer", &[], &[], None, None);
         conversation.finish_turn(vec![]);
         conversation.set_next_prompt("continuation");
@@ -1027,7 +1045,8 @@ mod tests {
         for copy in &mut copies {
             copy.set_next_prompt("12345");
             assert!(matches!(
-                copy.render_turn(false, None).await,
+                copy.render_turn(crate::clients::conversation::TurnRender::Conversation, None)
+                    .await,
                 Err(TurnScriptError::TooLarge {
                     limit: 4,
                     actual: 5
@@ -1082,7 +1101,10 @@ mod tests {
         conv.record_interrupted_response(String::new(), &[]);
         conv.inject_operator("Try this instead.");
 
-        let script = conv.render_turn(false, None).await.unwrap();
+        let script = conv
+            .render_turn(crate::clients::conversation::TurnRender::Conversation, None)
+            .await
+            .unwrap();
         assert_eq!(
             script.messages,
             [

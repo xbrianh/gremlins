@@ -38,7 +38,10 @@ impl Backend for InterruptBackend {
         let history = serde_json::to_value(conversation.messages()).unwrap();
         conversation.set_next_prompt(&params.prompt);
         let script = conversation
-            .render_turn(false, params.system_prompt.clone())
+            .render_turn(
+                crate::clients::conversation::TurnRender::Conversation,
+                params.system_prompt.clone(),
+            )
             .await
             .unwrap();
         let mut rendered = script.messages;

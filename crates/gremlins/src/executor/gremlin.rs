@@ -490,7 +490,7 @@ pub struct Gremlin {
     /// carry a copy so that workspace teardown (e.g. git worktree remove)
     /// runs even though the child's own definition (a StageSpec) has none.
     pub(crate) clean_cmds: Vec<String>,
-    pub(crate) session_access: crate::clients::tools::runtime::SessionAccess,
+    pub(crate) session_access: crate::clients::tools::SessionAccess,
     /// Additional sandbox roots carried forward from [`GremlinConfig`].
     /// Threaded through [`Gremlin::cwd_extra_sandbox_roots`] →
     /// [`crate::clients::backend::RunParams::extra_sandbox_roots`] →
@@ -1138,7 +1138,7 @@ impl Gremlin {
             cwd: Some(self.cwd()),
             base_env: Some(self.env.clone()),
             extra_env,
-            command_streams: Some(crate::clients::tools::command_streams::CommandStreams::new(
+            command_streams: Some(crate::clients::tools::CommandStreams::new(
                 crate::executor::state::ToolStreams::new(self.state.clone()),
             )),
             background_commands: self.background_commands.clone(),
