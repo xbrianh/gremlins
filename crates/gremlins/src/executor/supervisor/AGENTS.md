@@ -64,7 +64,7 @@ Each `RunHandle` carries:
 - A `watch::Sender<RunState>` for status broadcasts
 - One non-cloneable `TerminalOwner` retaining registered backing and terminal authority
 - An `InteractiveHandle` for observation and exact execution inbox lookup
-- An optional shared `BackgroundCommands` table (session chat only)
+- An optional shared `JobTable` table (session chat only)
 
 Every operation that mutates a run goes through a registry method that holds the
 run's ID lock for the whole operation and calls one Gremlin operation:

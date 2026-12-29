@@ -10,7 +10,7 @@ module in `crate::tool_catalog`.
 | File | Role |
 |---|---|
 | `mod.rs` | Module declarations and crate-internal re-exports. |
-| `background_commands.rs` | `BackgroundCommands`: takes ownership of running commands, reports output and completion notices, and stops background work. |
+| `jobs/` | `JobTable`: takes ownership of jobs, reports output and completion notices, and stops background work. |
 | `command_context.rs` | `CommandContext`: cwd, environment, command streams, optional background table, and output byte limit, independent of an agent runtime. |
 | `command_output.rs` | `stored_result` renders stored output or bounded head/tail excerpts; `cap_plain` caps metadata and error text. |
 | `command_streams.rs` | `CommandStreams` allocates opaque run-store output handles and reads byte ranges. `CommandSnapshot` implements a buffered, fixed-visible-length reader. |
@@ -97,7 +97,7 @@ live lines are emitted. Foreground cancellation drops ownership and kills the
 process group. Without background ownership, timeout stops the group and drains
 queued output. With a background table, timeout or explicit background launch
 hands over the same running command and stream. Background output remains stored
-without live tool-line emission. `BackgroundCommands` owns later stopping,
+without live tool-line emission. `JobTable` owns later stopping,
 joining, and completion notices.
 
 `command_output.rs` reads requested store ranges for previews, reserving room
@@ -160,6 +160,6 @@ limits, policy, hooks, task callback, event route, ID prefix, and path context.
 | Change dispatch or hooks | `dispatch.rs::invoke_with_conversation`, `dispatch.rs::guarded_operation`, `hooks.rs` |
 | Change argument validation | `schema.rs::validate_tool_args`, catalog fields, `definitions.rs::tool_parameters` |
 | Change containment | `sandbox.rs` and each handler's `sandbox_check` / I/O path |
-| Change shell lifecycle or previews | `shell_command.rs`, `running_command.rs`, `background_commands.rs`, `command_output.rs` |
+| Change shell lifecycle or previews | `shell_command.rs`, `running_command.rs`, `jobs/`, `command_output.rs` |
 | Understand handler context | `runtime.rs::AgentLoopRuntime` and `registry.rs::ToolHandler` |
 | Find tests | `tests.rs` and handler-local test modules |

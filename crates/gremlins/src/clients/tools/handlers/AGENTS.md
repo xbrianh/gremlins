@@ -87,7 +87,7 @@ summary to 200 characters; Read uses a 500-character display preview.
   and are written to the run store. Foreground cancellation kills the group;
   timeout without a background table stops it and drains queued output. With a
   table, explicit launch or foreground timeout hands the same command to
-  `clients/tools/background_commands.rs::BackgroundCommands`. Background output
+  `clients/tools/jobs::JobTable`. Background output
   is persisted without live tool-line emission. Nested tasks have no background
   table but retain command-output read access. Storage failures are reported as
   incomplete output while the pipe keeps draining.

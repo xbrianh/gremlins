@@ -26,7 +26,7 @@ fn child_runtime(
     // The parent's prompt-specific path cache must not short-circuit child discovery.
     ctx.policy = ctx.policy.restricted_child();
     ctx.path_context = PathContext::default();
-    ctx.command_context.background_commands = None;
+    ctx.command_context.jobs = None;
     ctx.route.context = EventContext {
         model: model.map(str::to_owned),
         task_kind: Some(kind.to_string()),
@@ -438,8 +438,7 @@ mod tests {
     fn background_schema_availability_table() {
         let headless = depth_test_ctx();
         let mut chat = headless.clone();
-        chat.command_context.background_commands =
-            Some(tools::BackgroundCommands::for_run("task-test"));
+        chat.command_context.jobs = Some(tools::JobTable::for_run("task-test"));
         let child = child_runtime(chat.clone(), "2.a3f1", "launch", TaskKind::Scout, None);
 
         for (label, runtime, available) in [
@@ -453,7 +452,7 @@ mod tests {
                     mode: crate::clients::tools::ToolMode::Full,
                     allowed_tools: None,
                 },
-                runtime.command_context.background_commands.is_some(),
+                runtime.command_context.jobs.is_some(),
                 false,
             );
             let bash = defs

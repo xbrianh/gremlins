@@ -216,7 +216,7 @@ async fn stop_joins_background_command_before_drain_and_finished_marker() {
         let pin = Arc::new(Attempt::select(&id));
         gremlin.assert_attempt(&pin);
         let observation = pin.gate_command_close();
-        let commands = gremlin.command_context(None).background_commands.unwrap();
+        let commands = gremlin.command_context(None).jobs.unwrap();
         let view = GremlinView::from(&id).unwrap();
         let streams = gremlin.command_context(None).command_streams.unwrap();
         let runtime = AgentLoopRuntime {
@@ -226,7 +226,7 @@ async fn stop_joins_background_command_before_drain_and_finished_marker() {
             command_context: crate::clients::tools::CommandContext {
                 cwd: Some(sandbox.path().to_path_buf()),
                 command_streams: Some(streams.clone()),
-                background_commands: Some(commands.clone()),
+                jobs: Some(commands.clone()),
                 extra_env: None,
                 base_env: None,
                 max_tool_output_bytes: crate::config::RunLimits::default().max_tool_output_bytes,

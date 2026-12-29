@@ -308,33 +308,29 @@ impl RunRegistry {
         Some(observation.project())
     }
 
-    pub(super) async fn list_background_commands(&self, id: &str) -> Vec<Value> {
+    pub(super) async fn list_jobs(&self, id: &str) -> Vec<Value> {
         let runs = self.runs.read().await;
         runs.get(id)
-            .map(|run| run.owner.list_background_commands())
+            .map(|run| run.owner.list_jobs())
             .unwrap_or_default()
     }
 
-    pub(super) async fn background_output(
+    pub(super) async fn job_output(
         &self,
         id: &str,
         prefix: &str,
     ) -> Option<Result<String, String>> {
         let output = {
             let runs = self.runs.read().await;
-            runs.get(id)?.owner.background_output(prefix)
+            runs.get(id)?.owner.job_output(prefix)
         }?;
         Some(output.await)
     }
 
-    pub(super) async fn stop_background_command(
-        &self,
-        id: &str,
-        prefix: &str,
-    ) -> Option<Result<String, String>> {
+    pub(super) async fn stop_job(&self, id: &str, prefix: &str) -> Option<Result<String, String>> {
         let stop = {
             let runs = self.runs.read().await;
-            runs.get(id)?.owner.stop_background_command(prefix)
+            runs.get(id)?.owner.stop_job(prefix)
         }?;
         Some(stop.await)
     }
@@ -626,7 +622,7 @@ impl RunRegistry {
         for producer in handle.producer_done.drain(..) {
             let _ = producer.await;
         }
-        handle.owner.stop_background_commands().await;
+        handle.owner.stop_jobs().await;
         handle.owner.flush_accounting().await;
         let model = handle.owner.recorded_model();
         let publication = handle.owner.finish(1).await.publication.map(|_| ());

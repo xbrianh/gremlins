@@ -22,7 +22,7 @@ fn runtime(cwd: &Path) -> AgentLoopRuntime {
             base_env: None,
             extra_env: None,
             command_streams: Some(CommandStreams::new(temporary_tool_streams())),
-            background_commands: None,
+            jobs: None,
             max_tool_output_bytes: limits.max_tool_output_bytes,
         },
         sandbox: SandboxMode::Roots(vec![cwd.to_path_buf()]),

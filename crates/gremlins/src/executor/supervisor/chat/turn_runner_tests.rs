@@ -79,7 +79,7 @@ use crate::clients::protocol::CompletedRun;
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn background_notices_follow_chat_turn_delivery_and_discard() {
-    use crate::clients::tools::BackgroundCommands;
+    use crate::clients::tools::JobTable;
     use crate::clients::tools::{AgentLoopRuntime, SandboxMode};
     use crate::events::{EventContext, EventRoute};
     use crate::executor::supervisor::{
@@ -117,7 +117,7 @@ async fn background_notices_follow_chat_turn_delivery_and_discard() {
         std::sync::Arc::new(crate::config::Config::default()),
     )
     .unwrap();
-    let commands: BackgroundCommands = gremlin.command_context(None).background_commands.unwrap();
+    let commands: JobTable = gremlin.command_context(None).jobs.unwrap();
     let runtime = AgentLoopRuntime {
         max_read_tokens: crate::config::RunLimits::default().max_read_tokens,
         max_landscape_tool_tokens: None,
@@ -128,7 +128,7 @@ async fn background_notices_follow_chat_turn_delivery_and_discard() {
         command_context: crate::clients::tools::CommandContext {
             cwd: Some(sandbox.path().to_path_buf()),
             command_streams: gremlin.command_context(None).command_streams,
-            background_commands: Some(commands.clone()),
+            jobs: Some(commands.clone()),
             extra_env: None,
             base_env: None,
             max_tool_output_bytes: crate::config::RunLimits::default().max_tool_output_bytes,
@@ -243,7 +243,7 @@ async fn background_notices_follow_chat_turn_delivery_and_discard() {
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn background_notices_follow_wake_delivery() {
-    use crate::clients::tools::BackgroundCommands;
+    use crate::clients::tools::JobTable;
     use crate::clients::tools::{AgentLoopRuntime, SandboxMode};
     use crate::events::{EventContext, EventRoute};
     use crate::executor::supervisor::{
@@ -286,7 +286,7 @@ async fn background_notices_follow_wake_delivery() {
         std::sync::Arc::new(crate::config::Config::default()),
     )
     .unwrap();
-    let commands: BackgroundCommands = gremlin.command_context(None).background_commands.unwrap();
+    let commands: JobTable = gremlin.command_context(None).jobs.unwrap();
     let runtime = AgentLoopRuntime {
         max_read_tokens: crate::config::RunLimits::default().max_read_tokens,
         max_landscape_tool_tokens: None,
@@ -297,7 +297,7 @@ async fn background_notices_follow_wake_delivery() {
         command_context: crate::clients::tools::CommandContext {
             cwd: Some(sandbox.path().to_path_buf()),
             command_streams: gremlin.command_context(None).command_streams,
-            background_commands: Some(commands.clone()),
+            jobs: Some(commands.clone()),
             extra_env: None,
             base_env: None,
             max_tool_output_bytes: crate::config::RunLimits::default().max_tool_output_bytes,

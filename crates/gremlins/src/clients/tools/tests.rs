@@ -93,7 +93,7 @@ fn ctx(cwd: &Path) -> AgentLoopRuntime {
             base_env: None,
             extra_env: None,
             command_streams: Some(CommandStreams::new(temporary_tool_streams())),
-            background_commands: None,
+            jobs: None,
             max_tool_output_bytes: crate::config::RunLimits::default().max_tool_output_bytes,
         },
         sandbox: SandboxMode::Roots(vec![cwd.to_path_buf()]),
@@ -4040,8 +4040,7 @@ async fn statuses() {
     for (label, name, args, expected) in cases {
         let mut runtime = runtime.clone();
         if expected == Running {
-            runtime.command_context.background_commands =
-                Some(BackgroundCommands::for_run("statuses"));
+            runtime.command_context.jobs = Some(JobTable::for_run("statuses"));
         }
         let outcome = invoke_with_conversation(
             label,
@@ -4055,7 +4054,7 @@ async fn statuses() {
         )
         .await
         .unwrap();
-        if let Some(commands) = &runtime.command_context.background_commands {
+        if let Some(commands) = &runtime.command_context.jobs {
             commands.stop_all().await;
         }
         assert_eq!(outcome.status, expected, "{label}: {}", outcome.text);

@@ -110,7 +110,7 @@ work still in setup or terminal cleanup; waiting first can deadlock.
 
 ### Background Bash commands
 
-`Gremlin::init_chat` installs a shared optional `BackgroundCommands` table.
+`Gremlin::init_chat` installs a shared optional `JobTable` table.
 A Bash command reaching its foreground timeout can transfer its
 `RunningCommand` to this table. The persistent pump and `bash://<id>` stream
 survive normal turns and soft/hard turn cancellation; background bytes remain

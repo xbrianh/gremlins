@@ -226,7 +226,7 @@ impl GremlinBuilder {
             stage_inputs: self.inputs,
             runtime_config,
             cancel_token: None,
-            background_commands: None,
+            jobs: None,
             interactive_sessions: None,
             is_daemon_run: false,
             execution_inputs: Default::default(),

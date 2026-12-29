@@ -71,7 +71,7 @@ async fn session_background_lifecycle() {
             &Default::default(),
          std::sync::Arc::new(crate::config::Config::default()))
         .unwrap();
-        let commands = gremlin.command_context(None).background_commands.unwrap();
+        let commands = gremlin.command_context(None).jobs.unwrap();
         let streams = gremlin.command_context(None).command_streams;
         let handle = super::super::chat::spawn_chat_gremlin(
             gremlin,
@@ -91,7 +91,7 @@ async fn session_background_lifecycle() {
             command_context: crate::clients::tools::CommandContext {
                 cwd: Some(sandbox.path().to_path_buf()),
                 command_streams: streams,
-                background_commands: Some(commands.clone()),
+                jobs: Some(commands.clone()),
                 extra_env: None,
                 base_env: None,
                 max_tool_output_bytes: crate::config::RunLimits::default().max_tool_output_bytes,

@@ -861,7 +861,7 @@ pub(crate) async fn run_agent_loop(
     let mut tool_ctx = assemble_runtime(&model, &ctx, &opts);
     let tool_defs = tools::definitions_for_policy(
         &tool_ctx.policy,
-        tool_ctx.command_context.background_commands.is_some(),
+        tool_ctx.command_context.jobs.is_some(),
         ctx.params
             .task_models
             .as_ref()
@@ -996,7 +996,7 @@ fn assemble_runtime(
                     .unwrap_or_else(|| tools::CommandContext {
                         cwd: cwd.clone(),
                         command_streams: None,
-                        background_commands: None,
+                        jobs: None,
                         extra_env,
                         base_env: ctx.params.base_env.clone(),
                         max_tool_output_bytes: ctx
@@ -1574,7 +1574,7 @@ pub(crate) fn test_ctx(cwd: Option<std::path::PathBuf>) -> RunContext {
                 base_env: None,
                 extra_env: None,
                 command_streams: Some(CommandStreams::new(temporary_tool_streams())),
-                background_commands: None,
+                jobs: None,
                 max_tool_output_bytes: 0,
             }),
             prepopulated_conversation: conv.clone(),
@@ -1599,7 +1599,7 @@ pub(crate) fn test_tool_ctx() -> crate::clients::tools::AgentLoopRuntime {
         command_context: tools::CommandContext {
             cwd: None,
             command_streams: Some(CommandStreams::new(temporary_tool_streams())),
-            background_commands: None,
+            jobs: None,
             extra_env: None,
             base_env: None,
             max_tool_output_bytes: crate::config::RunLimits::default().max_tool_output_bytes,

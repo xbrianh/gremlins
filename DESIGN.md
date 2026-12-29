@@ -387,7 +387,7 @@ run. A foreground timeout kills the process group and returns `[timeout]` with
 the output so far.
 
 **Background commands (session chat only).** Session chat has a
-`BackgroundCommands` table; headless and nested Task runtimes don't, and Bash
+`JobTable` table; headless and nested Task runtimes don't, and Bash
 advertises `run_in_background` only when the table exists. A background command
 (or a chat command that reaches its foreground timeout) keeps its pump and
 stream and returns immediately. The table emits turnless `BackgroundStarted`
