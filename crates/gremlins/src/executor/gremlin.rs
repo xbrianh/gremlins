@@ -2602,7 +2602,7 @@ mod tests {
 
     /// A minimal self-contained definition JSON that an executor test can write
     /// directly into a state directory.
-    const HERMETIC_DEFINITION: &str = r#"{"default_model": "openai/true", "stages": [{"name": "run", "type": "exec", "options": {"cmds": ["echo hello"]}}]}"#;
+    const HERMETIC_DEFINITION: &str = r#"{"name": "definition", "default_model": "openai/true", "stages": [{"name": "run", "type": "exec", "options": {"cmds": ["echo hello"]}}]}"#;
 
     struct ResumeFixture {
         sandbox: Sandbox,
@@ -2678,7 +2678,7 @@ mod tests {
 
         // Write a hermetic definition with clean_cmds.
         let definition_json = format!(
-            r#"{{"default_model": "openai/true", "stages": [], "land": {{"land_cmds": ["echo land"], "clean_cmds": ["touch {marker_path}"]}}}}"#,
+            r#"{{"name": "definition", "default_model": "openai/true", "stages": [], "land": {{"land_cmds": ["echo land"], "clean_cmds": ["touch {marker_path}"]}}}}"#,
             marker_path = marker.display(),
         );
         fx.state
@@ -2893,7 +2893,7 @@ mod tests {
 
         let plain = nested_definition(false);
         let bytes = plain.serialize().unwrap();
-        let reloaded = StaticDefinition::deserialize_owned(&bytes).unwrap();
+        let reloaded = StaticDefinition::from_expanded_bytes(&bytes).unwrap();
         assert_eq!(reloaded.native_check_stage(), None);
         assert_eq!(reloaded.stage_names(), plain.stage_names());
     }

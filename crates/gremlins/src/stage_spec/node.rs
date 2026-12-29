@@ -8,37 +8,13 @@ use std::collections::HashMap;
 
 use indexmap::IndexMap;
 use serde_json::{Map, Value};
-use thiserror::Error;
 
 use crate::definition::r#static::loader::{StageEntry, StageNode};
 use crate::model_uri::ModelURI;
-use crate::schemas::error::SchemaError;
 use crate::stage_spec::agent::Agent;
 use crate::stage_spec::composite::StageAttrs;
 use crate::stage_spec::exec::Exec;
 use crate::stage_spec::parallel::{ErrorPolicy, ForkSpec, JoinSpec};
-
-/// Why a stage failed to parse.
-#[derive(Error, Debug)]
-pub enum StageError {
-    /// A stage-level validation failure, already rendered for the operator.
-    #[error("{0}")]
-    Message(String),
-
-    /// A failure from the shared schema layer (name filling).
-    #[error(transparent)]
-    Schema(#[from] SchemaError),
-}
-
-/// A parse failure is, at the definition level, a schema failure.
-impl From<StageError> for SchemaError {
-    fn from(err: StageError) -> Self {
-        match err {
-            StageError::Schema(source) => source,
-            StageError::Message(message) => SchemaError::Generic(message),
-        }
-    }
-}
 
 /// One node of the parsed stage tree.
 ///
@@ -134,61 +110,6 @@ impl StageSpec {
         }
     }
 
-    /// Resolve this stage's own `outputs_map` to the artifact keys it
-    /// produces.
-    ///
-    /// Mirrors the producer-collection logic in the definition loader:
-    /// `{name}` and stage-option placeholders are substituted the same way
-    /// the executor resolves them at runtime (see `prepare_agent` /
-    /// `prepare_exec`), and plain output keys become `artifact://` URIs.
-    /// Composite (`sequence` / `parallel`) stages recurse into their children.
-    #[cfg(test)]
-    pub(crate) fn produced_artifact_keys(&self) -> Vec<String> {
-        let mut out = Vec::new();
-        self.collect_produced_artifact_keys(&mut out);
-        out
-    }
-
-    #[cfg(test)]
-    fn collect_produced_artifact_keys(&self, out: &mut Vec<String>) {
-        let (outputs_map, name, options) = match self {
-            StageSpec::Agent { stage, .. } => {
-                (&stage.outputs_map, stage.name.as_str(), &stage.options)
-            }
-            StageSpec::Exec { stage, .. } => {
-                (&stage.outputs_map, stage.name.as_str(), &stage.options)
-            }
-            StageSpec::Sequence { body, .. } | StageSpec::Parallel { body, .. } => {
-                for child in body {
-                    child.collect_produced_artifact_keys(out);
-                }
-                return;
-            }
-        };
-        // Resolve placeholders exactly as the executor does at run time:
-        // stringified stage options plus the `{name}` framework substitution.
-        // Without this, a definition like `outputs_map: {"out":
-        // "artifact://{filename}"}` (with `options: {filename: report.txt}`)
-        // would statically collect `artifact://{filename}` while the runtime
-        // registers `artifact://report.txt`, so resume would misclassify the
-        // resolved key as external/bootstrap data.
-        let str_opts = crate::executor::vars::string_options(options);
-        let mut extra = HashMap::new();
-        extra.insert("name".to_string(), name.to_string());
-        for (key, val) in outputs_map {
-            let resolved_key =
-                crate::executor::vars::substitute_vars(key, &str_opts, &extra, &HashMap::new());
-            if val.starts_with("artifact://") {
-                let resolved_val =
-                    crate::executor::vars::substitute_vars(val, &str_opts, &extra, &HashMap::new());
-                out.push(resolved_val);
-            }
-            if !resolved_key.ends_with('?') && !resolved_key.contains("://") {
-                out.push(format!("artifact://{resolved_key}"));
-            }
-        }
-    }
-
     /// The name of the first agent stage in this subtree carrying a native
     /// done-check, if any.
     pub fn native_check_stage(&self) -> Option<&str> {
@@ -210,11 +131,6 @@ impl StageSpec {
         match (self, source) {
             (StageSpec::Agent { stage, .. }, StageSpec::Agent { stage: from, .. }) => {
                 stage.done_check = from.done_check.clone();
-                // A native builder stage must not be reclassified as DSL by the reload.
-                let key = crate::stage_spec::constants::DSL_STAGE_KEY;
-                if !from.options.contains_key(key) {
-                    stage.options.remove(key);
-                }
                 Ok(())
             }
             (
@@ -376,11 +292,8 @@ fn insert_str_if_nonempty(mapping: &mut Map<String, Value>, key: &str, value: &s
     }
 }
 
-/// Serialize a `HashMap<String, String>` to a JSON object, omitting empty.
+/// Serialize a string map to a JSON object.
 fn string_map_to_json(map: &HashMap<String, String>) -> Value {
-    if map.is_empty() {
-        return Value::Object(Map::new());
-    }
     let mut out = Map::with_capacity(map.len());
     for (k, v) in map {
         out.insert(k.clone(), Value::String(v.clone()));
@@ -395,12 +308,9 @@ fn options_to_json(options: &HashMap<String, serde_json::Value>) -> Value {
     // not part of the user-visible definition. We intentionally do NOT filter
     // all FRAMEWORK_KEYS here: model is a valid user-facing option for agent
     // stages, and name is validated out by the builder.
-    // Iterate directly to avoid an intermediate HashMap allocation.
     let mut out = Map::new();
     for (k, v) in options.iter().filter(|(k, _)| k.as_str() != "cwd") {
-        if let Ok(json_val) = serde_json::to_value(v) {
-            out.insert(k.clone(), json_val);
-        }
+        out.insert(k.clone(), v.clone());
     }
     Value::Object(out)
 }
@@ -409,21 +319,33 @@ fn model_to_json(model: &Option<ModelURI>) -> Option<Value> {
     model.as_ref().map(|c| Value::String(c.to_string()))
 }
 
-fn task_models_to_json(task_models: &Option<IndexMap<String, String>>) -> Value {
-    match task_models {
-        Some(map) if !map.is_empty() => {
-            let mut out = Map::with_capacity(map.len());
-            for (k, v) in map {
-                out.insert(k.clone(), Value::String(v.clone()));
-            }
-            Value::Object(out)
-        }
-        _ => Value::Object(Map::new()),
+fn insert_models(
+    mapping: &mut Map<String, Value>,
+    model: &Option<ModelURI>,
+    task_models: &Option<IndexMap<String, String>>,
+) {
+    if let Some(model) = model_to_json(model) {
+        mapping.insert("model".to_string(), model);
     }
+    insert_if_nonempty(
+        mapping,
+        "task-models",
+        serde_json::to_value(task_models).expect("task models serialize"),
+    );
 }
 
-fn insert_task_models(m: &mut Map<String, Value>, task_models: &Option<IndexMap<String, String>>) {
-    insert_if_nonempty(m, "task-models", task_models_to_json(task_models));
+fn interpolation_to_json(
+    interpolation_map: &HashMap<String, String>,
+    outputs_map: &HashMap<String, String>,
+) -> Value {
+    let mut mapping = Map::new();
+    insert_if_nonempty(
+        &mut mapping,
+        "inputs",
+        string_map_to_json(interpolation_map),
+    );
+    insert_if_nonempty(&mut mapping, "outputs", string_map_to_json(outputs_map));
+    Value::Object(mapping)
 }
 
 fn agent_to_json(
@@ -436,6 +358,7 @@ fn agent_to_json(
     insert_str_if_nonempty(&mut m, "skip_if_exists", skip_if_exists);
     m.insert("name".to_string(), Value::String(stage.name.clone()));
     m.insert("type".to_string(), Value::String("agent".to_string()));
+    m.insert("dsl_stage".to_string(), Value::Bool(stage.dsl_stage));
     // prompt: omit if empty list (same as what the Markdown definition loader accepts)
     if !stage.prompts.is_empty() {
         let prompts: Vec<Value> = stage
@@ -452,23 +375,12 @@ fn agent_to_json(
             serde_json::to_value(hooks).expect("definition hooks serialize"),
         );
     }
-    // Serialize interpolation as {inputs:, outputs:} nested object
-    let interp_inputs = string_map_to_json(&stage.interpolation_map);
-    let interp_outputs = string_map_to_json(&stage.outputs_map);
-    if !is_empty_value(&interp_inputs) || !is_empty_value(&interp_outputs) {
-        let mut interp_map = Map::new();
-        if !is_empty_value(&interp_inputs) {
-            interp_map.insert("inputs".to_string(), interp_inputs);
-        }
-        if !is_empty_value(&interp_outputs) {
-            interp_map.insert("outputs".to_string(), interp_outputs);
-        }
-        m.insert("interpolation".to_string(), Value::Object(interp_map));
-    }
-    if let Some(model_val) = model_to_json(model) {
-        m.insert("model".to_string(), model_val);
-    }
-    insert_task_models(&mut m, task_models);
+    insert_if_nonempty(
+        &mut m,
+        "interpolation",
+        interpolation_to_json(&stage.interpolation_map, &stage.outputs_map),
+    );
+    insert_models(&mut m, model, task_models);
     Value::Object(m)
 }
 
@@ -483,23 +395,12 @@ fn exec_to_json(
     m.insert("name".to_string(), Value::String(stage.name.clone()));
     m.insert("type".to_string(), Value::String("exec".to_string()));
     insert_if_nonempty(&mut m, "options", options_to_json(&stage.options));
-    // Serialize interpolation as {inputs:, outputs:} nested object
-    let interp_inputs = string_map_to_json(&stage.interpolation_map);
-    let interp_outputs = string_map_to_json(&stage.outputs_map);
-    if !is_empty_value(&interp_inputs) || !is_empty_value(&interp_outputs) {
-        let mut interp_map = Map::new();
-        if !is_empty_value(&interp_inputs) {
-            interp_map.insert("inputs".to_string(), interp_inputs);
-        }
-        if !is_empty_value(&interp_outputs) {
-            interp_map.insert("outputs".to_string(), interp_outputs);
-        }
-        m.insert("interpolation".to_string(), Value::Object(interp_map));
-    }
-    if let Some(model_val) = model_to_json(model) {
-        m.insert("model".to_string(), model_val);
-    }
-    insert_task_models(&mut m, task_models);
+    insert_if_nonempty(
+        &mut m,
+        "interpolation",
+        interpolation_to_json(&stage.interpolation_map, &stage.outputs_map),
+    );
+    insert_models(&mut m, model, task_models);
     Value::Object(m)
 }
 
@@ -526,10 +427,7 @@ fn sequence_to_json(
             serde_json::to_value(interval_secs).unwrap_or(Value::Null),
         );
     }
-    if let Some(model_val) = model_to_json(model) {
-        m.insert("model".to_string(), model_val);
-    }
-    insert_task_models(&mut m, task_models);
+    insert_models(&mut m, model, task_models);
     insert_str_if_nonempty(&mut m, "skip_if_exists", &attrs.skip_if_exists);
     let children: Vec<Value> = body.iter().map(StageSpec::to_json).collect();
     m.insert("body".to_string(), Value::Array(children));
@@ -566,10 +464,7 @@ fn parallel_to_json(
             Value::String(error_policy.as_str().to_string()),
         );
     }
-    if let Some(model_val) = model_to_json(model) {
-        m.insert("model".to_string(), model_val);
-    }
-    insert_task_models(&mut m, task_models);
+    insert_models(&mut m, model, task_models);
     insert_str_if_nonempty(&mut m, "skip_if_exists", &attrs.skip_if_exists);
     if let Some(ref fork_spec) = fork {
         let cmds: Vec<Value> = fork_spec
@@ -605,10 +500,6 @@ mod tests {
     use super::*;
     use crate::stage_spec::composite::StageAttrs;
 
-    fn json_str(s: &str) -> serde_json::Value {
-        serde_json::Value::String(s.to_string())
-    }
-
     fn agent_spec(
         name: &str,
         options: HashMap<String, serde_json::Value>,
@@ -623,6 +514,7 @@ mod tests {
                 interpolation_map: HashMap::new(),
                 outputs_map,
                 project_guidance: true,
+                dsl_stage: false,
                 done_check: None,
                 tool_hooks: None,
                 retained_inputs: Vec::new(),
@@ -648,50 +540,5 @@ mod tests {
             let node = spec.to_stage_node();
             assert!(node.is_loop);
         }
-    }
-
-    #[test]
-    fn produced_artifact_keys_resolves_option_placeholders() {
-        // The motivating bug: an output URI templated with an option value
-        // must resolve the same way the executor does at run time.
-        let options = HashMap::from([("filename".to_string(), json_str("report.txt"))]);
-        let outputs_map = HashMap::from([("out".to_string(), "artifact://{filename}".to_string())]);
-        let keys = agent_spec("build", options, outputs_map).produced_artifact_keys();
-        assert!(keys.contains(&"artifact://report.txt".to_string()));
-        assert!(!keys.contains(&"artifact://{filename}".to_string()));
-    }
-
-    #[test]
-    fn produced_artifact_keys_resolves_name_placeholder() {
-        let outputs_map =
-            HashMap::from([("out".to_string(), "artifact://{name}/done".to_string())]);
-        let keys = agent_spec("build", HashMap::new(), outputs_map).produced_artifact_keys();
-        assert!(keys.contains(&"artifact://build/done".to_string()));
-    }
-
-    #[test]
-    fn produced_artifact_keys_promotes_plain_keys() {
-        let outputs_map = HashMap::from([("plan".to_string(), "plan".to_string())]);
-        let keys = agent_spec("build", HashMap::new(), outputs_map).produced_artifact_keys();
-        assert!(keys.contains(&"artifact://plan".to_string()));
-    }
-
-    #[test]
-    fn produced_artifact_keys_recurses_into_composites() {
-        let child = agent_spec(
-            "child",
-            HashMap::from([("file".to_string(), json_str("child.md"))]),
-            HashMap::from([("out".to_string(), "artifact://{file}".to_string())]),
-        );
-        let spec = StageSpec::Sequence {
-            attrs: StageAttrs::new("wrap".to_string()),
-            max_iterations: 1,
-            interval: None,
-            model: None,
-            task_models: None,
-            body: vec![child],
-        };
-        let keys = spec.produced_artifact_keys();
-        assert!(keys.contains(&"artifact://child.md".to_string()));
     }
 }

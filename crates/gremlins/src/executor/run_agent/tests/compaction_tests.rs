@@ -276,7 +276,6 @@ async fn chat_compaction_suppression_lasts_until_a_new_chat_but_allows_manual_co
             "chat".into(),
             "chat.yaml".into(),
             model.clone(),
-            "Answer the operator.".into(),
         )));
 
     // The first submission fails after disabling automatic compaction. Sharing
@@ -339,7 +338,6 @@ async fn chat_compaction_suppression_lasts_until_a_new_chat_but_allows_manual_co
             "chat".into(),
             "chat.yaml".into(),
             model.clone(),
-            "Answer the operator.".into(),
         )));
     fixture
         .gremlin
@@ -446,19 +444,22 @@ async fn chat_submissions_carry_observations_even_when_automatic_compaction_is_d
         requests: Mutex::new(Vec::new()),
     });
     fixture.backend(spec, backend.clone());
-    let mut chat = ChatDefinition::new(
-        "chat".into(),
-        "chat.yaml".into(),
-        model.clone(),
-        "Answer the operator.".into(),
-    );
+    let mut chat = ChatDefinition::new("chat".into(), "chat.yaml".into(), model.clone());
     for (prompt, threshold) in [(CHAT_A, None), (CHAT_B, std::num::NonZeroU64::new(10))] {
         fixture
             .gremlin
             .runtime_config
             .limits
             .compaction_threshold_tokens = threshold;
-        chat.set_pending(prompt, &model, "Answer the operator.", None);
+        chat.set_pending(
+            prompt,
+            &model,
+            "Answer the operator.",
+            None,
+            None,
+            Vec::new(),
+        )
+        .unwrap();
         let node = chat.next_stage().await.unwrap();
         fixture
             .gremlin

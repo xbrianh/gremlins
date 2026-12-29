@@ -1,14 +1,13 @@
 //! Builder for [`StageSpec::Exec`].
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use indexmap::IndexMap;
 
-use super::key_referenced_in_text;
+use super::{validate_stage_keys, StageOptions};
 use crate::builders::artifacts::{InterpolationValue, OutputTarget};
 use crate::model_uri::ModelURI;
 use crate::schemas::error::SchemaError;
-use crate::stage_spec::constants::FRAMEWORK_KEYS;
 use crate::stage_spec::exec::Exec;
 use crate::stage_spec::node::StageSpec;
 
@@ -162,85 +161,22 @@ impl ExecBuilder {
                 msg,
             })?;
 
-        for key in self.options.keys() {
-            if FRAMEWORK_KEYS.contains(key.as_str()) {
-                return Err(SchemaError::Stage {
-                    name: name.clone(),
-                    msg: format!(
-                        "option key {key:?} collides with framework substitution variable"
-                    ),
-                });
-            }
-        }
-
-        // --- Collision check: keys in both outputs: and interpolation: ---
-        {
-            let output_keys: HashSet<String> = self
-                .outputs_map
-                .keys()
-                .filter(|k| !k.contains('{'))
-                .map(|k| k.strip_suffix('?').unwrap_or(k).to_string())
-                .collect();
-            for interp_key in self.interpolation_map.keys() {
-                if interp_key.contains('{') {
-                    continue;
-                }
-                if output_keys.contains(interp_key.as_str()) {
-                    return Err(SchemaError::Stage {
-                        name: name.clone(),
-                        msg: format!(
-                            "key {interp_key:?} declared in both outputs: and interpolation: — a stage cannot both produce and consume the same key"
-                        ),
-                    });
-                }
-            }
-        }
-
-        // --- Unused-key check ---
-        {
-            // Collect all text from cmds
-            let mut text = String::new();
-            if let Some(cmds) = self.options.get("cmds").and_then(|v| v.as_array()) {
-                for cmd in cmds {
-                    if let Some(s) = cmd.as_str() {
-                        text.push_str(s);
-                        text.push('\n');
-                    }
-                }
-            }
-
-            // Check interpolation keys
-            for key in self.interpolation_map.keys() {
-                if key.contains('{') {
-                    continue;
-                }
-                if !key_referenced_in_text(key, &text) {
-                    return Err(SchemaError::Stage {
-                        name: name.clone(),
-                        msg: format!(
-                            "key {key:?} declared in interpolation: is not referenced in any prompt or command"
-                        ),
-                    });
-                }
-            }
-
-            // Check output keys
-            for key in self.outputs_map.keys() {
-                if key.contains('{') {
-                    continue;
-                }
-                let stripped = key.strip_suffix('?').unwrap_or(key);
-                if key_referenced_in_text(stripped, &text) {
-                    continue;
-                }
-                return Err(SchemaError::Stage {
-                    name: name.clone(),
-                    msg: format!(
-                        "key {key:?} declared in outputs: is not referenced in any prompt or command"
-                    ),
-                });
-            }
-        }
+        let text = self
+            .options
+            .get("cmds")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        validate_stage_keys(
+            &name,
+            StageOptions::Exec(&self.options),
+            &self.interpolation_map,
+            &self.outputs_map,
+            &text,
+        )?;
 
         let stage = Exec {
             name,
@@ -254,61 +190,5 @@ impl ExecBuilder {
             model: self.model,
             task_models: self.task_models,
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::builders::artifacts::output;
-
-    #[test]
-    fn unused_output_key_error() {
-        let err = ExecBuilder::new("test")
-            .cmd("cat {foo}")
-            .output("foo", output("artifact://foo.txt"))
-            .output("unused", output("artifact://unused.txt"))
-            .build()
-            .unwrap_err();
-        assert!(err.to_string().contains("unused"), "{err}");
-        assert!(err.to_string().contains("outputs:"), "{err}");
-    }
-
-    #[test]
-    fn unused_interpolation_key_error() {
-        let err = ExecBuilder::new("test")
-            .cmd("cat {foo}")
-            .interpolate(
-                "foo",
-                crate::builders::artifacts::InterpolationValue::from(
-                    "content(\"artifact://foo.txt\")",
-                ),
-            )
-            .interpolate(
-                "unused",
-                crate::builders::artifacts::InterpolationValue::from(
-                    "content(\"artifact://unused.txt\")",
-                ),
-            )
-            .build()
-            .unwrap_err();
-        assert!(err.to_string().contains("unused"), "{err}");
-        assert!(err.to_string().contains("interpolation:"), "{err}");
-    }
-
-    #[test]
-    fn optional_output_collides_with_interp() {
-        let err = ExecBuilder::new("test")
-            .cmd("cat {shared}")
-            .output("shared?", output("artifact://shared.txt"))
-            .interpolate(
-                "shared",
-                crate::builders::artifacts::InterpolationValue::from(
-                    "content(\"artifact://shared.txt\")",
-                ),
-            )
-            .build()
-            .unwrap_err();
-        assert!(err.to_string().contains("both outputs:"), "{err}");
     }
 }

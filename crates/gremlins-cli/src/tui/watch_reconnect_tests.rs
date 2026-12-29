@@ -10,7 +10,7 @@ const SUB: u64 = 7;
 const BASE: i64 = 1_767_268_800_000;
 
 fn definition() -> StaticDefinition {
-    StaticDefinition::deserialize_owned(
+    StaticDefinition::from_expanded_bytes(
         &serde_json::to_vec(&json!({"default_model":"openai/true", "stages":[
             {"name":"sequence", "type":"sequence", "body":[
                 {"name":"work", "type":"exec", "options":{"cmds":["true"]}}

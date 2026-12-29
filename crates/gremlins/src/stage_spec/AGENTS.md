@@ -35,14 +35,14 @@ Paths below are relative to `crates/gremlins/src/` unless explicitly local.
 
 | File | Responsibility |
 |---|---|
-| `node.rs` | `StageSpec` enum: `Agent`, `Exec`, `Sequence`, and `Parallel` variants; accessors; recursive JSON serialization; name-filling and artifact-validation snapshots. Also defines the tree's `StageError`. |
-| `agent.rs` | `Agent`: prompts, options, interpolation and output maps, tool availability, and optional native completion check. |
+| `node.rs` | `StageSpec` enum: `Agent`, `Exec`, `Sequence`, and `Parallel` variants; accessors; recursive JSON serialization; name-filling and artifact-validation snapshots. |
+| `agent.rs` | `Agent`: typed DSL origin, prompts, options, interpolation and output maps, tool availability, and optional native completion check. |
 | `exec.rs` | `Exec`: name, command options, interpolation and output maps. |
 | `composite.rs` | `StageAttrs`: shared composite name, type, path, explicit-model flag, and artifact guard. |
 | `sequence.rs` | `Sequence`: composite data with a raw JSON body, model, iteration limit, and interval. The typed recursive body lives in `StageSpec::Sequence`. |
 | `parallel.rs` | `ParallelGroup`: composite data with a raw JSON body. Also `ErrorPolicy`, `ForkSpec`, `JoinSpec`, `is_valid_child_id`, and `validate_child_names`. The typed recursive body lives in `StageSpec::Parallel`. |
 | `done_check.rs` | `DoneCheck`, `DoneContext`, and `DoneVerdict` for native asynchronous completion checks; `require_answer_text` supplies a reusable text check. |
-| `constants.rs` | `FRAMEWORK_KEYS` reserves `name`, `model`, and `cwd` for framework substitution. `DSL_STAGE_KEY` and `DONE_CHECK_KEY` identify DSL-related stage options. |
+| `constants.rs` | `FRAMEWORK_KEYS` reserves `name`, `model`, and `cwd` for framework substitution. `DONE_CHECK_KEY` identifies the DSL completion-check stage option. |
 | `mod.rs` | Module declarations. |
 
 ## Tree invariants

@@ -12,7 +12,7 @@ impl Gremlin {
         resume_cursor: Option<&Value>,
     ) -> Result<Box<dyn GremlinDefinition>, RunError> {
         let native = self.native_definition.clone();
-        let mut definition = if let Some(live) = &native {
+        let definition = if let Some(live) = &native {
             live.reload_keeping_native_checks()
                 .map_err(|error| RunError::Message(error.to_string()))?
         } else {
@@ -28,12 +28,6 @@ impl Gremlin {
                 .map_err(RunError::Message)?;
         }
 
-        // Persist the loaded definition's path so `definition.path()` still
-        // names the definition this run used, even when it was loaded from the
-        // hermetic snapshot blob.
-        if let Some(path) = &self.definition_path {
-            definition.path = path.clone();
-        }
         Ok(Box::new(definition))
     }
 

@@ -551,7 +551,7 @@ mod tests {
 
             let mut tree = StageTree::new("R".into());
             tree.load(
-                &gremlins::definition::r#static::StaticDefinition::deserialize_owned(
+                &gremlins::definition::r#static::StaticDefinition::from_expanded_bytes(
                     &serde_json::to_vec(&json!({
                         "name": "tasks",
                         "default_model": "openai/true",

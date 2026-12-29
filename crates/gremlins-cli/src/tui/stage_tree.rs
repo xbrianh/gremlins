@@ -1738,7 +1738,7 @@ mod tests {
     }
 
     fn repeated_definition() -> StaticDefinition {
-        StaticDefinition::deserialize_owned(
+        StaticDefinition::from_expanded_bytes(
             &serde_json::to_vec(&json!({
                 "name": "repeat", "default_model": "openai/true",
                 "stages": [{"name": "loop", "type": "sequence", "max-iterations": 3, "body": [
@@ -2209,7 +2209,7 @@ mod tests {
     }
 
     fn definition() -> StaticDefinition {
-        StaticDefinition::deserialize_owned(
+        StaticDefinition::from_expanded_bytes(
             &serde_json::to_vec(&json!({
                 "name": "test", "default_model": "openai/true",
                 "stages": [{"name":"outer", "type":"sequence", "body":[
@@ -2310,7 +2310,7 @@ mod tests {
 
     #[test]
     fn inspect_plan_investigate_publish_flatten_and_lifecycle() {
-        let definition = StaticDefinition::deserialize_owned(
+        let definition = StaticDefinition::from_expanded_bytes(
             &serde_json::to_vec(&json!({
                 "name": "test", "default_model": "openai/true",
                 "stages": [
@@ -2605,7 +2605,7 @@ mod tests {
 
     #[test]
     fn executor_child_ids_resolve_repeated_groups_via_persisted_tries() {
-        let definition = StaticDefinition::deserialize_owned(
+        let definition = StaticDefinition::from_expanded_bytes(
             &serde_json::to_vec(&json!({
                 "name": "test", "default_model": "openai/true",
                 "stages": [

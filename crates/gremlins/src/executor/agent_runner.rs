@@ -17,12 +17,6 @@ use crate::executor::state::contracts::ArtifactRead;
 use crate::executor::vars;
 use crate::executor::RunError;
 
-/// Hidden, programmatic-only option key that disables tool-path sandboxing for
-/// a stage's agent loop. Not part of `FRAMEWORK_KEYS`, not documented in any
-/// schema, and not surfaced in tool descriptions. It is read only here and set
-/// only by the chat gremlin builder.
-pub(crate) const SANDBOX_ALLOW_ALL_KEY: &str = "sandbox_allow_all";
-
 // ---------------------------------------------------------------------------
 // AgentPrepared — fully resolved pre-run state
 // ---------------------------------------------------------------------------
@@ -42,8 +36,7 @@ pub struct AgentPrepared {
     outputs: Vec<PreparedOutput>,
     pub cwd: String,
     pub(super) scratchpad: String,
-    /// Whether the stage opted out of tool-path sandboxing via the hidden
-    /// [`SANDBOX_ALLOW_ALL_KEY`] option.
+    /// Chat stages run without tool-path sandboxing.
     pub allow_all: bool,
     /// A stage-supplied system prompt override. When present, this replaces
     /// the harness default in [`AgentPrepared::system_prompt`].
@@ -168,12 +161,7 @@ pub(in crate::executor) async fn prepare_agent(
     // The gremlin's kind is "chat" (set programmatically by the chat builder,
     // never by authored Markdown `.gremlin.md` definitions), so containment
     // cannot be disabled by arbitrary user-defined stages.
-    let allow_all = framework_subs.get("kind").map(|s| s.as_str()) == Some("chat")
-        && agent
-            .options
-            .get(SANDBOX_ALLOW_ALL_KEY)
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
+    let allow_all = framework_subs.get("kind").map(|s| s.as_str()) == Some("chat");
 
     // A stage-supplied system prompt override (the chat gremlin passes the
     // bundled chat_system.md content here). Plain string, not a path, and
@@ -347,6 +335,7 @@ mod tests {
             )]),
             outputs_map: HashMap::new(),
             project_guidance: true,
+            dsl_stage: false,
             done_check: None,
             tool_hooks: None,
             retained_inputs: Vec::new(),
@@ -379,6 +368,7 @@ mod tests {
             )]),
             outputs_map: HashMap::from([("key".to_string(), "artifact://out.md".to_string())]),
             project_guidance: true,
+            dsl_stage: false,
             done_check: None,
             tool_hooks: None,
             retained_inputs: Vec::new(),
@@ -412,6 +402,7 @@ mod tests {
             interpolation_map: HashMap::from([("missing".to_string(), "nonexistent".to_string())]),
             outputs_map: HashMap::new(),
             project_guidance: true,
+            dsl_stage: false,
             done_check: None,
             tool_hooks: None,
             retained_inputs: Vec::new(),
@@ -449,6 +440,7 @@ mod tests {
             )]),
             outputs_map: HashMap::new(),
             project_guidance: true,
+            dsl_stage: false,
             done_check: None,
             tool_hooks: None,
             retained_inputs: Vec::new(),
@@ -477,6 +469,7 @@ mod tests {
             interpolation_map: HashMap::new(),
             outputs_map: HashMap::from([("result?".to_string(), "artifact://out.md".to_string())]),
             project_guidance: true,
+            dsl_stage: false,
             done_check: None,
             tool_hooks: None,
             retained_inputs: Vec::new(),
@@ -538,6 +531,7 @@ mod tests {
             )]),
             outputs_map: HashMap::new(),
             project_guidance: true,
+            dsl_stage: false,
             done_check: None,
             tool_hooks: None,
             retained_inputs: Vec::new(),
@@ -566,6 +560,7 @@ mod tests {
             interpolation_map: HashMap::new(),
             outputs_map: HashMap::new(),
             project_guidance: true,
+            dsl_stage: false,
             done_check: None,
             tool_hooks: None,
             retained_inputs: Vec::new(),
@@ -597,6 +592,7 @@ mod tests {
                 "artifact://{name}.md".to_string(),
             )]),
             project_guidance: true,
+            dsl_stage: false,
             done_check: None,
             tool_hooks: None,
             retained_inputs: Vec::new(),
@@ -630,6 +626,7 @@ mod tests {
             interpolation_map: HashMap::new(),
             outputs_map: HashMap::new(),
             project_guidance: true,
+            dsl_stage: false,
             done_check: None,
             tool_hooks: None,
             retained_inputs: Vec::new(),
@@ -665,6 +662,7 @@ mod tests {
             interpolation_map: HashMap::new(),
             outputs_map: HashMap::from([(key.to_string(), uri.to_string())]),
             project_guidance: true,
+            dsl_stage: false,
             done_check: None,
             tool_hooks: None,
             retained_inputs: Vec::new(),
@@ -703,6 +701,7 @@ mod tests {
                 ("b".to_string(), "artifact://b.md".to_string()),
             ]),
             project_guidance: true,
+            dsl_stage: false,
             done_check: None,
             tool_hooks: None,
             retained_inputs: Vec::new(),
@@ -740,6 +739,7 @@ mod tests {
                 ("b?".to_string(), "artifact://b.md".to_string()),
             ]),
             project_guidance: true,
+            dsl_stage: false,
             done_check: None,
             tool_hooks: None,
             retained_inputs: Vec::new(),
@@ -779,6 +779,7 @@ mod tests {
             interpolation_map: HashMap::new(),
             outputs_map: HashMap::new(),
             project_guidance: true,
+            dsl_stage: false,
             done_check: None,
             tool_hooks: None,
             retained_inputs: Vec::new(),
@@ -807,6 +808,7 @@ mod tests {
             interpolation_map: HashMap::new(),
             outputs_map: HashMap::new(),
             project_guidance: true,
+            dsl_stage: false,
             done_check: None,
             tool_hooks: None,
             retained_inputs: Vec::new(),
@@ -851,6 +853,7 @@ mod tests {
             interpolation_map: HashMap::new(),
             outputs_map: HashMap::new(),
             project_guidance: true,
+            dsl_stage: false,
             done_check: None,
             tool_hooks: None,
             retained_inputs: Vec::new(),

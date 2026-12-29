@@ -46,10 +46,11 @@ impl StaticDefinition {
     /// The project overlay that owns this definition, including configured overlay paths.
     pub fn overlay_for(path: &Path) -> PathBuf {
         // Recipe lookup may use a shared overlay, but settings belong to the definition.
-        let root = project_root_for(path);
+        let source = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let root = project_root_for(&source);
         let configured = config::project_overlay_dir(&root);
         let configured = configured.canonicalize().unwrap_or(configured);
-        if path.starts_with(&configured) {
+        if source.starts_with(&configured) {
             configured
         } else {
             root.join(config::OVERLAY_DIRNAME)
@@ -72,7 +73,7 @@ impl StaticDefinition {
                 path: path.display().to_string(),
             });
         }
-        let overlay = overlay_for(&path);
+        let overlay = Self::overlay_for(&path);
         let (expanded, sources) = super::markdown::parse_with_sources(&path, &overlay)?;
         let mut definition = from_expanded_value(
             expanded.clone(),
@@ -128,14 +129,9 @@ impl StaticDefinition {
     /// project-root walk.
     pub fn from_expanded_bytes(data: &[u8]) -> Result<Self, SchemaError> {
         let expanded = parse_expanded_json(data)?;
-        from_expanded_value(expanded, Path::new("definition.json"), None, None, None)
-            .map_err(json_stage_error)
+        from_expanded_value(expanded, Path::new(""), None, None, None).map_err(json_stage_error)
     }
 }
-
-// ---------------------------------------------------------------------------
-// Private: parse_expanded_json
-// ---------------------------------------------------------------------------
 
 /// Add stage context to unknown keys while preserving existing JSON errors.
 fn json_stage_error(error: StageError) -> SchemaError {
@@ -199,7 +195,13 @@ fn from_expanded_value(
                 .and_then(|stem| stem.to_str())
                 .map(String::from)
         })
-        .unwrap_or_default();
+        .unwrap_or_else(|| {
+            if path.as_os_str().is_empty() {
+                "definition".to_string()
+            } else {
+                String::new()
+            }
+        });
 
     let raw_json_default_model = default_model_from_json(root)?;
 
@@ -223,19 +225,19 @@ fn from_expanded_value(
     // must not block resuming from a baked definition.
     let json_default_model = match settings {
         Some(settings) => raw_json_default_model
-            .map(|c| resolve_model(&c, settings).map_err(SchemaError::Generic))
+            .map(|c| config::resolve_model_reference(&c, settings).map_err(SchemaError::Generic))
             .transpose()?,
         None => raw_json_default_model,
     };
     let config_default_model = match settings {
         Some(settings) => config_default_model
-            .map(|c| resolve_model(c, settings).map_err(SchemaError::Generic))
+            .map(|c| config::resolve_model_reference(c, settings).map_err(SchemaError::Generic))
             .transpose()?,
         None => config_default_model.map(String::from),
     };
     let default_model_override = match settings {
         Some(settings) => default_model_override
-            .map(|c| resolve_model(c, settings).map_err(SchemaError::Generic))
+            .map(|c| config::resolve_model_reference(c, settings).map_err(SchemaError::Generic))
             .transpose()?,
         None => default_model_override.map(String::from),
     };
@@ -297,10 +299,7 @@ fn from_expanded_value(
 
     let builder = DefinitionBuilder {
         name,
-        path: path
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .to_path_buf(),
+        path: path.to_path_buf(),
         default_model,
         bootstrap,
         stages,
@@ -520,7 +519,9 @@ fn json_model(
         return Ok(None);
     };
     let resolved = match settings {
-        Some(settings) => resolve_model(&raw, settings).map_err(SchemaError::Generic)?,
+        Some(settings) => {
+            config::resolve_model_reference(&raw, settings).map_err(SchemaError::Generic)?
+        }
         None => raw,
     };
     Ok(Some(
@@ -600,10 +601,6 @@ fn json_task_models(
     Ok(Some(resolved))
 }
 
-fn resolve_model(raw: &str, settings: &config::Config) -> Result<String, String> {
-    config::resolve_model_reference(raw, settings)
-}
-
 /// Build an [`AgentBuilder`] from a JSON stage mapping.
 fn agent_from_json(
     mapping: &Map<String, Value>,
@@ -618,6 +615,7 @@ fn agent_from_json(
             "type",
             "prompt",
             "hooks",
+            "dsl_stage",
             "options",
             "interpolation",
             "model",
@@ -652,9 +650,11 @@ fn agent_from_json(
     for (k, v) in options {
         builder = builder.option(k, v);
     }
-    builder = builder.option(
-        crate::stage_spec::constants::DSL_STAGE_KEY,
-        serde_json::Value::Bool(true),
+    builder = builder.dsl_stage(
+        mapping
+            .get("dsl_stage")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
     );
     if let Some(c) = model {
         builder = builder.model(c);
@@ -663,12 +663,10 @@ fn agent_from_json(
         builder = builder.task_models(tc);
     }
 
-    let hooks = json_agent_hooks(mapping)?;
-    let mut spec = builder.build()?;
-    if let StageSpec::Agent { stage, .. } = &mut spec {
-        stage.tool_hooks = hooks;
+    if let Some(hooks) = json_agent_hooks(mapping)? {
+        builder = builder.hooks(hooks);
     }
-    Ok(spec)
+    builder.build()
 }
 
 fn json_agent_hooks(
@@ -987,14 +985,6 @@ fn land_from_json_builder(
     builder.build()
 }
 
-// ---------------------------------------------------------------------------
-// Helper functions (moved from definition/static/mod.rs)
-// ---------------------------------------------------------------------------
-
-pub(super) fn overlay_for(path: &Path) -> PathBuf {
-    config::project_overlay_dir(&project_root_for(path))
-}
-
 pub(super) fn project_root_for(path: &Path) -> PathBuf {
     let mut current = path.parent();
     while let Some(directory) = current {
@@ -1070,7 +1060,8 @@ fn json_default_task_models(
                 )));
             }
             let value = match settings {
-                Some(settings) => resolve_model(value, settings).map_err(SchemaError::Generic)?,
+                Some(settings) => config::resolve_model_reference(value, settings)
+                    .map_err(SchemaError::Generic)?,
                 None => value.to_owned(),
             };
             validate_task_model_spec(&value).map_err(|message| {
@@ -1101,7 +1092,8 @@ fn json_default_task_models(
         .flatten()
     {
         for (key, value) in layer {
-            let resolved_value = resolve_model(value, settings).map_err(SchemaError::Generic)?;
+            let resolved_value =
+                config::resolve_model_reference(value, settings).map_err(SchemaError::Generic)?;
             validate_task_model_spec(&resolved_value).map_err(|message| {
                 SchemaError::Generic(format!(
                     "invalid default-task-models entry {key:?} ({resolved_value:?}): {message}"
@@ -1138,10 +1130,6 @@ fn resolve_default_model(
         SchemaError::Generic(format!("invalid default model {raw:?}: {message}"))
     })
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 static PRODUCER_STAGE_RE: std::sync::LazyLock<regex::Regex> =
     std::sync::LazyLock::new(|| regex::Regex::new(r"stage '([^']+)'").unwrap());
@@ -1549,7 +1537,7 @@ model-profiles:
     fn agent_to_json_round_trip() {
         let stage = AgentBuilder::new("plan")
             .skip_if_exists("artifact://plan.md")
-            .option(crate::stage_spec::constants::DSL_STAGE_KEY, true)
+            .dsl_stage(true)
             .prompt("write the plan using {input} to {plan}")
             .interpolate(
                 "input",
@@ -1568,7 +1556,7 @@ model-profiles:
     #[test]
     fn agent_to_json_round_trip_minimal() {
         let stage = AgentBuilder::new("min")
-            .option(crate::stage_spec::constants::DSL_STAGE_KEY, true)
+            .dsl_stage(true)
             .prompt("hi")
             .build()
             .unwrap();
@@ -1707,14 +1695,14 @@ model-profiles:
         let stage = ParallelBuilder::new("reviews")
             .stage(
                 AgentBuilder::new("review-a")
-                    .option(crate::stage_spec::constants::DSL_STAGE_KEY, true)
+                    .dsl_stage(true)
                     .prompt("review")
                     .build()
                     .unwrap(),
             )
             .stage(
                 AgentBuilder::new("review-b")
-                    .option(crate::stage_spec::constants::DSL_STAGE_KEY, true)
+                    .dsl_stage(true)
                     .prompt("review")
                     .build()
                     .unwrap(),

@@ -7,9 +7,6 @@ use async_trait::async_trait;
 use indexmap::IndexMap;
 use serde_json::{Map, Value};
 
-#[cfg(test)]
-use std::collections::HashSet;
-
 use crate::model_uri::ModelURI;
 use crate::schemas::bootstrap::Bootstrap;
 use crate::stage_spec::node::StageSpec;
@@ -28,10 +25,6 @@ mod tree;
 pub(crate) use resume::validate_resume_cursor;
 
 // ---------------------------------------------------------------------------
-// Constants
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
 // StaticDefinition
 // ---------------------------------------------------------------------------
 
@@ -45,7 +38,7 @@ pub(crate) use resume::validate_resume_cursor;
 pub struct StaticDefinition {
     /// The definition's identity: the source file stem.
     pub name: String,
-    /// Where the definition was loaded from, canonicalised where possible.
+    /// Source file, canonicalised where possible; empty for snapshots.
     pub path: PathBuf,
     /// Every stage runs with this model unless it declares its own.
     /// Absent only for unloaded stubs and clean-only definitions.
@@ -60,9 +53,6 @@ pub struct StaticDefinition {
     pub(crate) land: Option<StageSpec>,
     /// Commands to run during `gremlins clean`, before workspace removal.
     pub(crate) clean_cmds: Vec<String>,
-    /// The fully expanded JSON tree, kept for round-tripping via
-    /// [`to_expanded_json`](StaticDefinition::to_expanded_json).
-    pub(crate) expanded_json: Value,
     /// Global `default-task-models` from settings.yaml, resolved through
     /// profiles at load time. Included in serialized output so child
     /// processes do not depend on the current config.
@@ -90,7 +80,6 @@ impl StaticDefinition {
         stages: Vec<StageSpec>,
         land: Option<StageSpec>,
         clean_cmds: Vec<String>,
-        expanded_json: Value,
         default_task_models: Option<IndexMap<String, String>>,
     ) -> Self {
         let stage_names: Vec<String> = stages.iter().map(|s| s.name().to_string()).collect();
@@ -103,7 +92,6 @@ impl StaticDefinition {
             stage_names,
             land,
             clean_cmds,
-            expanded_json,
             default_task_models,
             inherited_artifact_inputs: Vec::new(),
             warnings: Vec::new(),
@@ -126,7 +114,6 @@ impl StaticDefinition {
             stage_names: Vec::new(),
             land: None,
             clean_cmds: Vec::new(),
-            expanded_json: Value::Null,
             default_task_models: None,
             inherited_artifact_inputs: Vec::new(),
             warnings: Vec::new(),
@@ -158,7 +145,6 @@ impl StaticDefinition {
             stage_names: Vec::new(),
             land: None,
             clean_cmds,
-            expanded_json: Value::Null,
             default_task_models: None,
             inherited_artifact_inputs: Vec::new(),
             warnings: Vec::new(),
@@ -219,44 +205,6 @@ impl StaticDefinition {
                 .map_err(DefinitionError::Message)?;
         }
         Ok(reloaded)
-    }
-
-    /// Whether `name` is a top-level stage in this definition.
-    #[cfg(test)]
-    pub(crate) fn has_top_level_stage(&self, name: &str) -> bool {
-        self.stages.iter().any(|stage| stage.name() == name)
-    }
-
-    /// Artifact keys produced by every top-level stage.
-    #[cfg(test)]
-    pub(crate) fn artifact_keys_produced(&self) -> HashSet<String> {
-        self.stages
-            .iter()
-            .flat_map(|stage| stage.produced_artifact_keys())
-            .collect()
-    }
-
-    /// Artifact keys produced by top-level stages before `target`.
-    ///
-    /// Returns an error when `target` is not a top-level stage.
-    #[cfg(test)]
-    pub(crate) fn artifact_keys_produced_before(
-        &self,
-        target: &str,
-    ) -> Result<HashSet<String>, DefinitionError> {
-        if !self.has_top_level_stage(target) {
-            return Err(DefinitionError::Message(format!(
-                "unknown top-level stage {target:?}"
-            )));
-        }
-        let mut keys = HashSet::new();
-        for stage in &self.stages {
-            if stage.name() == target {
-                break;
-            }
-            keys.extend(stage.produced_artifact_keys());
-        }
-        Ok(keys)
     }
 
     /// Serialize this definition to a [`serde_json::Value`] matching the
@@ -347,13 +295,6 @@ impl StaticDefinition {
         root.insert("stages".to_string(), Value::Array(stages));
 
         Value::Object(root)
-    }
-
-    /// Deserialize a definition from bytes, returning an owned
-    /// [`StaticDefinition`] so callers can call [`goto`](Self::goto) and
-    /// extract fields before handing it to the executor.
-    pub fn deserialize_owned(data: &[u8]) -> Result<Self, DefinitionError> {
-        Self::from_expanded_bytes(data).map_err(|e| DefinitionError::Message(e.to_string()))
     }
 
     // -----------------------------------------------------------------------
@@ -459,7 +400,7 @@ impl GremlinDefinition for StaticDefinition {
     }
 
     fn clean_cmds(&self) -> &[String] {
-        &self.clean_cmds
+        StaticDefinition::clean_cmds(self)
     }
 
     fn is_at_start(&self) -> bool {
@@ -467,7 +408,7 @@ impl GremlinDefinition for StaticDefinition {
     }
 
     fn is_stub(&self) -> bool {
-        self.name.is_empty() || self.name == UNLOADED_NAME
+        StaticDefinition::is_stub(self)
     }
 
     fn with_model(&mut self, model: &ModelURI) {
@@ -521,14 +462,6 @@ impl GremlinDefinition for StaticDefinition {
         serde_json::to_string(&json)
             .map(|s| s.into_bytes())
             .map_err(|e| DefinitionError::Message(format!("failed to serialize definition: {e}")))
-    }
-
-    fn deserialize(data: &[u8]) -> Result<Box<dyn GremlinDefinition>, DefinitionError>
-    where
-        Self: Sized,
-    {
-        StaticDefinition::deserialize_owned(data)
-            .map(|sd| Box::new(sd) as Box<dyn GremlinDefinition>)
     }
 }
 
@@ -662,6 +595,7 @@ mod tests {
                 interpolation_map: std::collections::HashMap::new(),
                 outputs_map: std::collections::HashMap::new(),
                 project_guidance: true,
+                dsl_stage: false,
                 done_check: None,
                 tool_hooks: None,
                 retained_inputs: Vec::new(),
@@ -698,7 +632,6 @@ mod tests {
             stage_names,
             land: None,
             clean_cmds: vec![],
-            expanded_json: serde_json::Value::Null,
             default_task_models: None,
             inherited_artifact_inputs: Vec::new(),
             warnings: Vec::new(),
@@ -775,89 +708,6 @@ mod tests {
         bx.goto("y");
         let s = bx.next_stage().await.unwrap();
         assert_eq!(s.name(), "y");
-    }
-
-    #[test]
-    fn artifact_keys_produced_before_walks_top_level_stages_only() {
-        let mut first = parsed_exec("first");
-        match &mut first {
-            StageSpec::Exec { stage, .. } => {
-                stage
-                    .outputs_map
-                    .insert("plan".to_string(), "artifact://plan.md".to_string());
-            }
-            _ => panic!("expected exec"),
-        }
-        let mut second = parsed_agent("second");
-        match &mut second {
-            StageSpec::Agent { stage, .. } => {
-                stage.outputs_map.insert(
-                    "{name}-notes".to_string(),
-                    "artifact://{name}-notes.md".to_string(),
-                );
-            }
-            _ => panic!("expected agent"),
-        }
-
-        let def = definition_with(vec![first, second]);
-
-        let before = def.artifact_keys_produced_before("second").unwrap();
-        assert!(before.contains("artifact://plan"));
-        assert!(before.contains("artifact://plan.md"));
-        assert!(!before.contains("artifact://second-notes.md"));
-
-        let all = def.artifact_keys_produced();
-        assert!(all.contains("artifact://plan.md"));
-        assert!(all.contains("artifact://second-notes.md"));
-
-        assert!(def.artifact_keys_produced_before("missing").is_err());
-    }
-
-    #[test]
-    fn artifact_keys_from_composite_stages_recurse_into_children() {
-        // Build a sequence stage whose children produce artifact keys.
-        let mut a = parsed_exec("a");
-        match &mut a {
-            StageSpec::Exec { stage, .. } => {
-                stage
-                    .outputs_map
-                    .insert("out-a".into(), "artifact://out-a.txt".into());
-            }
-            _ => panic!("expected exec"),
-        }
-        let mut b = parsed_agent("b");
-        match &mut b {
-            StageSpec::Agent { stage, .. } => {
-                stage
-                    .outputs_map
-                    .insert("out-b".into(), "artifact://out-b.txt".into());
-            }
-            _ => panic!("expected agent"),
-        }
-
-        let seq = StageSpec::Sequence {
-            attrs: crate::stage_spec::composite::StageAttrs {
-                name: "group".into(),
-                stage_type: "sequence".into(),
-                path: String::new(),
-                model_explicit: false,
-                skip_if_exists: String::new(),
-            },
-            max_iterations: 1,
-            interval: None,
-            model: None,
-            task_models: None,
-            body: vec![a, b],
-        };
-
-        let def = definition_with(vec![seq]);
-
-        let all = def.artifact_keys_produced();
-        assert!(all.contains("artifact://out-a.txt"));
-        assert!(all.contains("artifact://out-b.txt"));
-
-        let before = def.artifact_keys_produced_before("group").unwrap();
-        assert!(before.is_empty());
     }
 
     // ---- convert_stage variant tests ----
@@ -1027,7 +877,7 @@ mod tests {
         let bytes = def.serialize().unwrap();
         assert!(!bytes.is_empty());
         // Round-trip: deserialize and verify it's a valid definition.
-        let mut deserialized = StaticDefinition::deserialize(&bytes).unwrap();
+        let mut deserialized = StaticDefinition::from_expanded_bytes(&bytes).unwrap();
         assert_eq!(deserialized.name(), "test-def");
         assert_eq!(
             deserialized.default_model().unwrap().to_string(),
@@ -1045,8 +895,6 @@ mod tests {
         }
         assert_eq!(stage_names, vec!["greet", "build", "farewell"]);
     }
-
-    // ---- DefinitionError tests ----
 
     #[test]
     fn bootstrap_to_json_preserves_require_one_of_group() {

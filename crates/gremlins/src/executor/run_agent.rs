@@ -174,12 +174,7 @@ pub(crate) async fn run_agent_with_client(
 
     let mut done_check = agent.done_check.clone();
     let mut artifact_check = None;
-    let is_dsl = agent
-        .options
-        .get(crate::stage_spec::constants::DSL_STAGE_KEY)
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    if is_dsl {
+    if agent.dsl_stage {
         if let Some(command) = prepared.done_check.clone() {
             done_check = Some(crate::executor::dsl_done::dsl_done_check(
                 crate::executor::dsl_done::DslDoneParams {
@@ -607,7 +602,6 @@ mod tests {
                 "retained-chat".into(),
                 fixture._sandbox.path().to_path_buf(),
                 ModelURI::parse(spec).unwrap(),
-                "helpful".into(),
             )));
         let (shutdown, _) = tokio::sync::watch::channel(false);
         let registry = Arc::new(RunRegistry::new(shutdown));

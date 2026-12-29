@@ -62,5 +62,7 @@ impl super::Gremlin {
 
 pub(super) fn load(store: &dyn StateStore) -> Result<StaticDefinition, DefinitionSnapshotError> {
     let bytes = read(store).map_err(DefinitionSnapshotError::Read)?;
-    StaticDefinition::deserialize_owned(&bytes).map_err(DefinitionSnapshotError::Parse)
+    StaticDefinition::from_expanded_bytes(&bytes).map_err(|error| {
+        DefinitionSnapshotError::Parse(DefinitionError::Message(error.to_string()))
+    })
 }

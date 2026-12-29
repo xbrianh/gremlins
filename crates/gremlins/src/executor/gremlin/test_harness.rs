@@ -168,7 +168,6 @@ impl GremlinBuilder {
                 std::mem::take(&mut self.stages),
                 self.land.take(),
                 vec![],
-                serde_json::Value::Null,
                 None,
             )
         })

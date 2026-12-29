@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use indexmap::IndexMap;
 
-use super::key_referenced_in_text;
+use super::{validate_stage_keys, StageOptions};
 use crate::builders::artifacts::{InterpolationValue, OutputTarget};
 use crate::definition::r#static::error::StageError;
 use crate::definition::r#static::loader::{self, StageEntry, StageNode};
@@ -14,7 +14,6 @@ use crate::definition::r#static::StaticDefinition;
 use crate::model_uri::ModelURI;
 use crate::schemas::bootstrap::{Bootstrap, InputSource, InputSources};
 use crate::schemas::error::SchemaError;
-use crate::stage_spec::constants::FRAMEWORK_KEYS;
 use crate::stage_spec::node::StageSpec;
 
 // ---------------------------------------------------------------------------
@@ -280,85 +279,20 @@ impl LandBuilder {
             options.insert("cmds".to_string(), serde_json::json!(cmds));
         }
 
-        for key in options.keys() {
-            if FRAMEWORK_KEYS.contains(key.as_str()) {
-                return Err(SchemaError::Stage {
-                    name: name.clone(),
-                    msg: format!(
-                        "option key {key:?} collides with framework substitution variable"
-                    ),
-                });
-            }
-        }
-
-        // --- Collision check: keys in both outputs: and interpolation: ---
-        {
-            let output_keys: HashSet<String> = self
-                .outputs_map
-                .keys()
-                .filter(|k| !k.contains('{'))
-                .map(|k| k.strip_suffix('?').unwrap_or(k).to_string())
-                .collect();
-            for interp_key in self.interpolation_map.keys() {
-                if interp_key.contains('{') {
-                    continue;
-                }
-                if output_keys.contains(interp_key.as_str()) {
-                    return Err(SchemaError::Stage {
-                        name: name.clone(),
-                        msg: format!(
-                            "key {interp_key:?} declared in both outputs: and interpolation: — a stage cannot both produce and consume the same key"
-                        ),
-                    });
-                }
-            }
-        }
-
-        // --- Unused-key check ---
-        {
-            // Collect all text from land_cmds and clean_cmds
-            let mut text = String::new();
-            for cmd in &self.land_cmds {
-                text.push_str(cmd);
-                text.push('\n');
-            }
-            for cmd in &self.clean_cmds {
-                text.push_str(cmd);
-                text.push('\n');
-            }
-
-            // Check interpolation keys
-            for key in self.interpolation_map.keys() {
-                if key.contains('{') {
-                    continue;
-                }
-                if !key_referenced_in_text(key, &text) {
-                    return Err(SchemaError::Stage {
-                        name: name.clone(),
-                        msg: format!(
-                            "key {key:?} declared in interpolation: is not referenced in any prompt or command"
-                        ),
-                    });
-                }
-            }
-
-            // Check output keys
-            for key in self.outputs_map.keys() {
-                if key.contains('{') {
-                    continue;
-                }
-                let stripped = key.strip_suffix('?').unwrap_or(key);
-                if key_referenced_in_text(stripped, &text) {
-                    continue;
-                }
-                return Err(SchemaError::Stage {
-                    name: name.clone(),
-                    msg: format!(
-                        "key {key:?} declared in outputs: is not referenced in any prompt or command"
-                    ),
-                });
-            }
-        }
+        let text = self
+            .land_cmds
+            .iter()
+            .chain(&self.clean_cmds)
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("\n");
+        validate_stage_keys(
+            &name,
+            StageOptions::Exec(&options),
+            &self.interpolation_map,
+            &self.outputs_map,
+            &text,
+        )?;
 
         let clean_cmds = self.clean_cmds;
 
@@ -614,15 +548,10 @@ impl DefinitionBuilder {
             self.stages,
             self.land,
             self.clean_cmds,
-            serde_json::Value::Null,
             self.default_task_models,
         );
 
         definition.inherited_artifact_inputs = self.inherited_artifact_inputs;
-
-        // Populate expanded_json from the typed tree.
-        let expanded_json = definition.to_expanded_json();
-        definition.expanded_json = expanded_json;
 
         Ok(definition)
     }
@@ -852,42 +781,6 @@ mod tests {
     }
 
     #[test]
-    fn builder_populates_expanded_json() {
-        let def = DefinitionBuilder::new("demo", model("xai/grok-4"))
-            .stage(
-                AgentBuilder::new("plan")
-                    .prompt("write the plan to {plan}")
-                    .output("plan", output("artifact://plan.md"))
-                    .build()
-                    .unwrap(),
-            )
-            .stage(
-                ExecBuilder::new("run")
-                    .cmd("cat {plan}")
-                    .interpolate("plan", content("artifact://plan.md"))
-                    .build()
-                    .unwrap(),
-            )
-            .build()
-            .unwrap();
-
-        // expanded_json must be populated, not Null.
-        assert!(
-            !def.expanded_json.is_null(),
-            "expanded_json must be populated by the builder"
-        );
-
-        // It must be a JSON object.
-        let mapping = def.expanded_json.as_object().unwrap();
-
-        // It must contain the stages.
-        let stages = mapping.get("stages").unwrap().as_array().unwrap();
-        assert_eq!(stages.len(), 2);
-    }
-
-    // ---- Per-stage builder validation tests ----
-
-    #[test]
     fn agent_builder_rejects_content_question_before_paren() {
         let err = AgentBuilder::new("test")
             .prompt("hi")
@@ -903,20 +796,6 @@ mod tests {
     }
 
     #[test]
-    fn agent_builder_rejects_framework_option_key() {
-        let err = AgentBuilder::new("test")
-            .prompt("hi")
-            .option("cwd", "/tmp")
-            .build()
-            .unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("collides with framework substitution variable"),
-            "{err}"
-        );
-    }
-
-    #[test]
     fn exec_builder_rejects_content_question_before_paren() {
         let err = ExecBuilder::new("test")
             .cmd("echo hi")
@@ -929,22 +808,6 @@ mod tests {
             .build()
             .unwrap_err();
         assert!(err.to_string().contains("content?(...)"), "{err}");
-    }
-
-    #[test]
-    fn exec_builder_rejects_framework_option_key() {
-        for key in ["name", "model", "cwd"] {
-            let err = ExecBuilder::new("test")
-                .cmd("echo hi")
-                .option(key, "x")
-                .build()
-                .unwrap_err();
-            assert!(
-                err.to_string()
-                    .contains("collides with framework substitution variable"),
-                "{key}: {err}"
-            );
-        }
     }
 
     #[test]
@@ -1015,20 +878,6 @@ mod tests {
     }
 
     #[test]
-    fn land_builder_rejects_framework_option_key() {
-        let err = LandBuilder::new()
-            .land_cmd("echo hi")
-            .option("cwd", "/tmp")
-            .build()
-            .unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("collides with framework substitution variable"),
-            "{err}"
-        );
-    }
-
-    #[test]
     fn land_builder_rejects_content_question_before_paren() {
         let err = LandBuilder::new()
             .land_cmd("echo hi")
@@ -1041,58 +890,6 @@ mod tests {
             .build()
             .unwrap_err();
         assert!(err.to_string().contains("content?(...)"), "{err}");
-    }
-
-    // --- LandBuilder stage-key validation ---
-
-    #[test]
-    fn land_builder_unused_output_key_error() {
-        let err = LandBuilder::new()
-            .land_cmd("cat {foo}")
-            .output("foo", output("artifact://foo.txt"))
-            .output("unused", output("artifact://unused.txt"))
-            .build()
-            .unwrap_err();
-        assert!(err.to_string().contains("unused"), "{err}");
-        assert!(err.to_string().contains("outputs:"), "{err}");
-    }
-
-    #[test]
-    fn land_builder_unused_interpolation_key_error() {
-        let err = LandBuilder::new()
-            .land_cmd("cat {foo}")
-            .interpolate(
-                "foo",
-                crate::builders::artifacts::InterpolationValue::from(
-                    "content(\"artifact://foo.txt\")",
-                ),
-            )
-            .interpolate(
-                "unused",
-                crate::builders::artifacts::InterpolationValue::from(
-                    "content(\"artifact://unused.txt\")",
-                ),
-            )
-            .build()
-            .unwrap_err();
-        assert!(err.to_string().contains("unused"), "{err}");
-        assert!(err.to_string().contains("interpolation:"), "{err}");
-    }
-
-    #[test]
-    fn land_builder_optional_output_collides_with_interp() {
-        let err = LandBuilder::new()
-            .land_cmd("cat {shared}")
-            .output("shared?", output("artifact://shared.txt"))
-            .interpolate(
-                "shared",
-                crate::builders::artifacts::InterpolationValue::from(
-                    "content(\"artifact://shared.txt\")",
-                ),
-            )
-            .build()
-            .unwrap_err();
-        assert!(err.to_string().contains("both outputs:"), "{err}");
     }
 
     #[test]
@@ -1120,23 +917,6 @@ mod tests {
             .output("clean_out", output("artifact://clean-out.txt"))
             .build()
             .unwrap();
-    }
-
-    #[test]
-    fn land_builder_truly_unused_key_still_errors() {
-        // A key that is in neither land_cmds nor clean_cmds must still error.
-        let err = LandBuilder::new()
-            .land_cmd("echo hi")
-            .clean_cmd("echo bye")
-            .interpolate(
-                "unused",
-                crate::builders::artifacts::InterpolationValue::from(
-                    "content(\"artifact://unused.txt\")",
-                ),
-            )
-            .build()
-            .unwrap_err();
-        assert!(err.to_string().contains("unused"), "{err}");
     }
 
     #[test]

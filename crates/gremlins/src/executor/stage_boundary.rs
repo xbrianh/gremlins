@@ -174,6 +174,7 @@ mod tests {
                 interpolation_map: Default::default(),
                 outputs_map: Default::default(),
                 project_guidance: true,
+                dsl_stage: false,
                 done_check: None,
                 tool_hooks: None,
                 retained_inputs: Vec::new(),

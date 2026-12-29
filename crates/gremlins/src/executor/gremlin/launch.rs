@@ -70,46 +70,30 @@ impl Gremlin {
     pub(in crate::executor) fn init_chat(
         id: &str,
         default_model: &ModelURI,
-        system_prompt: &str,
+        _system_prompt: &str,
         project_root: &Path,
         env: &HashMap<String, String>,
         cfg: Arc<config::Config>,
     ) -> Result<Gremlin, String> {
         let gremlin_id = validate_gremlin_id(id).map_err(|e| format!("invalid id: {e}"))?;
-        Self::initialize_chat_worker(
-            gremlin_id,
-            default_model,
-            system_prompt,
-            project_root,
-            env,
-            cfg,
-        )
+        Self::initialize_chat_worker(gremlin_id, default_model, project_root, env, cfg)
     }
 
     fn initialize_chat_worker(
         gremlin_id: GremlinId,
         default_model: &ModelURI,
-        system_prompt: &str,
         project_root: &Path,
         env: &HashMap<String, String>,
         cfg: Arc<config::Config>,
     ) -> Result<Gremlin, String> {
         ModelClient::from_uri(default_model.clone())
             .map_err(|e| format!("invalid default model '{default_model}': {e}"))?;
-        Self::create_chat_worker(
-            gremlin_id,
-            default_model,
-            system_prompt,
-            project_root,
-            env,
-            cfg,
-        )
+        Self::create_chat_worker(gremlin_id, default_model, project_root, env, cfg)
     }
 
     fn create_chat_worker(
         gremlin_id: GremlinId,
         default_model: &ModelURI,
-        system_prompt: &str,
         project_root: &Path,
         env: &HashMap<String, String>,
         cfg: Arc<config::Config>,
@@ -152,7 +136,6 @@ impl Gremlin {
         Self::assemble_chat(
             gremlin_id,
             default_model,
-            system_prompt,
             project_root,
             env,
             cfg,
@@ -161,11 +144,9 @@ impl Gremlin {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn assemble_chat(
         gremlin_id: GremlinId,
         default_model: &ModelURI,
-        system_prompt: &str,
         project_root: PathBuf,
         env: &HashMap<String, String>,
         cfg: Arc<config::Config>,
@@ -184,7 +165,6 @@ impl Gremlin {
                 "chat".to_string(),
                 PathBuf::from("."),
                 default_model.clone(),
-                system_prompt.to_string(),
             )),
             workdir: None,
             scratchpad,
@@ -618,7 +598,6 @@ impl Gremlin {
         let worker = Self::assemble_chat(
             validate_gremlin_id(&id).unwrap(),
             &model,
-            "helpful",
             project_root.to_path_buf(),
             &env,
             cfg,
@@ -639,7 +618,6 @@ impl Gremlin {
         Self::initialize_chat_worker(
             validate_gremlin_id(id).unwrap(),
             default_model,
-            "",
             project_root,
             &HashMap::new(),
             Arc::new(config::Config::default()),

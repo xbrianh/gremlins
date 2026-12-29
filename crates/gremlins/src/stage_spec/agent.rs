@@ -12,6 +12,8 @@ pub struct Agent {
     pub prompts: Vec<String>,
     /// Already-rendered instructions delivered with these prompts, never interpolated.
     pub(crate) retained_inputs: Vec<crate::clients::conversation::RetainedContent>,
+    /// Whether this stage originated in a DSL definition.
+    pub(crate) dsl_stage: bool,
     pub options: HashMap<String, serde_json::Value>,
     pub interpolation_map: HashMap<String, String>,
     pub outputs_map: HashMap<String, String>,
@@ -43,6 +45,7 @@ mod tests {
             interpolation_map: HashMap::new(),
             outputs_map: HashMap::from([("bind-key".to_string(), "bind-val".to_string())]),
             project_guidance: true,
+            dsl_stage: false,
             done_check: None,
             tool_hooks: None,
             retained_inputs: Vec::new(),

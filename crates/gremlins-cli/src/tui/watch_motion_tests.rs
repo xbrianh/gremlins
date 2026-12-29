@@ -106,7 +106,7 @@ fn runs() -> App {
 
 fn following() -> App {
     let mut app = runs();
-    let definition = StaticDefinition::deserialize_owned(
+    let definition = StaticDefinition::from_expanded_bytes(
         &serde_json::to_vec(&serde_json::json!({
             "name": "pipeline", "default_model": "openai/true",
             "stages": [

@@ -1,15 +1,14 @@
 //! Builder for [`StageSpec::Agent`].
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use indexmap::IndexMap;
 
-use super::key_referenced_in_text;
+use super::{validate_stage_keys, StageOptions};
 use crate::builders::artifacts::{InterpolationValue, OutputTarget};
 use crate::model_uri::ModelURI;
 use crate::schemas::error::SchemaError;
 use crate::stage_spec::agent::Agent;
-use crate::stage_spec::constants::FRAMEWORK_KEYS;
 use crate::stage_spec::done_check::{DoneCheck, DoneContext, DoneVerdict};
 use crate::stage_spec::node::StageSpec;
 
@@ -40,6 +39,8 @@ pub struct AgentBuilder {
     model: Option<ModelURI>,
     task_models: Option<IndexMap<String, String>>,
     done_check: Option<DoneCheck>,
+    hooks: Option<crate::config::StageHooks>,
+    dsl_stage: bool,
 }
 
 impl AgentBuilder {
@@ -55,6 +56,8 @@ impl AgentBuilder {
             model: None,
             task_models: None,
             done_check: None,
+            hooks: None,
+            dsl_stage: false,
         }
     }
 
@@ -135,6 +138,17 @@ impl AgentBuilder {
         self
     }
 
+    pub(crate) fn dsl_stage(mut self, dsl_stage: bool) -> Self {
+        self.dsl_stage = dsl_stage;
+        self
+    }
+
+    /// Attach stage tool hooks.
+    pub(crate) fn hooks(mut self, hooks: crate::config::StageHooks) -> Self {
+        self.hooks = Some(hooks);
+        self
+    }
+
     /// Attach a native async assessor of the agent's proposed `Done`.
     ///
     /// On every standalone top-level `Done`, required outputs are checked
@@ -181,94 +195,18 @@ impl AgentBuilder {
                 msg,
             })?;
 
-        for key in self.options.keys() {
-            if FRAMEWORK_KEYS.contains(key.as_str()) && key != "model" {
-                return Err(SchemaError::Stage {
-                    name: name.clone(),
-                    msg: format!(
-                        "option key {key:?} collides with framework substitution variable"
-                    ),
-                });
-            }
+        let mut text = self.prompts.join("\n");
+        if let Some(check) = self.options.get("done_check").and_then(|v| v.as_str()) {
+            text.push('\n');
+            text.push_str(check);
         }
-
-        // --- Collision check: keys in both outputs: and interpolation: ---
-        {
-            let output_keys: HashSet<String> = self
-                .outputs_map
-                .keys()
-                .filter(|k| !k.contains('{'))
-                .map(|k| k.strip_suffix('?').unwrap_or(k).to_string())
-                .collect();
-            for interp_key in self.interpolation_map.keys() {
-                if interp_key.contains('{') {
-                    continue;
-                }
-                if output_keys.contains(interp_key.as_str()) {
-                    return Err(SchemaError::Stage {
-                        name: name.clone(),
-                        msg: format!(
-                            "key {interp_key:?} declared in both outputs: and interpolation: — a stage cannot both produce and consume the same key"
-                        ),
-                    });
-                }
-            }
-        }
-
-        // --- Unused-key check ---
-        {
-            // Collect all text: prompts + cmds from options
-            let mut text = String::new();
-            for p in &self.prompts {
-                text.push_str(p);
-                text.push('\n');
-            }
-            if let Some(cmds) = self.options.get("cmds").and_then(|v| v.as_array()) {
-                for cmd in cmds {
-                    if let Some(s) = cmd.as_str() {
-                        text.push_str(s);
-                        text.push('\n');
-                    }
-                }
-            }
-
-            if let Some(check) = self.options.get("done_check").and_then(|v| v.as_str()) {
-                text.push_str(check);
-                text.push('\n');
-            }
-
-            // Check interpolation keys
-            for key in self.interpolation_map.keys() {
-                if key.contains('{') {
-                    continue;
-                }
-                if !key_referenced_in_text(key, &text) {
-                    return Err(SchemaError::Stage {
-                        name: name.clone(),
-                        msg: format!(
-                            "key {key:?} declared in interpolation: is not referenced in any prompt or command"
-                        ),
-                    });
-                }
-            }
-
-            // Check output keys
-            for key in self.outputs_map.keys() {
-                if key.contains('{') {
-                    continue;
-                }
-                let stripped = key.strip_suffix('?').unwrap_or(key);
-                if key_referenced_in_text(stripped, &text) {
-                    continue;
-                }
-                return Err(SchemaError::Stage {
-                    name: name.clone(),
-                    msg: format!(
-                        "key {key:?} declared in outputs: is not referenced in any prompt or command"
-                    ),
-                });
-            }
-        }
+        validate_stage_keys(
+            &name,
+            StageOptions::Agent(&self.options),
+            &self.interpolation_map,
+            &self.outputs_map,
+            &text,
+        )?;
 
         let stage = Agent {
             name,
@@ -277,8 +215,9 @@ impl AgentBuilder {
             interpolation_map: self.interpolation_map,
             outputs_map: self.outputs_map,
             project_guidance: true,
+            dsl_stage: self.dsl_stage,
             done_check: self.done_check,
-            tool_hooks: None,
+            tool_hooks: self.hooks,
             retained_inputs: Vec::new(),
         };
         Ok(StageSpec::Agent {
@@ -287,70 +226,5 @@ impl AgentBuilder {
             model: self.model,
             task_models: self.task_models,
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::builders::artifacts::output;
-
-    #[test]
-    fn unused_output_key_error() {
-        let err = AgentBuilder::new("test")
-            .prompt("use {foo}")
-            .output("foo", output("artifact://foo.txt"))
-            .output("unused", output("artifact://unused.txt"))
-            .build()
-            .unwrap_err();
-        assert!(err.to_string().contains("unused"), "{err}");
-        assert!(err.to_string().contains("outputs:"), "{err}");
-    }
-
-    #[test]
-    fn unused_interpolation_key_error() {
-        let err = AgentBuilder::new("test")
-            .prompt("use {foo}")
-            .interpolate(
-                "foo",
-                crate::builders::artifacts::InterpolationValue::from(
-                    "content(\"artifact://foo.txt\")",
-                ),
-            )
-            .interpolate(
-                "unused",
-                crate::builders::artifacts::InterpolationValue::from(
-                    "content(\"artifact://unused.txt\")",
-                ),
-            )
-            .build()
-            .unwrap_err();
-        assert!(err.to_string().contains("unused"), "{err}");
-        assert!(err.to_string().contains("interpolation:"), "{err}");
-    }
-
-    #[test]
-    fn optional_output_collides_with_interp() {
-        let err = AgentBuilder::new("test")
-            .prompt("use {shared}")
-            .output("shared?", output("artifact://shared.txt"))
-            .interpolate(
-                "shared",
-                crate::builders::artifacts::InterpolationValue::from(
-                    "content(\"artifact://shared.txt\")",
-                ),
-            )
-            .build()
-            .unwrap_err();
-        assert!(err.to_string().contains("both outputs:"), "{err}");
-    }
-
-    #[test]
-    fn hyphen_underscore_normalization_ok() {
-        AgentBuilder::new("test")
-            .prompt("use {child-plan}")
-            .output("child_plan", output("artifact://plan.txt"))
-            .build()
-            .unwrap();
     }
 }

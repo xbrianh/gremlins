@@ -503,7 +503,7 @@ async fn nested_native_done_check_retries_same_conversation_through_public_run()
 
 fn reload(definition: &crate::definition::StaticDefinition) -> crate::definition::StaticDefinition {
     use crate::definition::{GremlinDefinition, StaticDefinition};
-    StaticDefinition::deserialize_owned(&definition.serialize().unwrap()).unwrap()
+    StaticDefinition::from_expanded_bytes(&definition.serialize().unwrap()).unwrap()
 }
 
 fn init_gremlin(

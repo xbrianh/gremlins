@@ -54,7 +54,7 @@ fn down_moves_stage_cursor_only_while_following_and_live_records_do_not_feed_str
     app.watch_tree
         .as_mut()
         .unwrap()
-        .load(&StaticDefinition::deserialize_owned(&definition_bytes()).unwrap());
+        .load(&StaticDefinition::from_expanded_bytes(&definition_bytes()).unwrap());
     app.watch_cursor_move(1); // Down dispatches to the stage cursor.
     assert_eq!(app.watch_selection.as_deref(), Some("run"));
     assert_eq!(
@@ -105,7 +105,7 @@ fn down_moves_stage_cursor_only_while_following_and_live_records_do_not_feed_str
 }
 
 fn sequence_definition() -> StaticDefinition {
-    StaticDefinition::deserialize_owned(
+    StaticDefinition::from_expanded_bytes(
         &serde_json::to_vec(&json!({
             "name":"saved", "default_model":"openai/true", "stages":[
                 {"name":"verify-chunk", "type":"sequence", "body":[
@@ -375,7 +375,7 @@ async fn session() -> (Arc<DaemonSession>, tokio::task::JoinHandle<()>) {
 
 async fn store_results() {
     gremlins::config::init_global().unwrap();
-    let definition = StaticDefinition::deserialize_owned(&definition_bytes()).unwrap();
+    let definition = StaticDefinition::from_expanded_bytes(&definition_bytes()).unwrap();
     gremlins::store_test_support::persist_saved_watch_tree(&definition);
     GremlinView::from("gr-tree")
         .unwrap()
@@ -571,7 +571,7 @@ fn failed_tries_refresh_preserves_loaded_metadata_without_retry() {
 
 async fn failed_tries_refresh() {
     gremlins::config::init_global().unwrap();
-    let definition = StaticDefinition::deserialize_owned(
+    let definition = StaticDefinition::from_expanded_bytes(
         &serde_json::to_vec(&json!({
             "name":"saved", "default_model":"openai/true", "stages":[
                 {"name":"a", "type":"sequence", "body":[

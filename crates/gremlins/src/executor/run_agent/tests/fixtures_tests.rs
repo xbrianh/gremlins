@@ -100,15 +100,18 @@ pub(super) async fn chat_stages<'a>(
     model: &ModelURI,
     prompts: impl IntoIterator<Item = &'a str>,
 ) -> Vec<ExecutorStage> {
-    let mut chat = ChatDefinition::new(
-        "chat".into(),
-        "chat.yaml".into(),
-        model.clone(),
-        "Answer the operator.".into(),
-    );
+    let mut chat = ChatDefinition::new("chat".into(), "chat.yaml".into(), model.clone());
     let mut stages = Vec::new();
     for prompt in prompts {
-        chat.set_pending(prompt, model, "Answer the operator.", None);
+        chat.set_pending(
+            prompt,
+            model,
+            "Answer the operator.",
+            None,
+            None,
+            Vec::new(),
+        )
+        .unwrap();
         stages.push(chat.next_stage().await.unwrap());
     }
     // Execution uses the installed definition's chat-lifetime cache key.

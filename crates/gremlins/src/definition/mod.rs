@@ -1,6 +1,6 @@
 //! The `GremlinDefinition` trait — the abstraction boundary between the
-//! executor run-loop and concrete definition sources (authored Markdown
-//! `.gremlin.md`, expanded JSON, Python plugins, etc.).
+//! executor run-loop and its two implementations: [`StaticDefinition`] for
+//! authored Markdown and expanded JSON, and [`ChatDefinition`] for chat turns.
 //!
 //! This module defines the trait and the `ExecutorStage` enum the trait
 //! returns.  `StaticDefinition` is a cursor-driven implementation that owns
@@ -319,16 +319,6 @@ pub trait GremlinDefinition: Send + Sync {
     fn serialize(&self) -> Result<Vec<u8>, DefinitionError> {
         Err(DefinitionError::Message("not implemented".into()))
     }
-
-    /// Deserialize a definition from bytes.
-    ///
-    /// Stub — returns `Err(DefinitionError::Message("not implemented"))`.
-    fn deserialize(_data: &[u8]) -> Result<Box<dyn GremlinDefinition>, DefinitionError>
-    where
-        Self: Sized,
-    {
-        Err(DefinitionError::Message("not implemented".into()))
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -448,13 +438,6 @@ impl GremlinDefinition for Box<dyn GremlinDefinition> {
 
     fn serialize(&self) -> Result<Vec<u8>, DefinitionError> {
         self.as_ref().serialize()
-    }
-
-    fn deserialize(_data: &[u8]) -> Result<Box<dyn GremlinDefinition>, DefinitionError>
-    where
-        Self: Sized,
-    {
-        Err(DefinitionError::Message("not implemented".into()))
     }
 }
 
