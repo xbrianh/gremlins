@@ -1128,7 +1128,7 @@ mod tests {
         use std::io::Read;
 
         let view = GremlinView::from(id).unwrap();
-        let mut log = view.open_log().unwrap();
+        let mut log = view.open_log().unwrap().unwrap();
         let mut content = String::new();
         log.read_to_string(&mut content).unwrap();
         content

@@ -1780,15 +1780,14 @@ mod tests {
         let mut gremlin = super::test_harness::log_reader(&sandbox);
         let view = GremlinView::from("gr-log-reader").unwrap();
         assert_eq!(view.id().as_str(), "gr-log-reader");
-        assert!(matches!(view.open_log(), Err(StateError::Io(error))
-            if error.kind() == std::io::ErrorKind::NotFound));
+        assert!(view.open_log().unwrap().is_none());
         let mut writer = AppendSlot::RUN_LOG
             .append(gremlin.state.as_ref())
             .await
             .unwrap();
         writer.write(b"first\nsecond\n").await.unwrap();
         writer.flush().await.unwrap();
-        let mut reader = view.open_log().unwrap();
+        let mut reader = view.open_log().unwrap().unwrap();
         let mut text = String::new();
         reader.read_to_string(&mut text).unwrap();
         assert_eq!(text, "first\nsecond\n");

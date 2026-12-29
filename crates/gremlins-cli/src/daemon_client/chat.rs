@@ -3,7 +3,7 @@ use super::{line_follower::LineFollower, ChatContext, Execution};
 use super::{transport::SessionTransport, ChatEvent, SessionEvent};
 use gremlins::{
     events::{EventKind, LogLevel},
-    executor::{gremlin::GremlinView, state::contracts::StateError},
+    executor::gremlin::GremlinView,
     log_record::LogRecord,
     StreamReader,
 };
@@ -230,19 +230,18 @@ impl ChatReader {
 async fn follow_log(run: String, events: mpsc::Sender<SessionEvent>) {
     const INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
     let mut follower: Option<LineFollower<StreamReader>> = None;
-    let mut warned = false;
     loop {
         let read_run = run.clone();
         let result = tokio::task::spawn_blocking(move || {
             if follower.is_none() {
                 // The reserved run and its log may not exist until enqueue runs.
-                if let Ok(gremlin) = GremlinView::from(read_run.as_str()) {
-                    match gremlin.open_log() {
-                        Ok(blob) => follower = Some(LineFollower::new(blob)),
-                        Err(StateError::Io(error))
-                            if error.kind() == std::io::ErrorKind::NotFound => {}
+                match GremlinView::persisted(&read_run) {
+                    Ok(Some(view)) => match view.open_log() {
+                        Ok(blob) => follower = blob.map(LineFollower::new),
                         Err(error) => return (follower, Vec::new(), Err(error.to_string())),
-                    }
+                    },
+                    Ok(None) => {}
+                    Err(error) => return (follower, Vec::new(), Err(error.to_string())),
                 }
             }
             let mut records = Vec::new();
@@ -294,17 +293,14 @@ async fn follow_log(run: String, events: mpsc::Sender<SessionEvent>) {
         }
         match outcome {
             Ok(Some(more)) => {
-                warned = false;
                 if more {
                     continue;
                 }
             }
             Ok(None) => {}
             Err(error) => {
-                if !warned {
-                    log::warn!("chat log {}: {}", run, error);
-                }
-                warned = true;
+                log::warn!("chat log {}: {}", run, error);
+                return;
             }
         }
         tokio::time::sleep(INTERVAL).await;

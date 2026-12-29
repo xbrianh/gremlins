@@ -72,7 +72,7 @@ impl RegisteredObservation {
 
 impl GremlinView<Result<GremlinStatus, RunError>> {
     /// Resolve persisted existence independently of status validity.
-    pub(crate) fn persisted(id: &str) -> Result<Option<Self>, RunError> {
+    pub fn persisted(id: &str) -> Result<Option<Self>, RunError> {
         let id = validate_gremlin_id(id).map_err(RunError::Message)?;
         let Some(store) = super::discovery::optional(id.as_str())? else {
             return Ok(None);
@@ -97,17 +97,18 @@ impl<S> GremlinView<S> {
         &self.id
     }
 
-    /// Open the live, seekable run log. A run that has not logged returns NotFound;
-    /// a removed run returns a run-state error instead.
-    pub fn open_log(&self) -> Result<StreamReader, StateError> {
+    /// Open the live, seekable run log, or return `None` before its first write.
+    /// A removed run returns a run-state error instead.
+    pub fn open_log(&self) -> Result<Option<StreamReader>, StateError> {
         match AppendSlot::RUN_LOG.reader(self.store.clone()) {
-            Err(StateError::Io(error))
-                if error.kind() == std::io::ErrorKind::NotFound
-                    && !state::checkpoint_entry_present(self.store.as_ref()) =>
-            {
-                Err(StateError::Other("run state no longer exists".into()))
+            Err(StateError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                if state::checkpoint_entry_present(self.store.as_ref()) {
+                    Ok(None)
+                } else {
+                    Err(StateError::Other("run state no longer exists".into()))
+                }
             }
-            result => result,
+            result => result.map(Some),
         }
     }
 

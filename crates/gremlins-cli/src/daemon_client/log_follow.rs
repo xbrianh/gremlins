@@ -1,16 +1,17 @@
 use super::LineFollower;
 use gremlins::events::CorrId;
-use gremlins::executor::{gremlin::GremlinView, state::contracts::StateError};
+use gremlins::executor::gremlin::GremlinView;
 use gremlins::{log_record::LogRecord, StreamReader};
 use std::{
     collections::VecDeque,
-    io,
     str::FromStr,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
 };
+
+const WATCH_RECORD_BUDGET: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
@@ -116,16 +117,13 @@ pub struct LogFollow {
     record_admission: fn(&LogRecord) -> bool,
     watch: Option<fn(&[String], usize) -> bool>,
     cancelled: Arc<AtomicBool>,
-    #[cfg(test)]
-    retry_gate: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
 }
 
 /// A compact chronological seed. Adjacent agent deltas carry no independent
 /// display state: retain their text, not one JSON envelope per token. Retain at
 /// most the pane plus its oldest-fragment safety row within each text run.
 ///
-/// A logical line itself is deliberately not byte-truncated: Watch has always
-/// displayed unwrapped logical lines, and truncating one would change output.
+/// Logical lines are retained whole, without byte truncation.
 struct WatchHistory {
     records: VecDeque<HistoryRecord>,
     rows: usize,
@@ -269,6 +267,30 @@ fn admit_all(_: &LogRecord) -> bool {
     true
 }
 
+#[derive(Default)]
+struct HistoryProbe {
+    admitted_bytes: usize,
+    next_probe: usize,
+    previous_shape: (usize, usize),
+}
+
+impl HistoryProbe {
+    fn admit(&mut self, bytes: usize) {
+        self.admitted_bytes = self.admitted_bytes.saturating_add(bytes);
+    }
+
+    fn ready(&mut self, history: &WatchHistory) -> bool {
+        let shape = (history.visible_rows, history.formatter_states);
+        // Probe row/boundary progress immediately, and byte-only growth geometrically.
+        if shape == self.previous_shape && self.admitted_bytes < self.next_probe {
+            return false;
+        }
+        self.previous_shape = shape;
+        self.next_probe = self.admitted_bytes.saturating_mul(2);
+        true
+    }
+}
+
 impl LogFollow {
     pub fn start(
         id: &str,
@@ -277,8 +299,7 @@ impl LogFollow {
         filter: Option<&str>,
     ) -> Result<(Self, Vec<String>), String> {
         let filter = LogFilter::parse(id, filter)?;
-        let gremlin = GremlinView::from(id)
-            .map_err(|_| format!("unknown gremlin {id:?} — use `gremlins ls` to list gremlins"))?;
+        let gremlin = Self::open_run(id)?;
         let mut follow = Self {
             gremlin,
             follower: None,
@@ -289,8 +310,6 @@ impl LogFollow {
             record_admission: admit_all,
             watch: None,
             cancelled: Arc::default(),
-            #[cfg(test)]
-            retry_gate: None,
         };
         let lines = follow.open()?;
         Ok((follow, lines))
@@ -309,8 +328,7 @@ impl LogFollow {
         cancelled: Arc<AtomicBool>,
     ) -> Result<(Self, Vec<String>), String> {
         let filter = LogFilter::typed(id, filter, exact_run)?;
-        let gremlin = GremlinView::from(id)
-            .map_err(|_| format!("unknown gremlin {id:?} — use `gremlins ls` to list gremlins"))?;
+        let gremlin = Self::open_run(id)?;
         let mut follow = Self {
             gremlin,
             follower: None,
@@ -321,8 +339,6 @@ impl LogFollow {
             record_admission: predicate,
             watch: Some(enough),
             cancelled,
-            #[cfg(test)]
-            retry_gate: None,
         };
         let lines = follow.open()?;
         Ok((follow, lines))
@@ -339,97 +355,112 @@ impl LogFollow {
         );
     }
 
+    fn open_run(id: &str) -> Result<GremlinView, String> {
+        GremlinView::from(id).map_err(|error| error.to_string())
+    }
+
     fn open(&mut self) -> Result<Vec<String>, String> {
         match self.gremlin.open_log() {
-            Ok(blob) if self.watch.is_some() => {
-                let height = self.tail.unwrap_or_default();
-                let enough = self.watch.expect("Watch callback");
-                let mut history = WatchHistory::new(height);
-                let mut admitted_bytes = 0usize;
-                let mut next_probe = 0usize;
-                let mut previous_shape = (0, 0);
-                let follower = LineFollower::watch_tail(
-                    blob,
-                    1024 * 1024,
-                    || self.cancelled.load(Ordering::Relaxed),
-                    |records| {
-                        if height == 0 {
-                            return true;
-                        }
-                        let mut changed = false;
-                        for raw in records {
-                            if let Ok(record) = LogRecord::decode(raw) {
-                                if self.filter.admits(&record) && (self.record_admission)(&record) {
-                                    admitted_bytes = admitted_bytes.saturating_add(raw.len());
-                                    history.prepend(record);
-                                    changed = true;
-                                }
-                            }
-                        }
-                        let shape = (history.visible_rows, history.formatter_states);
-                        // Probe row/boundary progress immediately, but don't replay
-                        // a growing newline-free line after every source block.
-                        if !changed || (shape == previous_shape && admitted_bytes < next_probe) {
-                            return false;
-                        }
-                        previous_shape = shape;
-                        next_probe = admitted_bytes.saturating_mul(2);
-                        enough(&history.lines(), height)
-                    },
-                )
-                .map_err(|error| error.to_string())?;
-                let lines = history.lines();
-                self.follower = Some(follower);
-                Ok(lines)
-            }
-            Ok(blob) => {
-                // Rendered tails cannot use raw-record counts: one record can
-                // produce many lines or none. Scan once, retaining only the tail.
-                let tail = self.tail;
-                let mut lines = VecDeque::new();
-                let follower = LineFollower::scan(blob, |record| {
-                    // Still scan to EOF so subsequent ticks see only new records.
-                    if tail == Some(0) {
-                        return;
-                    }
-                    self.emit(&record, |line| {
-                        if tail == Some(lines.len()) {
-                            lines.pop_front();
-                        }
-                        lines.push_back(line);
-                    });
-                })
-                .map_err(|error| error.to_string())?;
-                self.follower = Some(follower);
-                Ok(lines.into_iter().collect())
-            }
-            Err(StateError::Io(error)) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+            Ok(Some(blob)) if self.watch.is_some() => self.open_watch(blob),
+            Ok(Some(blob)) => self.open_tail(blob),
+            Ok(None) => Ok(Vec::new()),
             Err(error) => Err(error.to_string()),
         }
     }
 
+    fn open_watch(&mut self, blob: StreamReader) -> Result<Vec<String>, String> {
+        let height = self.tail.unwrap_or_default();
+        let enough = self.watch.expect("Watch callback");
+        let mut history = WatchHistory::new(height);
+        let mut probe = HistoryProbe::default();
+        let follower = LineFollower::watch_tail(
+            blob,
+            WATCH_RECORD_BUDGET,
+            || self.cancelled.load(Ordering::Relaxed),
+            |records| {
+                if height == 0 {
+                    return true;
+                }
+                let mut changed = false;
+                for raw in records {
+                    if let Ok(record) = LogRecord::decode(raw) {
+                        if self.filter.admits(&record) && (self.record_admission)(&record) {
+                            probe.admit(raw.len());
+                            history.prepend(record);
+                            changed = true;
+                        }
+                    }
+                }
+                changed && probe.ready(&history) && enough(&history.lines(), height)
+            },
+        )
+        .map_err(|error| error.to_string())?;
+        let lines = history.lines();
+        self.follower = Some(follower);
+        Ok(lines)
+    }
+
+    fn open_tail(&mut self, blob: StreamReader) -> Result<Vec<String>, String> {
+        // Rendered tails cannot use raw-record counts: one record can
+        // produce many lines or none. Scan once, retaining only the tail.
+        let tail = self.tail;
+        let mut lines = VecDeque::new();
+        let follower = LineFollower::scan(blob, |record| {
+            // Still scan to EOF so subsequent ticks see only new records.
+            if tail == Some(0) {
+                return;
+            }
+            self.emit(&record, |line| {
+                if tail == Some(lines.len()) {
+                    lines.pop_front();
+                }
+                lines.push_back(line);
+            });
+        })
+        .map_err(|error| error.to_string())?;
+        self.follower = Some(follower);
+        Ok(lines.into_iter().collect())
+    }
+
+    fn open_new(&mut self) -> Result<Vec<String>, String> {
+        let Some(blob) = self.gremlin.open_log().map_err(|error| error.to_string())? else {
+            return Ok(Vec::new());
+        };
+        let mut lines = Vec::new();
+        let follower = if self.watch.is_some() {
+            LineFollower::watch_scan(
+                blob,
+                WATCH_RECORD_BUDGET,
+                || self.cancelled.load(Ordering::Relaxed),
+                |raw| self.emit(&raw, |line| lines.push(line)),
+            )
+            .map_err(|error| error.to_string())?
+        } else {
+            let mut follower = LineFollower::new(blob);
+            for raw in follower.read_new().map_err(|error| error.to_string())? {
+                self.emit(&raw, |line| lines.push(line));
+            }
+            follower
+        };
+        self.follower = Some(follower);
+        Ok(lines)
+    }
+
     /// Called only on Watch's blocking worker when its log was initially absent.
-    pub fn retry_watch(mut self) -> Result<(Self, Vec<String>), String> {
+    pub fn retry_watch(self) -> Result<(Self, Vec<String>), String> {
+        self.retry_watch_with(Self::open_new)
+    }
+
+    fn retry_watch_with(
+        mut self,
+        open: impl FnOnce(&mut Self) -> Result<Vec<String>, String>,
+    ) -> Result<(Self, Vec<String>), String> {
         let done = self.gremlin.is_finished();
-        let lines = self.open()?;
-        #[cfg(test)]
-        if let Some((entered, release)) = self.retry_gate.take() {
-            entered.send(()).unwrap();
-            release.recv().unwrap();
-        }
+        let lines = open(&mut self)?;
         if !self.has_reader() && done {
             self.ended = true;
         }
         Ok((self, lines))
-    }
-
-    #[cfg(test)]
-    pub fn gate_retry_for_test(
-        &mut self,
-        entered: std::sync::mpsc::Sender<()>,
-        release: std::sync::mpsc::Receiver<()>,
-    ) {
-        self.retry_gate = Some((entered, release));
     }
 
     pub fn is_ended(&self) -> bool {
@@ -461,7 +492,7 @@ impl LogFollow {
                 })
                 .map_err(|error| error.to_string())
         } else {
-            self.open()
+            self.open_new()
         };
         let lines = match result {
             Ok(lines) => lines,
@@ -884,7 +915,7 @@ mod tests {
         .unwrap();
         let id = gremlin.id().to_string();
         let fixture = capture_run_replay_log(&gremlin);
-        let (mut follow, initial) = LogFollow::start(&id, None, Format::Text, None).unwrap();
+        let (mut follow, initial) = LogFollow::start(&id, Some(1), Format::Text, None).unwrap();
         assert!(initial.is_empty());
         assert_eq!(follow.id(), id);
         assert_eq!(
@@ -1169,7 +1200,7 @@ mod tests {
     fn watch_retry_completion_race_reads_final_output() {
         in_sandbox("watch_retry_completion_race_reads_final_output", || {
             let fixture = seed_replay_log("P");
-            let (mut follow, _) = LogFollow::start_watch_cancellable(
+            let (follow, _) = LogFollow::start_watch_cancellable(
                 "P",
                 1,
                 None,
@@ -1179,22 +1210,24 @@ mod tests {
                 Arc::default(),
             )
             .unwrap();
-            let (entered, opening) = std::sync::mpsc::channel();
-            let (release, wait) = std::sync::mpsc::channel();
-            follow.gate_retry_for_test(entered, wait);
-            let worker = std::thread::spawn(move || follow.retry_watch().unwrap());
-            opening.recv().unwrap();
             let record = correlated_log("P", "a", "final output");
-            fixture.write(format!("{record}\n").as_bytes());
-            fixture.finish();
-            release.send(()).unwrap();
-            let (follow, lines) = worker.join().unwrap();
+            let (follow, lines) = follow
+                .retry_watch_with(|follow| {
+                    let opened = follow.open_new();
+                    fixture.write(format!("{record}\n").as_bytes());
+                    fixture.finish();
+                    opened
+                })
+                .unwrap();
             assert!(lines.is_empty());
-            assert!(!follow.is_ended() && !follow.has_reader());
+            assert!(!follow.has_reader());
+            assert!(!follow.is_ended());
             let (mut follow, lines) = follow.retry_watch().unwrap();
             assert_eq!(lines, vec![record]);
             assert!(follow.has_reader());
-            assert!(matches!(follow.tick().end, Some(End::Finished(_))));
+            let tick = follow.tick();
+            assert!(tick.lines.is_empty());
+            assert!(matches!(tick.end, Some(End::Finished(_))));
         });
     }
 

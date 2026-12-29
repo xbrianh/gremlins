@@ -136,7 +136,11 @@ async fn race(stop: bool) {
         let count = accepted.load(Ordering::SeqCst);
         assert!(count >= 10);
         let mut log = String::new();
-        view.open_log().unwrap().read_to_string(&mut log).unwrap();
+        view.open_log()
+            .unwrap()
+            .unwrap()
+            .read_to_string(&mut log)
+            .unwrap();
         let lines: Vec<_> = log
             .lines()
             .map(|line| crate::log_record::LogRecord::decode(line).unwrap())

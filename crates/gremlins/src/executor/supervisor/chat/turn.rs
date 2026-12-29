@@ -743,7 +743,7 @@ mod tests {
         assert!(second.cancel.is_cancelled());
         assert!(!registry.contains_run(&second.id).await);
         let mut bytes = Vec::new();
-        std::io::Read::read_to_end(&mut view.open_log().unwrap(), &mut bytes).unwrap();
+        std::io::Read::read_to_end(&mut view.open_log().unwrap().unwrap(), &mut bytes).unwrap();
         let records: Vec<crate::log_record::LogRecord> = bytes
             .split(|byte| *byte == b'\n')
             .filter(|line| !line.is_empty())

@@ -131,7 +131,9 @@ fn scan_watch_records(
     tree: &mut super::stage_tree::StageTree,
     scope: ScanScope,
 ) -> Result<(), String> {
-    let blob = view.open_log().map_err(|error| error.to_string())?;
+    let Some(blob) = view.open_log().map_err(|error| error.to_string())? else {
+        return Ok(());
+    };
     let run = view.id().to_string();
     let mut result = Ok(());
     tree.batch_executions(|tree| {

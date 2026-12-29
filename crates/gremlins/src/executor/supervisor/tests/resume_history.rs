@@ -15,7 +15,11 @@ use std::io::Read;
 fn log_text(id: &str) -> String {
     let view = GremlinView::from(id).unwrap();
     let mut text = String::new();
-    view.open_log().unwrap().read_to_string(&mut text).unwrap();
+    view.open_log()
+        .unwrap()
+        .unwrap()
+        .read_to_string(&mut text)
+        .unwrap();
     text
 }
 

@@ -1134,21 +1134,15 @@ mod tests {
                     watch.sender = Some(tx);
                     let follow = watch.follow.as_mut().unwrap();
                     assert!(!follow.has_reader() && !follow.is_ended());
-                    let (entered, opening) = std::sync::mpsc::channel();
-                    let (release, wait) = std::sync::mpsc::channel();
-                    follow.gate_retry_for_test(entered, wait);
                     // Exercise the initiating production tick, not launch directly.
                     watch.tick(&mut live);
-                    opening.recv_timeout(Duration::from_secs(10)).unwrap();
                     assert!(watch.pending && watch.follow.is_none() && watch.is_active());
                     for _ in 0..10 {
                         watch.tick(&mut live);
                         watch.launch(|| panic!("duplicate retry"));
                     }
                     assert!(watch.pending && watch.is_active());
-                    assert!(rx.try_recv().is_err());
                     assert_rows(&mut live, &[]);
-                    release.send(()).unwrap();
                     let result = tokio::time::timeout(Duration::from_secs(10), rx.recv())
                         .await
                         .unwrap()

@@ -120,7 +120,11 @@ fn probe(id: &str, info: bool, debug: bool) -> Vec<String> {
 fn persisted(id: &str, expected: &[String]) {
     let view = GremlinView::from(id).unwrap();
     let mut text = String::new();
-    view.open_log().unwrap().read_to_string(&mut text).unwrap();
+    view.open_log()
+        .unwrap()
+        .unwrap()
+        .read_to_string(&mut text)
+        .unwrap();
     let seen: Vec<_> = text
         .lines()
         .filter_map(

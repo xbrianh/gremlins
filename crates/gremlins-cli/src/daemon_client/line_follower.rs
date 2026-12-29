@@ -9,6 +9,104 @@ pub struct LineFollower<R: Read + Seek> {
     discarding: bool,
 }
 
+struct BackwardBlocks<'a, R> {
+    source: &'a mut R,
+    start: u64,
+    block: [u8; 8192],
+}
+
+impl<'a, R: Read + Seek> BackwardBlocks<'a, R> {
+    fn new(source: &'a mut R, end: u64) -> Self {
+        Self {
+            source,
+            start: end,
+            block: [0; 8192],
+        }
+    }
+
+    fn next(&mut self) -> io::Result<Option<(&[u8], bool)>> {
+        if self.start == 0 {
+            return Ok(None);
+        }
+        let len = self.start.min(self.block.len() as u64) as usize;
+        self.start -= len as u64;
+        // Do not prefetch beyond the captured EOF.
+        self.source.seek(SeekFrom::Start(self.start))?;
+        self.source.read_exact(&mut self.block[..len])?;
+        Ok(Some((&self.block[..len], self.start == 0)))
+    }
+}
+
+struct BackwardRecords {
+    pending: Vec<u8>,
+    trailing: bool,
+    oversized: bool,
+    budget: usize,
+    partial: Vec<u8>,
+    discarding: bool,
+}
+
+impl BackwardRecords {
+    fn new(budget: usize) -> Self {
+        Self {
+            pending: Vec::new(),
+            trailing: true,
+            oversized: false,
+            budget,
+            partial: Vec::new(),
+            discarding: false,
+        }
+    }
+
+    fn trailing_resolved(&self) -> bool {
+        !self.trailing || self.oversized
+    }
+
+    fn consume(&mut self, block: &[u8], beginning: bool, stop: bool) -> Vec<String> {
+        let mut lines = Vec::new();
+        for byte in block
+            .iter()
+            .rev()
+            .copied()
+            .chain(beginning.then_some(b'\n'))
+        {
+            if byte == b'\n' {
+                self.pending.reverse();
+                if self.trailing {
+                    self.partial = std::mem::take(&mut self.pending);
+                    self.discarding = self.oversized;
+                    self.trailing = false;
+                } else if !self.oversized {
+                    lines.push(String::from_utf8_lossy(&self.pending).into_owned());
+                }
+                self.pending.clear();
+                self.oversized = false;
+            } else {
+                retain_byte(&mut self.pending, &mut self.oversized, self.budget, byte);
+                if self.trailing && self.oversized {
+                    self.discarding = true;
+                }
+            }
+            if stop && self.trailing_resolved() {
+                break;
+            }
+        }
+        lines
+    }
+}
+
+fn retain_byte(partial: &mut Vec<u8>, discarding: &mut bool, budget: usize, byte: u8) {
+    if *discarding {
+        return;
+    }
+    if partial.len() < budget {
+        partial.push(byte);
+    } else {
+        partial.clear();
+        *discarding = true;
+    }
+}
+
 impl<R: Read + Seek> LineFollower<R> {
     /// Start at the beginning.
     pub fn new(blob: R) -> Self {
@@ -35,66 +133,42 @@ impl<R: Read + Seek> LineFollower<R> {
         let mut follower = Self::new(blob);
         follower.pos = end;
         follower.record_budget = Some(record_budget);
-        let mut start = end;
-        let mut pending = Vec::new();
-        let mut trailing = true;
-        let mut oversized = false;
-        let mut block = [0; 8192];
+        let mut blocks = BackwardBlocks::new(follower.reader.get_mut(), end);
+        let mut records = BackwardRecords::new(record_budget);
         if cancelled() {
             return Err(io::ErrorKind::Interrupted.into());
         }
         let mut stop = enough(&[]);
-        loop {
-            if start == 0 {
+        while let Some((block, beginning)) = blocks.next()? {
+            let lines = records.consume(block, beginning, stop);
+            if stop && records.trailing_resolved() {
                 break;
-            }
-            let len = start.min(block.len() as u64) as usize;
-            start -= len as u64;
-            // Do not prefetch beyond the captured EOF.
-            let source = follower.reader.get_mut();
-            source.seek(SeekFrom::Start(start))?;
-            source.read_exact(&mut block[..len])?;
-            let mut lines = Vec::new();
-            for byte in block[..len]
-                .iter()
-                .rev()
-                .copied()
-                .chain((start == 0).then_some(b'\n'))
-            {
-                if byte == b'\n' {
-                    pending.reverse();
-                    if trailing {
-                        follower.partial = std::mem::take(&mut pending);
-                        follower.discarding = oversized;
-                        trailing = false;
-                    } else if !oversized {
-                        lines.push(String::from_utf8_lossy(&pending).into_owned());
-                    }
-                    pending.clear();
-                    oversized = false;
-                } else if !oversized {
-                    if pending.len() < record_budget {
-                        pending.push(byte);
-                    } else {
-                        pending.clear();
-                        oversized = true;
-                        if trailing {
-                            follower.discarding = true;
-                        }
-                    }
-                }
-                if stop && (!trailing || oversized) {
-                    return Ok(follower);
-                }
             }
             stop |= enough(&lines);
-            if stop && (!trailing || oversized) {
+            if stop && records.trailing_resolved() {
                 break;
             }
-            if start > 0 && cancelled() {
+            if !beginning && cancelled() {
                 return Err(io::ErrorKind::Interrupted.into());
             }
         }
+        follower.partial = records.partial;
+        follower.discarding = records.discarding;
+        Ok(follower)
+    }
+
+    /// Scan late Watch output forward through one captured EOF.
+    pub(super) fn watch_scan(
+        blob: R,
+        record_budget: usize,
+        cancelled: impl FnMut() -> bool,
+        mut visit: impl FnMut(String),
+    ) -> io::Result<Self> {
+        let mut follower = Self::new(blob);
+        follower.record_budget = Some(record_budget);
+        let end = follower.reader.seek(SeekFrom::End(0))?;
+        follower.reader.seek(SeekFrom::Start(0))?;
+        follower.read_bounded_into(end, cancelled, &mut visit)?;
         Ok(follower)
     }
 
@@ -160,12 +234,14 @@ impl<R: Read + Seek> LineFollower<R> {
     fn read_bytes_into(&mut self, limit: u64, visit: &mut impl FnMut(String)) -> io::Result<()> {
         self.reader.seek(SeekFrom::Start(self.pos))?;
         if self.record_budget.is_some() {
-            return self.read_bounded_into(limit, visit);
+            return self.read_bounded_into(limit, || false, visit);
         }
         let mut reader = self.reader.by_ref().take(limit);
         loop {
-            let count = reader.read_until(b'\n', &mut self.partial)?;
-            self.pos += count as u64;
+            let before = self.partial.len();
+            let result = reader.read_until(b'\n', &mut self.partial);
+            self.pos += (self.partial.len() - before) as u64;
+            let count = result?;
             if count == 0 {
                 break;
             }
@@ -181,10 +257,17 @@ impl<R: Read + Seek> LineFollower<R> {
     fn read_bounded_into(
         &mut self,
         mut limit: u64,
+        mut cancelled: impl FnMut() -> bool,
         visit: &mut impl FnMut(String),
     ) -> io::Result<()> {
         let mut block = [0; 8192];
-        while limit > 0 {
+        loop {
+            if cancelled() {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            if limit == 0 {
+                break;
+            }
             let len = limit.min(block.len() as u64) as usize;
             let count = self.reader.get_mut().read(&mut block[..len])?;
             if count == 0 {
@@ -206,13 +289,8 @@ impl<R: Read + Seek> LineFollower<R> {
                 }
                 self.partial.clear();
                 self.discarding = false;
-            } else if !self.discarding {
-                if self.partial.len() < budget {
-                    self.partial.push(byte);
-                } else {
-                    self.partial.clear();
-                    self.discarding = true;
-                }
+            } else {
+                retain_byte(&mut self.partial, &mut self.discarding, budget, byte);
             }
         }
     }
@@ -479,6 +557,43 @@ mod tests {
             follower.read_new().unwrap(),
             vec!["fragment".to_string(), "three".to_string()]
         );
+    }
+
+    #[test]
+    fn read_resumes_once_after_mid_line_error() {
+        struct FailingSource {
+            inner: io::Cursor<Vec<u8>>,
+            failed: bool,
+        }
+
+        impl Read for FailingSource {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.inner.position() == 3 && !self.failed {
+                    self.failed = true;
+                    return Err(io::Error::other("read failed mid-line"));
+                }
+                let len = if self.failed {
+                    buf.len()
+                } else {
+                    3.min(buf.len())
+                };
+                self.inner.read(&mut buf[..len])
+            }
+        }
+
+        impl Seek for FailingSource {
+            fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+                self.inner.seek(position)
+            }
+        }
+
+        let mut follower = LineFollower::new(FailingSource {
+            inner: io::Cursor::new(b"abcdef\n".to_vec()),
+            failed: false,
+        });
+        assert!(follower.read_new().is_err());
+        assert_eq!(follower.read_new().unwrap(), ["abcdef"]);
+        assert!(follower.read_new().unwrap().is_empty());
     }
 
     #[test]

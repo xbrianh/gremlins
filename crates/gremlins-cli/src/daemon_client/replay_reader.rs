@@ -1,13 +1,9 @@
 use super::line_follower::LineFollower;
 use gremlins::{
-    events::CorrId,
-    executor::{gremlin::GremlinView, state::contracts::StateError},
-    log_record::LogRecord,
-    StreamReader,
+    events::CorrId, executor::gremlin::GremlinView, log_record::LogRecord, StreamReader,
 };
 use std::{
     collections::{HashSet, VecDeque},
-    io,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -127,8 +123,7 @@ impl Worker {
     fn ensure_open(&mut self) -> Result<(), String> {
         if self.follower.is_none() {
             match self.gremlin.open_log() {
-                Ok(blob) => self.follower = Some(LineFollower::new(blob)),
-                Err(StateError::Io(e)) if e.kind() == io::ErrorKind::NotFound => {}
+                Ok(blob) => self.follower = blob.map(LineFollower::new),
                 Err(e) => return Err(e.to_string()),
             }
         }
