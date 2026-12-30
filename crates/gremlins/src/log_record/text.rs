@@ -289,23 +289,23 @@ mod tests {
                 Some("done: "),
             ),
             (
-                serde_json::json!({"type":"tool_result","id":"1","name":"Read","call":"file","display":{"text":"first\r\nsecond\n","keep":"start","note":null},"status":"succeeded"}),
+                serde_json::json!({"type":"tool_result","duration_secs":1.5,"id":"1","name":"Read","call":"file","display":{"text":"first\r\nsecond\n","keep":"start","note":null},"status":"succeeded"}),
                 Some("◆ file: first"),
             ),
             (
-                serde_json::json!({"type":"tool_result","id":"1","name":"Read","call":"file","display":{"text":"","keep":"start","note":null},"status":"succeeded"}),
+                serde_json::json!({"type":"tool_result","duration_secs":1.5,"id":"1","name":"Read","call":"file","display":{"text":"","keep":"start","note":null},"status":"succeeded"}),
                 Some("◆ file: "),
             ),
             (
-                serde_json::json!({"type":"tool_result","id":"1","name":"Read","call":"file","display":{"text":"\nsecond","keep":"start","note":null},"status":"succeeded"}),
+                serde_json::json!({"type":"tool_result","duration_secs":1.5,"id":"1","name":"Read","call":"file","display":{"text":"\nsecond","keep":"start","note":null},"status":"succeeded"}),
                 Some("◆ file: second"),
             ),
             (
-                serde_json::json!({"type":"tool_result","id":"2","name":"Bash","call":"command","display":{"text":"first\nlast\n","keep":"end","note":null},"status":"succeeded"}),
+                serde_json::json!({"type":"tool_result","duration_secs":1.5,"id":"2","name":"Bash","call":"command","display":{"text":"first\nlast\n","keep":"end","note":null},"status":"succeeded"}),
                 Some("◆ command: last"),
             ),
             (
-                serde_json::json!({"type":"tool_result","id":"3","name":"Bash","call":"command","display":{"text":"details","keep":"end","note":"exit 2"},"status":"failed"}),
+                serde_json::json!({"type":"tool_result","duration_secs":1.5,"id":"3","name":"Bash","call":"command","display":{"text":"details","keep":"end","note":"exit 2"},"status":"failed"}),
                 Some("◆ command: exit 2"),
             ),
             (
@@ -337,7 +337,7 @@ mod tests {
                 Some("done: summary"),
             ),
             (
-                serde_json::json!({"type":"tool_result","id":"1","name":"Read","call":"file","display":{"text":"body","keep":"start","note":null},"status":"succeeded"}),
+                serde_json::json!({"type":"tool_result","duration_secs":1.5,"id":"1","name":"Read","call":"file","display":{"text":"body","keep":"start","note":null},"status":"succeeded"}),
                 Some("◆ file: body"),
             ),
             (

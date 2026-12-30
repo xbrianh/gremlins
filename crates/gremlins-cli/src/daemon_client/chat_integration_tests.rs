@@ -191,7 +191,7 @@ scenario!(
             expected.push(event.clone());
             records.push(record("reserved", "one", event));
         }
-        let tool = json!({"type":"tool_result", "id":"call-1", "name":"bash", "call":"echo finished", "display":{"text":"finished","keep":"start","note":null}, "status":"succeeded"});
+        let tool = json!({"type":"tool_result","duration_secs":1.5, "id":"call-1", "name":"bash", "call":"echo finished", "display":{"text":"finished","keep":"start","note":null}, "status":"succeeded"});
         // Use the event's public representation to keep this fixture realistic.
         let tool: EventKind = serde_json::from_value(tool).unwrap();
         let tool = serde_json::to_value(tool).unwrap();

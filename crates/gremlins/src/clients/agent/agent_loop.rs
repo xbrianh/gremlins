@@ -579,6 +579,12 @@ impl LoopState {
                 let invocation = &invocation;
                 let sem = sem.clone();
                 async move {
+                    let permit = if j.over_cap.is_none() {
+                        Some(sem.acquire_owned().await)
+                    } else {
+                        None
+                    };
+                    let started = Instant::now();
                     let outcome = if let Some(msg) = &j.over_cap {
                         ToolOutcome {
                             text: msg.clone(),
@@ -587,11 +593,12 @@ impl LoopState {
                             retained_content: None,
                         }
                     } else {
-                        let _permit = sem.acquire_owned().await;
                         ctx.emit_output(&j.id, &j.name, &j.call, "").await;
                         tools::invoke_with_conversation(&j.id, &j.name, ctx, &j.args, invocation)
                             .await?
                     };
+                    let duration_secs = started.elapsed().as_secs_f64();
+                    drop(permit);
                     route
                         .emit_started(EventKind::ToolResult {
                             id: format!("{}{}", ctx.id_prefix, j.id),
@@ -599,6 +606,7 @@ impl LoopState {
                             call: j.call.clone(),
                             display: outcome.display.clone(),
                             status: outcome.status,
+                            duration_secs,
                         })
                         .await;
                     Ok::<_, ClientError>((index, outcome))
@@ -2622,6 +2630,28 @@ mod tests {
         let result = LoopFixture::new().run("hi", [turn]).await;
         assert_text(&result, if text.is_empty() { summary } else { text });
         assert_summary(&result, summary);
+    }
+
+    #[tokio::test]
+    async fn loop_tool_result_duration_covers_handler_execution() {
+        let run_id = "loop_tool_result_duration_covers_handler_execution";
+        let mut fixture = LoopFixture::new().identified(run_id);
+        let (_sub, mut bus_rx) = subscribe_run(run_id);
+        fixture
+            .finish_tools("wait briefly", [bash_call("sleep", "sleep 0.1")], "waited")
+            .await;
+
+        let events = drain_kinds(&mut bus_rx);
+        let duration_secs = events
+            .iter()
+            .find_map(|event| match event {
+                EventKind::ToolResult {
+                    id, duration_secs, ..
+                } if id == "sleep" => Some(*duration_secs),
+                _ => None,
+            })
+            .expect("sleeping tool reports its duration");
+        assert!(duration_secs >= 0.1, "reported duration: {duration_secs}s");
     }
 
     #[tokio::test]

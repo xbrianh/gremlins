@@ -124,7 +124,7 @@ impl Harness {
             owner,
             None,
             None,
-            json!({"type":"tool_result",
+            json!({"type":"tool_result","duration_secs":0.0,
             "id":id,"name":name,"call":call,"status":status,
             "display":{"text":display.0,"keep":"start","note":display.1}}),
         );
@@ -335,7 +335,7 @@ fn nested_task_is_one_activity_entry_and_grandchild_events_are_ignored() {
             chunk("reasoning_chunk", "grandchild reasoning"),
             complete(),
             json!({"type":"tool_output_chunk","id":"hidden","name":"Bash","call":"Bash(hidden)","text":"hidden output"}),
-            json!({"type":"tool_result","id":"hidden","name":"Bash","call":"Bash(hidden)",
+            json!({"type":"tool_result","duration_secs":0.0,"id":"hidden","name":"Bash","call":"Bash(hidden)",
                 "display":{"text":"hidden result","keep":"start","note":null},"status":ToolStatus::Failed}),
         ] {
             h.emit(&grandchild, Some("Implement"), Some("hidden-model"), event);

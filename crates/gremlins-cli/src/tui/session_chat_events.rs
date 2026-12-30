@@ -233,7 +233,7 @@ pub(super) fn apply_session_chat_event<B: ratatui::backend::Backend>(
                 if parent_event {
                     reasoning.tool_output(&id, &name, at);
                 }
-                transcript.push_tool_output_chunk(&id, &call, &text);
+                transcript.push_tool_output_chunk(&id, &call, &text, at);
             });
         }
         gremlins::events::EventKind::ToolResult {
@@ -242,6 +242,7 @@ pub(super) fn apply_session_chat_event<B: ratatui::backend::Backend>(
             call,
             display,
             status,
+            duration_secs,
             ..
         } => {
             log::debug!("ToolResult id={id} display_len={}", display.text.len());
@@ -249,7 +250,7 @@ pub(super) fn apply_session_chat_event<B: ratatui::backend::Backend>(
                 if parent_event {
                     reasoning.tool_result(&id, at);
                 }
-                transcript.settle_tool_result(&id, &call, &display, status);
+                transcript.settle_tool_result(&id, &call, &display, status, duration_secs);
             });
         }
         gremlins::events::EventKind::TurnComplete {

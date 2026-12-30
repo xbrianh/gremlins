@@ -3253,6 +3253,7 @@ mod tests {
                     "t1",
                     "Bash(command=\"live\")",
                     &format!("tool live {i}\n"),
+                    chrono::Utc::now(),
                 );
             });
         }
@@ -3560,7 +3561,12 @@ mod tests {
             reasoning.start(chrono::Utc::now());
             reasoning.reasoning("thinking\n", chrono::Utc::now());
             reasoning.flush();
-            transcript.push_tool_output_chunk("t1", "Bash(command=\"run\")", "running a tool\n");
+            transcript.push_tool_output_chunk(
+                "t1",
+                "Bash(command=\"run\")",
+                "running a tool\n",
+                chrono::Utc::now(),
+            );
             transcript.push_response("answer");
         });
 
@@ -4012,6 +4018,7 @@ mod tests {
                             None,
                         ),
                         status: gremlins::events::ToolStatus::Succeeded,
+                        duration_secs: 0.0,
                     },
                 ]
                 .iter()
@@ -4779,7 +4786,7 @@ mod tests {
         for event in [
             serde_json::json!({"type": "stream_chunk"}),
             serde_json::json!({"type": "stream_chunk", "text": 7}),
-            serde_json::json!({"type": "tool_result", "id": "t1", "name": "Bash", "display":{"text":"missing call","keep":"start","note":null}, "status": "succeeded"}),
+            serde_json::json!({"type": "tool_result","duration_secs":0.0, "id": "t1", "name": "Bash", "display":{"text":"missing call","keep":"start","note":null}, "status": "succeeded"}),
             serde_json::json!({"type": "done", "text": "missing summary"}),
         ] {
             let mut record = valid.clone();
@@ -4955,7 +4962,7 @@ mod tests {
             ),
             (
                 "tool_result",
-                serde_json::json!({"type":"tool_result","id":"t1","name":"Bash","call":"Bash(echo)","display":{"text":"result","keep":"start","note":null},"status":"succeeded"}),
+                serde_json::json!({"type":"tool_result","duration_secs":0.0,"id":"t1","name":"Bash","call":"Bash(echo)","display":{"text":"result","keep":"start","note":null},"status":"succeeded"}),
                 "tool_result",
             ),
             (

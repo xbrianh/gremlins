@@ -1,11 +1,12 @@
 use super::*;
+use chrono::{DateTime, Duration, Utc};
 use gremlins::events::{CorrId, DisplayEnd};
 
 #[test]
 fn narrow_titles_keep_facts_and_activity_settles_to_the_answer_head() {
     let mut transcript = TranscriptWidget::new();
     let call = "Task(Scout: Find all callers of resolve across the entire repository)";
-    transcript.push_tool_output_chunk("launch", call, "");
+    transcript.push_tool_output_chunk("launch", call, "", DateTime::UNIX_EPOCH);
     let corr = CorrId::new().with_task("1.ab").with_launch("launch");
     let context = EventContext {
         model: Some("m".into()),
@@ -35,7 +36,8 @@ fn narrow_titles_keep_facts_and_activity_settles_to_the_answer_head() {
         assert!(transcript.apply_task_event(&corr, &context, &event));
     }
     transcript.finalize(65);
-    let ctx = crate::tui::widgets::test_support::input_ctx("", 0);
+    let mut ctx = crate::tui::widgets::test_support::input_ctx("", 0);
+    ctx.now = DateTime::UNIX_EPOCH + Duration::seconds(12);
     let area = Rect::new(0, 0, 65, transcript.desired_height(65, &ctx));
     let mut buffer = Buffer::empty(area);
     transcript.render(area, &mut buffer, &ctx);
@@ -44,7 +46,7 @@ fn narrow_titles_keep_facts_and_activity_settles_to_the_answer_head() {
     assert_eq!(titles.len(), 1, "{rows:?}");
     let title = titles[0];
     assert!(title.contains('…'), "{title}");
-    for fact in ["(m)", "↑1.2k", "↓30"] {
+    for fact in ["(m)", "↑1.2k", "↓30", "12s"] {
         assert!(title.contains(fact), "{title}");
     }
     let title_index = rows.iter().position(|row| row.contains('◆')).unwrap();
@@ -82,12 +84,12 @@ fn narrow_titles_keep_facts_and_activity_settles_to_the_answer_head() {
         DisplayEnd::End,
         Some("finished".into()),
     );
-    transcript.settle_tool_result("launch", call, &display, ToolStatus::Succeeded);
+    transcript.settle_tool_result("launch", call, &display, ToolStatus::Succeeded, 3.2);
     let lines = transcript.scrollable.visible_lines();
     let title = lines[0].to_string();
     assert!(title.contains('…'), "{title}");
     assert!(title.ends_with("  finished  1 call"), "{title}");
-    for fact in ["(m)", "↑1.2k", "↓30"] {
+    for fact in ["(m)", "↑1.2k", "↓30", "3s"] {
         assert!(title.contains(fact), "{title}");
     }
     assert!(title.as_str().cell_width() <= 64);
@@ -115,6 +117,82 @@ fn narrow_titles_keep_facts_and_activity_settles_to_the_answer_head() {
 fn render_rows(transcript: &mut TranscriptWidget, width: u16) -> Vec<String> {
     transcript.finalize(width);
     let ctx = crate::tui::widgets::test_support::input_ctx("", 0);
+    let area = Rect::new(0, 0, width, transcript.desired_height(width, &ctx));
+    let mut buffer = Buffer::empty(area);
+    transcript.render(area, &mut buffer, &ctx);
+    crate::tui::widgets::test_support::rendered_rows(&buffer, width, area.height)
+}
+
+#[test]
+fn live_tool_time_advances_without_output_and_settles_to_reported_duration() {
+    let mut transcript = TranscriptWidget::new();
+    let start = DateTime::UNIX_EPOCH;
+    transcript.push_tool_output_chunk("sleep", "Bash(sleep)", "", start);
+    for (seconds, elapsed) in [(12, "12s"), (65, "1m05s")] {
+        let rows = render_rows_at(&mut transcript, start + Duration::seconds(seconds));
+        let title = rows.iter().find(|row| row.contains('◆')).unwrap();
+        assert!(
+            title.contains(&format!("Bash(sleep)  {elapsed}")),
+            "{rows:?}"
+        );
+    }
+    transcript.settle_tool_result(
+        "sleep",
+        "Bash(sleep)",
+        &ToolDisplay::new("", DisplayEnd::End, None),
+        ToolStatus::Succeeded,
+        3.2,
+    );
+    let rows = render_rows_at(&mut transcript, start + Duration::seconds(90));
+    let title = rows.iter().find(|row| row.contains('◇')).unwrap();
+    assert!(title.contains("Bash(sleep)  3s"), "{rows:?}");
+}
+
+#[test]
+fn worker_only_task_has_no_live_time_and_settles_to_reported_duration() {
+    let mut transcript = TranscriptWidget::new();
+    let corr = CorrId::new().with_task("1.ab").with_launch("launch");
+    assert!(transcript.apply_task_event(
+        &corr,
+        &EventContext {
+            model: Some("m".into()),
+            ..Default::default()
+        },
+        &EventKind::StreamChunk {
+            text: "Working".into()
+        },
+    ));
+    for seconds in [12, 65] {
+        let rows = render_rows_at(
+            &mut transcript,
+            DateTime::UNIX_EPOCH + Duration::seconds(seconds),
+        );
+        let title = rows.iter().find(|row| row.contains('◆')).unwrap();
+        assert_eq!(title.trim(), "◆  (m)", "{rows:?}");
+    }
+    transcript.settle_tool_result(
+        "launch",
+        "Task(Scout)",
+        &ToolDisplay::new("Answer", DisplayEnd::End, None),
+        ToolStatus::Succeeded,
+        65.4,
+    );
+    let rows = render_rows_at(
+        &mut transcript,
+        DateTime::UNIX_EPOCH + Duration::seconds(90),
+    );
+    let title = rows.iter().find(|row| row.contains('◇')).unwrap();
+    assert!(
+        title.contains("Task(Scout) (m)  1m05s  0 calls"),
+        "{rows:?}"
+    );
+}
+
+fn render_rows_at(transcript: &mut TranscriptWidget, now: DateTime<Utc>) -> Vec<String> {
+    let width = 80;
+    transcript.finalize(width);
+    let mut ctx = crate::tui::widgets::test_support::input_ctx("", 0);
+    ctx.now = now;
     let area = Rect::new(0, 0, width, transcript.desired_height(width, &ctx));
     let mut buffer = Buffer::empty(area);
     transcript.render(area, &mut buffer, &ctx);

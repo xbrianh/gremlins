@@ -4,6 +4,7 @@ mod response;
 mod task_key;
 
 use call_row::{CallRow, CommittedTitle};
+use chrono::{DateTime, Utc};
 use fifo::Fifo;
 use task_key::task_row_key;
 
@@ -120,11 +121,11 @@ impl TranscriptWidget {
     /// On first chunk for a new tool, the response accumulator is sealed
     /// into the FIFO so model text that arrived before this tool call
     /// appears before the tool's `◇` line in the final transcript.
-    pub fn push_tool_output_chunk(&mut self, id: &str, call: &str, text: &str) {
+    pub fn push_tool_output_chunk(&mut self, id: &str, call: &str, text: &str, at: DateTime<Utc>) {
         if (id.is_empty() && call.is_empty()) || self.committed_tool_ids.contains(id) {
             return;
         }
-        self.live_row(id, call).push_output(call, text);
+        self.live_row(id, call).push_output(call, text, at);
     }
 
     /// Consume task-scoped events, including events deliberately dropped.
@@ -156,6 +157,7 @@ impl TranscriptWidget {
         call: &str,
         display: &ToolDisplay,
         status: ToolStatus,
+        duration_secs: f64,
     ) {
         if (id.is_empty() && call.is_empty()) || self.committed_tool_ids.contains(id) {
             return;
@@ -170,7 +172,13 @@ impl TranscriptWidget {
             CallRow::new(id, call)
         };
         self.note_committed_call(call);
-        let (title, body) = row.settle(call, display, status, self.last_width.saturating_sub(1));
+        let (title, body) = row.settle(
+            call,
+            display,
+            status,
+            duration_secs,
+            self.last_width.saturating_sub(1),
+        );
         self.insert_call(title, body);
     }
 

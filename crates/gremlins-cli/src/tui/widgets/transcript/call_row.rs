@@ -1,7 +1,8 @@
 use super::super::lines::{committed_tool_title, tool_stream_line};
 use super::{LiveAreaWidget, RenderContext, StreamingWidget, TranscriptWidget, TurnEnding};
-use crate::presentation::{usage_title_from_counts, Usage};
+use crate::presentation::{elapsed_duration, format_duration_secs, usage_title_from_counts, Usage};
 use crate::tui::{markdown, theme::DEFAULT_THEME};
+use chrono::{DateTime, Utc};
 use gremlins::events::{
     DisplayEnd, EventContext, EventKind, ToolDisplay, ToolStatus, TurnStats, UsageStats,
 };
@@ -18,6 +19,7 @@ pub(super) struct CallRow {
     call: String,
     model: String,
     usage: String,
+    started_at: Option<DateTime<Utc>>,
     body: Body,
 }
 
@@ -238,6 +240,7 @@ impl CallRow {
             call: call.into(),
             model: String::new(),
             usage: String::new(),
+            started_at: None,
             body: Body::Output(stream),
         }
     }
@@ -262,17 +265,24 @@ impl CallRow {
             call: self.call.clone(),
             model: self.model.clone(),
             usage: self.usage.clone(),
+            elapsed: None,
             note: None,
             count: None,
         }
     }
 
-    fn refresh_title(&mut self, width: u16) {
-        let title = self.title().fit(width.saturating_sub(2));
+    fn refresh_title(&mut self, width: u16, now: Option<DateTime<Utc>>) {
+        let mut title = self.title();
+        title.elapsed = self
+            .started_at
+            .zip(now)
+            .map(|(start, end)| elapsed_duration(start, end));
+        let title = title.fit(width.saturating_sub(2));
         self.stream_mut().set_title(&title);
     }
 
-    pub fn push_output(&mut self, call: &str, text: &str) {
+    pub fn push_output(&mut self, call: &str, text: &str, at: DateTime<Utc>) {
+        self.started_at.get_or_insert(at);
         if self.call.is_empty() {
             self.call = call.into();
         }
@@ -306,12 +316,14 @@ impl CallRow {
         call: &str,
         display: &ToolDisplay,
         status: ToolStatus,
+        duration_secs: f64,
         width: u16,
     ) -> (CommittedTitle, Vec<Line<'static>>) {
         if self.call.is_empty() {
             self.call = call.into();
         }
         let mut title = self.title();
+        title.elapsed = Some(format_duration_secs(duration_secs));
         title.note = display.note.clone();
         if let Body::Activity(activity) = &self.body {
             title.count = Some(activity.call_count());
@@ -384,6 +396,7 @@ struct Title {
     call: String,
     model: String,
     usage: String,
+    elapsed: Option<String>,
     note: Option<String>,
     count: Option<usize>,
 }
@@ -393,10 +406,12 @@ impl Title {
         let call = sanitize(&self.call);
         let model = sanitize(&self.model);
         let usage = sanitize(&self.usage);
+        let elapsed = self.elapsed.as_deref().unwrap_or_default();
         let note = sanitize(self.note.as_deref().unwrap_or_default());
         let fields = [
             (!model.is_empty()).then(|| format!(" ({model})")),
             (!usage.is_empty()).then(|| format!("  {usage}")),
+            (!elapsed.is_empty()).then(|| format!("  {elapsed}")),
             (!note.is_empty()).then(|| format!("  {note}")),
         ];
         let count = self
@@ -415,7 +430,7 @@ impl Title {
             return shorten(&call, width);
         }
         let mut remaining = width - count.cell_width() - minimum_call;
-        let mut selected = [String::new(), String::new(), String::new()];
+        let mut selected = fields.each_ref().map(|_| String::new());
         for index in (0..fields.len()).rev() {
             if let Some(field) = &fields[index] {
                 let prefix = if index == 0 { 1 } else { 2 };
@@ -497,7 +512,7 @@ impl LiveAreaWidget for CallRow {
         self.body().overflow_priority()
     }
     fn finalize(&mut self, width: u16) {
-        self.refresh_title(width);
+        self.refresh_title(width, None);
         self.stream_mut().finalize(width);
     }
     fn render(&mut self, area: Rect, buf: &mut Buffer, ctx: &RenderContext) {
@@ -511,7 +526,7 @@ impl LiveAreaWidget for CallRow {
             }
             return;
         }
-        self.refresh_title(area.width);
+        self.refresh_title(area.width, Some(ctx.now));
         self.stream_mut().render(area, buf, ctx);
     }
 }

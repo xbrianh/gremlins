@@ -151,7 +151,7 @@ fn tool_status_is_painted_across_session_execution_and_inline_watch() {
                 &mut app,
                 &mut live,
                 json!({
-                    "type": "tool_result", "id": "call-1", "name": "Bash",
+                    "type": "tool_result","duration_secs":0.0, "id": "call-1", "name": "Bash",
                     "call": "Bash(check)", "display":{"text":"retained body","keep":"start","note":null}, "status": status,
                 }),
             );
@@ -185,7 +185,7 @@ fn recorded_tool_display_settles_identically_in_session_chat_and_execution() {
         for event in [
             json!({"type":"tool_output_chunk", "id":"call-1", "name":"Bash",
                 "call":"live title", "text":"stale streamed body\n"}),
-            json!({"type":"tool_result", "id":"call-1", "name":"Bash",
+            json!({"type":"tool_result","duration_secs":0.0, "id":"call-1", "name":"Bash",
                 "call":"fallback title", "display":{"text":"first\nsecond\nthird\nfourth\nfifth\nsixth\nseventh", "keep":"end", "note":"exit 2"},
                 "status":"failed"}),
         ] {
@@ -205,13 +205,13 @@ fn recorded_tool_display_settles_identically_in_session_chat_and_execution() {
             .collect();
         let start = rows
             .iter()
-            .position(|row| row.contains("◇ live title  exit 2"))
+            .position(|row| row.contains("◇ live title  <1s  exit 2"))
             .unwrap();
         let block = rows[start..start + 6].to_vec();
         assert_eq!(
             block.iter().map(|row| row.trim_start()).collect::<Vec<_>>(),
             [
-                "◇ live title  exit 2",
+                "◇ live title  <1s  exit 2",
                 "third",
                 "fourth",
                 "fifth",
@@ -220,7 +220,11 @@ fn recorded_tool_display_settles_identically_in_session_chat_and_execution() {
             ]
         );
         assert!(!rows.iter().any(|row| row.contains("stale streamed body")));
-        assert_completed(&live, "live title  exit 2", theme::DEFAULT_THEME.danger);
+        assert_completed(
+            &live,
+            "live title  <1s  exit 2",
+            theme::DEFAULT_THEME.danger,
+        );
         committed.push(block);
     }
     assert_eq!(committed[0], committed[1]);

@@ -260,7 +260,7 @@
         assert!(progress.contains("progress body"), "{progress}");
         for value in [
             serde_json::json!({"type":"tool_output_chunk", "id":"call-1", "name":"Bash", "call":"Bash(echo hello)", "text":"tool tail"}),
-            serde_json::json!({"type":"tool_result", "id":"call-1", "name":"Bash", "call":"Bash(echo hello)", "display":{"text":"tool tail","keep":"start","note":null}, "status":"succeeded"}),
+            serde_json::json!({"type":"tool_result","duration_secs":0.0, "id":"call-1", "name":"Bash", "call":"Bash(echo hello)", "display":{"text":"tool tail","keep":"start","note":null}, "status":"succeeded"}),
             serde_json::json!({"type":"stream_chunk", "text":"answer body"}),
             serde_json::json!({"type":"turn_complete", "text":"answer body", "tool_calls":["Bash(echo hello)"], "turn":1}),
             serde_json::json!({"type":"done", "text":"answer body", "summary":"distinct summary"}),

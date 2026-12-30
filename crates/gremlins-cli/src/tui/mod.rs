@@ -788,6 +788,7 @@ fn render_execution_frame<B: ratatui::backend::Backend>(
                     value["id"].as_str().unwrap_or(""),
                     value["call"].as_str().unwrap_or(""),
                     text,
+                    at,
                 );
             }
             "tool_result" => {
@@ -799,10 +800,11 @@ fn render_execution_frame<B: ratatui::backend::Backend>(
                     call,
                     display,
                     status,
+                    duration_secs,
                     ..
                 }) = record.as_ref().map(|record| &record.event)
                 {
-                    live.settle_tool_result(id, call, display, *status);
+                    live.settle_tool_result(id, call, display, *status, *duration_secs);
                 }
             }
             "stream_reset" => {
