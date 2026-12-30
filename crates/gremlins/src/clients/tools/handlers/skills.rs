@@ -44,6 +44,7 @@ pub(crate) async fn load_skill_invoke(
             .retained_by_key(name)
             .ok_or_else(|| format!("Error: no retained instructions for skill {name:?}"))?;
         return Ok(ToolOutcome {
+            display: crate::events::ToolDisplay::from(item.text.as_str()),
             text: item.text.clone(),
             status: ToolStatus::Succeeded,
             retained_content: None,
@@ -88,6 +89,7 @@ pub(crate) async fn load_skill_invoke(
         item.text.clone()
     };
     Ok(ToolOutcome {
+        display: crate::events::ToolDisplay::from(text.as_str()),
         text,
         status: ToolStatus::Succeeded,
         retained_content: Some(item),

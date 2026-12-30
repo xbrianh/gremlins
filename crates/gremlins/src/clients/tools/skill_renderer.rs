@@ -48,6 +48,7 @@ pub(super) async fn render_model_skill(
                 super::dispatch::guarded_operation("Bash", ctx, &args, |_, _| async {
                     let result = execute(&ctx.command_context, &ctx.route, &command).await;
                     let outcome = ToolOutcome {
+                        display: result.display.clone(),
                         text: result.text.clone(),
                         status: result.status,
                         retained_content: None,

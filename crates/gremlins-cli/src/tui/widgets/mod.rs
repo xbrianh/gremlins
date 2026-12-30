@@ -34,7 +34,7 @@ pub(crate) use layout::layout_widgets;
 pub(crate) use lines::{completed_tool_line, render_wrapped_tail, wrapped_line_rows};
 pub(super) use queued::QueuedWidget;
 pub use streaming::StreamingWidget;
-pub use transcript::TranscriptWidget;
+pub use transcript::{TranscriptWidget, TurnEnding};
 
 #[cfg(test)]
 mod test_support;

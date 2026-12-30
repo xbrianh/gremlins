@@ -7,6 +7,7 @@ mod filter_tests;
 mod run_log_level;
 mod stats;
 mod subsystem;
+mod tool_display;
 
 pub(crate) use concrete::EventRoute;
 pub use concrete::{
@@ -24,6 +25,7 @@ pub(crate) use run_log_level::{remove_run_log_level, run_log_level, set_run_log_
 pub use run_log_level::{ParseRunLogLevelError, RunLogLevel};
 pub use stats::{add_opt, ModelCallUsage, TurnStats, UsageStats};
 pub use subsystem::Subsystem;
+pub use tool_display::{DisplayEnd, ToolDisplay};
 
 /// Publish after token usage and its associated store writes are committed.
 /// The event's `revision` mirrors `usage.revision`.

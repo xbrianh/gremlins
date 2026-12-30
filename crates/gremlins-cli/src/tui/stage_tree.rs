@@ -1347,7 +1347,7 @@ mod tests {
         }
     }
 
-    fn task_rows(tree: &StageTree) -> Vec<(&str, usize)> {
+    fn task_entries(tree: &StageTree) -> Vec<(&str, usize)> {
         tree.rows
             .iter()
             .filter(|row| row.kind == RowKind::Task)
@@ -1372,7 +1372,7 @@ mod tests {
             }
             tree.load(&repeated_definition());
             assert_eq!(
-                task_rows(&tree),
+                task_entries(&tree),
                 vec![("Scout aaaa", 3), ("Task bbbb", 4), ("Task cccc", 3)]
             );
             let mut invalid = task_record("9.nope", "a", None, false);
@@ -1393,7 +1393,7 @@ mod tests {
                 .with_stage_run_id("a")
                 .with_task("9.nope");
             tree.observe_record(&invalid);
-            assert_eq!(task_rows(&tree).len(), 3);
+            assert_eq!(task_entries(&tree).len(), 3);
             tree.cursor = task_record("1.aaaa.3.bbbb", "a", None, false)
                 .corr_id
                 .task()
@@ -1417,7 +1417,7 @@ mod tests {
             tree.observe_record(&task_record("1.aaaa", "a", None, true));
             assert!(matches!(&tree.cursor, RowKey::Task { task, .. } if task == "1.aaaa.3.bbbb"));
             assert_eq!(
-                task_rows(&tree),
+                task_entries(&tree),
                 vec![
                     ("Scout aaaa", 3),
                     ("Task bbbb", 4),
@@ -1428,7 +1428,7 @@ mod tests {
             tree.observe(&execution_boundary("loop.work", "b", true));
             tree.observe_record(&task_record("1.eeee", "b", None, false));
             assert_eq!(
-                task_rows(&tree),
+                task_entries(&tree),
                 vec![
                     ("Scout aaaa", 4),
                     ("Task bbbb", 5),
@@ -1438,12 +1438,12 @@ mod tests {
                 ]
             );
             tree.observe(&execution_boundary("loop.work", "a", false));
-            assert_eq!(task_rows(&tree).len(), 5);
+            assert_eq!(task_entries(&tree).len(), 5);
             let mut seeded = StageTree::new("run".into());
             seeded.load(&repeated_definition());
             seeded.observe_record(&task_record("1.eeee", "b", None, true));
             seeded.seed(tree.statuses());
-            assert_eq!(task_rows(&seeded).len(), 5);
+            assert_eq!(task_entries(&seeded).len(), 5);
         }
     }
 
@@ -1462,12 +1462,12 @@ mod tests {
                 );
             }
             tree.load(&repeated_definition());
-            assert_eq!(task_rows(&tree), vec![("Task aaaa", 3)]);
+            assert_eq!(task_entries(&tree), vec![("Task aaaa", 3)]);
             assert!(tree.tasks.entries()[0].inferred_stopped);
             // Even a repeated execution start cannot undo inferred completion.
             tree.observe(&execution_boundary("loop.work", "a", true));
             tree.observe_record(&task_record("1.aaaa", "a", None, false));
-            assert_eq!(task_rows(&tree), vec![("Task aaaa", 3)]);
+            assert_eq!(task_entries(&tree), vec![("Task aaaa", 3)]);
         }
     }
 
@@ -1489,7 +1489,7 @@ mod tests {
         });
         assert!(tree.pending_task_closures.is_empty());
         assert!(tree.tasks.entries()[0].inferred_stopped);
-        assert_eq!(task_rows(&tree), vec![("Task aaaa", 3)]);
+        assert_eq!(task_entries(&tree), vec![("Task aaaa", 3)]);
         tree.batch_executions(|_| {});
         assert!(tree.pending_task_closures.is_empty());
     }
@@ -1506,7 +1506,7 @@ mod tests {
         live.observe_record(&task_record("2.bbbb", "a", None, false));
         live.seed(history.statuses());
         assert_eq!(
-            task_rows(&live),
+            task_entries(&live),
             vec![("Scout aaaa", 3), ("Task bbbb", 3), ("Task cccc", 3)]
         );
         live.observe_record(&task_record("1.aaaa", "a", None, true));
@@ -1520,7 +1520,7 @@ mod tests {
         assert!(live.usage.totals.contains_key(&key));
         live.seed(history.statuses());
         assert_eq!(
-            task_rows(&live),
+            task_entries(&live),
             vec![("Scout aaaa", 3), ("Task bbbb", 3), ("Task cccc", 3)]
         );
     }
@@ -1579,7 +1579,7 @@ mod tests {
         assert_eq!(task_status(&tree, parent, "a"), Status::Done);
         assert_eq!(task_status(&tree, child, "a"), Status::Running);
         assert_eq!(
-            task_rows(&tree),
+            task_entries(&tree),
             vec![("Task root", 3), ("Task parent", 4), ("Task child", 5)]
         );
         tree.cursor = task_key(child, "a");
@@ -1591,7 +1591,7 @@ mod tests {
         assert_eq!(task_status(&tree, "1.root", "a"), Status::Stopped);
         assert_eq!(task_status(&tree, parent, "a"), Status::Done);
         assert_eq!(task_status(&tree, child, "a"), Status::Done);
-        assert_eq!(task_rows(&tree).len(), 3);
+        assert_eq!(task_entries(&tree).len(), 3);
     }
 
     #[test]
@@ -1610,7 +1610,10 @@ mod tests {
         assert_eq!(tree.cursor, task_key("1.same", "b"));
         tree.observe(&execution_boundary("loop.work", "b", false));
         assert_eq!(task_status(&tree, "1.same", "b"), Status::Stopped);
-        assert_eq!(task_rows(&tree), vec![("Task same", 4), ("Task same", 4)]);
+        assert_eq!(
+            task_entries(&tree),
+            vec![("Task same", 4), ("Task same", 4)]
+        );
     }
 
     #[test]
@@ -1635,7 +1638,7 @@ mod tests {
             tree.observe_record(&task_record("1.failed", "a", None, false));
             assert_eq!(task_status(&tree, "1.failed", "a"), Status::Failed);
             assert_eq!(task_status(&tree, "2.stopped", "a"), Status::Stopped);
-            assert_eq!(task_rows(&tree).len(), 2);
+            assert_eq!(task_entries(&tree).len(), 2);
         }
     }
 
@@ -1674,7 +1677,7 @@ mod tests {
         tree.observe_record(&task_record("1.parent.2.child", "c", None, false));
         tree.observe_record(&task_record("1.parent", "c", Some("Scout"), false));
         assert_eq!(
-            task_rows(&tree),
+            task_entries(&tree),
             vec![("Scout parent", 3), ("Task child", 4)]
         );
         let selected = RowKey::Task {
@@ -1685,7 +1688,7 @@ mod tests {
         tree.cursor = selected.clone();
         tree.observe(&execution_boundary("loop.work", "c", true));
         assert_eq!(
-            task_rows(&tree),
+            task_entries(&tree),
             vec![("Scout parent", 4), ("Task child", 5)]
         );
         assert_eq!(tree.cursor, selected);
@@ -1722,8 +1725,8 @@ mod tests {
             .iter()
             .any(|task| task.task == "3.excess"));
         tree.load(&repeated_definition());
-        assert_eq!(task_rows(&tree).len(), MAX_PENDING_STATUSES);
-        assert_eq!(task_rows(&tree)[..2], [("Scout 0", 3), ("Task last", 3)]);
+        assert_eq!(task_entries(&tree).len(), MAX_PENDING_STATUSES);
+        assert_eq!(task_entries(&tree)[..2], [("Scout 0", 3), ("Task last", 3)]);
     }
 
     #[test]

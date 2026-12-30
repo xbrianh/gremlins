@@ -579,25 +579,34 @@ impl LoopState {
                 let invocation = &invocation;
                 let sem = sem.clone();
                 async move {
+                    let permit = if j.over_cap.is_none() {
+                        Some(sem.acquire_owned().await)
+                    } else {
+                        None
+                    };
+                    let started = Instant::now();
                     let outcome = if let Some(msg) = &j.over_cap {
                         ToolOutcome {
                             text: msg.clone(),
+                            display: msg.as_str().into(),
                             status: ToolStatus::Rejected,
                             retained_content: None,
                         }
                     } else {
-                        let _permit = sem.acquire_owned().await;
                         ctx.emit_output(&j.id, &j.name, &j.call, "").await;
                         tools::invoke_with_conversation(&j.id, &j.name, ctx, &j.args, invocation)
                             .await?
                     };
+                    let duration_secs = started.elapsed().as_secs_f64();
+                    drop(permit);
                     route
                         .emit_started(EventKind::ToolResult {
                             id: format!("{}{}", ctx.id_prefix, j.id),
                             name: j.name.clone(),
                             call: j.call.clone(),
-                            output: trunc(&outcome.text, tools::display_truncation(&j.name)),
+                            display: outcome.display.clone(),
                             status: outcome.status,
+                            duration_secs,
                         })
                         .await;
                     Ok::<_, ClientError>((index, outcome))
@@ -1687,8 +1696,8 @@ mod tests {
             .iter()
             .filter_map(|event| match event {
                 EventKind::ToolResult {
-                    id, name, output, ..
-                } => Some((id.as_str(), name.as_str(), output.as_str())),
+                    id, name, display, ..
+                } => Some((id.as_str(), name.as_str(), display.text.as_str())),
                 _ => None,
             })
             .collect()
@@ -1921,7 +1930,16 @@ mod tests {
     #[test]
     fn format_tool_call_parts_exact_formatting() {
         let long_glob = "y".repeat(150);
+        let long_prompt = "é".repeat(201);
         for (args, expected) in [
+            (
+                json!({"kind": "Scout", "prompt": "\n\nFind the callers\nmore"}),
+                "Task(Scout: Find the callers)".to_string(),
+            ),
+            (
+                json!({"kind": "Implement", "prompt": long_prompt}),
+                format!("Task(Implement: {}...)", "é".repeat(200)),
+            ),
             (
                 json!({"command": "make test", "timeout": 60}),
                 "Bash(command=\"make test\", timeout=60)".to_string(),
@@ -2380,8 +2398,8 @@ mod tests {
             saw_usage |= matches!(event.kind(), EventKind::TokenUsage { .. });
             saw_stream_chunk |= matches!(event.kind(), EventKind::StreamChunk { text } if text.contains("after retry"));
             saw_tool_output |= matches!(event.kind(),
-                EventKind::ToolResult { name, output, .. }
-                    if name == "Read" && output.contains("route fixture contents"));
+                EventKind::ToolResult { name, display, .. }
+                    if name == "Read" && display.text.contains("route fixture contents"));
             saw_turn_complete |= matches!(event.kind(), EventKind::TurnComplete { text, .. } if text.contains("after retry"));
             saw_model_call_usage |= matches!(event.kind(), EventKind::ModelCallUsage { .. });
         }
@@ -2612,6 +2630,28 @@ mod tests {
         let result = LoopFixture::new().run("hi", [turn]).await;
         assert_text(&result, if text.is_empty() { summary } else { text });
         assert_summary(&result, summary);
+    }
+
+    #[tokio::test]
+    async fn loop_tool_result_duration_covers_handler_execution() {
+        let run_id = "loop_tool_result_duration_covers_handler_execution";
+        let mut fixture = LoopFixture::new().identified(run_id);
+        let (_sub, mut bus_rx) = subscribe_run(run_id);
+        fixture
+            .finish_tools("wait briefly", [bash_call("sleep", "sleep 0.1")], "waited")
+            .await;
+
+        let events = drain_kinds(&mut bus_rx);
+        let duration_secs = events
+            .iter()
+            .find_map(|event| match event {
+                EventKind::ToolResult {
+                    id, duration_secs, ..
+                } if id == "sleep" => Some(*duration_secs),
+                _ => None,
+            })
+            .expect("sleeping tool reports its duration");
+        assert!(duration_secs >= 0.1, "reported duration: {duration_secs}s");
     }
 
     #[tokio::test]
@@ -3677,10 +3717,10 @@ mod tests {
                 if tool_calls.iter().any(|call| call == "Bash(command=\"echo hello-from-child\")") => (),
             "child Bash call must use a structured completion event");
         first_matching!(events,
-            EventKind::ToolResult { name, call, output, .. }
+            EventKind::ToolResult { name, call, display, .. }
                 if name == "Bash"
                     && call == "Bash(command=\"echo hello-from-child\")"
-                    && output.contains("hello-from-child") => (),
+                    && display.text.contains("hello-from-child") => (),
             "child Bash result must use a structured tool event");
 
         // The child's live Bash output must reach the parent stream, carrying

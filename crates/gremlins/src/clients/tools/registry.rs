@@ -57,13 +57,6 @@ pub(crate) trait ToolHandler: Send + Sync {
         None
     }
 
-    /// Display-truncation length for live ToolResult previews. Read uses a
-    /// larger preview (500) than the 200-char default because its body is
-    /// already a focal artifact of every turn.
-    fn display_truncation(&self) -> usize {
-        200
-    }
-
     /// Sandbox the tool's path arguments against the run's containment roots.
     /// Returns an error string on denial; `None` when allowed. `AllowAll` is
     /// expressed as `roots() == None`, which each implementation must honor by

@@ -384,10 +384,9 @@ async fn nested_tasks_preserve_stage_correlation_and_route_by_launching_turn() {
     assert_eq!(complete_tasks, tasks);
     assert_eq!(log_tasks, tasks);
 
-    // Real reasoning and formatted tool calls share an event kind: require both.
-    for (task, thinking, tool) in [
-        (&child_id, "child thinking", "Task("),
-        (&grandchild_id, "grandchild thinking", "Read("),
+    for (task, thinking) in [
+        (&child_id, "child thinking"),
+        (&grandchild_id, "grandchild thinking"),
     ] {
         let reasoning: Vec<_> = events
             .iter()
@@ -400,10 +399,6 @@ async fn nested_tasks_preserve_stage_correlation_and_route_by_launching_turn() {
         assert!(
             reasoning.contains(&thinking),
             "missing real reasoning: {reasoning:?}"
-        );
-        assert!(
-            reasoning.iter().any(|text| text.starts_with(tool)),
-            "missing tool call: {reasoning:?}"
         );
     }
     let parent_text: Vec<_> = events

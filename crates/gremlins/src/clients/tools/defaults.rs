@@ -25,15 +25,6 @@ pub(crate) fn max_per_message(name: &str) -> Option<usize> {
         .and_then(|h| h.max_per_message())
 }
 
-/// Display-truncation length for a tool's live ToolResult preview.
-pub(crate) fn display_truncation(name: &str) -> usize {
-    global_registry()
-        .handlers
-        .get(name)
-        .map(|h| h.display_truncation())
-        .unwrap_or(200)
-}
-
 /// Whether `name` is the loop's completion signal.
 pub(crate) fn is_completion(name: &str) -> bool {
     global_registry()

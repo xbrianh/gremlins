@@ -22,8 +22,7 @@ mod util;
 pub(crate) use command_context::CommandContext;
 pub(crate) use command_streams::CommandStreams;
 pub(crate) use defaults::{
-    display_truncation, evidence_target, is_completion, max_per_message, secondary_args,
-    title_detail,
+    evidence_target, is_completion, max_per_message, secondary_args, title_detail,
 };
 pub(crate) use dispatch::invoke_with_conversation;
 pub(crate) use hooks::run_stop_hooks;

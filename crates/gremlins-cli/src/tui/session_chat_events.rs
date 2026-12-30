@@ -233,23 +233,24 @@ pub(super) fn apply_session_chat_event<B: ratatui::backend::Backend>(
                 if parent_event {
                     reasoning.tool_output(&id, &name, at);
                 }
-                transcript.push_tool_output_chunk(&id, &call, &text);
+                transcript.push_tool_output_chunk(&id, &call, &text, at);
             });
         }
         gremlins::events::EventKind::ToolResult {
             id,
             name: _,
             call,
-            output,
+            display,
             status,
+            duration_secs,
             ..
         } => {
-            log::debug!("ToolResult id={id} output_len={}", output.len());
+            log::debug!("ToolResult id={id} display_len={}", display.text.len());
             live_area.with_target_transcript(&session_chat, |transcript, reasoning| {
                 if parent_event {
                     reasoning.tool_result(&id, at);
                 }
-                transcript.reconcile_tool_result(&id, &call, &output, status);
+                transcript.settle_tool_result(&id, &call, &display, status, duration_secs);
             });
         }
         gremlins::events::EventKind::TurnComplete {
@@ -264,7 +265,6 @@ pub(super) fn apply_session_chat_event<B: ratatui::backend::Backend>(
                 tool_calls
             );
             live_area.with_target_transcript(&session_chat, |transcript, reasoning| {
-                transcript.clear_tool_output();
                 transcript.reconcile_response(&text);
                 transcript.reconcile_tool_calls(&tool_calls);
                 if parent_event {
@@ -289,8 +289,7 @@ pub(super) fn apply_session_chat_event<B: ratatui::backend::Backend>(
                 if parent_event {
                     reasoning.complete(at);
                 }
-                transcript.finish_turn();
-                transcript.clear_tool_output();
+                transcript.finish_turn(crate::tui::widgets::TurnEnding::Completed);
             });
             finish_session_chat_request(app, live_area);
             return Ok(true);
@@ -308,8 +307,7 @@ pub(super) fn apply_session_chat_event<B: ratatui::backend::Backend>(
                 if parent_event {
                     reasoning.complete(at);
                 }
-                transcript.finish_turn();
-                transcript.clear_tool_output();
+                transcript.finish_turn(crate::tui::widgets::TurnEnding::CutShort);
                 transcript.push_transcript_line(msg);
             });
             // Preserve the interrupted turn for double-press hard cancellation.
@@ -324,8 +322,7 @@ pub(super) fn apply_session_chat_event<B: ratatui::backend::Backend>(
                 if parent_event {
                     reasoning.complete(at);
                 }
-                transcript.finish_turn();
-                transcript.clear_tool_output();
+                transcript.finish_turn(crate::tui::widgets::TurnEnding::CutShort);
                 transcript.push_transcript_line(full);
             });
             return Ok(true);

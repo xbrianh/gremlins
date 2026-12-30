@@ -3,7 +3,7 @@ use std::sync::Arc;
 use crate::clients::error::ClientError;
 use crate::clients::path_context::PathContext;
 use crate::clients::tools::{self, AgentLoopRuntime};
-use crate::events::{EventContext, ToolStatus};
+use crate::events::{DisplayEnd, EventContext, ToolDisplay, ToolStatus};
 use crate::model_uri::ModelURI;
 use crate::task_kind::TaskKind;
 use rig_core::driver::DynModel;
@@ -129,11 +129,9 @@ fn make_task_runner_at_depth(
 
             Box::pin(async move {
                 if depth >= MAX_DEPTH {
-                    return Ok(tools::ToolOutcome {
-                        text: format!("Error: task max depth ({MAX_DEPTH}) exceeded"),
-                        status: ToolStatus::Failed,
-                        retained_content: None,
-                    });
+                    return Ok(tools::ToolOutcome::from(Err(format!(
+                        "Error: task max depth ({MAX_DEPTH}) exceeded"
+                    ))));
                 }
 
                 // A selector, when configured, may swap in a different model
@@ -167,11 +165,9 @@ fn make_task_runner_at_depth(
                 let (selected, selected_spec) = match selection {
                     Ok(selection) => selection,
                     Err(reason) => {
-                        return Ok(tools::ToolOutcome {
-                            text: format!("Task error: {reason}"),
-                            status: ToolStatus::Failed,
-                            retained_content: None,
-                        });
+                        return Ok(tools::ToolOutcome::from(Err(format!(
+                            "Task error: {reason}"
+                        ))));
                     }
                 };
                 let selected_provider = selected
@@ -259,6 +255,7 @@ fn make_task_runner_at_depth(
                 match result {
                     Ok(completed) => {
                         let out = completed.text_result.unwrap_or_default();
+                        let display = ToolDisplay::new(&out, DisplayEnd::Start, None);
                         log::info!(
                             "task complete: kind={kind} prompt_len={p_len} prompt_preview={p_preview:?} output_len={o_len} output_preview={o_preview:?} has_done_header={has_done} has_md_header={has_md}",
                             p_len = task.len(),
@@ -284,16 +281,13 @@ fn make_task_runner_at_depth(
                         };
                         Ok(tools::ToolOutcome {
                             text: output,
+                            display,
                             status: ToolStatus::Succeeded,
                             retained_content: None,
                         })
                     }
                     Err(e @ ClientError::HookFailed { .. }) => Err(e),
-                    Err(e) => Ok(tools::ToolOutcome {
-                        text: format!("Task error: {e}"),
-                        status: ToolStatus::Failed,
-                        retained_content: None,
-                    }),
+                    Err(e) => Ok(tools::ToolOutcome::from(Err(format!("Task error: {e}")))),
                 }
             })
         },
@@ -746,6 +740,80 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn task_display_shows_the_answer_or_background_reference() {
+        use super::super::scripted::{named_mock, read_call, reply_turn, scripted_turn};
+
+        for background in [false, true] {
+            let mut ctx = depth_test_ctx();
+            std::fs::write(
+                ctx.command_context.cwd.as_ref().unwrap().join("input.txt"),
+                "child tool evidence",
+            )
+            .unwrap();
+            let model = named_mock(
+                "task-display",
+                [
+                    scripted_turn([read_call("read-proof", "input.txt")]),
+                    reply_turn("The child's answer.\nWith its line break.", "finished"),
+                ],
+            );
+            ctx.task_fn = Some(make_task_runner(
+                model.erase(),
+                String::new(),
+                None,
+                ctx.clone(),
+                5.0,
+                10,
+                0,
+                None,
+                None,
+                None,
+                false,
+                None,
+            ));
+            ctx.task_jobs = Some(tools::TaskJobs::Owned(tools::JobTable::new()));
+            let conversation = new_blank_conversation("inspect", false, None);
+            let cancel = crate::clients::cancel::CancelToken::new();
+            let invocation = tools::Invocation::new(&*conversation, &cancel);
+            let args = serde_json::json!({
+                "kind": "Scout",
+                "prompt": "Inspect the file and report.",
+                "run_in_background": background,
+            });
+            let outcome = tools::invoke_with_conversation(
+                "launch",
+                "Task",
+                &ctx,
+                &args.to_string(),
+                &invocation,
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(outcome.display.keep, DisplayEnd::Start);
+            assert_eq!(outcome.display.note, None);
+            if background {
+                let jobs = ctx.task_jobs.as_ref().unwrap().table();
+                let listed = jobs.list();
+                let id = listed[0]["id"].as_str().unwrap();
+                assert_eq!(outcome.display.text, format!("task://{id}"));
+                assert!(jobs.wait_for_report().await);
+            } else {
+                assert!(outcome.text.starts_with("# Scout\n\n"), "{}", outcome.text);
+                assert!(
+                    outcome.text.contains("child tool evidence"),
+                    "{}",
+                    outcome.text
+                );
+                assert_eq!(
+                    outcome.display.text,
+                    "The child's answer.\nWith its line break."
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn make_task_runner_invokes_and_sets_task_fn() {
         for kind in [TaskKind::Scout, TaskKind::Implement] {
             assert_task_bus_envelopes(kind, false).await;
@@ -1083,7 +1151,6 @@ mod tests {
         assert_eq!(output.status, ToolStatus::Succeeded);
         assert!(output.text.contains("nested reply"));
         let mut stream_chain = None;
-        let mut saw_reasoning = false;
         let mut saw_complete = false;
         let mut read_result_id = None;
         let mut saw_log = false;
@@ -1106,7 +1173,6 @@ mod tests {
                     stream_chain = Some(task_id.to_owned());
                     saw_reply |= text.contains("nested reply");
                 }
-                EventKind::ReasoningChunk { .. } => saw_reasoning = true,
                 EventKind::TurnComplete { text, .. } => {
                     saw_complete |= text.contains("nested reply");
                 }
@@ -1123,7 +1189,6 @@ mod tests {
             }
         }
         let chain = stream_chain.expect("nested model must emit StreamChunk");
-        assert!(saw_reasoning, "nested tool call must emit ReasoningChunk");
         assert!(saw_complete, "nested reply must emit TurnComplete");
         assert_eq!(read_result_id, Some(format!("{chain}.read-call")));
         assert!(saw_reply, "nested text must reach StreamChunk");

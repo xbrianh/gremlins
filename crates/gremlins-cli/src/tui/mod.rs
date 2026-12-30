@@ -752,6 +752,10 @@ fn render_execution_frame<B: ratatui::backend::Backend>(
                 live.push_exec_output_record(text, value["is_stderr"] == true);
             }
             "stage_boundary" => {
+                if !task_event && value["active"] == false {
+                    reasoning.complete(at);
+                    live.finish_turn(crate::tui::widgets::TurnEnding::CutShort);
+                }
                 live.push_transcript_line(format!(
                     "stage {}: {}",
                     value["stage"].as_str().unwrap_or(""),
@@ -761,9 +765,6 @@ fn render_execution_frame<B: ratatui::backend::Backend>(
                         "ended"
                     }
                 ));
-                if !task_event && value["active"] == false {
-                    reasoning.complete(at);
-                }
             }
             "stream_chunk" => {
                 if !task_event {
@@ -788,6 +789,7 @@ fn render_execution_frame<B: ratatui::backend::Backend>(
                     value["id"].as_str().unwrap_or(""),
                     value["call"].as_str().unwrap_or(""),
                     text,
+                    at,
                 );
             }
             "tool_result" => {
@@ -795,10 +797,15 @@ fn render_execution_frame<B: ratatui::backend::Backend>(
                     reasoning.tool_result(value["id"].as_str().unwrap_or(""), at);
                 }
                 if let Some(gremlins::events::EventKind::ToolResult {
-                    id, call, status, ..
+                    id,
+                    call,
+                    display,
+                    status,
+                    duration_secs,
+                    ..
                 }) = record.as_ref().map(|record| &record.event)
                 {
-                    live.commit_tool_result(id, call, *status);
+                    live.settle_tool_result(id, call, display, *status, *duration_secs);
                 }
             }
             "stream_reset" => {
@@ -843,8 +850,11 @@ fn render_execution_frame<B: ratatui::backend::Backend>(
                 if !task_event {
                     reasoning.complete(at);
                 }
-                live.finish_turn();
-                live.clear_tool_output();
+                live.finish_turn(if kind == "done" {
+                    crate::tui::widgets::TurnEnding::Completed
+                } else {
+                    crate::tui::widgets::TurnEnding::CutShort
+                });
                 if let Some(reason) = value["reason"].as_str() {
                     live.push_transcript_line(format!("{kind}: {reason}"));
                 }

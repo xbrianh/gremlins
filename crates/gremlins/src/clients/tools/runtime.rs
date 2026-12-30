@@ -16,6 +16,7 @@ type ToolFuture = Pin<Box<dyn std::future::Future<Output = ToolResult> + Send>>;
 #[derive(Debug)]
 pub(crate) struct ToolOutcome {
     pub text: String,
+    pub display: crate::events::ToolDisplay,
     pub status: ToolStatus,
     pub retained_content: Option<RetainedContent>,
 }
@@ -30,11 +31,13 @@ impl From<Result<String, String>> for ToolOutcome {
     fn from(result: Result<String, String>) -> Self {
         match result {
             Ok(text) => Self {
+                display: text.as_str().into(),
                 text,
                 status: ToolStatus::Succeeded,
                 retained_content: None,
             },
             Err(text) => Self {
+                display: text.as_str().into(),
                 text,
                 status: ToolStatus::Failed,
                 retained_content: None,

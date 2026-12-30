@@ -95,7 +95,17 @@ pub(crate) fn elapsed_duration(start: DateTime<Utc>, end: DateTime<Utc>) -> Stri
     if elapsed < chrono::Duration::zero() {
         return "-".into();
     }
-    let seconds = elapsed.num_seconds();
+    format_whole_seconds(elapsed.num_seconds())
+}
+
+pub(crate) fn format_duration_secs(seconds: f64) -> String {
+    if seconds < 0.0 {
+        return "-".into();
+    }
+    format_whole_seconds(seconds as i64)
+}
+
+fn format_whole_seconds(seconds: i64) -> String {
     match seconds {
         0 => "<1s".into(),
         1..=59 => format!("{seconds}s"),

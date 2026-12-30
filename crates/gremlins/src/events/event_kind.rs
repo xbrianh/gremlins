@@ -170,8 +170,9 @@ pub enum EventKind {
         id: String,
         name: String,
         call: String,
-        output: String,
+        display: super::ToolDisplay,
         status: ToolStatus,
+        duration_secs: f64,
     },
     #[serde(rename = "ended")]
     Ended { reason: String },

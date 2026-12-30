@@ -8,7 +8,7 @@ use rig_core::streaming::{Item, StreamEvent};
 
 use crate::clients::cancel::CancelToken;
 use crate::clients::error::ClientError;
-use crate::clients::format::{apply_chunk, format_tool_call};
+use crate::clients::format::apply_chunk;
 use crate::events::{EventKind, EventRoute};
 
 use super::agent_loop::{LoopOpts, LoopState, StreamTurnOutcome, StreamTurnOutput};
@@ -34,12 +34,6 @@ fn chunk_event(chunk: &Item<StreamEvent>) -> Option<EventKind> {
         Item::Event(StreamEvent::Reasoning { text, .. }) => {
             Some(EventKind::ReasoningChunk { text: text.clone() })
         }
-        Item::Event(StreamEvent::End {
-            content: rig_core::completion::message::AssistantContent::ToolCall(tc),
-            ..
-        }) => Some(EventKind::ReasoningChunk {
-            text: format_tool_call(tc),
-        }),
         _ => None,
     }
 }
@@ -181,7 +175,7 @@ mod tests {
     use rig_core::streaming::{Part, PartKind};
 
     #[test]
-    fn maps_live_text_reasoning_and_completed_tools() {
+    fn maps_live_text_and_reasoning() {
         let part = Part::new(0);
         let text = Item::Event(StreamEvent::Text {
             part,
@@ -196,21 +190,6 @@ mod tests {
         });
         assert!(
             matches!(chunk_event(&reasoning), Some(EventKind::ReasoningChunk { text }) if text == "thinking")
-        );
-        let tool = ToolCall::from_wire(
-            "call",
-            ToolFunction::new(
-                ToolName::new("Read").unwrap(),
-                serde_json::json!({"file_path": "src/lib.rs"}),
-            ),
-        );
-        let expected = format_tool_call(&tool);
-        let end = Item::Event(StreamEvent::End {
-            part,
-            content: AssistantContent::ToolCall(tool),
-        });
-        assert!(
-            matches!(chunk_event(&end), Some(EventKind::ReasoningChunk { text }) if text == expected)
         );
     }
 
@@ -230,6 +209,16 @@ mod tests {
             Item::Event(StreamEvent::End {
                 part,
                 content: AssistantContent::text("hello"),
+            }),
+            Item::Event(StreamEvent::End {
+                part,
+                content: AssistantContent::ToolCall(ToolCall::from_wire(
+                    "call",
+                    ToolFunction::new(
+                        ToolName::new("Read").unwrap(),
+                        serde_json::json!({"file_path": "src/lib.rs"}),
+                    ),
+                )),
             }),
             Item::Unknown(serde_json::json!({"ignored": true}).into()),
         ] {
