@@ -70,6 +70,9 @@ pub struct TranscriptWidget {
     response_start: Option<usize>,
     /// Whether the FIFO insertion boundary ends in a compact completed-call block.
     compact_tools: bool,
+    /// Boundary context retained after settled history leaves this FIFO.
+    moved_tail_nonblank: bool,
+    scrollback_tail_nonblank: bool,
     /// Whether the retained response region starts with a synthetic gap.
     response_gap: bool,
     /// A drained gap belongs only to the current insertion boundary.
@@ -102,12 +105,68 @@ impl TranscriptWidget {
             turn_start: None,
             response_start: None,
             compact_tools: false,
+            moved_tail_nonblank: false,
+            scrollback_tail_nonblank: false,
             response_gap: false,
             response_gap_drained: false,
             prompt_end: 0,
             last_width: 40,
             desired_cache: Cell::new(None),
         }
+    }
+
+    /// Move immutable FIFO entries into history, retaining each call's title metadata.
+    /// Returns whether any entries moved; empty handoffs do not change source identity.
+    pub fn move_settled_into(&mut self, destination: &mut Self, source_changed: bool) -> bool {
+        let count = self.settled_end();
+        if count == 0 {
+            return false;
+        }
+        self.moved_tail_nonblank = !line_is_blank(&self.scrollable.visible_lines()[count - 1]);
+        self.scrollback_tail_nonblank = false;
+        let index = destination.settled_end();
+        let gap = source_changed
+            && destination.history_needs_gap(index, self.scrollable.visible_lines().first());
+        if gap {
+            destination.scrollable.insert(index, Line::default());
+        }
+        self.scrollable.move_head_into(
+            count,
+            &mut destination.scrollable,
+            index + usize::from(gap),
+        );
+        self.shift_boundaries(count);
+        let inserted = count + usize::from(gap);
+        if let Some(t) = &mut destination.turn_start {
+            *t += inserted;
+        }
+        if let Some(r) = &mut destination.response_start {
+            *r += inserted;
+        }
+        if destination.prompt_end > 0 {
+            destination.prompt_end += inserted;
+        }
+        self.invalidate_desired_cache();
+        destination.invalidate_desired_cache();
+        true
+    }
+
+    fn settled_end(&self) -> usize {
+        self.turn_start
+            .into_iter()
+            .chain(self.response_start)
+            .min()
+            .unwrap_or(self.scrollable.len())
+    }
+
+    fn shift_boundaries(&mut self, count: usize) {
+        if let Some(t) = &mut self.turn_start {
+            *t = t.saturating_sub(count);
+        }
+        if let Some(r) = &mut self.response_start {
+            *r = r.saturating_sub(count);
+        }
+        self.prompt_end = self.prompt_end.saturating_sub(count);
     }
 
     /// Invalidate the cached desired height after any content mutation.
@@ -428,12 +487,15 @@ impl TranscriptWidget {
     }
 
     /// Keep system notices outside the replaceable response region.
-    fn insert_system_lines(&mut self, lines: Vec<Line<'static>>) {
+    fn insert_system_lines(&mut self, mut lines: Vec<Line<'static>>) {
         self.invalidate_desired_cache();
         let index = self
             .response_start
             .unwrap_or(self.scrollable.len())
             .max(self.prompt_end);
+        if self.history_needs_gap(index, lines.first()) {
+            lines.insert(0, Line::default());
+        }
         let count = lines.len();
         for (offset, line) in lines.into_iter().enumerate() {
             self.scrollable.insert(index + offset, line);
@@ -442,9 +504,19 @@ impl TranscriptWidget {
     }
 
     fn boundary_needs_gap(&self, index: usize, first: Option<&Line<'static>>) -> bool {
-        index > 0
-            && !line_is_blank(&self.scrollable.visible_lines()[index - 1])
-            && first.is_some_and(|line| !line_is_blank(line))
+        let above_nonblank = if index == 0 {
+            self.moved_tail_nonblank
+        } else {
+            !line_is_blank(&self.scrollable.visible_lines()[index - 1])
+        };
+        above_nonblank && first.is_some_and(|line| !line_is_blank(line))
+    }
+
+    fn history_needs_gap(&self, index: usize, first: Option<&Line<'static>>) -> bool {
+        self.boundary_needs_gap(index, first)
+            || (index == 0
+                && self.scrollback_tail_nonblank
+                && first.is_some_and(|line| !line_is_blank(line)))
     }
 
     #[cfg(test)]
@@ -505,7 +577,7 @@ impl TranscriptWidget {
                         .get(t)
                         .is_some_and(|line| !line_is_blank(line));
                 let mut inserted = 0usize;
-                if self.boundary_needs_gap(t, block.first()) {
+                if self.history_needs_gap(t, block.first()) {
                     self.scrollable.insert(t, Line::default());
                     inserted += 1;
                 }
@@ -527,9 +599,8 @@ impl TranscriptWidget {
             // Keep system notices outside the region replaced by response rebuilds.
             None if self.response_start.is_some() => self.insert_system_lines(block),
             None => {
-                if !self.scrollable.is_empty() {
-                    self.scrollable.push(Line::from(""));
-                    self.scrollable.push(Line::from(""));
+                if self.history_needs_gap(self.scrollable.len(), block.first()) {
+                    self.scrollable.push(Line::default());
                 }
                 for styled in block {
                     self.scrollable.push(styled);
@@ -678,6 +749,8 @@ impl TranscriptWidget {
         self.invalidate_desired_cache();
         self.clear_tool_state();
         self.scrollable.clear();
+        self.moved_tail_nonblank = false;
+        self.scrollback_tail_nonblank = false;
         self.turn_start = None;
         self.response_start = None;
         self.prompt_end = 0;
@@ -800,7 +873,7 @@ impl TranscriptWidget {
         self.scrollable
             .visible_lines()
             .last()
-            .is_none_or(line_is_blank)
+            .map_or(!self.moved_tail_nonblank, line_is_blank)
     }
 
     fn tool_allocations(&self, width: u16, mut rows: u16, ctx: &RenderContext) -> Vec<u16> {
@@ -970,6 +1043,10 @@ impl TranscriptWidget {
                 }
                 overflow_lines.extend(prefix);
             }
+        }
+        if let Some(last) = overflow_lines.last() {
+            self.scrollback_tail_nonblank = !line_is_blank(last);
+            self.moved_tail_nonblank = false;
         }
         overflow_lines
     }

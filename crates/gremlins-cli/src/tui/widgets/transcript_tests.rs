@@ -451,7 +451,7 @@ fn transcript_insertion_cases() {
             false,
             false,
             vec!["line one", "line two"],
-            vec!["prior", "", "", "line one", "line two"],
+            vec!["prior", "", "line one", "line two"],
         ),
         (
             "block_inserted_before_pinned_turn",
