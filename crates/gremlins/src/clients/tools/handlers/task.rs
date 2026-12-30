@@ -3,7 +3,8 @@ use crate::task_kind::TaskKind;
 use async_trait::async_trait;
 
 use crate::clients::conversation::Conversation;
-use crate::clients::tools::registry::{str_detail, ToolHandler};
+use crate::clients::format::trunc;
+use crate::clients::tools::registry::ToolHandler;
 use crate::clients::tools::runtime::{AgentLoopRuntime, TaskLaunch, ToolOutcome, ToolResult};
 use crate::clients::tools::util::{parse_args, preview_str};
 use crate::clients::tools::Invocation;
@@ -16,7 +17,13 @@ pub(crate) struct TaskTool;
 #[async_trait]
 impl ToolHandler for TaskTool {
     fn title_detail(&self, args: &serde_json::Value) -> Option<String> {
-        str_detail(args, "kind")
+        let kind = args.get("kind")?.as_str()?;
+        let prompt = args.get("prompt")?.as_str()?;
+        let line = prompt
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())?;
+        Some(format!("{kind}: {}", trunc(line, 200)))
     }
 
     fn max_per_message(&self) -> Option<usize> {

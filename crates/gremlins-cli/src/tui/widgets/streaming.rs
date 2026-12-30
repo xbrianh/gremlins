@@ -40,9 +40,6 @@ pub struct StreamingWidget {
     title: Option<String>,
     /// Prefix rendered before the title row (e.g. the `◆ ` tool chrome).
     title_prefix: String,
-    /// Whether the title row is committed even when the body is empty.
-    /// Tool streams keep their call title at commit time.
-    pub(super) retain_title_when_empty: bool,
     /// Whether the title reserves live rows even without body output.
     /// Tool calls remain visible while silent.
     render_title_when_empty: bool,
@@ -79,7 +76,6 @@ impl StreamingWidget {
             styler,
             title: None,
             title_prefix: String::new(),
-            retain_title_when_empty: false,
             render_title_when_empty: false,
             left_margin: 0,
             body_indent: 0,
@@ -104,19 +100,7 @@ impl StreamingWidget {
         self
     }
 
-    /// Commit the title row even when the stream body is empty.
-    ///
-    /// By default a stream with no body collapses entirely at commit time so
-    /// no stray header line is emitted; flagged tool streams keep their title.
-    pub fn retain_title_when_empty(mut self) -> Self {
-        self.retain_title_when_empty = true;
-        self
-    }
-
     /// Render the title row live even when the stream body is empty.
-    ///
-    /// This is separate from [`retain_title_when_empty`](Self::retain_title_when_empty):
-    /// live visibility and retention at commit are independent policies.
     pub fn render_title_when_empty(mut self) -> Self {
         self.render_title_when_empty = true;
         self
@@ -151,11 +135,6 @@ impl StreamingWidget {
         }
     }
 
-    /// The currently configured title text, if any.
-    pub(crate) fn title(&self) -> Option<&str> {
-        self.title.as_deref()
-    }
-
     /// Display-only nickel italic reasoning text with a four-cell body gutter.
     pub fn reasoning(row_cap: u16) -> Self {
         Self::new(reasoning_stream_line, row_cap, 20).with_body_indent(4)
@@ -164,13 +143,12 @@ impl StreamingWidget {
     /// The configured live tool-output stream: four-cell body gutter, no
     /// bullet glyph, a `◆ `-prefixed title row, and a retained commit tail.
     /// The title reserves wrapped rows immediately, even without output.
-    /// Completed tool blocks restyle the retained title. Text is ANSI-stripped.
+    /// Text is ANSI-stripped.
     pub fn tool(row_cap: u16) -> Self {
         Self::new(tool_stream_line, row_cap, 10)
             .with_title_prefix(&format!("{} ", glyph::DIAMOND))
             .with_body_indent(4)
             .retain_tail()
-            .retain_title_when_empty()
             .render_title_when_empty()
     }
 
@@ -467,10 +445,8 @@ impl StreamingWidget {
         Some(line)
     }
 
-    /// Wrapped title rows. Streams that opt into `render_title_when_empty`
-    /// render their title even when the body is
-    /// empty; other streams still collapse to zero so a commit-only title
-    /// never allocates live screen space on its own.
+    /// Wrapped title rows. Only streams opting into `render_title_when_empty`
+    /// reserve a title row without body output.
     fn title_rows(&self, width: u16, _ctx: &RenderContext) -> u16 {
         let width = self.title_width(width);
         if width == 0 || (self.is_empty() && !self.render_title_when_empty) {

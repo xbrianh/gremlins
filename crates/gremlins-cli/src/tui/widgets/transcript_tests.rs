@@ -1112,7 +1112,9 @@ fn autonomous_tool_commit_preserves_response_order_and_later_turn_boundary() {
 fn autonomous_pending_tools_reconcile_without_prompt() {
     let mut transcript = TranscriptWidget::new();
     transcript.push_tool_output_chunk("c1", "Bash(run)", "retained output");
-    transcript.reconcile_tool_calls(&["Bash(run)".into(), "Read(file)".into()]);
+    let pending = "Read(a/long/path/to/a/pending/file/that/has/no/live/output.rs)";
+    transcript.reconcile_tool_calls(&["Bash(run)".into(), pending.into()]);
+    transcript.finalize(100);
     assert!(!transcript.has_current_turn());
     transcript.finish_turn(TurnEnding::Completed);
     let lines: Vec<String> = transcript_rows(&transcript);
@@ -1122,10 +1124,41 @@ fn autonomous_pending_tools_reconcile_without_prompt() {
             "◇ Bash(run)  no result",
             "    retained output",
             "",
-            "◇ Read(file)"
+            &format!("◇ {pending}")
         ]
     );
     assert!(transcript.calls.is_empty());
+    for width in [30, 100] {
+        transcript.finalize(width);
+        let ctx = input_ctx("", 0);
+        let area = Rect::new(0, 0, width, transcript.desired_height(width, &ctx));
+        let mut buffer = Buffer::empty(area);
+        transcript.render(area, &mut buffer, &ctx);
+        let rows = rendered_rows(&buffer, width, area.height);
+        assert_eq!(
+            rows.iter().filter(|row| row.contains("Read(")).count(),
+            1,
+            "{rows:?}"
+        );
+        let index = rows.iter().position(|row| row.contains("Read(")).unwrap();
+        assert_eq!(index + 1, rows.len(), "{rows:?}");
+        assert!(!rows[index].contains("no result"), "{rows:?}");
+        assert!(!rows[index].contains("interrupted"), "{rows:?}");
+        if width == 30 {
+            assert!(rows[index].contains('…'), "{rows:?}");
+        } else {
+            assert!(rows[index].contains(pending), "{rows:?}");
+        }
+        assert!(
+            rows.iter().any(|row| row.contains("Bash(run)  no result")),
+            "{rows:?}"
+        );
+        assert!(
+            rows.iter().any(|row| row.contains("retained output")),
+            "{rows:?}"
+        );
+        assert!(rows[index - 1].trim().is_empty(), "{rows:?}");
+    }
 }
 
 #[test]
@@ -1319,21 +1352,14 @@ fn multi_tool_render_clamped_to_area_keeps_fifo_row() {
             1,
             "prompt must survive once: {visible:?}"
         );
-        // Joining rows checks the complete titles even when they wrap.
-        let text: String = visible
-            .iter()
-            .flat_map(|row| row.chars().filter(|c| !c.is_whitespace()))
-            .collect();
-        for title in calls {
-            assert_eq!(text.matches(&format!("◆{title}")).count(), 1, "{visible:?}");
-            if cols == 40 {
-                assert_eq!(visible.iter().filter(|row| row.contains(title)).count(), 1);
-            } else {
-                assert!(
-                    !visible.iter().any(|row| row.contains(title)),
-                    "{visible:?}"
-                );
+        let titles: Vec<_> = visible.iter().filter(|row| row.contains('◆')).collect();
+        assert_eq!(titles.len(), 2, "{visible:?}");
+        if cols == 40 {
+            for title in calls {
+                assert_eq!(titles.iter().filter(|row| row.contains(title)).count(), 1);
             }
+        } else {
+            assert!(titles.iter().all(|row| row.contains('…')), "{visible:?}");
         }
         if cols == 40 {
             assert!(
@@ -1496,19 +1522,23 @@ fn title_only_completion_seals_once_and_commits_unified_history() {
         invocation_totals: None,
     };
     transcript.push_response("before");
+    transcript.push_tool_output_chunk("l", "Task(find)", "");
     assert!(transcript.apply_task_event(&corr, &context, &event));
     assert!(transcript.response_is_empty());
     assert!(render_transcript_rows(&mut transcript)
         .iter()
-        .any(|row| row == "◆ Scout"));
+        .any(|row| row == "◆ Task(find)"));
     transcript.push_response("after");
     assert!(transcript.apply_task_event(&corr, &context, &event));
     assert_eq!(transcript.response_accumulator(), "after");
     transcript.settle_tool_result("l", "Task(find)", &display(""), ToolStatus::Succeeded);
     let rows = render_transcript_rows(&mut transcript);
-    let scout_rows: Vec<_> = rows.iter().filter(|row| row.contains("Scout")).collect();
+    let scout_rows: Vec<_> = rows
+        .iter()
+        .filter(|row| row.contains("Task(find)"))
+        .collect();
     assert_eq!(scout_rows.len(), 1, "{rows:?}");
-    assert_eq!(scout_rows[0], "◇ Scout");
+    assert_eq!(scout_rows[0], "◇ Task(find)  0 calls");
     assert!(transcript.apply_task_event(&corr, &context, &event));
     assert_eq!(render_transcript_rows(&mut transcript), rows);
 }

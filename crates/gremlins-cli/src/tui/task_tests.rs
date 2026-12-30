@@ -1,7 +1,7 @@
 use super::*;
 use crate::daemon_client::ChatContext;
 use gremlins::events::{CorrId, EventContext, EventKind, ToolStatus};
-use ratatui::backend::TestBackend;
+use ratatui::{backend::TestBackend, style::Modifier};
 use serde_json::{json, Value};
 
 struct Harness {
@@ -9,8 +9,6 @@ struct Harness {
     app: App,
     live: LiveArea<TestBackend>,
     target: Target,
-    parent: Option<&'static str>,
-    key: &'static str,
 }
 
 fn corr(task: Option<&str>, launch: Option<&str>) -> CorrId {
@@ -18,48 +16,31 @@ fn corr(task: Option<&str>, launch: Option<&str>) -> CorrId {
     let corr = task.map_or(corr.clone(), |task| corr.with_task(task));
     launch.map_or(corr.clone(), |launch| corr.with_launch(launch))
 }
+
 fn chunk(kind: &str, text: &str) -> Value {
     json!({"type":kind,"text":text})
 }
-fn stats(turn: u32, prompt: u32, completion: u32) -> Value {
-    json!({"turn":turn,"prompt_tokens":prompt,"completion_tokens":completion})
-}
-fn complete(stats: Value, totals: Value) -> Value {
+
+fn complete() -> Value {
     json!({"type":"turn_complete", "turn":1, "text":"not-a-response",
-        "tool_calls":["Bash(not-a-tool)"], "stats":stats, "totals":totals})
+        "tool_calls":[], "stats":{"turn":1,"prompt_tokens":1200,"completion_tokens":30},
+        "totals":{"turns":2,"prompt_tokens":2400,"completion_tokens":60}})
 }
-fn progress() -> [Value; 3] {
-    [
-        chunk("stream_chunk", "stream\n"),
-        chunk("reasoning_chunk", "thinking\n"),
-        complete(Value::Null, Value::Null),
-    ]
-}
-fn cases<T: Copy>(inputs: &[T], mut test: impl FnMut(Harness, T)) {
-    for &input in inputs {
-        for session in [false, true] {
-            for (parent, key) in [(None, "l"), (Some("1.aaa"), "1.aaa.l")] {
-                test(Harness::new(session, parent, key), input);
-            }
-        }
-    }
-}
+
 fn once(rows: &str, texts: &[&str]) {
     for text in texts {
         assert_eq!(rows.matches(text).count(), 1, "{text}: {rows}");
     }
 }
-fn contains(rows: &str, texts: &[&str]) {
+
+fn absent(rows: &str, texts: &[&str]) {
     for text in texts {
-        assert!(rows.contains(text), "{text}: {rows}");
+        assert!(!rows.contains(text), "{text}: {rows}");
     }
-}
-fn before(rows: &str, first: &str, second: &str) {
-    assert!(rows.find(first).unwrap() < rows.find(second).unwrap());
 }
 
 impl Harness {
-    fn new(session: bool, parent: Option<&'static str>, key: &'static str) -> Self {
+    fn new(session: bool) -> Self {
         let mut app = App::new("test-project".to_owned());
         app.set_chat_run_id("session".into());
         app.conversations.begin_session_chat_turn("turn".into());
@@ -75,10 +56,9 @@ impl Harness {
             app,
             live,
             target,
-            parent,
-            key,
         }
     }
+
     fn emit(&mut self, owner: &CorrId, kind: Option<&str>, model: Option<&str>, event: Value) {
         if self.session {
             let event: EventKind = serde_json::from_value(event).unwrap();
@@ -91,70 +71,65 @@ impl Harness {
                     task_kind: kind.map(str::to_owned),
                 },
             });
-            let (app, live) = (&mut self.app, &mut self.live);
-            let mut interrupt = SessionChatInterrupt::default();
-            apply_routed_chat_event(app, live, &mut interrupt, event, turn, None, context).unwrap();
+            apply_routed_chat_event(
+                &mut self.app,
+                &mut self.live,
+                &mut SessionChatInterrupt::default(),
+                event,
+                turn,
+                None,
+                context,
+            )
+            .unwrap();
         } else {
             let frame = json!({"ts":1,"seq":1,"corr_id":owner.to_string(),"model":model,"task_kind":kind,"event":event});
-            {
-                let target = self.target.clone();
-                apply_attachment_frame(
-                    &mut self.app,
-                    &mut self.live,
-                    &mut Attachment::default(),
-                    AttachmentFrame {
-                        target,
-                        value: frame,
-                    },
-                );
-            };
+            apply_attachment_frame(
+                &mut self.app,
+                &mut self.live,
+                &mut Attachment::default(),
+                AttachmentFrame {
+                    target: self.target.clone(),
+                    value: frame,
+                },
+            );
         }
     }
-    fn task(&mut self, kind: Option<&str>, model: Option<&str>, event: Value) {
-        let task = self.parent.map_or("1.aaa", |_| "1.aaa.2.bbb");
-        self.emit(&corr(Some(task), Some("l")), kind, model, event);
+
+    fn tool(&mut self, owner: &CorrId, id: &str, name: &str, call: &str) {
+        let id = owner
+            .task()
+            .map_or_else(|| id.to_owned(), |task| format!("{task}.{id}"));
+        self.emit(
+            owner,
+            None,
+            None,
+            json!({"type":"tool_output_chunk",
+            "id":id,"name":name,"call":call,"text":"hidden tool output"}),
+        );
     }
-    fn scout(&mut self, kind: &str, text: &str) {
-        self.task(Some("Scout"), Some("m"), chunk(kind, text));
+
+    fn result(
+        &mut self,
+        owner: &CorrId,
+        id: &str,
+        name: &str,
+        call: &str,
+        display: (&str, Option<&str>),
+        status: ToolStatus,
+    ) {
+        let id = owner
+            .task()
+            .map_or_else(|| id.to_owned(), |task| format!("{task}.{id}"));
+        self.emit(
+            owner,
+            None,
+            None,
+            json!({"type":"tool_result",
+            "id":id,"name":name,"call":call,"status":status,
+            "display":{"text":display.0,"keep":"start","note":display.1}}),
+        );
     }
-    fn tool(&mut self, id: &str, text: &str) {
-        self.emit(&corr(self.parent, None), None, None, json!({"type":"tool_output_chunk",
-            "id":id,"name":"Task","call":if id == self.key {"Task(find)"} else {"Task(sibling)"},"text":text}));
-    }
-    fn edit<T>(&mut self, f: impl FnOnce(&mut widgets::TranscriptWidget) -> T) -> T {
-        self.live.with_target_transcript(&self.target, |t, _| f(t))
-    }
-    fn clean(&mut self, response: &str) {
-        self.live.with_target_transcript(&self.target, |t, r| {
-            assert_eq!(t.response_accumulator(), response);
-            assert!(r.is_empty());
-        });
-        assert_eq!(self.app.conversations.session_chat_turn(), Some("turn"));
-    }
-    fn unchanged(&mut self, owner: CorrId, events: &[Value], consumed: bool) {
-        let before = self.rows();
-        let context = ChatContext {
-            ts: chrono::DateTime::from_timestamp_millis(1).unwrap(),
-            corr_id: owner.clone(),
-            context: EventContext::default(),
-        };
-        for event in events {
-            let parsed: EventKind = serde_json::from_value(event.clone()).unwrap();
-            let routed = self.edit(|t| route_task_event(t, &context, &parsed));
-            assert_eq!(routed, consumed);
-            if consumed {
-                self.emit(&owner, Some("Scout"), Some("orphan"), event.clone());
-            }
-            self.clean("outer-draft");
-            assert_eq!(self.rows(), before);
-        }
-    }
-    fn finish_outer(&mut self) {
-        self.edit(|t| t.finish_turn(crate::tui::widgets::TurnEnding::Completed));
-        let rows = self.rows();
-        contains(&rows, &["outer-draft"]);
-        assert!(!rows.contains("orphan"));
-    }
+
     fn rows(&mut self) -> String {
         screen_app::compose(&mut self.live, &self.app, None).unwrap();
         self.live
@@ -163,104 +138,243 @@ impl Harness {
             .content
             .chunks(160)
             .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+            .filter(|row| !row.trim_start().starts_with('◈'))
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    fn title(&mut self, call: &str, marker: &str, parts: &[&str]) {
+        let rows = self.rows();
+        let line = rows
+            .lines()
+            .find(|line| line.contains(call))
+            .expect("call title");
+        assert!(line.contains(marker), "{line}");
+        for part in parts {
+            assert!(line.contains(part), "{part}: {line}");
+        }
+    }
+
+    fn clean(&mut self, response: &str) {
+        self.live.with_target_transcript(&self.target, |t, r| {
+            assert_eq!(t.response_accumulator(), response);
+            assert!(r.is_empty());
+        });
+        assert_eq!(self.app.conversations.session_chat_turn(), Some("turn"));
     }
 }
 
 #[test]
-fn chunks_use_parent_launch_key_and_keep_siblings_independent() {
-    cases(&["stream_chunk", "reasoning_chunk"], |mut h, kind| {
-        h.scout(kind, "task-only\n");
+fn interleaved_tasks_keep_activity_metadata_and_settle_independently() {
+    for session in [false, true] {
+        let mut h = Harness::new(session);
+        let root = corr(None, None);
+        let tasks = [
+            corr(Some("1.aaa"), Some("left")),
+            corr(Some("1.bbb"), Some("right")),
+        ];
+        let calls = ["Task(find alpha)", "Task(find beta)"];
+        for (id, call) in ["left", "right"].into_iter().zip(calls) {
+            h.tool(&root, id, "Task", call);
+        }
+        for (i, owner) in tasks.iter().enumerate() {
+            h.emit(
+                owner,
+                Some("Scout"),
+                Some("model-test"),
+                chunk("stream_chunk", &format!("prose-{i}\n")),
+            );
+            h.emit(owner, None, None, complete());
+            h.title(calls[i], "◆", &["model-test", "↑1.2k", "↓60"]);
+        }
+        for (id, call) in [("read", "Read(alpha)"), ("check", "Bash(beta)")] {
+            for owner in &tasks {
+                h.tool(owner, id, if id == "read" { "Read" } else { "Bash" }, call);
+            }
+        }
+        let rows = h.rows();
+        once(&rows, &["prose-0", "prose-1", calls[0], calls[1]]);
+        assert_eq!(rows.matches("◆").count(), 2, "{rows}");
+        assert_eq!(rows.matches("▸ Read(alpha)").count(), 2, "{rows}");
+        assert_eq!(rows.matches("▸ Bash(beta)").count(), 2, "{rows}");
+        for i in 0..tasks.len() {
+            let mut lines = rows
+                .lines()
+                .skip_while(|line| !line.contains(&format!("prose-{i}")));
+            lines.next().expect("task prose");
+            assert!(lines.next().unwrap().contains("▸ Read(alpha)"), "{rows}");
+        }
         h.clean("");
+
+        for owner in tasks.iter().rev() {
+            h.result(
+                owner,
+                "check",
+                "Bash",
+                "Bash(beta)",
+                ("failed body", Some("exit 1")),
+                ToolStatus::Failed,
+            );
+            h.result(
+                owner,
+                "read",
+                "Read",
+                "Read(alpha)",
+                ("read body", Some("read ok")),
+                ToolStatus::Succeeded,
+            );
+        }
         let rows = h.rows();
-        once(&rows, &["task-only", "Scout (m)"]);
-        before(&rows, "outer-draft", "task-only");
-        h.tool(&h.key.replace('l', "sibling"), "sibling-output");
-        contains(&h.rows(), &["task-only", "sibling-output"]);
-        let key = h.key;
-        h.edit(|t| t.push_tool_output_chunk(key, "Task(find)", "key-output\n"));
-        h.scout(kind, "");
+        assert_eq!(rows.matches("✓ Read(alpha)").count(), 2, "{rows}");
+        assert_eq!(rows.matches("✗ Bash(beta)").count(), 2, "{rows}");
+        assert_eq!(rows.matches("exit 1").count(), 2, "{rows}");
+        for i in 0..tasks.len() {
+            let mut lines = rows
+                .lines()
+                .skip_while(|line| !line.contains(&format!("prose-{i}")));
+            lines.next().expect("task prose");
+            assert!(lines.next().unwrap().contains("✓ Read(alpha)"), "{rows}");
+        }
+        absent(&rows, &["◇", "▸", "read ok"]);
+        assert_eq!(rows.matches("◆").count(), 2, "{rows}");
+        for (i, owner) in tasks.iter().enumerate() {
+            h.emit(
+                owner,
+                None,
+                None,
+                chunk("reasoning_chunk", &format!("after-{i}\n")),
+            );
+            h.title(calls[i], "◆", &["model-test", "↑1.2k", "↓60"]);
+        }
+
+        h.result(
+            &root,
+            "right",
+            "Task",
+            calls[1],
+            ("**Beta answer**", None),
+            ToolStatus::Succeeded,
+        );
+        h.title(calls[1], "◇", &["model-test", "↑1.2k", "↓60", "2 calls"]);
+        h.title(calls[0], "◆", &["model-test", "↑1.2k", "↓60"]);
+        h.result(
+            &root,
+            "left",
+            "Task",
+            calls[0],
+            ("**Alpha answer**", None),
+            ToolStatus::Succeeded,
+        );
         let rows = h.rows();
-        once(&rows, &["Scout (m)"]);
-        contains(&rows, &["key-output", "sibling-output"]);
-        let other_parent = corr(Some("9.ccc.2.ddd"), Some("l"));
-        let event = chunk(kind, "other-parent\n");
-        h.emit(&other_parent, Some("Scout"), Some("m"), event);
-        let rows = h.rows();
-        assert_eq!(rows.matches("Scout (m)").count(), 2, "{rows}");
-        once(&rows, &["task-only", "other-parent"]);
-    });
+        once(
+            &rows,
+            &[
+                calls[0],
+                calls[1],
+                "Alpha answer",
+                "Beta answer",
+                "outer-draft",
+            ],
+        );
+        assert_eq!(rows.matches("2 calls").count(), 2, "{rows}");
+        absent(
+            &rows,
+            &[
+                "◆",
+                "prose-",
+                "after-",
+                "not-a-response",
+                "hidden tool output",
+                "**",
+            ],
+        );
+        h.title(calls[0], "◇", &["model-test", "↑1.2k", "↓60", "2 calls"]);
+        for answer in ["Alpha answer", "Beta answer"] {
+            let buffer = h.live.backend().buffer();
+            let row = buffer
+                .content
+                .chunks(160)
+                .find(|row| {
+                    row.iter()
+                        .map(|cell| cell.symbol())
+                        .collect::<String>()
+                        .contains(answer)
+                })
+                .unwrap();
+            assert!(
+                row.iter()
+                    .any(|cell| cell.modifier.contains(Modifier::BOLD)),
+                "{answer}"
+            );
+        }
+        h.clean("");
+    }
 }
 
 #[test]
-fn titles_update_kind_model_usage_and_preserve_missing_metadata() {
-    cases(&[None, Some("m")], |mut h, model| {
-        let base = model.map_or("Scout", |_| "Scout (m)");
-        h.task(Some("Scout"), model, progress()[0].clone());
-        for missing in [None, Some("")] {
-            h.task(missing, missing, progress()[1].clone());
-            once(&h.rows(), &[base]);
-        }
-        let totals = json!({"turns":2,"prompt_tokens":2400,"completion_tokens":60});
-        let mut latest_usage = String::new();
-        for (stats, totals, usage) in [
-            (stats(1, 1200, 30), totals, "↑1.2k · ↓60 · ∴- · cache -"),
-            (
-                stats(2, 3500, 90),
-                Value::Null,
-                "↑3.5k · ↓90 · ∴- · cache -",
-            ),
+fn nested_task_is_one_activity_entry_and_grandchild_events_are_ignored() {
+    for session in [false, true] {
+        let mut h = Harness::new(session);
+        let root = corr(None, None);
+        let child = corr(Some("1.aaa"), Some("outer"));
+        let grandchild = corr(Some("1.aaa.2.bbb"), Some("nested"));
+        h.tool(&root, "outer", "Task", "Task(outer)");
+        h.emit(
+            &child,
+            Some("Scout"),
+            Some("m"),
+            chunk("stream_chunk", "child prose\n"),
+        );
+        h.tool(&child, "nested", "Task", "Task(nested)");
+        h.title("Task(nested)", "▸", &[]);
+        h.title("Task(outer)", "◆", &[]);
+        assert_eq!(h.rows().matches("◆").count(), 1);
+        let before = h.rows();
+        for event in [
+            chunk("stream_chunk", "grandchild prose"),
+            chunk("reasoning_chunk", "grandchild reasoning"),
+            complete(),
+            json!({"type":"tool_output_chunk","id":"hidden","name":"Bash","call":"Bash(hidden)","text":"hidden output"}),
+            json!({"type":"tool_result","id":"hidden","name":"Bash","call":"Bash(hidden)",
+                "display":{"text":"hidden result","keep":"start","note":null},"status":ToolStatus::Failed}),
         ] {
-            h.task(None, None, complete(stats, totals));
-            let title = format!("{base}  {usage}");
-            once(&h.rows(), &[&title]);
-            h.task(None, None, progress()[0].clone());
-            once(&h.rows(), &[&title]);
-            assert!(!h.rows().contains("not-a-response"));
-            latest_usage = usage.to_owned();
+            h.emit(&grandchild, Some("Implement"), Some("hidden-model"), event);
+            assert_eq!(h.rows(), before);
         }
-        h.task(Some("Implement"), Some("latest"), progress()[0].clone());
-        once(&h.rows(), &[&format!("Implement (latest)  {latest_usage}")]);
-        h.task(None, None, complete(Value::Null, Value::Null));
+        h.result(
+            &child,
+            "nested",
+            "Task",
+            "Task(nested)",
+            ("nested answer", Some("nested done")),
+            ToolStatus::Succeeded,
+        );
+        h.title("Task(nested)", "✓", &[]);
+        h.title("Task(outer)", "◆", &[]);
         let rows = h.rows();
-        once(&rows, &["Implement (latest)"]);
-        assert!(!rows.contains("Scout"));
-        assert!(!rows.contains("90"));
+        once(&rows, &["Task(outer)", "Task(nested)"]);
+        assert_eq!(rows.matches("◆").count(), 1, "{rows}");
+        absent(&rows, &["◇", "▸", "nested done"]);
         h.clean("");
-    });
+    }
 }
 
 #[test]
 fn missing_launch_is_consumed_without_changing_state() {
-    cases(&[()], |mut h, ()| {
+    for session in [false, true] {
+        let mut h = Harness::new(session);
+        let before = h.rows();
         for task in ["1.aaa", "1.aaa.2.bbb"] {
-            h.unchanged(corr(Some(task), None), &progress(), true);
-        }
-        h.finish_outer();
-    });
-}
-
-#[test]
-fn non_task_progress_and_task_non_progress_are_not_consumed() {
-    let mut h = Harness::new(false, None, "l");
-    let non_progress = [
-        json!({"type":"turn_started","stage_run_id":"stage"}),
-        json!({"type":"stream_reset"}),
-        json!({"type":"tool_output_chunk","id":"child","name":"Bash","call":"Bash(run)","text":"output"}),
-        json!({"type":"tool_result","id":"child","name":"Bash","call":"Bash(run)","display":{"text":"output","keep":"start","note":null},"status":ToolStatus::Succeeded}),
-        json!({"type":"done","text":"done","summary":"summary","usage":null}),
-        json!({"type":"ended","reason":"ended"}),
-        json!({"type":"error","message":"error","turn":null}),
-    ];
-    for task in [None, Some("1.aaa"), Some("1.aaa.2.bbb")] {
-        for launch in [None, Some("l")] {
-            let owner = corr(task, launch);
-            if task.is_none() {
-                h.unchanged(owner.clone(), &progress(), false);
+            let owner = corr(Some(task), None);
+            for event in [
+                chunk("stream_chunk", "orphan"),
+                chunk("reasoning_chunk", "orphan"),
+                complete(),
+            ] {
+                h.emit(&owner, Some("Scout"), Some("orphan"), event);
+                assert_eq!(h.rows(), before);
+                h.clean("outer-draft");
             }
-            h.unchanged(owner, &non_progress, false);
         }
     }
-    h.finish_outer();
 }

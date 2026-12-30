@@ -1922,7 +1922,16 @@ mod tests {
     #[test]
     fn format_tool_call_parts_exact_formatting() {
         let long_glob = "y".repeat(150);
+        let long_prompt = "é".repeat(201);
         for (args, expected) in [
+            (
+                json!({"kind": "Scout", "prompt": "\n\nFind the callers\nmore"}),
+                "Task(Scout: Find the callers)".to_string(),
+            ),
+            (
+                json!({"kind": "Implement", "prompt": long_prompt}),
+                format!("Task(Implement: {}...)", "é".repeat(200)),
+            ),
             (
                 json!({"command": "make test", "timeout": 60}),
                 "Bash(command=\"make test\", timeout=60)".to_string(),

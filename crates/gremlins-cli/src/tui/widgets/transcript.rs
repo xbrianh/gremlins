@@ -1,8 +1,10 @@
 mod call_row;
+mod fifo;
 mod response;
 mod task_key;
 
-use call_row::CallRow;
+use call_row::{CallRow, CommittedTitle};
+use fifo::Fifo;
 use task_key::task_row_key;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -14,10 +16,10 @@ pub enum TurnEnding {
 use super::lines::*;
 use super::StreamingWidget;
 use super::{LiveAreaWidget, RenderContext};
-use crate::tui::buffer::{line_wrapped_height, tail_window, LineBuffer};
+use crate::tui::buffer::{line_wrapped_height, tail_window};
 use crate::tui::markdown;
 use crate::tui::theme::DEFAULT_THEME;
-use gremlins::events::{CorrId, DisplayEnd, EventContext, EventKind, ToolDisplay, ToolStatus};
+use gremlins::events::{CorrId, EventContext, EventKind, ToolDisplay, ToolStatus};
 use ratatui::{
     buffer::{Buffer, CellWidth},
     layout::Rect,
@@ -43,7 +45,7 @@ use std::collections::{HashMap, HashSet};
 /// transcript FIFO or terminal scrollback.
 pub struct TranscriptWidget {
     /// The single styled FIFO — the only transcript content that overflows.
-    scrollable: LineBuffer,
+    scrollable: Fifo,
     /// Live calls in arrival order; each row owns its identity and presentation.
     calls: Vec<CallRow>,
     /// Tool-call ids already committed to the FIFO, guaranteeing exactly-once
@@ -90,7 +92,7 @@ impl TranscriptWidget {
 
     pub fn new() -> Self {
         Self {
-            scrollable: LineBuffer::new(),
+            scrollable: Fifo::new(),
             calls: Vec::new(),
             committed_tool_ids: HashSet::new(),
             pending_tool_calls: Vec::new(),
@@ -133,23 +135,16 @@ impl TranscriptWidget {
         context: &EventContext,
         event: &EventKind,
     ) -> bool {
-        if corr.task().is_none()
-            || !matches!(
-                event,
-                EventKind::StreamChunk { .. }
-                    | EventKind::ReasoningChunk { .. }
-                    | EventKind::TurnComplete { .. }
-            )
-        {
+        if corr.task().is_none() {
             return false;
         }
         let Some(key) = task_row_key(corr) else {
             return true;
         };
-        if self.committed_tool_ids.contains(&key) {
+        if self.committed_tool_ids.contains(key) {
             return true;
         }
-        self.live_row(&key, "").apply_task_event(context, event);
+        self.live_row(key, "").apply_task_event(context, event);
         true
     }
 
@@ -175,25 +170,8 @@ impl TranscriptWidget {
             CallRow::new(id, call)
         };
         self.note_committed_call(call);
-        let title = row.settled_title(call, display.note.as_deref());
-        let lines: Vec<_> = display
-            .text
-            .lines()
-            .enumerate()
-            .map(|(index, text)| tool_stream_line(text, index))
-            .collect();
-        let mut body = Self::expand_stream_tail(&lines, self.last_width.saturating_sub(1), 4);
-        let cap = Self::STREAM_MAX_ROWS as usize;
-        match display.keep {
-            DisplayEnd::Start => body.truncate(cap),
-            DisplayEnd::End => {
-                body.drain(..body.len().saturating_sub(cap));
-            }
-        }
-        let compact = body.is_empty();
-        let mut block = vec![completed_tool_line(&title, status)];
-        block.extend(body);
-        self.insert_block(block, compact);
+        let (title, body) = row.settle(call, display, status, self.last_width.saturating_sub(1));
+        self.insert_call(title, body);
     }
 
     /// Seed the current turn's tool-call list for end-of-turn reconciliation.
@@ -273,12 +251,12 @@ impl TranscriptWidget {
                 self.commit_pending_row(row, ending);
             } else if !call.is_empty() {
                 self.seal_response();
-                let row = CallRow::new("", &call);
-                let stream = match ending {
-                    TurnEnding::Completed => row.into_body(),
-                    TurnEnding::CutShort => row.end(ending),
-                };
-                self.commit_ended_stream(stream, ending);
+                match ending {
+                    TurnEnding::Completed => self.insert_call(CallRow::pending(&call), Vec::new()),
+                    TurnEnding::CutShort => {
+                        self.commit_pending_row(CallRow::new("", &call), ending)
+                    }
+                }
             }
         }
         for row in std::mem::take(&mut self.calls) {
@@ -290,37 +268,16 @@ impl TranscriptWidget {
         if !row.id().is_empty() {
             self.committed_tool_ids.insert(row.id().into());
         }
-        self.commit_ended_stream(row.end(ending), ending);
+        let (title, stream) = row.end(ending);
+        let body = self.commit_stream_block(stream);
+        self.insert_call(title, body);
     }
 
-    fn commit_ended_stream(&mut self, stream: StreamingWidget, ending: TurnEnding) {
-        let color = match ending {
-            TurnEnding::Completed => DEFAULT_THEME.subtle,
-            TurnEnding::CutShort => DEFAULT_THEME.danger,
-        };
-        let title = stream.title().map(|text| committed_tool_title(text, color));
-        self.commit_tool_block_with_title(stream, title);
-    }
-
-    /// Build a committed tool-stream block: flush the trailing partial,
-    /// prepend the stream's configured title row,
-    /// then append the retained tail capped at the shared stream row count.
-    /// Tool streams commit their title even when the body is empty; every
-    /// other stream collapses entirely when empty so it never emits a stray
-    /// header. Retained logical lines are expanded into pre-wrapped physical
-    /// rows at the FIFO's inner body width before insertion.
+    /// Flush and expand the retained body tail at the FIFO's inner width.
     fn commit_stream_block(&mut self, mut stream: StreamingWidget) -> Vec<Line<'static>> {
         stream.flush();
         let rendered = stream.commit_lines();
-        let title = stream.title_line();
-        if rendered.is_empty() && (title.is_none() || !stream.retain_title_when_empty) {
-            return Vec::new();
-        }
-
         let mut block: Vec<Line<'static>> = Vec::new();
-        if let Some(title) = title {
-            block.push(title);
-        }
         let width = self.last_width.saturating_sub(1);
         let body_width = width.saturating_sub(stream.body_indent);
         if body_width > 0 {
@@ -418,17 +375,30 @@ impl TranscriptWidget {
         Line::from(spans)
     }
 
-    fn commit_tool_block_with_title(
-        &mut self,
-        stream: StreamingWidget,
-        title: Option<Line<'static>>,
-    ) {
-        let mut block = self.commit_stream_block(stream);
-        if let (Some(title), Some(first)) = (title, block.first_mut()) {
-            *first = title;
+    fn insert_call(&mut self, title: CommittedTitle, body: Vec<Line<'static>>) {
+        self.invalidate_desired_cache();
+        let mut index = self
+            .response_start
+            .unwrap_or(self.scrollable.len())
+            .max(self.prompt_end);
+        let compact = body.is_empty();
+        let width = self.last_width.saturating_sub(1);
+        if !(compact && self.compact_tools)
+            && self.boundary_needs_gap(index, Some(&title.line(width)))
+        {
+            self.scrollable.insert(index, Line::default());
+            index += 1;
         }
-        let compact = block.len() == 1;
-        self.insert_block(block, compact);
+        self.scrollable.insert_title(index, title, width);
+        index += 1;
+        for line in body {
+            self.scrollable.insert(index, line);
+            index += 1;
+        }
+        self.compact_tools = compact;
+        self.response_start = Some(index);
+        self.response_gap_drained = false;
+        self.response.mark_dirty();
     }
 
     /// Seal the response accumulator: rebuild any accumulated model text
@@ -469,6 +439,7 @@ impl TranscriptWidget {
             && first.is_some_and(|line| !line_is_blank(line))
     }
 
+    #[cfg(test)]
     fn insert_block(&mut self, mut lines: Vec<Line<'static>>, compact: bool) {
         if lines.is_empty() {
             return;
@@ -784,7 +755,14 @@ impl TranscriptWidget {
             .scrollable
             .visible_lines()
             .iter()
-            .map(|line| transcript_line_height(line, width))
+            .enumerate()
+            .map(|(index, line)| {
+                if self.scrollable.is_title(index) {
+                    usize::from(width > 0)
+                } else {
+                    transcript_line_height(line, width)
+                }
+            })
             .sum::<usize>()
             .min(u16::MAX as usize) as u16;
         self.desired_cache.set(Some((width, h)));
@@ -880,6 +858,7 @@ impl TranscriptWidget {
     ) -> Vec<Line<'static>> {
         self.invalidate_desired_cache();
         let inner = width.saturating_sub(1);
+        self.scrollable.reproject(inner);
         let (tool_rows, gaps) = self.tool_layout(available_rows, inner, ctx);
         let fifo_rows = available_rows
             .saturating_sub(tool_rows)
@@ -915,6 +894,7 @@ impl TranscriptWidget {
         if fifo_rows > 0
             && inner > 0
             && self.scrollable.len() == 1
+            && !self.scrollable.is_title(0)
             && !is_prompt_band(&self.scrollable.visible_lines()[0])
             && !self.response_gap
         {
@@ -1093,6 +1073,9 @@ impl LiveAreaWidget for TranscriptWidget {
         self.last_width = width;
         self.rebuild_response();
         let inner = width.saturating_sub(1);
+        if self.scrollable.reproject(inner) {
+            self.invalidate_desired_cache();
+        }
         for stream in self.calls.iter_mut() {
             stream.finalize(inner);
         }
@@ -1136,6 +1119,9 @@ impl LiveAreaWidget for TranscriptWidget {
             area.height,
         );
         let width = inner.width;
+        if self.scrollable.reproject(width) {
+            self.invalidate_desired_cache();
+        }
         if width == 0 {
             return;
         }
@@ -1177,6 +1163,10 @@ impl LiveAreaWidget for TranscriptWidget {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "transcript/call_row_tests.rs"]
+mod call_row_tests;
 
 #[cfg(test)]
 #[path = "transcript_tests.rs"]
