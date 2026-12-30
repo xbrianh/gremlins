@@ -470,12 +470,15 @@ impl<B: Backend> LiveArea<B> {
         }
     }
 
-    pub(super) fn has_active_reasoning(&self) -> bool {
+    pub(super) fn is_animating(&self) -> bool {
         self.last_screen_was_chat
             && (self.scene.reasoning.active()
+                || self.scene.transcript.has_live_call_row()
                 || self.active_target.as_ref().is_some_and(|target| {
                     self.invocation_states.get(target).is_some_and(|states| {
-                        states.iter().any(|(_, state)| state.reasoning.active())
+                        states.iter().any(|(_, state)| {
+                            state.reasoning.active() || state.transcript.has_live_call_row()
+                        })
                     })
                 }))
     }
@@ -2917,7 +2920,7 @@ mod tests {
         let selector = Target::from_run("run");
         app.selected_target = selector.clone();
         live.bind_target(&selector);
-        let now = chrono::Utc::now();
+        let now = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
         let invocation = |stage: &str| Target::invocation("run", stage, stage);
         let settle = |transcript: &mut TranscriptWidget, id: &str, body: &str| {
             transcript.settle_tool_result(
@@ -3022,10 +3025,51 @@ mod tests {
                 "",
                 " streaming response",
                 "",
-                " ◆ b live  <1s",
+                &format!(" {} b live  <1s", crate::tui::motif::spinner_frame(now)),
                 "     live output",
             ]
         );
+    }
+
+    #[test]
+    fn whole_run_live_call_keeps_its_gap_above_after_history_moves() {
+        use gremlins::events::{DisplayEnd, ToolDisplay, ToolStatus};
+
+        let (mut live, mut app) = chat_test_area(100, 8);
+        let selector = Target::from_run("run");
+        let invocation = Target::invocation("run", "implement", "implement");
+        app.selected_target = selector.clone();
+        live.bind_target(&selector);
+        let now = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        live.with_invocation_transcript(&selector, &invocation, |transcript, _| {
+            transcript.settle_tool_result(
+                "finished",
+                "finished call",
+                &ToolDisplay::new("finished output", DisplayEnd::Start, None),
+                ToolStatus::Succeeded,
+                1.0,
+            );
+        });
+        live.with_invocation_transcript(&selector, &invocation, |transcript, _| {
+            transcript.push_tool_output_chunk("live", "live call", "live output\n", now);
+        });
+
+        let mut ctx = render_context(&app, "0", None, |_| false);
+        ctx.now = now;
+        ctx.queued_texts = vec!["next correction"];
+        live.compose_context(&ctx).unwrap();
+        let rendered = dump_buffer(live.backend().buffer());
+        let lines: Vec<_> = rendered.lines().collect();
+        let title = format!("{} live call  <1s", crate::tui::motif::spinner_frame(now));
+        let title_row = lines.iter().position(|line| line.trim() == title).unwrap();
+        let body_row = lines
+            .iter()
+            .position(|line| line.trim() == "live output")
+            .unwrap();
+        assert_eq!(lines[title_row - 1], "", "{rendered}");
+        assert_eq!(lines[title_row - 2].trim(), "finished output", "{rendered}");
+        assert_eq!(body_row, title_row + 1, "{rendered}");
+        assert_eq!(lines[body_row + 1], "queued: next correction", "{rendered}");
     }
 
     #[test]

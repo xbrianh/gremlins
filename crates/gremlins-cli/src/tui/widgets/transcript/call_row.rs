@@ -1,7 +1,7 @@
-use super::super::lines::{committed_tool_title, tool_stream_line};
+use super::super::lines::{committed_tool_title, tool_stream_line, CommittedTitleTone};
 use super::{LiveAreaWidget, RenderContext, StreamingWidget, TranscriptWidget, TurnEnding};
 use crate::presentation::{elapsed_duration, format_duration_secs, usage_title_from_counts, Usage};
-use crate::tui::{markdown, theme::DEFAULT_THEME};
+use crate::tui::{markdown, motif::spinner_frame, theme::DEFAULT_THEME};
 use chrono::{DateTime, Utc};
 use gremlins::events::{
     DisplayEnd, EventContext, EventKind, ToolDisplay, ToolStatus, TurnStats, UsageStats,
@@ -9,7 +9,7 @@ use gremlins::events::{
 use ratatui::{
     buffer::{Buffer, CellWidth},
     layout::Rect,
-    style::{Color, Modifier, Style},
+    style::{Modifier, Style},
     text::{Line, Span},
     widgets::{Paragraph, Widget},
 };
@@ -297,6 +297,10 @@ impl CallRow {
             .map(|(start, end)| elapsed_duration(start, end));
         let title = title.fit(width.saturating_sub(2));
         self.stream_mut().set_title(&title);
+        let prefix = now
+            .map(|now| format!("{} ", spinner_frame(now)))
+            .unwrap_or_else(|| "◆ ".into());
+        self.stream_mut().set_title_prefix(&prefix);
     }
 
     pub fn push_output(&mut self, call: &str, text: &str, at: DateTime<Utc>) {
@@ -349,13 +353,9 @@ impl CallRow {
         if let Body::Activity(activity) = &self.body {
             title.count = Some(activity.call_count());
         }
-        let color = if status.is_unsuccessful() {
-            DEFAULT_THEME.danger
-        } else {
-            DEFAULT_THEME.subtle
-        };
+        let tone = CommittedTitleTone::from_status(status);
         (
-            CommittedTitle { title, color },
+            CommittedTitle { title, tone },
             self.body.committed_body(display, width),
         )
     }
@@ -366,7 +366,7 @@ impl CallRow {
                 call: call.into(),
                 ..Title::default()
             },
-            color: DEFAULT_THEME.subtle,
+            tone: CommittedTitleTone::Settled,
         }
     }
 
@@ -379,15 +379,15 @@ impl CallRow {
             }
             .into(),
         );
-        let color = match ending {
-            TurnEnding::Completed => DEFAULT_THEME.subtle,
-            TurnEnding::CutShort => DEFAULT_THEME.danger,
+        let tone = match ending {
+            TurnEnding::Completed => CommittedTitleTone::Settled,
+            TurnEnding::CutShort => CommittedTitleTone::Failed,
         };
         let stream = match self.body {
             Body::Output(stream) => stream,
             Body::Activity(activity) => activity.stream,
         };
-        (CommittedTitle { title, color }, stream)
+        (CommittedTitle { title, tone }, stream)
     }
 
     pub fn displayed_tail_is_blank(&self, width: u16, rows: u16, ctx: &RenderContext) -> bool {
@@ -397,18 +397,15 @@ impl CallRow {
 
 pub(super) struct CommittedTitle {
     title: Title,
-    color: Color,
+    tone: CommittedTitleTone,
 }
 
 impl CommittedTitle {
     pub(super) fn line(&self, inner_width: u16) -> Line<'static> {
         if inner_width <= 2 {
-            return Line::from(Span::styled(
-                clip("◇ ", inner_width),
-                Style::default().fg(self.color),
-            ));
+            return Line::from(self.tone.marker(inner_width));
         }
-        committed_tool_title(&self.title.fit(inner_width - 2), self.color)
+        committed_tool_title(&self.title.fit(inner_width - 2), self.tone)
     }
 }
 

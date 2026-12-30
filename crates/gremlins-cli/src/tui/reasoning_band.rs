@@ -243,10 +243,8 @@ impl ReasoningBand {
         )];
         match &self.phase {
             ReasoningPhase::Active(turn) => {
-                let frame = (now.timestamp_millis().div_euclid(200))
-                    .rem_euclid(glyph::SPINNER.len() as i64) as usize;
                 spans.push(Span::styled(
-                    format!("{} clanking · ", glyph::SPINNER[frame]),
+                    format!("{} clanking · ", crate::tui::motif::spinner_frame(now)),
                     gold,
                 ));
                 let stale = !matches!(turn.activity, Activity::RunningTool { .. })

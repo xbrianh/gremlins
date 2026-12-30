@@ -4,6 +4,10 @@ use gremlins::events::{CorrId, EventContext, EventKind, ToolStatus};
 use ratatui::{backend::TestBackend, style::Modifier};
 use serde_json::{json, Value};
 
+fn render_now() -> chrono::DateTime<chrono::Utc> {
+    chrono::DateTime::from_timestamp_millis(1).unwrap()
+}
+
 struct Harness {
     session: bool,
     app: App,
@@ -131,7 +135,12 @@ impl Harness {
     }
 
     fn rows(&mut self) -> String {
-        screen_app::compose(&mut self.live, &self.app, None).unwrap();
+        let gremlin_count = self.app.gremlin_count_str();
+        let mut ctx = screen_app::render_context(&self.app, &gremlin_count, None, |target| {
+            self.live.target_active_request(target)
+        });
+        ctx.now = render_now();
+        self.live.compose_context(&ctx).unwrap();
         self.live
             .backend()
             .buffer()
@@ -184,7 +193,11 @@ fn interleaved_tasks_keep_activity_metadata_and_settle_independently() {
                 chunk("stream_chunk", &format!("prose-{i}\n")),
             );
             h.emit(owner, None, None, complete());
-            h.title(live_calls[i], "◆", &["model-test", "↑1.2k", "↓60"]);
+            h.title(
+                live_calls[i],
+                motif::spinner_frame(render_now()),
+                &["model-test", "↑1.2k", "↓60"],
+            );
         }
         for (id, call) in [("read", "Read(alpha)"), ("check", "Bash(beta)")] {
             for owner in &tasks {
@@ -193,7 +206,11 @@ fn interleaved_tasks_keep_activity_metadata_and_settle_independently() {
         }
         let rows = h.rows();
         once(&rows, &["prose-0", "prose-1", live_calls[0], live_calls[1]]);
-        assert_eq!(rows.matches("◆").count(), 2, "{rows}");
+        assert_eq!(
+            rows.matches(motif::spinner_frame(render_now())).count(),
+            2,
+            "{rows}"
+        );
         assert_eq!(rows.matches("▸ Read(alpha)").count(), 2, "{rows}");
         assert_eq!(rows.matches("▸ Bash(beta)").count(), 2, "{rows}");
         for i in 0..tasks.len() {
@@ -235,7 +252,11 @@ fn interleaved_tasks_keep_activity_metadata_and_settle_independently() {
             assert!(lines.next().unwrap().contains("✓ Read(alpha)"), "{rows}");
         }
         absent(&rows, &["◇", "▸", "read ok"]);
-        assert_eq!(rows.matches("◆").count(), 2, "{rows}");
+        assert_eq!(
+            rows.matches(motif::spinner_frame(render_now())).count(),
+            2,
+            "{rows}"
+        );
         for (i, owner) in tasks.iter().enumerate() {
             h.emit(
                 owner,
@@ -243,7 +264,11 @@ fn interleaved_tasks_keep_activity_metadata_and_settle_independently() {
                 None,
                 chunk("reasoning_chunk", &format!("after-{i}\n")),
             );
-            h.title(live_calls[i], "◆", &["model-test", "↑1.2k", "↓60"]);
+            h.title(
+                live_calls[i],
+                motif::spinner_frame(render_now()),
+                &["model-test", "↑1.2k", "↓60"],
+            );
         }
 
         h.result(
@@ -255,7 +280,11 @@ fn interleaved_tasks_keep_activity_metadata_and_settle_independently() {
             ToolStatus::Succeeded,
         );
         h.title(calls[1], "◇", &["model-test", "↑1.2k", "↓60", "2 calls"]);
-        h.title(calls[0], "◆", &["model-test", "↑1.2k", "↓60"]);
+        h.title(
+            calls[0],
+            motif::spinner_frame(render_now()),
+            &["model-test", "↑1.2k", "↓60"],
+        );
         h.result(
             &root,
             "left",
@@ -279,7 +308,7 @@ fn interleaved_tasks_keep_activity_metadata_and_settle_independently() {
         absent(
             &rows,
             &[
-                "◆",
+                motif::spinner_frame(render_now()),
                 "prose-",
                 "after-",
                 "not-a-response",
@@ -332,8 +361,11 @@ fn nested_task_is_one_activity_entry_and_grandchild_events_are_ignored() {
         );
         h.tool(&child, "nested", "Task", "Task(nested)");
         h.title("Task(nested)", "▸", &[]);
-        h.title("Task(outer)", "◆", &[]);
-        assert_eq!(h.rows().matches("◆").count(), 1);
+        h.title("Task(outer)", motif::spinner_frame(render_now()), &[]);
+        assert_eq!(
+            h.rows().matches(motif::spinner_frame(render_now())).count(),
+            1
+        );
         let before = h.rows();
         for event in [
             chunk("stream_chunk", "grandchild prose"),
@@ -355,10 +387,14 @@ fn nested_task_is_one_activity_entry_and_grandchild_events_are_ignored() {
             ToolStatus::Succeeded,
         );
         h.title("Task(nested)", "✓", &[]);
-        h.title("Task(outer)", "◆", &[]);
+        h.title("Task(outer)", motif::spinner_frame(render_now()), &[]);
         let rows = h.rows();
         once(&rows, &["Task(outer)", "Task(nested)"]);
-        assert_eq!(rows.matches("◆").count(), 1, "{rows}");
+        assert_eq!(
+            rows.matches(motif::spinner_frame(render_now())).count(),
+            1,
+            "{rows}"
+        );
         absent(&rows, &["◇", "▸", "nested done"]);
         h.clean("");
     }

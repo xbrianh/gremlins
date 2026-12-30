@@ -115,6 +115,10 @@ impl TranscriptWidget {
         }
     }
 
+    pub fn has_live_call_row(&self) -> bool {
+        !self.calls.is_empty()
+    }
+
     /// Move immutable FIFO entries into history, retaining each call's title metadata.
     /// Returns whether any entries moved; empty handoffs do not change source identity.
     pub fn move_settled_into(&mut self, destination: &mut Self, source_changed: bool) -> bool {
@@ -1289,7 +1293,7 @@ impl LiveAreaWidget for TranscriptWidget {
 
         let mut y = inner.y + fifo_h;
         let allocations = self.tool_allocations(width, tool_rows, ctx);
-        let mut needs_gap = fifo_h > 0 && !self.fifo_tail_is_blank();
+        let mut needs_gap = !self.fifo_tail_is_blank();
         for (stream, stream_rows) in self.calls.iter_mut().zip(allocations) {
             if stream_rows == 0 {
                 continue;
