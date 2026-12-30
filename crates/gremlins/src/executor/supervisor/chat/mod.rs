@@ -224,7 +224,7 @@ pub(crate) async fn handle_chat(
     };
 
     // 2. Resolve the chat model through the TUI model resolver:
-    //    tui.json -> tui-model -> default-model. The resolver returns a
+    //    tui.json -> tui-model -> model. The resolver returns a
     //    concrete spec (profile references already resolved), so only the
     //    `ModelURI` shape check remains before the spec goes into the
     //    per-turn chat definition.

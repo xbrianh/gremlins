@@ -672,7 +672,7 @@ mod tests {
 
     #[tokio::test]
     async fn pipeline_creation_rejects_invalid_models_without_creating_a_run() {
-        let sandbox = Sandbox::with_config(Some("default-model-by-stage:\n  plan: invalid\n"));
+        let sandbox = Sandbox::with_config(Some("model-by-stage:\n  plan: invalid\n"));
         let settings = Arc::new(config::Config::load().unwrap());
         let mut definition = StaticDefinition::stub();
         definition.stages = vec![AgentBuilder::new("plan").prompt("plan").build().unwrap()];

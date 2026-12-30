@@ -49,7 +49,7 @@ fn real_startup_and_command_lines_are_persisted_once() {
     fs::create_dir_all(root.path().join("config")).unwrap();
     fs::write(
         root.path().join("config/settings.yaml"),
-        "default-model-by-stage:\n  '*': openai/true\n",
+        "model-by-stage:\n  '*': openai/true\n",
     )
     .unwrap();
     let definition = root.path().join("command.json");

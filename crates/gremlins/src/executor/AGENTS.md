@@ -192,7 +192,7 @@ Launch resolves models (`StaticDefinition::resolve_models`, with the settings
 rules from `Config::stage_models`) and writes them into the definition snapshot.
 Each agent gets the first of: its own `model:`, the nearest enclosing
 composite's `model:`, the selected profile's `model-by-stage`, settings
-`default-model-by-stage` (each exact, then longest prefix), and the definition
+`model-by-stage` (each exact, then longest prefix), and the definition
 `default_model`. Its task models layer the default task models, its own, then
 its enclosing composites'. Composites keep no model afterwards. Dispatch
 (`Gremlin::resolve_agent_client` in `model_resolution.rs`) reads only the

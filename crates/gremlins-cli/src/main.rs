@@ -2681,7 +2681,7 @@ mod tests {
             fs::create_dir_all(root.path().join("config")).unwrap();
             fs::write(
                 root.path().join("config/settings.yaml"),
-                "default-model: openai/gpt-4\n",
+                "model: openai/gpt-4\n",
             )
             .unwrap();
             let previous_root = std::env::var_os("GREMLINS_SANDBOX_ROOT");

@@ -461,14 +461,14 @@ macro_rules! settings_schemas {
 
 settings_schemas! {
     project {
-        #[serde(rename = "default-model")]
-        default_model: Option<StrictString>,
+        #[serde(rename = "model")]
+        model: Option<StrictString>,
         #[serde(rename = "tui-model")]
         tui_model: Option<StrictString>,
-        #[serde(rename = "default-model-by-stage")]
-        default_model_by_stage: Option<IndexMap<String, StrictString>>,
-        #[serde(rename = "default-task-models")]
-        default_task_models: Option<IndexMap<String, StrictString>>,
+        #[serde(rename = "model-by-stage")]
+        model_by_stage: Option<IndexMap<String, StrictString>>,
+        #[serde(rename = "task-models")]
+        task_models: Option<IndexMap<String, StrictString>>,
         #[serde(rename = "model-profiles")]
         model_profiles: Option<IndexMap<String, ProfileFile>>,
         #[serde(rename = "skill-overrides")]
@@ -505,7 +505,7 @@ fn merge_settings_map<T>(
 
 impl ProjectConfigFile {
     fn normalize_task_models(&mut self) -> Result<(), ConfigError> {
-        normalize_task_models_keys(&mut self.default_task_models)?;
+        normalize_task_models_keys(&mut self.task_models)?;
         if let Some(profiles) = self.model_profiles.as_mut() {
             for profile in profiles.values_mut() {
                 normalize_task_models_keys(&mut profile.task_models)?;
@@ -515,21 +515,18 @@ impl ProjectConfigFile {
     }
 
     fn merge_project(&mut self, project: ProjectConfigFile) {
-        self.default_model = project
-            .default_model
+        self.model = project
+            .model
             .filter(|s| !s.0.is_empty())
-            .or(self.default_model.take());
+            .or(self.model.take());
         self.tui_model = project
             .tui_model
             .filter(|s| !s.0.is_empty())
             .or(self.tui_model.take());
         self.max_tool_output_bytes = project.max_tool_output_bytes.or(self.max_tool_output_bytes);
         self.max_prompt_bytes = project.max_prompt_bytes.or(self.max_prompt_bytes);
-        merge_settings_map(
-            &mut self.default_model_by_stage,
-            project.default_model_by_stage,
-        );
-        merge_settings_map(&mut self.default_task_models, project.default_task_models);
+        merge_settings_map(&mut self.model_by_stage, project.model_by_stage);
+        merge_settings_map(&mut self.task_models, project.task_models);
         merge_settings_map(&mut self.skill_overrides, project.skill_overrides);
         self.hooks.pre_tool_use.extend(project.hooks.pre_tool_use);
         self.hooks.post_tool_use.extend(project.hooks.post_tool_use);
@@ -716,7 +713,7 @@ impl Config {
     fn from_file(file: ConfigFile) -> Result<Self, ConfigError> {
         let cfg_file = file.project;
         let default_model = cfg_file
-            .default_model
+            .model
             .map(|s| s.0)
             .filter(|s| !s.is_empty())
             .or_else(env_default_model);
@@ -724,11 +721,11 @@ impl Config {
         let tui_model = cfg_file.tui_model.map(|s| s.0).filter(|s| !s.is_empty());
 
         let stage_models_raw: Option<IndexMap<String, String>> = cfg_file
-            .default_model_by_stage
+            .model_by_stage
             .map(|m| m.into_iter().map(|(k, v)| (k, v.0)).collect());
 
         let task_models: Option<IndexMap<String, String>> = cfg_file
-            .default_task_models
+            .task_models
             .map(|m| m.into_iter().map(|(k, v)| (k, v.0)).collect());
 
         // Profiles are flat: a model-by-stage value
@@ -778,7 +775,7 @@ impl Config {
                     .map(|(k, v)| {
                         let resolved = if let Some(name) = profile_name(&v) {
                             let profile = model_profiles.get(name).ok_or_else(|| {
-                                format!("unknown model profile {name:?} in default-model-by-stage")
+                                format!("unknown model profile {name:?} in model-by-stage")
                             })?;
                             if profile.model.trim().is_empty() {
                                 return Err(format!("model profile {name:?} has no model"));
@@ -796,7 +793,7 @@ impl Config {
         };
         let (exact_stage_models, prefix_stage_models) = parse_stage_models(stage_models.as_ref());
 
-        // The effective global default-model may select a profile. When it
+        // The effective settings model may select a profile. When it
         // does, that profile's model-by-stage map becomes a separate
         // profile-scoped stage-model layer. Values are concrete specs and are
         // deliberately not resolved through the profile table.
@@ -939,7 +936,7 @@ impl Config {
         self.tui_model.as_deref()
     }
 
-    /// The raw `default-task-models` map, in declaration order.
+    /// The raw settings `task-models` map, in declaration order.
     ///
     /// Used by stage-level `task-models` merging at pipeline-load time: a
     /// stage map starts from this and adds its own entries.
@@ -987,7 +984,7 @@ impl Config {
 // ---------------------------------------------------------------------------
 
 /// Stage-name → model rules from settings, in precedence order: the selected
-/// profile's `model-by-stage`, then `default-model-by-stage`.
+/// profile's `model-by-stage`, then settings `model-by-stage`.
 pub struct StageModels {
     layers: Vec<(HashMap<String, String>, HashMap<String, String>)>,
 }
@@ -1052,7 +1049,7 @@ pub(crate) fn parse_stage_models(
         if let Some(p) = key.strip_suffix('*') {
             if p.is_empty() {
                 warn!(
-                    "config key {:?} in default-model-by-stage produces an empty prefix, \
+                    "config key {:?} in model-by-stage produces an empty prefix, \
                      which would match every stage — skipping",
                     key
                 );
@@ -1323,7 +1320,7 @@ pub(crate) fn clear_tui_model_override(project_root: &Path) -> Result<(), String
 pub(crate) enum TuiModelLayer {
     Override,
     TuiModel,
-    DefaultModel,
+    Model,
 }
 
 impl TuiModelLayer {
@@ -1331,7 +1328,7 @@ impl TuiModelLayer {
         match self {
             Self::Override => "tui.json",
             Self::TuiModel => "tui-model",
-            Self::DefaultModel => "default-model",
+            Self::Model => "model",
         }
     }
 }
@@ -1345,7 +1342,7 @@ pub(crate) type TuiChatModel = (
 
 /// Resolve the model used by the TUI chat and by `/model`.
 ///
-/// Precedence is `tui.json` → `tui-model` (settings.yaml) → `default-model`
+/// Precedence is `tui.json` → `tui-model` (settings.yaml) → `model`
 /// (settings.yaml), with each chosen value run through profile resolution.
 /// Empty strings are filtered on load for both settings keys and here for the
 /// override. This function deliberately does **not** mutate
@@ -1364,7 +1361,7 @@ pub(crate) fn resolve_tui_chat_model(
             config.tui_model().map(String::from),
         ),
         (
-            TuiModelLayer::DefaultModel,
+            TuiModelLayer::Model,
             config.default_model().map(String::from),
         ),
     ];
@@ -1421,7 +1418,7 @@ pub fn resolve_model_reference(spec: &str, config: &Config) -> Result<String, St
 }
 
 /// Merge a stage-level `task-models` map over the global
-/// `default-task-models`, and resolve every value through profiles.
+/// settings `task-models`, and resolve every value through profiles.
 ///
 /// Stage entries win on key conflict; keys not present at the stage level
 /// fall back to the global map.
@@ -1449,7 +1446,7 @@ pub fn merge_task_models(
 /// Merge three layers of already-resolved task-model maps at runtime.
 ///
 /// Layer order (later wins on key conflict):
-/// 1. Global `default-task-models` from settings.yaml
+/// 1. Global settings `task-models`
 /// 2. Current stage's own `task-models`
 /// 3. Enclosing composite stage's effective task-models
 ///
@@ -1715,7 +1712,7 @@ mod tests {
     #[test]
     fn test_load_for_overlay_merges_settings() {
         let _sandbox = Sandbox::with_config(Some(
-            r#"default-model: profile/shared
+            r#"model: profile/shared
 tui-model: user:tui
 done-nudge:
   pipeline: false
@@ -1739,10 +1736,10 @@ model-profiles:
       Scout: user:scout
   retained:
     model: user:retained
-default-model-by-stage:
+model-by-stage:
   retained: user:stage
   selected: profile/shared
-default-task-models:
+task-models:
   Scout: user:scout
   Implement: user:implement
 max-prompt-bytes: 1234
@@ -1780,7 +1777,7 @@ hooks:
         );
         fs::write(
             overlay.path().join("settings.yaml"),
-            r#"default-model: ""
+            r#"model: ""
 tui-model: ""
 scratchpad:
   clear-after-chat-turn: false
@@ -1793,10 +1790,10 @@ read:
 model-profiles:
   shared:
     model: project:model
-default-model-by-stage:
+model-by-stage:
   new: profile/retained
   retained: project:stage
-default-task-models:
+task-models:
   Implement: project:implement
 max-tool-output-bytes: 5678
 backoff:
@@ -1887,7 +1884,7 @@ hooks:
 
         fs::write(
             overlay.path().join("settings.yaml"),
-            "default-model: project:model\ntui-model: project:tui\nmax-prompt-bytes: 4321\n",
+            "model: project:model\ntui-model: project:tui\nmax-prompt-bytes: 4321\n",
         )
         .unwrap();
         let config = Config::load_for_overlay(overlay.path()).unwrap();
@@ -1945,7 +1942,7 @@ hooks:
 
     #[test]
     fn test_load_for_overlay_rejects_invalid_settings_with_path() {
-        let _sandbox = Sandbox::with_config(Some("default-model: user:model"));
+        let _sandbox = Sandbox::with_config(Some("model: user:model"));
         let overlay = tempfile::tempdir().unwrap();
         let path = overlay.path().join("settings.yaml");
         for content in [
@@ -1953,7 +1950,7 @@ hooks:
             "paths: {}",
             "paths: invalid",
             "unknown-key: true",
-            "default-model: [",
+            "model: [",
             "backoff: {turn-retry: []}",
             "read: {max-tokens: 0}",
             "hooks: {pre-tool-use: [{command: echo, tool: null}]}",
@@ -1981,7 +1978,7 @@ hooks:
     #[test]
     fn test_config_denies_unknown_top_level_key() {
         let _sandbox = Sandbox::with_config(Some(
-            r#"default-model: "a:b"
+            r#"model: "a:b"
 not-a-key: 1"#,
         ));
         assert_user_settings_error(Config::load().unwrap_err());
@@ -1990,7 +1987,7 @@ not-a-key: 1"#,
     #[test]
     fn test_resolve_model_reference_resolves_profiles_and_passes_through() {
         let _sandbox = Sandbox::with_config(Some(
-            r#"default-model: "profile/fast"
+            r#"model: "profile/fast"
 model-profiles:
   fast:
     model: openai/echo
@@ -2111,13 +2108,13 @@ model-profiles:
     }
 
     #[test]
-    fn test_config_default_model_empty_string() {
-        // Config::load filters empty default-model strings.
-        let _sandbox = Sandbox::with_config(Some(r#"default-model: """#));
+    fn test_config_model_empty_string() {
+        // Config::load filters empty model strings.
+        let _sandbox = Sandbox::with_config(Some(r#"model: """#));
         let cfg = Config::load().unwrap();
         assert!(
             cfg.default_model().is_none(),
-            "empty default-model must be filtered out"
+            "empty model must be filtered out"
         );
     }
 
@@ -2130,7 +2127,7 @@ model-profiles:
 
     #[test]
     fn test_load_tui_model_override_non_utf8_is_ignored() {
-        let _sandbox = Sandbox::with_config(Some(r#"default-model: "openai/default""#));
+        let _sandbox = Sandbox::with_config(Some(r#"model: "openai/default""#));
         let path = resolve_user_config_root(None).join("tui.json");
         fs::write(&path, [0xff, 0xfe, 0xfd]).unwrap();
 
@@ -2140,7 +2137,7 @@ model-profiles:
     #[test]
     fn test_resolve_tui_chat_model_precedence() {
         let _sandbox = Sandbox::with_config(Some(
-            r#"default-model: "openai/default"
+            r#"model: "openai/default"
 tui-model: "openai/tui"
 model-profiles:
   fast:
@@ -2149,7 +2146,7 @@ model-profiles:
         ));
         let cfg = Config::load().unwrap();
 
-        // No override: tui-model beats default-model.
+        // No override: tui-model beats model.
         let (source, spec, tasks, profile) = resolve_tui_chat_model(&cfg, _sandbox.path())
             .unwrap()
             .unwrap();
@@ -2181,7 +2178,7 @@ model-profiles:
 
     #[test]
     fn test_resolve_tui_chat_model_default_falls_back() {
-        let _sandbox = Sandbox::with_config(Some(r#"default-model: "openai/default""#));
+        let _sandbox = Sandbox::with_config(Some(r#"model: "openai/default""#));
         let cfg = Config::load().unwrap();
 
         let (source, spec, tasks, profile) = resolve_tui_chat_model(&cfg, _sandbox.path())
@@ -2189,14 +2186,14 @@ model-profiles:
             .unwrap();
         assert_eq!(profile, None);
         assert_eq!(tasks, None);
-        assert_eq!(source, TuiModelLayer::DefaultModel);
+        assert_eq!(source, TuiModelLayer::Model);
         assert_eq!(spec, "openai/default");
     }
 
     #[test]
     fn test_resolve_tui_chat_model_profile_tasks_at_every_layer() {
         let _sandbox = Sandbox::with_config(Some(
-            r#"default-model: profile/chat
+            r#"model: profile/chat
 model-profiles:
   chat:
     model: openai/chat
@@ -2204,7 +2201,7 @@ model-profiles:
       Implement: profile/worker
   worker:
     model: openai/worker
-default-task-models:
+task-models:
   Implement: openai/global
   Scout: profile/worker
 "#,
@@ -2216,12 +2213,12 @@ default-task-models:
         ]);
 
         for layer in [
-            TuiModelLayer::DefaultModel,
+            TuiModelLayer::Model,
             TuiModelLayer::TuiModel,
             TuiModelLayer::Override,
         ] {
             match layer {
-                TuiModelLayer::DefaultModel => {}
+                TuiModelLayer::Model => {}
                 TuiModelLayer::TuiModel => cfg.tui_model = Some("profile/chat".to_string()),
                 TuiModelLayer::Override => {
                     write_tui_model_override(_sandbox.path(), "profile/chat").unwrap();
@@ -2245,22 +2242,22 @@ default-task-models:
     #[test]
     fn test_resolve_tui_chat_model_concrete_uses_global_tasks_at_every_layer() {
         let _sandbox = Sandbox::with_config(Some(
-            r#"default-model: openai/default
+            r#"model: openai/default
 model-profiles:
   worker:
     model: openai/worker
-default-task-models:
+task-models:
   Implement: profile/worker
 "#,
         ));
         let mut cfg = Config::load().unwrap();
         for layer in [
-            TuiModelLayer::DefaultModel,
+            TuiModelLayer::Model,
             TuiModelLayer::TuiModel,
             TuiModelLayer::Override,
         ] {
             match layer {
-                TuiModelLayer::DefaultModel => {}
+                TuiModelLayer::Model => {}
                 TuiModelLayer::TuiModel => cfg.tui_model = Some("openai/default".to_string()),
                 TuiModelLayer::Override => {
                     write_tui_model_override(_sandbox.path(), "openai/default").unwrap()
@@ -2282,7 +2279,7 @@ default-task-models:
     #[test]
     fn test_resolve_tui_chat_model_fast_profile_overrides_global_scout() {
         let _sandbox = Sandbox::with_config(Some(
-            "tui-model: profile/fast\nmodel-profiles:\n  fast:\n    model: openai/a\n    task-models:\n      Scout: openai/s\ndefault-task-models:\n  Scout: openai/g\n  Implement: openai/i\n",
+            "tui-model: profile/fast\nmodel-profiles:\n  fast:\n    model: openai/a\n    task-models:\n      Scout: openai/s\ntask-models:\n  Scout: openai/g\n  Implement: openai/i\n",
         ));
         let cfg = Config::load().unwrap();
         let profile_tasks = IndexMap::from([
@@ -2324,9 +2321,7 @@ default-task-models:
 
     #[test]
     fn test_resolve_tui_chat_model_missing_profile_does_not_fall_back() {
-        let _sandbox = Sandbox::with_config(Some(
-            "default-model: openai/default\ntui-model: openai/tui\n",
-        ));
+        let _sandbox = Sandbox::with_config(Some("model: openai/default\ntui-model: openai/tui\n"));
         let mut cfg = Config::load().unwrap();
         write_tui_model_override(_sandbox.path(), "profile/missing").unwrap();
         assert_eq!(
@@ -2343,7 +2338,7 @@ default-task-models:
 
     #[test]
     fn test_resolve_tui_chat_model_missing_task_profile_is_an_error() {
-        let _sandbox = Sandbox::with_config(Some("default-model: openai/default\n"));
+        let _sandbox = Sandbox::with_config(Some("model: openai/default\n"));
         let mut cfg = Config::load().unwrap();
         cfg.default_task_models = Some(IndexMap::from([(
             "Implement".to_string(),
@@ -2356,12 +2351,12 @@ default-task-models:
     }
 
     #[test]
-    fn test_config_default_model_by_stage_resolves_profiles() {
+    fn test_config_model_by_stage_resolves_profiles() {
         let _sandbox = Sandbox::with_config(Some(
             r#"model-profiles:
   fast:
     model: openai/echo
-default-model-by-stage:
+model-by-stage:
   chat: profile/fast
   plan-*: profile/fast
 "#,
@@ -2373,17 +2368,17 @@ default-model-by-stage:
     }
 
     #[test]
-    fn test_config_default_model_by_stage_profile_errors_keep_context() {
+    fn test_config_model_by_stage_profile_errors_keep_context() {
         {
             let _sandbox = Sandbox::with_config(Some(
-                r#"default-model-by-stage:
+                r#"model-by-stage:
   chat: profile/nope
 "#,
             ));
             let err = Config::load().unwrap_err();
             assert!(
                 err.to_string()
-                    .contains("unknown model profile \"nope\" in default-model-by-stage"),
+                    .contains("unknown model profile \"nope\" in model-by-stage"),
                 "got: {err}"
             );
         }
@@ -2393,7 +2388,7 @@ default-model-by-stage:
                 r#"model-profiles:
   empty:
     model: ""
-default-model-by-stage:
+model-by-stage:
   chat: profile/empty
 "#,
             ));
@@ -2409,7 +2404,7 @@ default-model-by-stage:
     #[test]
     fn test_config_profile_model_by_stage_parses_selected_profile() {
         let _sandbox = Sandbox::with_config(Some(
-            r#"default-model: "profile/fast"
+            r#"model: "profile/fast"
 model-profiles:
   fast:
     model: openai/fast
@@ -2441,9 +2436,9 @@ model-profiles:
     }
 
     #[test]
-    fn test_config_profile_model_by_stage_ignored_for_concrete_default_model() {
+    fn test_config_profile_model_by_stage_ignored_for_concrete_model() {
         let _sandbox = Sandbox::with_config(Some(
-            r#"default-model: "openai/concrete"
+            r#"model: "openai/concrete"
 model-profiles:
   fast:
     model: openai/fast
@@ -2458,7 +2453,7 @@ model-profiles:
     #[test]
     fn stage_models_layer_launch_profile_over_default_profile() {
         let _sandbox = Sandbox::with_config(Some(
-            r#"default-model: "profile/deep"
+            r#"model: "profile/deep"
 model-profiles:
   deep:
     model: openai/deep
@@ -2551,7 +2546,7 @@ model-profiles:
     #[test]
     fn test_config_profile_model_by_stage_rejects_nested_profile() {
         let _sandbox = Sandbox::with_config(Some(
-            r#"default-model: "profile/fast"
+            r#"model: "profile/fast"
 model-profiles:
   fast:
     model: openai/fast
@@ -2574,7 +2569,7 @@ model-profiles:
         let path = dir.path().join("settings.yaml");
         fs::write(
             &path,
-            r#"default-model-by-stage:
+            r#"model-by-stage:
   prefix-*: 42
   valid-*: openrouter/model
 "#,

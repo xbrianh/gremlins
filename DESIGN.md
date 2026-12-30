@@ -504,9 +504,9 @@ Token usage accumulated in `state.json` is the unit we optimize against.
 The cost knobs we *do* use:
 
 - **Model selection per stage.** An agent's `model:` takes precedence over
-  an enclosing sequence or parallel stage's model, then settings'
-  `default-model-by-stage` rules, then the resolved definition default.
-  Definition defaults, a CLI `--model` override and settings' `default-model`
+  an enclosing sequence or parallel stage's model, then settings
+  `model-by-stage` rules, then the resolved definition default.
+  Definition defaults, a CLI `--model` override and settings `model`
   supply that default. Resolved choices are saved in the launch snapshot;
   there is no hardcoded provider-model default.
 - **Prompt size discipline.** Prompt files are reviewed for length the same
