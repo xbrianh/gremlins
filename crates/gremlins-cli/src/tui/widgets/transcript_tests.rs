@@ -612,6 +612,35 @@ fn streaming_response_does_not_reemit_drained_lines() {
         text.iter().any(|l| l.contains("five")),
         "the newly streamed chunk must stay visible: {text:?}"
     );
+
+    let mut transcript = TranscriptWidget::new();
+    let ctx = input_ctx("", 0);
+    for (chunk, rows, expected) in [
+        ("first", 0, vec!["first"]),
+        ("\n\nsecond\n\nthird", 1, vec!["", "second", ""]),
+        ("!", 1, vec![]),
+    ] {
+        transcript.push_response(chunk);
+        LiveAreaWidget::finalize(&mut transcript, 80);
+        let overflow: Vec<_> = transcript
+            .take_overflow(rows, 80, &ctx)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(overflow, expected);
+    }
+
+    let area = Rect::new(0, 0, 80, 1);
+    let mut buf = Buffer::empty(area);
+    LiveAreaWidget::render(&mut transcript, area, &mut buf, &ctx);
+    assert_eq!(rendered_rows(&buf, 80, 1)[0].trim(), "third!");
+    let overflow: Vec<_> = transcript
+        .take_overflow(0, 80, &ctx)
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(overflow, ["third!"]);
+    assert!(transcript.take_overflow(0, 80, &ctx).is_empty());
 }
 
 #[test]

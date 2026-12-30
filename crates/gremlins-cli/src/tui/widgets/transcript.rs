@@ -739,7 +739,15 @@ impl TranscriptWidget {
         };
         if let Some(cursor) = self.response.cursor() {
             let mut lines = lines.into_iter();
-            let first = lines.find_map(|line| line.resume(cursor));
+            let first = lines.find_map(|line| {
+                if self.response.boundary_blanks_consumed()
+                    && line.line.spans.iter().all(|span| span.content.is_empty())
+                    && line.cursor_at(0).source == cursor.source
+                {
+                    return None;
+                }
+                line.resume(cursor)
+            });
             first.into_iter().chain(lines).collect()
         } else {
             lines
@@ -851,6 +859,46 @@ impl TranscriptWidget {
         })
     }
 
+    fn drain_response_content(&mut self, content_count: usize, fifo_rows: u16) {
+        if content_count == 0 {
+            return;
+        }
+        let next_cursor = if fifo_rows == 0 || self.response.cursor().is_some() {
+            let lines = self.render_response_lines();
+            if content_count >= lines.len() {
+                let end = markdown::SourceCursor {
+                    source: self.response.text().len(),
+                    offset: 0,
+                };
+                let cursor = lines.last().map_or(end, |mapped| {
+                    let bytes = mapped
+                        .line
+                        .spans
+                        .iter()
+                        .map(|span| span.content.len())
+                        .sum();
+                    end.max(mapped.cursor_at(bytes))
+                });
+                Some((cursor, true))
+            } else {
+                lines.get(content_count).map(|mapped| {
+                    let has_content = mapped
+                        .line
+                        .spans
+                        .iter()
+                        .any(|span| !span.content.is_empty());
+                    (mapped.cursor_at(0), has_content)
+                })
+            }
+        } else {
+            None
+        };
+        self.response.add_drained_lines(content_count);
+        if let Some((cursor, boundary_blanks_consumed)) = next_cursor {
+            self.response.set_cursor(cursor, boundary_blanks_consumed);
+        }
+    }
+
     /// Drain the head of the transcript FIFO that does not fit in
     /// `available_rows`. Live tool content is allocated first; boundary gaps
     /// use only spare rows. Then the FIFO is drained
@@ -886,8 +934,10 @@ impl TranscriptWidget {
             self.response_gap = false;
             self.response_gap_drained = true;
         }
-        self.response
-            .add_drained_lines(response_drained.saturating_sub(usize::from(gap_drained)));
+        self.drain_response_content(
+            response_drained.saturating_sub(usize::from(gap_drained)),
+            fifo_rows,
+        );
         self.scrollable.drain_head(drained);
         self.invalidate_desired_cache();
         if let Some(t) = &mut self.turn_start {
@@ -913,8 +963,9 @@ impl TranscriptWidget {
                 self.scrollable.remove(0);
                 self.scrollable.push(tail);
                 if self.response_start == Some(0) {
-                    if let Some(mapped) = self.render_response_lines().into_iter().next() {
-                        self.response.set_cursor(mapped.cursor_at(bytes));
+                    // A preceding gap can share this line's source boundary.
+                    if let Some(mapped) = self.render_response_lines().into_iter().last() {
+                        self.response.set_cursor(mapped.cursor_at(bytes), true);
                     }
                 }
                 overflow_lines.extend(prefix);
@@ -993,7 +1044,10 @@ fn transcript_line_height(line: &Line<'static>, width: u16) -> usize {
 }
 
 fn transcript_head_drain(lines: &[Line<'static>], available: u16, width: u16) -> usize {
-    if width == 0 || available == 0 {
+    if available == 0 {
+        return lines.len();
+    }
+    if width == 0 {
         return 0;
     }
     let heights: Vec<_> = lines
@@ -1058,6 +1112,9 @@ impl LiveAreaWidget for TranscriptWidget {
     }
 
     fn min_height(&self, width: u16, ctx: &RenderContext) -> u16 {
+        if self.turn_start.is_none() && self.calls.is_empty() {
+            return 0;
+        }
         let inner = width.saturating_sub(1);
         1u16.saturating_add(self.tools_min_height(inner, ctx))
     }
