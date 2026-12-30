@@ -206,7 +206,7 @@ mod bus_record_tests {
             stage: "work".into(),
             sub_stage: "agent".into(),
             definition: "def".into(),
-            project: "project".into(),
+            project_root: Some("project".into()),
             usage_revision: Some(7),
             prompt_tokens: Some(1),
             completion_tokens: Some(2),
@@ -231,7 +231,7 @@ mod bus_record_tests {
         assert_eq!(run.stage, "work");
         assert_eq!(run.sub_stage, "agent");
         assert_eq!(run.definition, "def");
-        assert_eq!(run.project, "project");
+        assert_eq!(run.project_root, Some("project".into()));
         assert_eq!(run.last_prompt_tokens, Some(80));
         assert_eq!(run.last_cached_input_tokens, Some(30));
         assert_eq!(app.watch_following.as_deref(), Some("A"));
@@ -334,7 +334,7 @@ mod bus_record_tests {
         assert!(run.stage.is_empty());
         assert!(run.sub_stage.is_empty());
         assert!(run.definition.is_empty());
-        assert!(run.project.is_empty());
+        assert_eq!(run.project_root, None);
         assert_eq!(run.last_prompt_tokens, None);
         assert_eq!(run.last_cached_input_tokens, None);
     }

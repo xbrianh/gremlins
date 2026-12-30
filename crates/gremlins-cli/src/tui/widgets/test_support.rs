@@ -23,7 +23,7 @@ pub(super) fn input_ctx<'a>(input: &'a str, cursor: usize) -> RenderContext<'a> 
         gremlin_count: "0",
         background_count: 0,
         has_running_runs: false,
-        project_name: "",
+        project_name: Some(""),
         chat_model: None,
         identity: ConversationIdentity::default(),
         watch_screen: false,

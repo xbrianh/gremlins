@@ -86,7 +86,7 @@ pub(super) fn render_context<'a>(
         gremlin_count,
         background_count: app.background.count(),
         has_running_runs: app.active_runs.values().any(|run| run.status == "running"),
-        project_name: app.project_name_str(),
+        project_name: app.project_name_for_target(&app.selected_target),
         chat_model,
         identity: ConversationIdentity {
             run_id: run_id.to_owned(),

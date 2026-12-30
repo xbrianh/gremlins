@@ -441,7 +441,7 @@ mod tests {
             gremlin_count: "0",
             background_count: 0,
             has_running_runs: false,
-            project_name: "",
+            project_name: Some(""),
             chat_model: None,
             identity: Default::default(),
             watch_screen: false,

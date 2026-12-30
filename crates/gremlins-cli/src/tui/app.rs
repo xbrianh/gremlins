@@ -347,9 +347,19 @@ impl App {
         count.to_string()
     }
 
-    /// Cached project name.
-    pub fn project_name_str(&self) -> &str {
-        &self.project_name
+    pub fn project_name_for_target(&self, target: &Target) -> Option<&str> {
+        if self.is_session_chat(target) {
+            return Some(&self.project_name);
+        }
+        let Some(id) = target.run() else {
+            return Some(&self.project_name);
+        };
+        self.active_runs
+            .get(id)?
+            .project_root
+            .as_ref()?
+            .file_name()?
+            .to_str()
     }
 
     pub(crate) fn run_with_retained_usage(&mut self, id: &str) -> &mut ActiveRun {
@@ -369,7 +379,6 @@ impl App {
     /// Insert or merge a typed persisted run listing.
     pub fn upsert_run_from_listing(&mut self, listing: &RunListing) -> &mut ActiveRun {
         let view = &listing.view;
-        let project_name = self.project_name.clone();
         let run = self.run_with_retained_usage(&view.id);
         for (target, value) in [
             (&mut run.status, &view.status),
@@ -381,9 +390,7 @@ impl App {
             }
         }
         if !view.project_root.as_os_str().is_empty() {
-            run.project = view.project_root.to_string_lossy().into_owned();
-        } else if run.project.is_empty() {
-            run.project.clone_from(&project_name);
+            run.project_root = Some(view.project_root.clone());
         }
         run.replace_timing(view);
         run.merge_usage(&view.usage);
@@ -392,6 +399,9 @@ impl App {
 
     pub fn refresh_run_from_listing(&mut self, listing: &RunListing) {
         let run = if let Some(run) = self.active_runs.get_mut(&listing.view.id) {
+            if run.project_root.is_none() && !listing.view.project_root.as_os_str().is_empty() {
+                run.project_root = Some(listing.view.project_root.clone());
+            }
             run.status.clone_from(&listing.view.status);
             run.replace_timing(&listing.view);
             run
@@ -415,9 +425,6 @@ impl App {
                 run.ended_at.clear();
                 run.stage = stage;
                 run.definition = definition;
-                if run.project.is_empty() {
-                    run.project = self.project_name.clone();
-                }
             }
             Entry::Vacant(e) => {
                 e.insert(ActiveRun {
@@ -425,7 +432,7 @@ impl App {
                     stage,
                     sub_stage: String::new(),
                     definition,
-                    project: self.project_name.clone(),
+                    project_root: None,
                     started_at: String::new(),
                     ended_at: String::new(),
                     usage_revision: None,
@@ -528,7 +535,6 @@ impl App {
                     stage: String::new(),
                     sub_stage: String::new(),
                     definition: String::new(),
-                    project: self.project_name.clone(),
                     last_prompt_tokens,
                     last_cached_input_tokens,
                     ..Default::default()
@@ -1313,6 +1319,35 @@ mod tests {
     }
 
     #[test]
+    fn project_name_matches_target() {
+        let mut app = App::new("gremlins".into());
+        let mut listing = listing();
+        listing.view.project_root = "/work/liminal-ds".into();
+        app.upsert_run_from_listing(&listing);
+        app.on_run_started("live".into(), "demo".into(), "work".into());
+
+        for (target, expected) in [
+            (app.session_chat_target(), Some("gremlins")),
+            (Target::from_run("listed"), Some("liminal-ds")),
+            (
+                Target::invocation("listed", "work", "attempt"),
+                Some("liminal-ds"),
+            ),
+            (Target::from_run("live"), None),
+        ] {
+            assert_eq!(app.project_name_for_target(&target), expected, "{target:?}");
+        }
+
+        listing.view.id = "live".into();
+        listing.view.project_root = "/work/live-project".into();
+        app.refresh_run_from_listing(&listing);
+        assert_eq!(
+            app.project_name_for_target(&Target::from_run("live")),
+            Some("live-project")
+        );
+    }
+
+    #[test]
     fn typed_listing_merges_usage_and_preserves_missing_fields() {
         use gremlins::executor::gremlin::RunUsage;
         let mut app = super::App::new("test-project".to_owned());
@@ -1349,7 +1384,7 @@ mod tests {
         assert_eq!(run.status, "running");
         assert_eq!(run.stage, "work");
         assert_eq!(run.definition, "demo");
-        assert_eq!(run.project, "/listed/project");
+        assert_eq!(run.project_root, Some("/listed/project".into()));
         assert_eq!(run.sub_stage, "live-substage");
         assert_eq!(run.prompt_tokens, Some(100));
         assert_eq!(run.completion_tokens, Some(0));
@@ -1396,7 +1431,7 @@ mod tests {
             assert_eq!(run.status, "done");
             assert_eq!(run.stage, "B");
             assert_eq!(run.definition, "updated");
-            assert_eq!(run.project, "/new/project");
+            assert_eq!(run.project_root, Some("/new/project".into()));
         }
         listing.view.status = "stopped".into();
         listing.view.usage.revision = 1;
@@ -1415,13 +1450,12 @@ mod tests {
     }
 
     #[test]
-    fn typed_listing_defaults_unknown_usage_and_falls_back_to_app_project() {
+    fn typed_listing_defaults_unknown_usage_and_learns_project_root() {
         let mut app = super::App::new("test-project".to_owned());
-        app.project_name = "fallback".into();
         let mut listing = listing();
         app.upsert_run_from_listing(&listing);
         let run = &app.active_runs["listed"];
-        assert_eq!(run.project, "fallback");
+        assert_eq!(run.project_root, None);
         assert_eq!(run.prompt_tokens, None);
         assert_eq!(run.completion_tokens, None);
         assert_eq!(run.reasoning_tokens, None);
@@ -1437,7 +1471,7 @@ mod tests {
         assert_eq!(run.status, "done");
         assert_eq!(run.stage, "finish");
         assert_eq!(run.definition, "updated");
-        assert_eq!(run.project, "/new/project");
+        assert_eq!(run.project_root, Some("/new/project".into()));
     }
 
     fn boundary(id: &str, active: bool) -> serde_json::Value {

@@ -82,10 +82,12 @@ impl LiveAreaWidget for InfoBarWidget {
                 ]);
             }
         }
-        segments.push(vec![
-            Span::styled("  project: ", nickel),
-            Span::styled(ctx.project_name.to_string(), chrome),
-        ]);
+        if let Some(project_name) = ctx.project_name {
+            segments.push(vec![
+                Span::styled("  project: ", nickel),
+                Span::styled(project_name.to_string(), chrome),
+            ]);
+        }
         segments.push(vec![Span::styled(
             format!("  {} running", ctx.gremlin_count),
             count_style,
