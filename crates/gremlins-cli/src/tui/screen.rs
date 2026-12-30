@@ -2842,6 +2842,69 @@ mod tests {
     }
 
     #[test]
+    fn aggregate_idle_transcripts_drain_fully_into_scrollback() {
+        let (mut live, mut app) = chat_test_area(90, 12);
+        let selector = Target::from_run("run");
+        app.selected_target = selector.clone();
+        live.bind_target(&selector);
+        let stages = ["plan", "implement", "review", "address"];
+        let ended: Vec<_> = stages
+            .iter()
+            .map(|stage| format!("stage {stage}: ended"))
+            .collect();
+        for (stage, ending) in stages.iter().zip(&ended) {
+            let invocation = Target::invocation("run", *stage, *stage);
+            live.with_invocation_transcript(&selector, &invocation, |transcript, _| {
+                transcript.push_transcript_block(vec![
+                    format!("stage {stage}: started"),
+                    format!("stage {stage}: working"),
+                    ending.clone(),
+                ]);
+            });
+        }
+        let active = Target::invocation("run", "publish", "active");
+        live.with_invocation_transcript(&selector, &active, |transcript, _| {
+            transcript.push_tool_output_chunk(
+                "tool",
+                "Bash(command=\"publish\")",
+                "publishing\n",
+                chrono::Utc::now(),
+            );
+            transcript.push_response(&"active response\n\n".repeat(20));
+        });
+
+        compose(&mut live, &app, None).unwrap();
+        let scrollback = backend_scrollback(live.backend());
+        let committed_ended: Vec<_> = scrollback
+            .iter()
+            .filter(|line| line.starts_with("stage ") && line.ends_with(": ended"))
+            .cloned()
+            .collect();
+        assert_eq!(committed_ended, ended);
+        let visible = dump_buffer(live.backend().buffer());
+        for ending in &ended {
+            assert!(!visible.contains(ending), "{visible}");
+        }
+        assert!(visible.contains("Bash(command=\"publish\")"), "{visible}");
+        assert!(!scrollback.iter().any(|line| line.contains("publishing")));
+
+        compose(&mut live, &app, None).unwrap();
+        assert_eq!(backend_scrollback(live.backend()), scrollback);
+
+        let invocation = Target::invocation("run", "plan", "plan");
+        live.with_invocation_transcript(&selector, &invocation, |transcript, _| {
+            transcript.push_transcript_line("late plan event".into());
+        });
+        compose(&mut live, &app, None).unwrap();
+        let mut expected = scrollback;
+        expected.push("late plan event".into());
+        assert_eq!(backend_scrollback(live.backend()), expected);
+        assert!(!dump_buffer(live.backend().buffer()).contains("late plan event"));
+        compose(&mut live, &app, None).unwrap();
+        assert_eq!(backend_scrollback(live.backend()), expected);
+    }
+
+    #[test]
     fn aggregate_retention_keeps_live_turns_and_exact_target_history() {
         use crate::tui::app::Target;
         use crate::tui::render_context::LiveExecution;

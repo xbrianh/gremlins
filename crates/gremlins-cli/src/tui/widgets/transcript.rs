@@ -993,7 +993,10 @@ fn transcript_line_height(line: &Line<'static>, width: u16) -> usize {
 }
 
 fn transcript_head_drain(lines: &[Line<'static>], available: u16, width: u16) -> usize {
-    if width == 0 || available == 0 {
+    if available == 0 {
+        return lines.len();
+    }
+    if width == 0 {
         return 0;
     }
     let heights: Vec<_> = lines
@@ -1058,6 +1061,9 @@ impl LiveAreaWidget for TranscriptWidget {
     }
 
     fn min_height(&self, width: u16, ctx: &RenderContext) -> u16 {
+        if self.turn_start.is_none() && self.calls.is_empty() {
+            return 0;
+        }
         let inner = width.saturating_sub(1);
         1u16.saturating_add(self.tools_min_height(inner, ctx))
     }
