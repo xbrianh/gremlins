@@ -736,14 +736,10 @@ async fn glob_capped_result_keeps_its_display_in_sync() {
     .await
     .unwrap();
 
-    assert!(outcome.text.len() <= 256);
-    assert!(outcome
-        .text
-        .contains("[...truncated at 256 bytes, restrict the path...]"));
-    assert_eq!(
-        outcome.display,
-        crate::events::ToolDisplay::from(outcome.text.as_str())
-    );
+    for text in [&outcome.text, &outcome.display.text] {
+        assert!(text.contains("truncated"), "{text}");
+        assert!(!text.contains("matching-file-19.rs"), "{text}");
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }
 

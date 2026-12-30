@@ -81,7 +81,7 @@ fn narrow_titles_keep_facts_and_activity_settles_to_the_answer_head() {
     transcript.finalize(65);
     let display = ToolDisplay::new(
         "**Answer**\n\nfirst\n\nsecond\n\nthird\n\nlast",
-        DisplayEnd::End,
+        DisplayEnd::Start,
         Some("finished".into()),
     );
     transcript.settle_tool_result("launch", call, &display, ToolStatus::Succeeded, 3.2);

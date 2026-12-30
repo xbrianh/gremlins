@@ -166,6 +166,41 @@ fn tool_status_is_painted_across_session_execution_and_inline_watch() {
 }
 
 #[test]
+fn inactive_stage_boundary_commits_interrupted_calls_before_the_boundary() {
+    let mut app = App::new("test-project".to_owned());
+    let mut live = LiveArea::with_backend(TestBackend::new(100, 40), 100, 40);
+    screen_app::select_conversation(&mut live, &mut app, Target::from_run("run"));
+    live.submit_prompt("check tool status".into());
+    for event in [
+        json!({"type":"tool_output_chunk", "id":"call-1", "name":"Bash",
+            "call":"Bash(check)", "text":"retained body"}),
+        json!({"type":"stage_boundary", "stage":"review", "stage_run_id":"execution",
+            "stage_type":"exec", "active":false}),
+    ] {
+        paint_event(DrawingPath::Execution, &mut app, &mut live, event);
+    }
+    let buffer = live.backend().buffer();
+    let rows: Vec<String> = buffer
+        .content
+        .chunks(buffer.area.width as usize)
+        .map(|row| row.iter().map(|cell| cell.symbol()).collect())
+        .collect();
+    let calls: Vec<_> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row.contains('◇'))
+        .collect();
+    assert_eq!(calls.len(), 1, "{rows:?}");
+    assert!(calls[0].1.contains("Bash(check)  interrupted"), "{rows:?}");
+    let boundary = rows
+        .iter()
+        .position(|row| row.contains("stage review: ended"))
+        .unwrap();
+    assert!(calls[0].0 < boundary, "{rows:?}");
+    assert!(!rows.iter().any(|row| row.contains('◆')), "{rows:?}");
+}
+
+#[test]
 fn recorded_tool_display_settles_identically_in_session_chat_and_execution() {
     let mut committed = Vec::new();
     for path in [DrawingPath::SessionChat, DrawingPath::Execution] {

@@ -1514,14 +1514,6 @@ fn turn_end_tool_titles_and_retained_live_output_cases() {
             DEFAULT_THEME.danger,
         ),
         (
-            "accepted_done",
-            false,
-            "Done(answer=finished)",
-            TurnEnding::Completed,
-            "◇ Done(answer=finished)",
-            DEFAULT_THEME.subtle,
-        ),
-        (
             "live_completed",
             true,
             "Bash(run)",

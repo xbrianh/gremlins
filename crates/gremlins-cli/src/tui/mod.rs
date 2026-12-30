@@ -752,6 +752,10 @@ fn render_execution_frame<B: ratatui::backend::Backend>(
                 live.push_exec_output_record(text, value["is_stderr"] == true);
             }
             "stage_boundary" => {
+                if !task_event && value["active"] == false {
+                    reasoning.complete(at);
+                    live.finish_turn(crate::tui::widgets::TurnEnding::CutShort);
+                }
                 live.push_transcript_line(format!(
                     "stage {}: {}",
                     value["stage"].as_str().unwrap_or(""),
@@ -761,9 +765,6 @@ fn render_execution_frame<B: ratatui::backend::Backend>(
                         "ended"
                     }
                 ));
-                if !task_event && value["active"] == false {
-                    reasoning.complete(at);
-                }
             }
             "stream_chunk" => {
                 if !task_event {

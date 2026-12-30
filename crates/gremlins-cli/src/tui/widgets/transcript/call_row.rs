@@ -52,10 +52,9 @@ impl Body {
         let lines = self.committed_lines(&display.text, width.saturating_sub(indent));
         let mut body = TranscriptWidget::expand_stream_tail(&lines, width, indent);
         let cap = TranscriptWidget::STREAM_MAX_ROWS as usize;
-        match self {
-            Self::Activity(_) => body.truncate(cap),
-            Self::Output(_) if display.keep == DisplayEnd::Start => body.truncate(cap),
-            Self::Output(_) => {
+        match display.keep {
+            DisplayEnd::Start => body.truncate(cap),
+            DisplayEnd::End => {
                 body.drain(..body.len().saturating_sub(cap));
             }
         }
@@ -84,10 +83,14 @@ impl Activity {
             EventKind::ToolOutputChunk { id, call, .. } => self.start_call(id, call),
             EventKind::ToolResult {
                 id,
+                call,
                 display,
                 status,
                 ..
-            } => self.finish_call(id, *status, display),
+            } => {
+                self.start_call(id, call);
+                self.finish_call(id, *status, display);
+            }
             _ => {}
         }
     }
@@ -435,7 +438,7 @@ impl Title {
             if let Some(field) = &fields[index] {
                 let prefix = if index == 0 { 1 } else { 2 };
                 if remaining > prefix {
-                    selected[index] = clip(field, remaining);
+                    selected[index] = shorten(field, remaining);
                     remaining -= selected[index].cell_width();
                 }
             }
