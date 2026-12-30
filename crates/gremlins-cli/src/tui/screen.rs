@@ -15,7 +15,7 @@
 //! visible frame. The closure paints the visible tail into `curr` —
 //! the overflow content was already committed separately.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Stdout};
 use std::ops::Range;
 
@@ -116,6 +116,57 @@ impl Default for RenderTargetState {
 struct InvocationStates {
     states: Vec<(Target, RenderTargetState)>,
     last_source: Option<Target>,
+}
+
+impl InvocationStates {
+    fn prune(&mut self, live: &HashSet<Target>) {
+        let eligible = |target: &Target, state: &RenderTargetState| {
+            !live.contains(target) && !state.transcript.has_current_turn()
+        };
+        let ended = self
+            .states
+            .iter()
+            .filter(|(target, state)| eligible(target, state))
+            .count();
+        let excess = ended.saturating_sub(ENDED_INVOCATIONS_PER_SELECTOR);
+        if excess == 0 {
+            return;
+        }
+        let shown = self.shown_completed();
+        let eviction_key = |index, target: &Target, state: &RenderTargetState| {
+            (Some(index) != shown && eligible(target, state))
+                .then(|| (state.reasoning.ended(), index))
+        };
+        let mut keys: Vec<_> = self
+            .states
+            .iter()
+            .enumerate()
+            .filter_map(|(index, (target, state))| eviction_key(index, target, state))
+            .collect();
+        let cutoff = *keys.select_nth_unstable(excess - 1).1;
+        let mut index = 0;
+        self.states.retain(|(target, state)| {
+            let keep = eviction_key(index, target, state).is_none_or(|key| key > cutoff);
+            index += 1;
+            keep
+        });
+    }
+
+    fn shown_completed(&self) -> Option<usize> {
+        if self
+            .states
+            .iter()
+            .any(|(_, state)| state.reasoning.active())
+        {
+            return None;
+        }
+        self.states
+            .iter()
+            .enumerate()
+            .filter_map(|(index, (_, state))| state.reasoning.ended().map(|ended| (index, ended)))
+            .max_by_key(|(_, ended)| *ended)
+            .map(|(index, _)| index)
+    }
 }
 
 impl std::ops::Deref for InvocationStates {
@@ -445,28 +496,12 @@ impl<B: Backend> LiveArea<B> {
         {
             return;
         }
-        let live: std::collections::HashSet<_> = live_executions
+        let live: HashSet<_> = live_executions
             .values()
             .map(|execution| execution.target())
             .collect();
         for states in self.invocation_states.values_mut() {
-            let protected = |target: &Target, state: &RenderTargetState| {
-                live.contains(target) || state.transcript.has_current_turn()
-            };
-            let ended = states
-                .iter()
-                .filter(|(target, state)| !protected(target, state))
-                .count();
-            let mut excess = ended.saturating_sub(ENDED_INVOCATIONS_PER_SELECTOR);
-            // Exact target state and drafts remain independent of aggregate history.
-            states.retain(|(target, state)| {
-                if excess > 0 && !protected(target, state) && !state.reasoning.completed() {
-                    excess -= 1;
-                    false
-                } else {
-                    true
-                }
-            });
+            states.prune(&live);
         }
     }
 
@@ -488,12 +523,13 @@ impl<B: Backend> LiveArea<B> {
         let mut invocations = self.invocation_states.remove(&target).unwrap_or_default();
         let mut widgets: Vec<&mut dyn LiveAreaWidget> = vec![&mut scene.transcript];
         widgets.push(&mut scene.reasoning);
+        let shown_completed = invocations.shown_completed();
         let mut completed = None;
-        for (_, state) in &mut invocations {
+        for (index, (_, state)) in invocations.iter_mut().enumerate() {
             widgets.push(&mut state.transcript);
             if state.reasoning.active() {
                 widgets.push(&mut state.reasoning);
-            } else if state.reasoning.completed() {
+            } else if shown_completed == Some(index) {
                 completed = Some(&mut state.reasoning);
             }
         }
@@ -661,22 +697,12 @@ impl<B: Backend> LiveArea<B> {
         }
         let mut states = self.invocation_states.remove(target).unwrap_or_default();
         let index = states.iter().position(|(key, _)| key == invocation);
-        let inserted = index.is_none();
         let index = index.unwrap_or_else(|| {
             states.push((invocation.clone(), RenderTargetState::new()));
             states.len() - 1
         });
         let state = &mut states[index].1;
-        let was_active = state.reasoning.active();
         f(&mut state.transcript, &mut state.reasoning);
-        let completed = was_active && state.reasoning.completed();
-        if inserted || completed {
-            for (other_index, (_, state)) in states.iter_mut().enumerate() {
-                if other_index != index && state.reasoning.completed() {
-                    state.reasoning.supersede();
-                }
-            }
-        }
         let source_changed = states.last_source.as_ref() != Some(invocation);
         let moved = self.with_target_transcript(target, |history, _| {
             states[index]

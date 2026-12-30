@@ -105,6 +105,7 @@
         let a_running = "↑80 · ↓21 · ∴3";
         let a_header = "◈ clawnked · <1s · ↑80 · ↓21 · ∴3 · Cached input % 20% · Σ↑100 · ↻2";
         let b_header = "◈ clawnked · <1s · ↑270 · ↓42 · ∴6 · Cached input % 10% · Σ↑300 · ↻5";
+        let mut ts = 0;
         for (invocation, answer, turns, prompt, cached, completion, reasoning) in [
             ("a", "alpha answer", 2, 100, 20, 21, 3),
             ("b", "beta answer", 5, 300, 30, 42, 6),
@@ -123,7 +124,12 @@
                     &mut app,
                     &mut live,
                     &mut attachment,
-                    record(invocation, event),
+                    {
+                        let mut frame = record(invocation, event);
+                        frame["ts"] = serde_json::json!(ts);
+                        ts += 100;
+                        frame
+                    },
                 );
             }
         }
@@ -131,10 +137,15 @@
             &mut app,
             &mut live,
             &mut attachment,
-            record(
-                "b",
-                serde_json::json!({"type":"done", "text":"beta answer", "summary":""}),
-            ),
+            {
+                let mut frame = record(
+                    "b",
+                    serde_json::json!({"type":"done", "text":"beta answer", "summary":""}),
+                );
+                frame["ts"] = serde_json::json!(ts);
+                ts += 100;
+                frame
+            },
         );
         let mixed = rendered_attachment(&mut live, &app);
         assert!(
@@ -144,17 +155,21 @@
                     && line.contains(a_running)),
             "{mixed}"
         );
-        assert!(mixed.lines().any(|line| line.trim() == b_header), "{mixed}");
+        assert!(!mixed.contains("clawnked"), "{mixed}");
         for invocation in ["a", "b"] {
-            // B's duplicate terminal event must not revive its superseded completion.
             passive_frame(
                 &mut app,
                 &mut live,
                 &mut attachment,
-                record(
-                    invocation,
-                    serde_json::json!({"type":"ended", "reason":"finished"}),
-                ),
+                {
+                    let mut frame = record(
+                        invocation,
+                        serde_json::json!({"type":"ended", "reason":"finished"}),
+                    );
+                    frame["ts"] = serde_json::json!(ts);
+                    ts += 100;
+                    frame
+                },
             );
         }
         let finished = rendered_attachment(&mut live, &app);
@@ -183,6 +198,80 @@
             .map(str::trim)
             .collect::<Vec<_>>();
         assert_eq!(headers, vec![b_header], "{exact}");
+    }
+
+    #[test]
+    fn aggregate_completion_uses_event_time_despite_out_of_order_frames() {
+        let (mut app, mut live, mut attachment, _) = passive_fixture();
+        for (invocation, event, ts) in [
+            ("b", serde_json::json!({"type":"stream_chunk", "text":"beta answer"}), 200),
+            ("a", serde_json::json!({"type":"stream_chunk", "text":"alpha answer"}), 0),
+            ("a", serde_json::json!({"type":"done", "text":"alpha answer", "summary":""}), 100),
+        ] {
+            let mut frame = record(invocation, event);
+            frame["ts"] = serde_json::json!(ts);
+            passive_frame(&mut app, &mut live, &mut attachment, frame);
+        }
+        let running = rendered_attachment(&mut live, &app);
+        assert_eq!(running.matches("clanking").count(), 1, "{running}");
+        assert!(!running.contains("clawnked"), "{running}");
+
+        let mut frame = record(
+            "b",
+            serde_json::json!({"type":"done", "text":"beta answer", "summary":""}),
+        );
+        frame["ts"] = serde_json::json!(2300);
+        passive_frame(&mut app, &mut live, &mut attachment, frame);
+        let finished = rendered_attachment(&mut live, &app);
+        assert!(!finished.contains("clanking"), "{finished}");
+        let headers = finished.lines()
+            .filter(|line| line.contains("clawnked"))
+            .map(str::trim)
+            .collect::<Vec<_>>();
+        assert_eq!(headers, vec![
+            "◈ clawnked · 2s · ↑- · ↓- · ∴- · Cached input % - · Σ↑- · ↻-"
+        ], "{finished}");
+    }
+
+    #[test]
+    fn aggregate_retention_keeps_latest_completion_while_sibling_is_active() {
+        let (mut app, mut live, mut attachment, _) = passive_fixture();
+        let mut send = |app: &mut App, live: &mut TestArea, invocation: &str, event, ts: u64| {
+            let mut frame = record(invocation, event);
+            frame["ts"] = serde_json::json!(ts);
+            passive_frame(app, live, &mut attachment, frame);
+        };
+        for (invocation, text, ts) in [("a", "alpha answer", 0), ("b", "beta answer", 100)] {
+            send(&mut app, &mut live, invocation,
+                serde_json::json!({"type":"operator_message", "text":"Review the changes"}), ts);
+            send(&mut app, &mut live, invocation,
+                serde_json::json!({"type":"stream_chunk", "text":text}), ts);
+        }
+        for index in 0..64 {
+            let invocation = format!("short-{index}");
+            let text = format!("short answer {index}");
+            send(&mut app, &mut live, &invocation,
+                serde_json::json!({"type":"stream_chunk", "text":text}), 200 + index * 4);
+            send(&mut app, &mut live, &invocation,
+                serde_json::json!({"type":"done", "text":text, "summary":""}), 202 + index * 4);
+        }
+        send(&mut app, &mut live, "a",
+            serde_json::json!({"type":"done", "text":"alpha answer", "summary":""}), 2300);
+        let running = rendered_attachment(&mut live, &app);
+        assert_eq!(running.matches("clanking").count(), 1, "{running}");
+        assert!(!running.contains("clawnked"), "{running}");
+
+        send(&mut app, &mut live, "b",
+            serde_json::json!({"type":"done", "text":"beta answer", "summary":""}), 900);
+        let finished = rendered_attachment(&mut live, &app);
+        assert!(!finished.contains("clanking"), "{finished}");
+        let headers = finished.lines()
+            .filter(|line| line.contains("clawnked"))
+            .map(str::trim)
+            .collect::<Vec<_>>();
+        assert_eq!(headers, vec![
+            "◈ clawnked · 2s · ↑- · ↓- · ∴- · Cached input % - · Σ↑- · ↻-"
+        ], "{finished}");
     }
 
     #[test]

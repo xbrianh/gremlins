@@ -54,7 +54,6 @@ enum ReasoningPhase {
     Idle,
     Active(Turn),
     Completed { turn: Turn, ended: DateTime<Utc> },
-    Superseded,
 }
 
 pub(super) struct ReasoningBand {
@@ -87,9 +86,10 @@ impl ReasoningBand {
         matches!(self.phase, ReasoningPhase::Completed { .. })
     }
 
-    pub(super) fn supersede(&mut self) {
-        if self.completed() {
-            self.phase = ReasoningPhase::Superseded;
+    pub(super) fn ended(&self) -> Option<DateTime<Utc>> {
+        match &self.phase {
+            ReasoningPhase::Completed { ended, .. } => Some(*ended),
+            _ => None,
         }
     }
 
