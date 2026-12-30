@@ -739,7 +739,15 @@ impl TranscriptWidget {
         };
         if let Some(cursor) = self.response.cursor() {
             let mut lines = lines.into_iter();
-            let first = lines.find_map(|line| line.resume(cursor));
+            let first = lines.find_map(|line| {
+                if self.response.boundary_blanks_consumed()
+                    && line.line.spans.iter().all(|span| span.content.is_empty())
+                    && line.cursor_at(0).source == cursor.source
+                {
+                    return None;
+                }
+                line.resume(cursor)
+            });
             first.into_iter().chain(lines).collect()
         } else {
             lines
@@ -862,7 +870,7 @@ impl TranscriptWidget {
                     source: self.response.text().len(),
                     offset: 0,
                 };
-                Some(lines.last().map_or(end, |mapped| {
+                let cursor = lines.last().map_or(end, |mapped| {
                     let bytes = mapped
                         .line
                         .spans
@@ -870,16 +878,24 @@ impl TranscriptWidget {
                         .map(|span| span.content.len())
                         .sum();
                     end.max(mapped.cursor_at(bytes))
-                }))
+                });
+                Some((cursor, true))
             } else {
-                lines.get(content_count).map(|mapped| mapped.cursor_at(0))
+                lines.get(content_count).map(|mapped| {
+                    let has_content = mapped
+                        .line
+                        .spans
+                        .iter()
+                        .any(|span| !span.content.is_empty());
+                    (mapped.cursor_at(0), has_content)
+                })
             }
         } else {
             None
         };
         self.response.add_drained_lines(content_count);
-        if let Some(cursor) = next_cursor {
-            self.response.set_cursor(cursor);
+        if let Some((cursor, boundary_blanks_consumed)) = next_cursor {
+            self.response.set_cursor(cursor, boundary_blanks_consumed);
         }
     }
 
@@ -949,7 +965,7 @@ impl TranscriptWidget {
                 if self.response_start == Some(0) {
                     // A preceding gap can share this line's source boundary.
                     if let Some(mapped) = self.render_response_lines().into_iter().last() {
-                        self.response.set_cursor(mapped.cursor_at(bytes));
+                        self.response.set_cursor(mapped.cursor_at(bytes), true);
                     }
                 }
                 overflow_lines.extend(prefix);

@@ -7,6 +7,7 @@ pub(super) struct ResponseStream {
     drained_lines: usize,
     /// Source position through which response content has been committed.
     cursor: Option<crate::tui::markdown::SourceCursor>,
+    boundary_blanks_consumed: bool,
 }
 
 impl ResponseStream {
@@ -34,8 +35,17 @@ impl ResponseStream {
         self.cursor
     }
 
-    pub(super) fn set_cursor(&mut self, cursor: crate::tui::markdown::SourceCursor) {
+    pub(super) fn boundary_blanks_consumed(&self) -> bool {
+        self.boundary_blanks_consumed
+    }
+
+    pub(super) fn set_cursor(
+        &mut self,
+        cursor: crate::tui::markdown::SourceCursor,
+        boundary_blanks_consumed: bool,
+    ) {
         self.cursor = Some(cursor);
+        self.boundary_blanks_consumed = boundary_blanks_consumed;
     }
 
     pub(super) fn mark_clean(&mut self) {
@@ -50,12 +60,14 @@ impl ResponseStream {
         self.drained_lines += lines;
         if lines > 0 {
             self.cursor = None;
+            self.boundary_blanks_consumed = false;
         }
     }
 
     pub(super) fn reset_drained_lines(&mut self) {
         self.drained_lines = 0;
         self.cursor = None;
+        self.boundary_blanks_consumed = false;
     }
 
     pub(super) fn set_literal(&mut self) {
@@ -89,6 +101,7 @@ impl ResponseStream {
 
     pub(super) fn take_for_seal(&mut self) -> String {
         self.cursor = None;
+        self.boundary_blanks_consumed = false;
         std::mem::take(&mut self.accumulator)
     }
 

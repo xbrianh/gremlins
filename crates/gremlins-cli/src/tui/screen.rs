@@ -123,6 +123,7 @@ pub struct LiveArea<B: Backend = CrosstermBackend<Stdout>> {
     /// for test inspection). Each entry is one terminal row, trailing
     /// whitespace trimmed.
     scrollback_log: Vec<String>,
+    pending_scrollback: Vec<Line<'static>>,
     /// Whether [`Drop`] should restore the terminal (raw mode, cursor).
     needs_terminal_cleanup: bool,
     /// Typed widget owner; taken out per frame so chat widgets or the active
@@ -159,6 +160,7 @@ impl<B: Backend> LiveArea<B> {
             cols,
             rows,
             scrollback_log: Vec::new(),
+            pending_scrollback: Vec::new(),
             needs_terminal_cleanup: false,
             scene: Scene::default(),
             last_screen_was_chat: true,
@@ -330,9 +332,10 @@ impl<B: Backend> LiveArea<B> {
         ctx: &RenderContext,
         chat_layout: bool,
     ) -> io::Result<()> {
-        if chat_layout && !overflow.is_empty() {
-            let lines: Vec<Line<'static>> = overflow.into_iter().map(|(_, line)| line).collect();
-            self.commit_scrollback(&lines, self.cols)?;
+        if chat_layout {
+            self.pending_scrollback
+                .extend(overflow.into_iter().map(|(_, line)| line));
+            self.flush_pending_scrollback()?;
         }
 
         let width = self.cols;
@@ -354,6 +357,16 @@ impl<B: Backend> LiveArea<B> {
             }
         }
         self.draw(|_| {})
+    }
+
+    fn flush_pending_scrollback(&mut self) -> io::Result<()> {
+        if self.cols > 0 && self.scrollable_rows() > 0 {
+            let mut lines = std::mem::take(&mut self.pending_scrollback);
+            self.commit_scrollback(&lines, self.cols)?;
+            lines.clear();
+            self.pending_scrollback = lines;
+        }
+        Ok(())
     }
 
     /// Bind an uninitialized renderer without replacing its current widgets.
@@ -3837,7 +3850,7 @@ mod tests {
     }
 
     #[test]
-    fn compose_short_viewport_reserves_bars_and_skips_overflow() {
+    fn compose_short_viewport_reserves_bars_and_defers_overflow() {
         let cols: u16 = 80;
         let rows: u16 = 2;
         let (mut live_area, app) = chat_test_area(cols, rows);
@@ -3848,8 +3861,9 @@ mod tests {
         });
 
         compose(&mut live_area, &app, None).unwrap();
+        compose(&mut live_area, &app, None).unwrap();
 
-        // With zero content rows, nothing can scroll into the terminal.
+        // With zero content rows, history waits while the bars remain visible.
         assert!(live_area.scrollback().is_empty());
 
         let visible = dump_buffer(live_area.backend().buffer());
@@ -3863,6 +3877,43 @@ mod tests {
             visible.contains("»"),
             "Input bar prompt should be visible.\nBuffer:\n{visible}"
         );
+
+        let rows = 12;
+        live_area.rows = rows;
+        live_area.backend.resize(cols, rows);
+        let area = Rect::new(0, 0, cols, rows);
+        live_area.curr = Buffer::empty(area);
+        live_area.prev = Buffer::empty(area);
+        compose(&mut live_area, &app, None).unwrap();
+
+        let history = live_area.scrollback().to_vec();
+        let combined = format!(
+            "{}\n{}",
+            live_area.scrollback().join("\n"),
+            dump_buffer(live_area.backend().buffer())
+        );
+        let expected = ["some transcript line", "» hi", "a response"];
+        let mut previous = 0;
+        for text in expected {
+            assert_eq!(combined.matches(text).count(), 1, "{combined}");
+            let position = combined.find(text).unwrap();
+            assert!(position >= previous, "{combined}");
+            previous = position + text.len();
+        }
+        compose(&mut live_area, &app, None).unwrap();
+        assert_eq!(live_area.scrollback(), history);
+
+        live_area.with_target_transcript(&app.session_chat_target(), |transcript, _| {
+            transcript.push_response(" continued");
+        });
+        compose(&mut live_area, &app, None).unwrap();
+        assert_eq!(live_area.scrollback(), history);
+        let visible = dump_buffer(live_area.backend().buffer());
+        assert!(visible.contains("continued"), "{visible}");
+        let combined = format!("{}\n{visible}", live_area.scrollback().join("\n"));
+        for text in expected {
+            assert_eq!(combined.matches(text).count(), 1, "{combined}");
+        }
     }
 
     #[test]
