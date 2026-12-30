@@ -851,6 +851,38 @@ impl TranscriptWidget {
         })
     }
 
+    fn drain_response_content(&mut self, content_count: usize, fifo_rows: u16) {
+        if content_count == 0 {
+            return;
+        }
+        let next_cursor = if fifo_rows == 0 || self.response.cursor().is_some() {
+            let lines = self.render_response_lines();
+            if content_count >= lines.len() {
+                let end = markdown::SourceCursor {
+                    source: self.response.text().len(),
+                    offset: 0,
+                };
+                Some(lines.last().map_or(end, |mapped| {
+                    let bytes = mapped
+                        .line
+                        .spans
+                        .iter()
+                        .map(|span| span.content.len())
+                        .sum();
+                    end.max(mapped.cursor_at(bytes))
+                }))
+            } else {
+                lines.get(content_count).map(|mapped| mapped.cursor_at(0))
+            }
+        } else {
+            None
+        };
+        self.response.add_drained_lines(content_count);
+        if let Some(cursor) = next_cursor {
+            self.response.set_cursor(cursor);
+        }
+    }
+
     /// Drain the head of the transcript FIFO that does not fit in
     /// `available_rows`. Live tool content is allocated first; boundary gaps
     /// use only spare rows. Then the FIFO is drained
@@ -886,8 +918,10 @@ impl TranscriptWidget {
             self.response_gap = false;
             self.response_gap_drained = true;
         }
-        self.response
-            .add_drained_lines(response_drained.saturating_sub(usize::from(gap_drained)));
+        self.drain_response_content(
+            response_drained.saturating_sub(usize::from(gap_drained)),
+            fifo_rows,
+        );
         self.scrollable.drain_head(drained);
         self.invalidate_desired_cache();
         if let Some(t) = &mut self.turn_start {
@@ -913,7 +947,8 @@ impl TranscriptWidget {
                 self.scrollable.remove(0);
                 self.scrollable.push(tail);
                 if self.response_start == Some(0) {
-                    if let Some(mapped) = self.render_response_lines().into_iter().next() {
+                    // A preceding gap can share this line's source boundary.
+                    if let Some(mapped) = self.render_response_lines().into_iter().last() {
                         self.response.set_cursor(mapped.cursor_at(bytes));
                     }
                 }
