@@ -9,7 +9,7 @@ use gremlins::events::{
 use ratatui::{
     buffer::{Buffer, CellWidth},
     layout::Rect,
-    style::{Color, Style},
+    style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Paragraph, Widget},
 };
@@ -18,6 +18,7 @@ pub(super) struct CallRow {
     id: String,
     call: String,
     model: String,
+    task_kind: String,
     usage: String,
     started_at: Option<DateTime<Utc>>,
     body: Body,
@@ -188,9 +189,18 @@ impl Activity {
     }
 
     fn committed_lines(&self, text: &str, width: u16) -> Vec<Line<'static>> {
-        markdown::render_response(text, Style::default().fg(DEFAULT_THEME.text), width)
+        let style = Style::default()
+            .fg(DEFAULT_THEME.subtle)
+            .add_modifier(Modifier::ITALIC);
+        markdown::render_response(text, style, width)
             .into_iter()
-            .map(|mapped| mapped.line)
+            .map(|mapped| {
+                let mut line = mapped.line;
+                for span in &mut line.spans {
+                    span.style = span.style.fg(DEFAULT_THEME.subtle);
+                }
+                line
+            })
             .collect()
     }
 }
@@ -242,6 +252,7 @@ impl CallRow {
             id: id.into(),
             call: call.into(),
             model: String::new(),
+            task_kind: String::new(),
             usage: String::new(),
             started_at: None,
             body: Body::Output(stream),
@@ -265,7 +276,11 @@ impl CallRow {
     }
     fn title(&self) -> Title {
         Title {
-            call: self.call.clone(),
+            call: if self.call.is_empty() && !self.task_kind.is_empty() {
+                format!("Task({})", self.task_kind)
+            } else {
+                self.call.clone()
+            },
             model: self.model.clone(),
             usage: self.usage.clone(),
             elapsed: None,
@@ -297,6 +312,9 @@ impl CallRow {
     pub fn apply_task_event(&mut self, context: &EventContext, event: &EventKind) {
         if let Some(model) = context.model.as_deref().filter(|model| !model.is_empty()) {
             self.model = model.into();
+        }
+        if let Some(kind) = context.task_kind.as_deref().filter(|kind| !kind.is_empty()) {
+            self.task_kind = kind.into();
         }
         if let EventKind::TurnComplete { stats, totals, .. } = event {
             self.usage = usage_title(stats.as_ref(), totals.as_ref());

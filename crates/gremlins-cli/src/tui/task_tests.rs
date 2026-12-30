@@ -174,9 +174,8 @@ fn interleaved_tasks_keep_activity_metadata_and_settle_independently() {
             corr(Some("1.bbb"), Some("right")),
         ];
         let calls = ["Task(find alpha)", "Task(find beta)"];
-        for (id, call) in ["left", "right"].into_iter().zip(calls) {
-            h.tool(&root, id, "Task", call);
-        }
+        h.tool(&root, "left", "Task", calls[0]);
+        let live_calls = [calls[0], "Task(Scout)"];
         for (i, owner) in tasks.iter().enumerate() {
             h.emit(
                 owner,
@@ -185,7 +184,7 @@ fn interleaved_tasks_keep_activity_metadata_and_settle_independently() {
                 chunk("stream_chunk", &format!("prose-{i}\n")),
             );
             h.emit(owner, None, None, complete());
-            h.title(calls[i], "◆", &["model-test", "↑1.2k", "↓60"]);
+            h.title(live_calls[i], "◆", &["model-test", "↑1.2k", "↓60"]);
         }
         for (id, call) in [("read", "Read(alpha)"), ("check", "Bash(beta)")] {
             for owner in &tasks {
@@ -193,7 +192,7 @@ fn interleaved_tasks_keep_activity_metadata_and_settle_independently() {
             }
         }
         let rows = h.rows();
-        once(&rows, &["prose-0", "prose-1", calls[0], calls[1]]);
+        once(&rows, &["prose-0", "prose-1", live_calls[0], live_calls[1]]);
         assert_eq!(rows.matches("◆").count(), 2, "{rows}");
         assert_eq!(rows.matches("▸ Read(alpha)").count(), 2, "{rows}");
         assert_eq!(rows.matches("▸ Bash(beta)").count(), 2, "{rows}");
@@ -244,7 +243,7 @@ fn interleaved_tasks_keep_activity_metadata_and_settle_independently() {
                 None,
                 chunk("reasoning_chunk", &format!("after-{i}\n")),
             );
-            h.title(calls[i], "◆", &["model-test", "↑1.2k", "↓60"]);
+            h.title(live_calls[i], "◆", &["model-test", "↑1.2k", "↓60"]);
         }
 
         h.result(
@@ -262,7 +261,7 @@ fn interleaved_tasks_keep_activity_metadata_and_settle_independently() {
             "left",
             "Task",
             calls[0],
-            ("**Alpha answer**", None),
+            ("**Alpha answer** with `code`", None),
             ToolStatus::Succeeded,
         );
         let rows = h.rows();
@@ -304,6 +303,12 @@ fn interleaved_tasks_keep_activity_metadata_and_settle_independently() {
             assert!(
                 row.iter()
                     .any(|cell| cell.modifier.contains(Modifier::BOLD)),
+                "{answer}"
+            );
+            assert!(
+                row.iter()
+                    .filter(|cell| !cell.symbol().trim().is_empty())
+                    .all(|cell| cell.fg == theme::DEFAULT_THEME.subtle),
                 "{answer}"
             );
         }
