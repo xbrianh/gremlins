@@ -5,7 +5,7 @@ fn display(text: &str) -> gremlins::events::ToolDisplay {
 use super::*;
 use crate::tui::motif::spinner_frame;
 use crate::tui::widgets::test_support::*;
-use gremlins::events::{CorrId, EventContext, EventKind, ToolStatus};
+use gremlins::events::{CorrId, EventContext, EventKind, TaskOutcome, ToolStatus};
 
 fn transcript_ctx(input: &str, cursor: usize) -> crate::tui::render_context::RenderContext<'_> {
     let mut ctx = input_ctx(input, cursor);
@@ -1683,6 +1683,156 @@ fn title_only_completion_seals_once_and_commits_unified_history() {
     assert_eq!(scout_rows[0], "◇ Task(find)  <1s  0 calls");
     assert!(transcript.apply_task_event(&corr, &context, &event));
     assert_eq!(render_transcript_rows(&mut transcript), rows);
+}
+
+#[test]
+fn background_worker_stays_live_across_turns_until_finished() {
+    for worker_starts_first in [false, true] {
+        let mut transcript = TranscriptWidget::new();
+        transcript.submit_prompt("start".into());
+        let corr = CorrId::new().with_task("1.worker").with_launch("L");
+        let context = EventContext::default();
+        let worker_call = EventKind::ToolOutputChunk {
+            id: "read".into(),
+            name: "Read".into(),
+            call: "Read(file)".into(),
+            text: String::new(),
+        };
+        if worker_starts_first {
+            transcript.apply_task_event(&corr, &context, &worker_call);
+        }
+        transcript.settle_tool_result(
+            "L",
+            "Task(find)",
+            &display("task://job"),
+            ToolStatus::Running,
+            0.0,
+        );
+        if worker_starts_first {
+            assert!(transcript.has_live_call_row());
+        } else {
+            assert!(!transcript.has_live_call_row());
+            transcript.apply_task_event(&corr, &context, &worker_call);
+        }
+        transcript.apply_task_event(
+            &corr,
+            &context,
+            &EventKind::TurnComplete {
+                turn: 1,
+                text: "answer".into(),
+                tool_calls: Vec::new(),
+                stats: None,
+                totals: None,
+                invocation_totals: None,
+            },
+        );
+        transcript.reconcile_tool_calls(&["Task(find)".into()]);
+        transcript.finish_turn(TurnEnding::Completed);
+        transcript.clear_tool_output();
+        transcript.submit_prompt("next".into());
+        assert!(transcript.has_live_call_row());
+        assert!(render_transcript_rows(&mut transcript).contains(&live_title("Task(find)")));
+        let launch_rows = transcript_rows(&transcript);
+        assert_eq!(
+            launch_rows
+                .iter()
+                .filter(|row| row.starts_with("◇ Task(find)"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            launch_rows
+                .iter()
+                .filter(|row| row.contains("task://job"))
+                .count(),
+            1
+        );
+        assert!(!launch_rows.iter().any(|row| row.contains("no result")));
+
+        transcript.apply_task_event(
+            &corr,
+            &context,
+            &EventKind::TaskFinished {
+                outcome: TaskOutcome::Succeeded,
+            },
+        );
+        assert!(!transcript.has_live_call_row());
+        let rows = render_transcript_rows(&mut transcript);
+        assert_eq!(
+            rows.iter()
+                .filter(|row| *row == "◇ Task(find)  1 call")
+                .count(),
+            1
+        );
+        assert_eq!(rows.iter().filter(|row| *row == "answer").count(), 1);
+        assert_eq!(
+            rows.iter().filter(|row| row.contains("task://job")).count(),
+            1
+        );
+        transcript.apply_task_event(&corr, &context, &worker_call);
+        assert_eq!(render_transcript_rows(&mut transcript), rows);
+        assert!(!transcript.has_live_call_row());
+    }
+}
+
+#[test]
+fn background_worker_unsuccessful_outcomes_settle_with_failed_titles() {
+    for (outcome, note, finishes_first) in [
+        (TaskOutcome::Failed, "failed", true),
+        (TaskOutcome::Cancelled, "cancelled", false),
+    ] {
+        let mut transcript = TranscriptWidget::new();
+        let corr = CorrId::new().with_task("1.worker").with_launch("L");
+        let context = EventContext::default();
+        let event = EventKind::TaskFinished { outcome };
+        if finishes_first {
+            transcript.apply_task_event(&corr, &context, &event);
+            assert!(transcript_rows(&transcript).is_empty());
+        }
+        transcript.settle_tool_result(
+            "L",
+            "Task(find)",
+            &display("task://job"),
+            ToolStatus::Running,
+            0.0,
+        );
+        if !finishes_first {
+            transcript.apply_task_event(&corr, &context, &event);
+        }
+        assert!(!transcript.has_live_call_row());
+        let ctx = transcript_ctx("", 0);
+        LiveAreaWidget::finalize(&mut transcript, 60);
+        let height = transcript.desired_height(60, &ctx);
+        let area = Rect::new(0, 0, 60, height);
+        let mut buf = Buffer::empty(area);
+        transcript.render(area, &mut buf, &ctx);
+        let rows = rendered_rows(&buf, 60, height);
+        let title = format!("◇ Task(find)  {note}  0 calls");
+        let y = rows.iter().position(|row| row.trim() == title).unwrap();
+        assert_eq!(rows.iter().filter(|row| row.trim() == title).count(), 1);
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.trim() == "◇ Task(find)  <1s")
+                .count(),
+            1
+        );
+        let launch = rows
+            .iter()
+            .position(|row| row.contains("task://job"))
+            .unwrap();
+        assert_eq!(
+            rows.iter().filter(|row| row.contains("task://job")).count(),
+            1
+        );
+        assert!(launch < y);
+        for x in 1..1 + title.chars().count() as u16 {
+            assert_eq!(buf[(x, y as u16)].fg, DEFAULT_THEME.danger);
+        }
+        let settled = transcript_rows(&transcript);
+        transcript.apply_task_event(&corr, &context, &event);
+        assert_eq!(transcript_rows(&transcript), settled);
+        assert!(!transcript.has_live_call_row());
+    }
 }
 
 #[test]

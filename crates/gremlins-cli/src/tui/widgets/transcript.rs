@@ -20,7 +20,7 @@ use super::{LiveAreaWidget, RenderContext};
 use crate::tui::buffer::{line_wrapped_height, tail_window};
 use crate::tui::markdown;
 use crate::tui::theme::DEFAULT_THEME;
-use gremlins::events::{CorrId, EventContext, EventKind, ToolDisplay, ToolStatus};
+use gremlins::events::{CorrId, EventContext, EventKind, TaskOutcome, ToolDisplay, ToolStatus};
 use ratatui::{
     buffer::{Buffer, CellWidth},
     layout::Rect,
@@ -49,6 +49,9 @@ pub struct TranscriptWidget {
     scrollable: Fifo,
     /// Live calls in arrival order; each row owns its identity and presentation.
     calls: Vec<CallRow>,
+    /// Launch calls whose worker may still produce task-scoped events.
+    background_launches: HashMap<String, String>,
+    early_task_outcomes: HashMap<String, TaskOutcome>,
     /// Tool-call ids already committed to the FIFO, guaranteeing exactly-once
     /// representation even if a duplicate completion event arrives.
     committed_tool_ids: HashSet<String>,
@@ -98,6 +101,8 @@ impl TranscriptWidget {
         Self {
             scrollable: Fifo::new(),
             calls: Vec::new(),
+            background_launches: HashMap::new(),
+            early_task_outcomes: HashMap::new(),
             committed_tool_ids: HashSet::new(),
             pending_tool_calls: Vec::new(),
             committed_unmatched: HashMap::new(),
@@ -188,7 +193,8 @@ impl TranscriptWidget {
         if (id.is_empty() && call.is_empty()) || self.committed_tool_ids.contains(id) {
             return;
         }
-        self.live_row(id, call).push_output(call, text, at);
+        let index = self.live_row_index(id, call);
+        self.calls[index].push_output(call, text, at);
     }
 
     /// Consume task-scoped events, including events deliberately dropped.
@@ -208,8 +214,29 @@ impl TranscriptWidget {
         if self.committed_tool_ids.contains(key) {
             return true;
         }
-        self.live_row(key, "").apply_task_event(context, event);
+        let call = self
+            .background_launches
+            .get(key)
+            .cloned()
+            .unwrap_or_default();
+        let index = self.live_row_index(key, &call);
+        self.calls[index].apply_task_event(context, event);
+        if let EventKind::TaskFinished { outcome } = event {
+            if self.background_launches.contains_key(key) {
+                self.finish_background_task(index, *outcome);
+            } else {
+                self.early_task_outcomes.insert(key.into(), *outcome);
+            }
+        }
         true
+    }
+
+    fn finish_background_task(&mut self, index: usize, outcome: TaskOutcome) {
+        let row = self.calls.remove(index);
+        self.background_launches.remove(row.id());
+        self.committed_tool_ids.insert(row.id().into());
+        let (title, body) = row.settle_task(outcome, self.last_width.saturating_sub(1));
+        self.insert_call(title, body);
     }
 
     /// Settle a call with its authoritative display, replacing all live output.
@@ -225,11 +252,26 @@ impl TranscriptWidget {
         if (id.is_empty() && call.is_empty()) || self.committed_tool_ids.contains(id) {
             return;
         }
-        if !id.is_empty() {
+        let background = status == ToolStatus::Running && !id.is_empty();
+        if background {
+            if self
+                .background_launches
+                .insert(id.into(), call.into())
+                .is_some()
+            {
+                return;
+            }
+        } else if !id.is_empty() {
             self.committed_tool_ids.insert(id.to_string());
         }
+        let early_outcome = self.early_task_outcomes.remove(id);
         let row = if let Some(index) = self.calls.iter().position(|row| row.id() == id) {
-            self.calls.remove(index)
+            if background && self.calls[index].has_task_events() {
+                self.calls[index].record_call(call);
+                CallRow::new(id, call)
+            } else {
+                self.calls.remove(index)
+            }
         } else {
             self.seal_response();
             CallRow::new(id, call)
@@ -243,6 +285,12 @@ impl TranscriptWidget {
             self.last_width.saturating_sub(1),
         );
         self.insert_call(title, body);
+        if background {
+            if let Some(outcome) = early_outcome {
+                let index = self.live_row_index(id, call);
+                self.finish_background_task(index, outcome);
+            }
+        }
     }
 
     /// Seed the current turn's tool-call list for end-of-turn reconciliation.
@@ -263,12 +311,12 @@ impl TranscriptWidget {
         self.committed_unmatched.retain(|_, count| *count > 0);
     }
 
-    /// Clear every live tool stream at a turn boundary.
+    /// Clear turn-local tool streams, preserving confirmed background workers.
     pub fn clear_tool_output(&mut self) {
         self.clear_live_tools();
     }
 
-    fn live_row(&mut self, id: &str, call: &str) -> &mut CallRow {
+    fn live_row_index(&mut self, id: &str, call: &str) -> usize {
         let index = if let Some(index) = self.calls.iter().position(|row| row.id() == id) {
             index
         } else {
@@ -276,11 +324,14 @@ impl TranscriptWidget {
             self.calls.push(CallRow::new(id, call));
             self.calls.len() - 1
         };
-        &mut self.calls[index]
+        self.calls[index].record_call(call);
+        index
     }
 
     fn clear_live_tools(&mut self) {
-        self.calls.clear();
+        self.calls
+            .retain(|row| self.background_launches.contains_key(row.id()));
+        self.early_task_outcomes.clear();
     }
 
     fn clear_tool_state(&mut self) {
@@ -317,7 +368,9 @@ impl TranscriptWidget {
     fn reconcile_pending_tools(&mut self, ending: TurnEnding) {
         let pending = std::mem::take(&mut self.pending_tool_calls);
         for call in pending {
-            if let Some(index) = self.calls.iter().position(|row| row.matches_call(&call)) {
+            if let Some(index) = self.calls.iter().position(|row| {
+                !self.background_launches.contains_key(row.id()) && row.matches_call(&call)
+            }) {
                 let row = self.calls.remove(index);
                 self.commit_pending_row(row, ending);
             } else if !call.is_empty() {
@@ -331,7 +384,11 @@ impl TranscriptWidget {
             }
         }
         for row in std::mem::take(&mut self.calls) {
-            self.commit_pending_row(row, ending);
+            if self.background_launches.contains_key(row.id()) {
+                self.calls.push(row);
+            } else {
+                self.commit_pending_row(row, ending);
+            }
         }
     }
 
@@ -751,6 +808,7 @@ impl TranscriptWidget {
     /// Clear the scrollable FIFO.
     pub fn clear_scrollable(&mut self) {
         self.invalidate_desired_cache();
+        self.background_launches.clear();
         self.clear_tool_state();
         self.scrollable.clear();
         self.moved_tail_nonblank = false;

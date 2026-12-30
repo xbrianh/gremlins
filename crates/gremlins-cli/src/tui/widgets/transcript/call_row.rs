@@ -4,7 +4,8 @@ use crate::presentation::{elapsed_duration, format_duration_secs, usage_title_fr
 use crate::tui::{markdown, motif::spinner_frame, theme::DEFAULT_THEME};
 use chrono::{DateTime, Utc};
 use gremlins::events::{
-    DisplayEnd, EventContext, EventKind, ToolDisplay, ToolStatus, TurnStats, UsageStats,
+    DisplayEnd, EventContext, EventKind, TaskOutcome, ToolDisplay, ToolStatus, TurnStats,
+    UsageStats,
 };
 use ratatui::{
     buffer::{Buffer, CellWidth},
@@ -22,6 +23,7 @@ pub(super) struct CallRow {
     usage: String,
     started_at: Option<DateTime<Utc>>,
     body: Body,
+    answer: Option<String>,
 }
 
 enum Body {
@@ -256,6 +258,7 @@ impl CallRow {
             usage: String::new(),
             started_at: None,
             body: Body::Output(stream),
+            answer: None,
         }
     }
 
@@ -265,6 +268,17 @@ impl CallRow {
     pub(super) fn matches_call(&self, call: &str) -> bool {
         !self.call.is_empty() && self.call == call
     }
+
+    pub(super) fn has_task_events(&self) -> bool {
+        matches!(self.body, Body::Activity(_))
+    }
+
+    pub(super) fn record_call(&mut self, call: &str) {
+        if self.call.is_empty() {
+            self.call = call.into();
+        }
+    }
+
     pub fn body(&self) -> &StreamingWidget {
         self.body.stream()
     }
@@ -320,8 +334,17 @@ impl CallRow {
         if let Some(kind) = context.task_kind.as_deref().filter(|kind| !kind.is_empty()) {
             self.task_kind = kind.into();
         }
-        if let EventKind::TurnComplete { stats, totals, .. } = event {
+        if let EventKind::TurnComplete {
+            text,
+            stats,
+            totals,
+            ..
+        } = event
+        {
             self.usage = usage_title(stats.as_ref(), totals.as_ref());
+            if !text.trim().is_empty() {
+                self.answer = Some(text.clone());
+            }
         }
         self.activity_mut().apply_event(event);
     }
@@ -358,6 +381,32 @@ impl CallRow {
             CommittedTitle { title, tone },
             self.body.committed_body(display, width),
         )
+    }
+
+    pub fn settle_task(
+        self,
+        outcome: TaskOutcome,
+        width: u16,
+    ) -> (CommittedTitle, Vec<Line<'static>>) {
+        let mut title = self.title();
+        if let Body::Activity(activity) = &self.body {
+            title.count = Some(activity.call_count());
+        }
+        let (tone, note) = match outcome {
+            TaskOutcome::Succeeded => (CommittedTitleTone::Settled, None),
+            TaskOutcome::Failed => (CommittedTitleTone::Failed, Some("failed".into())),
+            TaskOutcome::Cancelled => (CommittedTitleTone::Failed, Some("cancelled".into())),
+        };
+        title.note = note;
+        let body = self
+            .answer
+            .as_ref()
+            .map(|text| {
+                self.body
+                    .committed_body(&ToolDisplay::new(text, DisplayEnd::Start, None), width)
+            })
+            .unwrap_or_default();
+        (CommittedTitle { title, tone }, body)
     }
 
     pub fn pending(call: &str) -> CommittedTitle {
