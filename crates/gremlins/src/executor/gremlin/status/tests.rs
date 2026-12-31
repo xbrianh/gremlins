@@ -321,6 +321,18 @@ fn definition_snapshot_rejects_corrupt_saved_bytes() {
 }
 
 #[test]
+fn unreadable_successor_prevents_fallback_to_older_view() {
+    let _sandbox = Sandbox::new();
+    let (_store, older) = create("gr-unreadable-successor", json!({}));
+    older.second_sibling(b"{malformed");
+
+    assert!(matches!(
+        GremlinView::from("gr-unreadable-successor"),
+        Err(crate::executor::RunError::State(_))
+    ));
+}
+
+#[test]
 fn listings_select_latest_and_skip_closed_and_empty() {
     let _sandbox = Sandbox::new();
     let (_store, old) = create("gr-list", json!({"stage": "old"}));

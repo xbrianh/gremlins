@@ -10,7 +10,7 @@ use crate::config;
 use crate::definition::StaticDefinition;
 use crate::executor::checkout::Checkout;
 use crate::executor::state;
-use crate::executor::state::contracts::{ArtifactRead, SuccessorWrite};
+use crate::executor::state::contracts::{ArtifactRead, StateError, SuccessorWrite};
 use crate::executor::RunError;
 use crate::stage_spec::node::StageSpec;
 
@@ -421,8 +421,9 @@ impl Gremlin {
         if status == "done" && !resume_with_stage {
             return Err(format!("gremlin {id} is already done"));
         }
-        let has_bail = snapshot_has_bail(gremlin.state.as_ref(), &expected_state)
-            .map_err(|e| format!("gremlin {id}: failed to read bail record: {e}"))?;
+        let (attempt, has_bail) =
+            snapshot_attempt_and_bail(gremlin.state.as_ref(), &expected_state)
+                .map_err(|e| format!("gremlin {id}: failed to read bail record: {e}"))?;
         if status != "stopped" && !has_bail && !(status == "done" && resume_with_stage) {
             return Err(format!(
                 "gremlin {id} cannot be resumed — status is {status:?}"
@@ -438,7 +439,7 @@ impl Gremlin {
             .map_err(|error| format!("gremlin {id}: {error}"))?;
 
         let mut running = serde_json::Map::new();
-        let current_attempt = stage_errors::suffix(&expected_state).unwrap_or_else(|| "1".into());
+        let current_attempt = attempt.unwrap_or_else(|| "1".into());
         running.extend(serde_json::json!({
             "status": "running", "ended_at": null, "exit_code": null,
             "pid": std::process::id(), "pid_recorded_at": crate::core::clock::now_stamp(),
@@ -484,16 +485,16 @@ impl Gremlin {
     }
 }
 
-fn snapshot_has_bail(
+fn snapshot_attempt_and_bail(
     store: &dyn state::contracts::StateStore,
     snapshot: &serde_json::Map<String, Value>,
-) -> Result<bool, String> {
-    let Some(attempt) = stage_errors::suffix(snapshot) else {
-        return Ok(false);
+) -> Result<(Option<String>, bool), StateError> {
+    let attempt = stage_errors::checked_suffix(snapshot)?;
+    let has_bail = match attempt.as_deref() {
+        Some(suffix) => stage_errors::read(store, suffix)?.is_some(),
+        None => false,
     };
-    stage_errors::read(store, &attempt)
-        .map(|error| error.is_some())
-        .map_err(|error| error.to_string())
+    Ok((attempt, has_bail))
 }
 
 fn load_definition_snapshot(gremlin: &Gremlin) -> Result<StaticDefinition, String> {
@@ -519,12 +520,16 @@ mod snapshot_tests {
         store
             .replace_checkpoint(empty.version(), &serde_json::to_vec(&snapshot).unwrap())
             .unwrap();
-        assert!(!snapshot_has_bail(store.as_ref(), &snapshot).unwrap());
+        assert!(
+            !snapshot_attempt_and_bail(store.as_ref(), &snapshot)
+                .unwrap()
+                .1
+        );
         let _obstruction = super::super::obstruct(
             &id,
             state::StoredObject::Blob(&super::super::stage_errors::name("1")),
         );
-        assert!(snapshot_has_bail(store.as_ref(), &snapshot).is_err());
+        assert!(snapshot_attempt_and_bail(store.as_ref(), &snapshot).is_err());
     }
 
     #[test]
@@ -538,9 +543,9 @@ mod snapshot_tests {
         store
             .replace_checkpoint(empty.version(), &serde_json::to_vec(&snapshot).unwrap())
             .unwrap();
-        assert!(!snapshot_has_bail(&store, &snapshot).unwrap());
+        assert!(!snapshot_attempt_and_bail(&store, &snapshot).unwrap().1);
         stage_errors::record(&store, "other", "attempt zero").unwrap();
-        assert!(snapshot_has_bail(&store, &snapshot).unwrap());
+        assert!(snapshot_attempt_and_bail(&store, &snapshot).unwrap().1);
     }
 
     #[tokio::test]
@@ -561,7 +566,8 @@ mod snapshot_tests {
         assert_eq!(expected["stage"], "review");
 
         stage_errors::record(store.as_ref(), "other", "old attempt").unwrap();
-        assert!(snapshot_has_bail(store.as_ref(), &expected).unwrap());
+        let (attempt, has_bail) = snapshot_attempt_and_bail(store.as_ref(), &expected).unwrap();
+        assert!(has_bail);
         let predecessor = store.read_checkpoint().unwrap();
         let changed = serde_json::json!({
             "status": "running", "stage": "implement", "attempt": 2, "kind": "changed"
@@ -580,9 +586,12 @@ mod snapshot_tests {
         );
 
         // Bail lookup and all planning fields remain tied to the original attempt.
-        assert!(snapshot_has_bail(store.as_ref(), &expected).unwrap());
+        assert_eq!(
+            snapshot_attempt_and_bail(store.as_ref(), &expected).unwrap(),
+            (attempt.clone(), true)
+        );
         assert!(stage_errors::current(store.as_ref()).unwrap().is_none());
-        assert_eq!(stage_errors::suffix(&expected).as_deref(), Some("1"));
+        assert_eq!(attempt.as_deref(), Some("1"));
         assert_eq!(expected["kind"], "pipeline");
         let fields = serde_json::json!({"status": "running"})
             .as_object()

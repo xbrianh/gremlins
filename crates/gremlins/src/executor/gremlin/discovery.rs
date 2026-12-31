@@ -100,6 +100,13 @@ pub(super) fn attempt_keys(
 }
 
 fn select(namespace: &state::Namespace, id: &str) -> Result<Option<(String, Store)>, StateError> {
+    scan(namespace, id, Err)
+}
+
+fn select_for_purge(
+    namespace: &state::Namespace,
+    id: &str,
+) -> Result<Option<(String, Store)>, StateError> {
     let mut first_error = None;
     let selected = scan(namespace, id, |error| {
         first_error.get_or_insert(error);
@@ -254,7 +261,10 @@ pub(super) fn required_in(
 pub(super) fn confirmed_store(
     id: &super::GremlinId,
 ) -> Result<ConfirmedStore, crate::executor::RunError> {
-    let (store, location) = required_location(id.as_str())?;
+    let namespace = state::Namespace::capture();
+    let (key, store) = select_for_purge(&namespace, id.as_str())?
+        .ok_or_else(|| RunError::NotFound(id.to_string()))?;
+    let location = (namespace, key);
     let checkpoint = confirmed_checkpoint(id, &store.read_checkpoint()?)
         .map_err(crate::executor::RunError::Message)?;
     Ok((store, location, checkpoint))
@@ -288,14 +298,15 @@ pub(super) fn catalogue() -> Result<Vec<CatalogueEntry>, StateError> {
     let keys = namespace.list("")?;
     let mut latest = HashMap::new();
     for key in keys {
-        let checkpoint = (|| {
-            let store = namespace.open(&key)?;
-            let snapshot = decode_object(store.read_checkpoint()?.bytes())?;
-            Ok::<_, StateError>((snapshot, store))
-        })();
+        let checkpoint = namespace.open(&key).map(|store| {
+            let snapshot = store
+                .read_checkpoint()
+                .and_then(|snapshot| decode_object(snapshot.bytes()).map_err(StateError::from));
+            (snapshot, store)
+        });
         let id = match &checkpoint {
-            Ok((raw, _)) => raw.get("id"),
-            Err(_) => None,
+            Ok((Ok(raw), _)) => raw.get("id"),
+            _ => None,
         }
         .and_then(Value::as_str)
         .filter(|id| !id.is_empty())
@@ -327,10 +338,14 @@ pub(super) fn catalogue() -> Result<Vec<CatalogueEntry>, StateError> {
 }
 
 fn catalogue_status(
-    snapshot: Map<String, Value>,
+    snapshot: Result<Map<String, Value>, StateError>,
     store: &dyn StateStore,
 ) -> Result<Option<CatalogueStatus>, StateError> {
-    if store.exists(super::CLOSED)? || snapshot.is_empty() {
+    if store.exists(super::CLOSED)? {
+        return Ok(None);
+    }
+    let snapshot = snapshot?;
+    if snapshot.is_empty() {
         return Ok(None);
     }
     let finished_marker_absent = !store.exists(super::FINISHED)?;

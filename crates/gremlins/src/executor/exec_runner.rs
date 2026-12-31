@@ -14,7 +14,7 @@ use crate::definition::Exec;
 use crate::events::{emit_corr_event, CorrId};
 use crate::executor::checkout::Checkout;
 use crate::executor::outputs::{resolve_outputs, PreparedOutput};
-use crate::executor::state::contracts::{ArtifactRead, StreamWriter};
+use crate::executor::state::contracts::{ArtifactRead, StateError, StreamWriter};
 use crate::executor::vars;
 use crate::executor::RunError;
 use tokio::sync::mpsc;
@@ -50,6 +50,15 @@ pub(crate) fn exec_prepare_err(error: ExecError, name: &str) -> RunError {
             class: super::BailClass::Other,
             reason: format!("artifact not bound: {key:?}"),
         },
+        other => RunError::stage_failed(name, other),
+    }
+}
+
+pub(crate) fn exec_shell_err(error: ExecError, name: &str) -> RunError {
+    match error {
+        ExecError::Proc(ProcError::CommandLog { .. }) => {
+            RunError::State(StateError::Other(format!("stage {name}: {error}")))
+        }
         other => RunError::stage_failed(name, other),
     }
 }

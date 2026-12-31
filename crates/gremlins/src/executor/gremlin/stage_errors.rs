@@ -7,20 +7,17 @@ fn current_suffix(store: &dyn StateStore) -> Result<Option<String>, StateError> 
     checked_suffix(&checkpoint)
 }
 
-fn checked_suffix(checkpoint: &Map<String, Value>) -> Result<Option<String>, StateError> {
+pub(super) fn checked_suffix(
+    checkpoint: &Map<String, Value>,
+) -> Result<Option<String>, StateError> {
     match checkpoint.get("attempt") {
-        None | Some(Value::Null | Value::String(_) | Value::Number(_)) => Ok(suffix(checkpoint)),
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(suffix)) if suffix.is_empty() => Ok(None),
+        Some(Value::String(suffix)) => Ok(Some(suffix.clone())),
+        Some(Value::Number(number)) => Ok(Some(number.to_string())),
         Some(_) => Err(StateError::Other(
             "stage error: attempt must be a string or number".into(),
         )),
-    }
-}
-
-pub(super) fn suffix(checkpoint: &Map<String, Value>) -> Option<String> {
-    match checkpoint.get("attempt") {
-        Some(Value::String(suffix)) if !suffix.is_empty() => Some(suffix.clone()),
-        Some(Value::Number(number)) => Some(number.to_string()),
-        _ => None,
     }
 }
 

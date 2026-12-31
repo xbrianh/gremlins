@@ -107,7 +107,7 @@ pub(super) enum ControlStop {
 /// Child observations become available only after registry terminal cleanup.
 pub(crate) struct LaunchResult {
     state_rx: watch::Receiver<RunState>,
-    child_rx: Result<oneshot::Receiver<ChildResult>, StateError>,
+    child_rx: Result<oneshot::Receiver<Result<ChildResult, StateError>>, StateError>,
 }
 
 impl LaunchResult {
@@ -128,7 +128,7 @@ impl LaunchResult {
             }
         }
         let state = self.current_status();
-        Ok((state, self.child_rx?.await.ok()))
+        Ok((state, self.child_rx?.await.ok().transpose()?))
     }
 }
 
@@ -1179,17 +1179,21 @@ fn spawn_run_task(
     resume_from: Option<String>,
     notify_shutdown: bool,
     go_rx: oneshot::Receiver<()>,
-    child_tx: Option<oneshot::Sender<ChildResult>>,
+    child_tx: Option<oneshot::Sender<Result<ChildResult, StateError>>>,
 ) -> tokio::task::JoinHandle<()> {
     let fut: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> =
         Box::pin(async move {
             if go_rx.await.is_err() {
                 return;
             }
-            let (mut result, gremlin) = run_gremlin_task(gremlin, resume_from.as_deref()).await;
+            let (mut result, gremlin, storage_error) =
+                run_gremlin_task(gremlin, resume_from.as_deref()).await;
             if let Some(tx) = child_tx {
                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                    gremlin.into_child_result()
+                    match storage_error {
+                        Some(error) => Err(error),
+                        None => Ok(gremlin.into_child_result()),
+                    }
                 })) {
                     Ok(child_result) => {
                         let _ = tx.send(child_result);

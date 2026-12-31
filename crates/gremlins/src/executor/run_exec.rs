@@ -7,7 +7,7 @@
 
 use crate::definition::ExecutorStage;
 use crate::events::{emit_corr_event, EventKind};
-use crate::executor::exec_runner::{commit_exec, exec_commit_err, run_shell};
+use crate::executor::exec_runner::{commit_exec, exec_commit_err, exec_shell_err, run_shell};
 use crate::executor::gremlin::Gremlin;
 use crate::executor::stage_boundary::StageInvocation;
 use crate::executor::RunError;
@@ -56,7 +56,7 @@ pub(crate) async fn run_exec(
         // Shell failures stay errors; even produced outputs must remain private.
         run_shell(&prepared, Some(writer))
             .await
-            .map_err(|error| RunError::stage_failed(&prepared.name, error))?;
+            .map_err(|error| exec_shell_err(error, &prepared.name))?;
     }
 
     if gremlin
