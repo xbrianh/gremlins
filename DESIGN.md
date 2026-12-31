@@ -103,10 +103,11 @@ allow agency and where we refuse to.
   within the workspace; the definition owns the surrounding orchestration.
 - Bookkeeping. Stage info is projected from the execution cursor. Gremlin owns
   stage-error record policy in private `gremlin/stage_errors.rs`; state supplies
-  physical storage operations only. Best-effort stage/bail bookkeeping must not
-  crash a running gremlin. Status displays read bail records on a best-effort
-  basis. Resume checks the attempt selected by its planning snapshot and
-  propagates read or decode errors.
+  physical storage operations only. Stage-error recording failures fail the
+  affected run without crashing the daemon or stopping other runs; terminal
+  publication is still attempted. Per-run status displays surface bail-record storage
+  and decode errors on the affected run, including in listings.
+  Resume checks the attempt selected by its planning snapshot and propagates read or decode errors.
 
 **Delegate to a model for:**
 
@@ -190,17 +191,20 @@ Detection and persistence serve different jobs:
 The persistence is the point. Structured bail records support status reads
 and resume decisions — the cross-process bookkeeping §2 says must use
 byte-stable strings rather than prose. A returned error tells a human; a
-persisted structured record also tells a *script*. Recording does not itself
-halt execution; the error does. The record outlives the error.
+persisted structured record also tells a *script*. Successful recording does not
+itself halt execution; the returned stage error does. A recording failure fails
+the run with both errors retained. The record outlives the error.
 
-Current-attempt recording and status lookup check `state.json` presence, then
-read a fresh checkpoint. A literal nonempty string or any JSON number (including
-`0`) selects the suffix; missing, null, empty strings and other types select
-nothing. Recording is best-effort, requires a nonempty class, and publishes only
-if absent (first writer wins). Status reads are best-effort, treating storage or
-decode failures as no record. Resume instead uses a strict read with the explicit
-suffix selected from its planning snapshot: a missing record is allowed, while
-storage and decode errors propagate. Records retain their JSON values without
+Current-attempt recording reads a fresh checkpoint. A literal nonempty string or
+any JSON number (including `0`) selects the suffix; missing, null and empty
+strings select nothing, while other types are errors. Recording requires a
+nonempty class and publishes only if absent (first writer wins). Checkpoint read,
+decode and publication errors propagate; losing to an earlier writer succeeds.
+Per-run status displays surface storage and decode failures on the affected run
+rather than treating them as no record, including in listings.
+Resume uses a strict
+read with the explicit suffix selected from its planning snapshot: a missing record
+is allowed, while storage and decode errors propagate. Records retain their JSON values without
 coercing fields to strings.
 
 Only confirmed publication of a reused stage-attempt transition authorizes
@@ -214,10 +218,15 @@ When a stage returns `RunError::Bail`, Gremlin's `run_announced_stage` emits
 the bail event with the full reason and returns the error unchanged. Its
 `execute_run` loop explicitly catches that bail before the generic error arm,
 attempts to record the returned class's token with the reason truncated to at
-most 200 UTF-8 bytes, and returns `Ok(RunCompletion::Bail)` without dispatching
-another stage.
-This best-effort recording neither replaces an earlier winner nor determines
-the execution outcome: a collision or failed write still yields bail completion.
+most 200 UTF-8 bytes, and, if recording succeeds, returns
+`Ok(RunCompletion::Bail)` without dispatching another stage. Recording never
+replaces an earlier winner: a collision still yields bail completion. A recording
+failure instead combines the bail with the storage error through
+`RunError::with_finalization`, so the run fails rather than completing as a bail.
+Recording failures also join bootstrap, definition, unexpected-stage, accounting
+flush and run-log close errors. Terminal publication is still attempted.
+Already-ending callers log a recording failure on the run's correlation ID;
+a bail with a finish error becomes exit 1 if that report cannot be recorded.
 In parallel, a reported child that bailed counts as a stage failure for the
 parent's error policy, not a bail to collect and re-raise; parallel group policy
 determines whether that failure reaches the parent.
@@ -350,6 +359,12 @@ conditional whole-object replacement, append streams and prefix listing. Nothing
 outside `state/` may rely on paths, directories, renames, locks or file modes
 behind it, and display strings are never used as locators. When a caller needs
 more, the trait gains an S3-feasible operation.
+
+`StateStore` has one presence probe: `exists` returns `Result<bool, StateError>`;
+only confirmed absence returns `Ok(false)`. Failed probes propagate rather than
+implying absence or a running attempt. Per-run displays surface these errors on
+the affected run; during execution, storage errors fail the affected run, not the
+daemon, and terminal publication is still attempted.
 
 Storage holds key-addressed payloads; Gremlin gives them meaning. Each payload
 is addressed by its own `artifact://scope/key` URI within an attempt. Gremlin

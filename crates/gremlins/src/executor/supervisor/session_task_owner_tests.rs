@@ -175,7 +175,7 @@ async fn real_driver_race(panic: bool) {
         .await
         .unwrap();
     assert!(!*done.borrow());
-    assert!(!view.is_finished());
+    assert!(!view.is_finished().unwrap());
     release.send(()).unwrap();
 
     if !panic {
@@ -192,7 +192,7 @@ async fn real_driver_race(panic: bool) {
         })
         .await;
         assert!(!registry.contains_run(&id).await);
-        assert!(!view.is_finished());
+        assert!(!view.is_finished().unwrap());
         assert!(!*done.borrow());
         let SessionTaskMsg::ReinsertGremlin {
             id: parked_id,
@@ -223,7 +223,7 @@ async fn real_driver_race(panic: bool) {
     assert!(Arc::ptr_eq(&cancel, &cleared));
     assert!(actual.get_current_turn().await.is_none());
     assert!(!registry.contains_run(&id).await);
-    assert!(view.is_finished());
+    assert!(view.is_finished().unwrap());
     assert!(actual.get_chat_gremlin_keys().await.is_empty());
     if panic {
         let mut failure = false;
@@ -493,7 +493,9 @@ async fn nested_stage_input_requires_exact_path() {
             .unwrap(),
         Delivery::Delivered
     );
-    let (state, child) = within(10, "nested run finishes", launched.wait()).await;
+    let (state, child) = within(10, "nested run finishes", launched.wait())
+        .await
+        .unwrap();
     assert_eq!(state.status, "done");
     assert!(child.is_some());
     session.teardown(true).await;
@@ -518,7 +520,7 @@ async fn chat_model_prefers_seeded_parked_model_then_live_fallback() {
         std::sync::Arc::new(crate::config::Config::default()),
     )
     .unwrap();
-    live.save_model_label("openai/live".into());
+    live.save_model_label("openai/live".into()).unwrap();
     let live = registry
         .register_chat_for_test(live, CancelToken::new())
         .await;
@@ -532,7 +534,7 @@ async fn chat_model_prefers_seeded_parked_model_then_live_fallback() {
         std::sync::Arc::new(crate::config::Config::default()),
     )
     .unwrap();
-    parked.save_model_label("openai/parked".into());
+    parked.save_model_label("openai/parked".into()).unwrap();
     state.chat_gremlins.insert(id.clone(), parked);
     assert_eq!(
         state
@@ -542,7 +544,9 @@ async fn chat_model_prefers_seeded_parked_model_then_live_fallback() {
             .as_deref(),
         Some("openai/parked")
     );
-    state.chat_gremlins[&id].save_model_label(String::new());
+    state.chat_gremlins[&id]
+        .save_model_label(String::new())
+        .unwrap();
     assert_eq!(
         state
             .session_chat_model(&registry)
@@ -567,7 +571,7 @@ async fn chat_model_prefers_seeded_parked_model_then_live_fallback() {
             .as_deref(),
         Some("openai/live")
     );
-    live.save_model_label(String::new());
+    live.save_model_label(String::new()).unwrap();
     assert_eq!(state.session_chat_model(&registry).await.unwrap(), None);
     registry.stop_run(&id).await;
     assert_eq!(state.session_chat_model(&registry).await.unwrap(), None);

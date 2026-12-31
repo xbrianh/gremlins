@@ -614,7 +614,12 @@ async fn handle_artifact_reads_live_run_map_store() {
     .await;
     drop(disk);
     let id = gremlin.id().to_string();
-    let live_display = gremlin.status_view().state_dir.display().to_string();
+    let live_display = gremlin
+        .status_view()
+        .unwrap()
+        .state_dir
+        .display()
+        .to_string();
 
     spawn_chat_gremlin(gremlin, lock, registry.clone(), session_task.clone())
         .await

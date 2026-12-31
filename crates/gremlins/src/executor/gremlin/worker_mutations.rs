@@ -31,7 +31,7 @@ fn object_entry<'a>(
 }
 
 impl Gremlin {
-    pub(in crate::executor) fn prepare_stage_attempt(&self, stage: &str) {
+    pub(in crate::executor) fn prepare_stage_attempt(&self, stage: &str) -> Result<(), StateError> {
         let selected = edit_checkpoint(self.state.as_ref(), |tree| {
             let reused = tree
                 .get("attempt")
@@ -43,17 +43,12 @@ impl Gremlin {
                 .unwrap_or_else(|| format!("{stage}-{}", crate::core::entropy::token_hex(4)));
             tree.insert("attempt".into(), attempt.into());
             Ok::<_, StateError>(Change::Write(reused))
-        });
-        match selected {
-            // Only a confirmed reuse authorizes clearing that exact attempt's bail.
-            Ok(Some(reused)) => {
-                if let Err(error) = stage_errors::clear(self.state.as_ref(), &reused) {
-                    self.warn_worker_operation("clear previous stage bail", &error);
-                }
-            }
-            Ok(None) => {}
-            Err(error) => self.warn_worker_operation("prepare stage attempt", &error),
+        })?;
+        // Only a confirmed reuse authorizes clearing that exact attempt's bail.
+        if let Some(reused) = selected {
+            stage_errors::clear(self.state.as_ref(), &reused)?;
         }
+        Ok(())
     }
 
     pub(in crate::executor) fn save_launch_options(
@@ -71,32 +66,11 @@ impl Gremlin {
         })
     }
 
-    pub(in crate::executor) fn save_model_label(&self, label: String) {
-        let result = edit_checkpoint(self.state.as_ref(), |tree| {
+    pub(in crate::executor) fn save_model_label(&self, label: String) -> Result<(), StateError> {
+        edit_checkpoint(self.state.as_ref(), |tree| {
             tree.insert("model".into(), label.as_str().into());
             Ok::<_, StateError>(Change::Write(()))
-        });
-        if let Err(error) = result {
-            self.warn_worker_operation("save model label", &error);
-        }
-    }
-
-    fn warn_worker_operation(&self, operation: &str, error: &StateError) {
-        // JSON diagnostics may contain checkpoint values; report only their location.
-        let mut cause = error;
-        while let StateError::Shared(inner) = cause {
-            cause = inner.as_ref();
-        }
-        let cause = match cause {
-            StateError::Json(error) => format!(
-                "JSON {:?} at line {} column {}",
-                error.classify(),
-                error.line(),
-                error.column()
-            ),
-            _ => error.to_string(),
-        };
-        log::warn!("{operation} for worker {} failed: {cause}", self.id);
+        })
     }
 }
 
@@ -119,27 +93,29 @@ mod tests {
     fn reusing_a_stage_attempt_clears_only_its_bail() {
         let (_sandbox, worker) = GremlinBuilder::new([]).build();
         let store = worker.state.as_ref();
-        worker.prepare_stage_attempt("build");
+        worker.prepare_stage_attempt("build").unwrap();
         let build = saved(&worker)["attempt"].as_str().unwrap().to_owned();
         assert!(build.starts_with("build-"));
-        worker.record_stage_error("other", "build failure");
+        worker.record_stage_error("other", "build failure").unwrap();
 
-        worker.prepare_stage_attempt("build");
+        worker.prepare_stage_attempt("build").unwrap();
         assert_eq!(saved(&worker)["attempt"], build);
         assert!(stage_errors::read(store, &build).unwrap().is_none());
 
-        worker.record_stage_error("other", "build failure");
-        worker.prepare_stage_attempt("review");
+        worker.record_stage_error("other", "build failure").unwrap();
+        worker.prepare_stage_attempt("review").unwrap();
         assert!(saved(&worker)["attempt"]
             .as_str()
             .unwrap()
             .starts_with("review-"));
         assert!(stage_errors::read(store, &build).unwrap().is_some());
 
-        worker.prepare_stage_attempt("review-code");
+        worker.prepare_stage_attempt("review-code").unwrap();
         let review_code = saved(&worker)["attempt"].as_str().unwrap().to_owned();
-        worker.record_stage_error("other", "review-code failure");
-        worker.prepare_stage_attempt("review");
+        worker
+            .record_stage_error("other", "review-code failure")
+            .unwrap();
+        worker.prepare_stage_attempt("review").unwrap();
         let review = saved(&worker)["attempt"].as_str().unwrap().to_owned();
         let suffix = review.strip_prefix("review-").unwrap();
         assert_eq!(suffix.len(), 8);
@@ -148,8 +124,10 @@ mod tests {
 
         let resumed_build = format!("{build}-resume-1a2b");
         worker.edit_fixture_checkpoint(&[("attempt", json!(resumed_build))], &[]);
-        worker.record_stage_error("other", "resumed build failure");
-        worker.prepare_stage_attempt("build");
+        worker
+            .record_stage_error("other", "resumed build failure")
+            .unwrap();
+        worker.prepare_stage_attempt("build").unwrap();
         assert_eq!(saved(&worker)["attempt"], resumed_build);
         assert!(stage_errors::read(store, &resumed_build).unwrap().is_none());
     }
@@ -168,7 +146,7 @@ mod tests {
         worker
             .save_launch_options(command, Some(RunLogLevel::Warn))
             .unwrap();
-        worker.save_model_label("openai/fresh".into());
+        worker.save_model_label("openai/fresh".into()).unwrap();
         let saved = saved(&worker);
         assert_eq!(
             saved["metadata"],

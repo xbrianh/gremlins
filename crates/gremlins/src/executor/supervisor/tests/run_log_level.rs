@@ -319,6 +319,7 @@ async fn resumed_run_is_running_with_active_stage_from_persisted_state() {
         let persisted = GremlinView::from(id.as_str()).unwrap();
         assert!(persisted
             .active_invocations()
+            .unwrap()
             .iter()
             .any(|invocation| invocation.stage == "gate"));
         let status = persisted.status_view();

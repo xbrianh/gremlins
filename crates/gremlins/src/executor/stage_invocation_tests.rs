@@ -588,13 +588,13 @@ async fn active_invocations_accessor_tracks_blocked_two_stage_pipeline_and_cance
     fx.pipeline_sessions();
     fx.gremlin.as_ref().unwrap().arrange_running_resume();
     let observer = crate::executor::gremlin::GremlinView::from(&fx.trace.run).unwrap();
-    assert!(observer.active_invocations().is_empty());
+    assert!(observer.active_invocations().unwrap().is_empty());
     fx.spawn();
     let mut previous_id = None;
     for (index, name) in ["first", "second"].into_iter().enumerate() {
         fx.until("pipeline dispatch", chat_marker).await;
         let events = &fx.trace.events;
-        let active = observer.active_invocations();
+        let active = observer.active_invocations().unwrap();
         let mut expected = active_boundaries(events);
         let path = format!("{OUTER}.{name}");
         expected.retain(|_, entry| entry["stage"] == OUTER || entry["stage"] == path);
@@ -616,7 +616,7 @@ async fn active_invocations_accessor_tracks_blocked_two_stage_pipeline_and_cance
         releases[index].notify_one();
     }
     fx.finish("cancelled pipeline", Cancel, "chat").await;
-    assert!(observer.active_invocations().is_empty());
+    assert!(observer.active_invocations().unwrap().is_empty());
     let writer = fx.gremlin.as_ref().unwrap();
     writer.assert_active_invocations(&Map::new());
 }

@@ -10,21 +10,18 @@ use tempfile::TempDir;
 
 /// Append one serialized usage line to the initialized worker's log.
 pub fn append_watch_usage(gremlin: &Gremlin, bytes: &[u8]) {
-    let status = gremlin.status_view();
-    Gremlin::append_watch_fixture_log(&status.id, bytes);
+    Gremlin::append_watch_fixture_log(gremlin.id().as_str(), bytes);
 }
 
 /// Replace the worker's history with the ordered observations made by the test.
 pub fn replace_watch_usage_history(gremlin: &Gremlin, records: &[String]) {
-    let status = gremlin.status_view();
     let history = format!("{}\n", records.join("\n"));
-    Gremlin::overwrite_watch_fixture_history(&status.id, history.as_bytes());
+    Gremlin::overwrite_watch_fixture_history(gremlin.id().as_str(), history.as_bytes());
 }
 
 /// Replace only the summary, leaving ledger accounting independent.
 pub fn replace_watch_usage_summary(gremlin: &Gremlin, token_usage: Value, revision: u64) {
-    let status = gremlin.status_view();
-    let (bytes, replacement) = watch_fixture::read_worker_checkpoint(&status.id);
+    let (bytes, replacement) = watch_fixture::read_worker_checkpoint(gremlin.id().as_str());
     let mut checkpoint: Value = serde_json::from_slice(&bytes).expect("decode Watch checkpoint");
     checkpoint["token_usage"] = token_usage;
     checkpoint["usage_revision"] = json!(revision);
@@ -33,8 +30,7 @@ pub fn replace_watch_usage_summary(gremlin: &Gremlin, token_usage: Value, revisi
 
 /// Damage only the accounting companion after a successful usage read.
 pub fn corrupt_watch_usage_companion(gremlin: &Gremlin) {
-    let status = gremlin.status_view();
-    Gremlin::corrupt_watch_fixture_companion(&status.id, b"corrupt");
+    Gremlin::corrupt_watch_fixture_companion(gremlin.id().as_str(), b"corrupt");
 }
 
 /// Replace one of the fixed active-invocation discovery snapshots.
@@ -146,8 +142,7 @@ pub fn reserve_replay_failure() -> (String, ReplayCleanup) {
 
 /// Capture only the existing run's operational log, without changing the run.
 pub fn capture_run_replay_log(gremlin: &crate::executor::gremlin::Gremlin) -> RunReplayLog {
-    let status = gremlin.status_view();
-    Gremlin::capture_run_fixture(&status.id)
+    Gremlin::capture_run_fixture(gremlin.id().as_str())
 }
 
 fn seed_replay_checkpoint(id: &str, checkpoint: Value) -> ReplayLog {

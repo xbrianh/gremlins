@@ -376,10 +376,20 @@ impl App {
         self.active_runs.get_mut(id).expect("run was inserted")
     }
 
-    /// Insert or merge a typed persisted run listing.
-    pub fn upsert_run_from_listing(&mut self, listing: &RunListing) -> &mut ActiveRun {
-        let view = &listing.view;
-        let run = self.run_with_retained_usage(&view.id);
+    /// Insert or merge a persisted run, retaining its metadata when reads fail.
+    pub fn upsert_run_from_listing(&mut self, listing: &RunListing) {
+        let status = match listing {
+            RunListing::Readable(status) => status,
+            RunListing::Unreadable { error, .. } => {
+                let run = self.run_with_retained_usage(listing.id());
+                run.status = "error".into();
+                run.listing_error = Some(error.clone());
+                return;
+            }
+        };
+        let view = &status.view;
+        let run = self.run_with_retained_usage(listing.id());
+        run.listing_error = None;
         for (target, value) in [
             (&mut run.status, &view.status),
             (&mut run.stage, &view.stage),
@@ -394,21 +404,36 @@ impl App {
         }
         run.replace_timing(view);
         run.merge_usage(&view.usage);
-        run
     }
 
     pub fn refresh_run_from_listing(&mut self, listing: &RunListing) {
-        let run = if let Some(run) = self.active_runs.get_mut(&listing.view.id) {
-            if run.project_root.is_none() && !listing.view.project_root.as_os_str().is_empty() {
-                run.project_root = Some(listing.view.project_root.clone());
+        let RunListing::Readable(status) = listing else {
+            self.upsert_run_from_listing(listing);
+            return;
+        };
+        let view = &status.view;
+        let run = if let Some(run) = self.active_runs.get_mut(listing.id()) {
+            if run.project_root.is_none() && !view.project_root.as_os_str().is_empty() {
+                run.project_root = Some(view.project_root.clone());
             }
-            run.status.clone_from(&listing.view.status);
-            run.replace_timing(&listing.view);
+            if run.listing_error.take().is_some() {
+                if run.stage.is_empty() {
+                    run.stage.clone_from(&view.stage);
+                }
+                if run.definition.is_empty() {
+                    run.definition.clone_from(&view.definition);
+                }
+            }
+            run.status.clone_from(&view.status);
+            run.replace_timing(view);
             run
         } else {
-            self.upsert_run_from_listing(listing)
+            self.upsert_run_from_listing(listing);
+            self.active_runs
+                .get_mut(listing.id())
+                .expect("successful listing")
         };
-        run.replace_usage(&listing.view.usage);
+        run.replace_usage(&view.usage);
     }
 
     /// Update state when a run starts. If a placeholder was already inserted
@@ -422,12 +447,14 @@ impl App {
             Entry::Occupied(mut e) => {
                 let run = e.get_mut();
                 run.status = "running".to_string();
+                run.listing_error = None;
                 run.ended_at.clear();
                 run.stage = stage;
                 run.definition = definition;
             }
             Entry::Vacant(e) => {
                 e.insert(ActiveRun {
+                    listing_error: None,
                     status: "running".to_string(),
                     stage,
                     sub_stage: String::new(),
@@ -1269,9 +1296,9 @@ mod tests {
         assert_eq!(retained.cache_creation_input_tokens, Some(2));
         assert_eq!(retained.turns, Some(3));
         let mut unrelated = listing();
-        unrelated.view.definition = "renamed".into();
+        listing_view(&mut unrelated).definition = "renamed".into();
         app.upsert_run_from_listing(&unrelated);
-        app.on_run_removed(&unrelated.view.id);
+        app.on_run_removed(unrelated.id());
         assert_eq!(
             app.retained_chat_usage.as_ref().unwrap().completion_tokens,
             Some(20)
@@ -1304,25 +1331,34 @@ mod tests {
             std::sync::Arc::new(gremlins::config::Config::default()),
         )
         .unwrap();
-        let mut view = gremlin.status_view();
+        let mut view = gremlin.status_view().unwrap();
         view.id = "listed".into();
         view.status.clear();
         view.stage.clear();
         view.definition.clear();
         view.project_root.clear();
         view.usage = Default::default();
-        super::RunListing {
+        super::RunListing::Readable(Box::new(gremlins::executor::gremlin::RunListingStatus {
             root_stage: String::new(),
             view,
             launch_cmd: String::new(),
-        }
+        }))
+    }
+
+    fn listing_view(
+        listing: &mut super::RunListing,
+    ) -> &mut gremlins::executor::gremlin::GremlinStatus {
+        let super::RunListing::Readable(status) = listing else {
+            panic!("expected readable listing");
+        };
+        &mut status.view
     }
 
     #[test]
     fn project_name_matches_target() {
         let mut app = App::new("gremlins".into());
         let mut listing = listing();
-        listing.view.project_root = "/work/liminal-ds".into();
+        listing_view(&mut listing).project_root = "/work/liminal-ds".into();
         app.upsert_run_from_listing(&listing);
         app.on_run_started("live".into(), "demo".into(), "work".into());
 
@@ -1338,8 +1374,8 @@ mod tests {
             assert_eq!(app.project_name_for_target(&target), expected, "{target:?}");
         }
 
-        listing.view.id = "live".into();
-        listing.view.project_root = "/work/live-project".into();
+        listing_view(&mut listing).id = "live".into();
+        listing_view(&mut listing).project_root = "/work/live-project".into();
         app.refresh_run_from_listing(&listing);
         assert_eq!(
             app.project_name_for_target(&Target::from_run("live")),
@@ -1353,11 +1389,11 @@ mod tests {
         let mut app = super::App::new("test-project".to_owned());
         app.project_name = "fallback".into();
         let mut listing = listing();
-        listing.view.status = "running".into();
-        listing.view.stage = "work".into();
-        listing.view.definition = "demo".into();
-        listing.view.project_root = "/listed/project".into();
-        listing.view.usage = RunUsage {
+        listing_view(&mut listing).status = "running".into();
+        listing_view(&mut listing).stage = "work".into();
+        listing_view(&mut listing).definition = "demo".into();
+        listing_view(&mut listing).project_root = "/listed/project".into();
+        listing_view(&mut listing).usage = RunUsage {
             prompt_tokens: Some(100),
             completion_tokens: Some(50),
             reasoning_tokens: Some(20),
@@ -1371,11 +1407,11 @@ mod tests {
         run.sub_stage = "live-substage".into();
         run.last_prompt_tokens = Some(40);
         run.last_cached_input_tokens = Some(15);
-        listing.view.status.clear();
-        listing.view.stage.clear();
-        listing.view.definition.clear();
-        listing.view.project_root.clear();
-        listing.view.usage = RunUsage {
+        listing_view(&mut listing).status.clear();
+        listing_view(&mut listing).stage.clear();
+        listing_view(&mut listing).definition.clear();
+        listing_view(&mut listing).project_root.clear();
+        listing_view(&mut listing).usage = RunUsage {
             completion_tokens: Some(0),
             ..Default::default()
         };
@@ -1414,11 +1450,11 @@ mod tests {
                 },
             );
         for (revision, tokens, expected) in [(1, 100, 12800), (2, 900, 900)] {
-            listing.view.status = "done".into();
-            listing.view.stage = "B".into();
-            listing.view.definition = "updated".into();
-            listing.view.project_root = "/new/project".into();
-            listing.view.usage = RunUsage {
+            listing_view(&mut listing).status = "done".into();
+            listing_view(&mut listing).stage = "B".into();
+            listing_view(&mut listing).definition = "updated".into();
+            listing_view(&mut listing).project_root = "/new/project".into();
+            listing_view(&mut listing).usage = RunUsage {
                 revision,
                 prompt_tokens: Some(tokens),
                 ..Default::default()
@@ -1433,8 +1469,8 @@ mod tests {
             assert_eq!(run.definition, "updated");
             assert_eq!(run.project_root, Some("/new/project".into()));
         }
-        listing.view.status = "stopped".into();
-        listing.view.usage.revision = 1;
+        listing_view(&mut listing).status = "stopped".into();
+        listing_view(&mut listing).usage.revision = 1;
         let removed = crate::tui::store_queries::reconcile_store_snapshot(
             &mut app,
             std::slice::from_ref(&listing),
@@ -1443,7 +1479,7 @@ mod tests {
         assert_eq!(app.active_runs["listed"].status, "stopped");
         assert_eq!(app.active_runs["listed"].prompt_tokens, Some(900));
         assert_eq!(app.active_runs["listed"].usage_revision, Some(2));
-        listing.view.usage.revision = 3;
+        listing_view(&mut listing).usage.revision = 3;
         app.upsert_run_from_listing(&listing);
         assert_eq!(app.active_runs["listed"].prompt_tokens, Some(900));
         assert_eq!(app.active_runs["listed"].usage_revision, Some(3));
@@ -1462,10 +1498,10 @@ mod tests {
         assert_eq!(run.cached_input_tokens, None);
         assert_eq!(run.cache_creation_input_tokens, None);
         assert_eq!(run.turns, None);
-        listing.view.status = "done".into();
-        listing.view.stage = "finish".into();
-        listing.view.definition = "updated".into();
-        listing.view.project_root = "/new/project".into();
+        listing_view(&mut listing).status = "done".into();
+        listing_view(&mut listing).stage = "finish".into();
+        listing_view(&mut listing).definition = "updated".into();
+        listing_view(&mut listing).project_root = "/new/project".into();
         app.upsert_run_from_listing(&listing);
         let run = &app.active_runs["listed"];
         assert_eq!(run.status, "done");

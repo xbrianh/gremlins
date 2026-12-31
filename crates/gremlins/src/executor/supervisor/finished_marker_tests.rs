@@ -134,7 +134,7 @@ async fn race(stop: bool) {
     let progress = accepted.clone();
     let (seen_tx, seen_rx) = oneshot::channel();
     let reader = tokio::spawn(async move {
-        while !view.is_finished() {
+        while !view.is_finished().unwrap() {
             tokio::task::yield_now().await;
         }
         let _ = seen_tx.send(());
@@ -316,7 +316,7 @@ async fn stop_joins_background_command_before_drain_and_finished_marker() {
         observation.wait_for_command_close().await;
         observation.assert_command_reaped();
         assert!(!stopping.is_finished());
-        assert!(!view.is_finished());
+        assert!(!view.is_finished().unwrap());
         assert_eq!(observation.marker_attempts(), 0);
         assert_eq!(observation.drains(), 0);
         stopping.abort();
@@ -357,7 +357,7 @@ async fn stop_joins_background_command_before_drain_and_finished_marker() {
             }
         }
         assert_eq!(stopped, 1);
-        assert!(view.is_finished());
+        assert!(view.is_finished().unwrap());
         assert_eq!(observation.marker_attempts(), 1);
         observation.assert_command_reaped();
         assert_eq!(observation.successful_command_closes(), 1);

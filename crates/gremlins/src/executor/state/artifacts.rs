@@ -17,26 +17,34 @@ fn sync_payload(destination: &Path, attempt_root: &Path) -> std::io::Result<()> 
     Ok(())
 }
 
+pub(super) fn artifact_dir_in(root: &Path) -> PathBuf {
+    root.join("artifacts")
+}
+
+pub(super) fn artifact_path_in(dir: &Path, uri: &Uri) -> Result<PathBuf, StateError> {
+    if uri.scheme != "artifact" {
+        return Err(StateError::Other(format!("expected artifact URI: {uri}")));
+    }
+    let name = &uri.path;
+    super::blob_names::validate_blob_name(name)?;
+    if name
+        .split('/')
+        .any(|segment| segment.is_empty() || segment == ".")
+    {
+        return Err(StateError::Other(format!(
+            "artifact URI has an empty or dot component: {uri}"
+        )));
+    }
+    Ok(dir.join(name))
+}
+
 impl FileSystemStateStore {
     pub(super) fn artifact_dir(&self) -> PathBuf {
-        self.root.path().join("artifacts")
+        artifact_dir_in(self.root.path())
     }
 
     fn artifact_path(&self, uri: &Uri) -> Result<PathBuf, StateError> {
-        if uri.scheme != "artifact" {
-            return Err(StateError::Other(format!("expected artifact URI: {uri}")));
-        }
-        let name = &uri.path;
-        super::blob_names::validate_blob_name(name)?;
-        if name
-            .split('/')
-            .any(|segment| segment.is_empty() || segment == ".")
-        {
-            return Err(StateError::Other(format!(
-                "artifact URI has an empty or dot component: {uri}"
-            )));
-        }
-        Ok(self.artifact_dir().join(name))
+        artifact_path_in(&self.artifact_dir(), uri)
     }
 
     async fn submit_artifact_write(

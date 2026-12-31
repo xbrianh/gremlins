@@ -64,8 +64,12 @@ impl Namespace {
             if !key.starts_with(prefix) || super::validate_namespace_key(&key).is_err() {
                 continue;
             }
-            if entry.file_type()?.is_dir() && entry.path().join("state.json").is_file() {
-                keys.push(key);
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            match std::fs::symlink_metadata(entry.path().join("state.json")) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                _ => keys.push(key),
             }
         }
         keys.sort();

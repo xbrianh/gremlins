@@ -386,12 +386,7 @@ pub trait StateStore: Send + Sync + Debug {
 
     /// Check presence of a named entry without opening or reading it.
     /// `Ok(false)` confirms absence; lookup and name-validation errors remain errors.
-    fn try_exists(&self, name: &str) -> Result<bool, StateError>;
-
-    /// Lossy presence check: lookup errors are treated as absence.
-    fn exists(&self, name: &str) -> bool {
-        self.try_exists(name).unwrap_or(false)
-    }
+    fn exists(&self, name: &str) -> Result<bool, StateError>;
 
     /// Validate the name and atomically publish a complete blob without replacing a winner.
     /// On a persistent backing, `Ok(true)` means the complete bytes are durably

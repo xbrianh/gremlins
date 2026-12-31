@@ -9,7 +9,7 @@ use crate::clients::cancel::CancelToken;
 use crate::clients::tools::{NoticeReceipt, NoticeReceipts};
 use crate::definition::ExecutorStage;
 use crate::events::{emit_corr_event, subscribe_run, CorrId, EventKind, ReceiverHalf, Recv};
-use crate::executor::gremlin::{Gremlin, TurnCheckpoint};
+use crate::executor::gremlin::{ChatTurnCleanup, Gremlin, TurnCheckpoint};
 use crate::executor::run::run_chat_stage_with_client;
 use crate::executor::stage_boundary::StageInvocation;
 use crate::executor::RunError;
@@ -188,26 +188,17 @@ impl TurnRunner {
                 })
                 .await;
             } else {
-                cleanup.report_run_error(&message);
-                end = TurnEnd::Failed(message);
+                // The owner has already emitted all recording diagnostics.
+                end = match cleanup.report_run_error(&message) {
+                    Ok(()) | Err(_) => TurnEnd::Failed(message),
+                };
             }
         }
         if matches!(end, TurnEnd::Complete) {
             cleanup.finalize_replacement().await;
         }
         let interrupted_stage = matches!(end, TurnEnd::PendingInterruption);
-        let discard = matches!(
-            end,
-            TurnEnd::Failed(_)
-                | TurnEnd::Cancelled {
-                    discard_artifact: true,
-                    ..
-                }
-        );
-        if discard {
-            self.restore_notices();
-            cleanup.discard_artifact().await;
-        }
+        end = self.discard_if_needed(&cleanup, end).await;
         if let Some(gremlin) = gremlin {
             if !matches!(end, TurnEnd::Complete) {
                 gremlin.restore_compaction_prompt_tokens();
@@ -225,16 +216,14 @@ impl TurnRunner {
             .await;
         if interrupted_stage {
             let hard = disposition == Some(CancelMode::Hard);
-            if hard {
-                self.restore_notices();
-                cleanup.discard_artifact().await;
-            } else {
-                self.notice_receipts.restore();
-            }
             end = TurnEnd::Cancelled {
                 reason: if hard { "cancelled" } else { "interrupted" },
                 discard_artifact: hard,
             };
+            end = self.discard_if_needed(&cleanup, end).await;
+            if !hard {
+                self.notice_receipts.restore();
+            }
         }
         match end {
             TurnEnd::Complete => {}
@@ -254,6 +243,26 @@ impl TurnRunner {
             let _ = self.registry.stop_run(&self.id).await;
         }
         self.clear_turn_and_signal().await;
+    }
+
+    async fn discard_if_needed(&mut self, cleanup: &ChatTurnCleanup, end: TurnEnd) -> TurnEnd {
+        let reason = match &end {
+            TurnEnd::Failed(message) => message.as_str(),
+            TurnEnd::Cancelled {
+                reason,
+                discard_artifact: true,
+            } => reason,
+            _ => return end,
+        };
+        self.restore_notices();
+        match cleanup.discard_artifact().await {
+            Ok(()) => end,
+            Err(error) => {
+                let message = format!("{reason}; failed to discard partial turn: {error}");
+                let _ = cleanup.report_run_error(&message);
+                TurnEnd::Failed(message)
+            }
+        }
     }
 
     async fn record_producer_event(&self, event: EventKind, saw_done: &mut bool) {
@@ -302,8 +311,10 @@ impl TurnRunner {
             Ok(()) => message.to_string(),
             Err(error) => {
                 let detail = format!("{message}; accounting flush failed: {error}");
-                gremlin.report_run_error(&detail);
-                detail
+                // The owner has already emitted all recording diagnostics.
+                match gremlin.report_run_error(&detail) {
+                    Ok(()) | Err(_) => detail,
+                }
             }
         };
         self.reinsert(gremlin).await;

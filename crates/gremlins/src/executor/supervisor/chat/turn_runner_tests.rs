@@ -1313,6 +1313,157 @@ async fn default_chat_text_answer_completes_once() {
 
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
+async fn cancelled_turn_discard_failure_emits_failed_terminal() {
+    use super::{CancelToken, TurnRunner, TurnRunnerCfg};
+    use crate::executor::gremlin::{obstruct, Gremlin};
+    use crate::executor::stage_boundary::StageInvocation;
+    use crate::executor::state::StoredObject;
+    use crate::executor::supervisor::{
+        chat::CurrentTurn,
+        run_registry::RunRegistry,
+        session_task::{spawn_session_task, CancelMode, TurnCancellation},
+    };
+    use tokio::sync::watch;
+
+    struct CancelBackend;
+    #[async_trait::async_trait]
+    impl Backend for CancelBackend {
+        async fn run(
+            &self,
+            params: RunParams,
+            _interactive: InteractiveSession,
+        ) -> Result<CompletedRun, ClientError> {
+            params.cancel_token.as_ref().unwrap().cancel();
+            Err(ClientError::Cancelled)
+        }
+
+        fn model(&self) -> &str {
+            "discard-failure"
+        }
+
+        fn resolved_params(&self) -> Option<crate::clients::params::ResolvedParams> {
+            Some(Default::default())
+        }
+    }
+
+    let sandbox = crate::test_support::Sandbox::new();
+    let suffix = crate::core::entropy::token_hex(8);
+    let model = crate::model_uri::ModelURI::parse(&format!("openai/discard-{suffix}")).unwrap();
+    crate::clients::client::install_test_backend(&model.to_string(), Arc::new(CancelBackend));
+    let (shutdown, _) = watch::channel(false);
+    let registry = Arc::new(RunRegistry::new(shutdown));
+    let id = registry.reserve_chat_id().await.unwrap();
+    let lock = registry.lock_inactive(&id).await.unwrap();
+    let mut gremlin = Gremlin::init_chat(
+        &id,
+        &model,
+        "",
+        sandbox.path(),
+        &Default::default(),
+        Arc::new(crate::config::Config::default()),
+    )
+    .unwrap();
+    gremlin
+        .set_pending_with_hooks("Partial turn", &model, "", None, None, Vec::new())
+        .unwrap();
+    let stage = gremlin.next_stage().await.unwrap();
+    let session = spawn_session_task(
+        sandbox.join("sessions"),
+        format!("sess-{suffix}"),
+        registry.clone(),
+        None,
+    );
+    assert!(session.reserve_chat_run_id(id.clone()).await);
+    let handle =
+        super::super::turn::spawn_chat_gremlin(gremlin, lock, registry.clone(), session.clone())
+            .await
+            .unwrap();
+    let persistent = handle.cancel.clone();
+    let mut gremlin = session.take_gremlin(&id).await.unwrap();
+    let turn_cancel = CancelToken::new();
+    gremlin.attach_cancel_token(turn_cancel.clone());
+    let producer = registry
+        .admit_chat_turn(&id, &persistent, turn_cancel.clone())
+        .await
+        .unwrap();
+    let (done, finished) = watch::channel(false);
+    assert!(
+        session
+            .set_current_turn(CurrentTurn {
+                id: id.clone(),
+                turn: Some("discard".into()),
+                cancel: TurnCancellation::new(turn_cancel.clone()),
+                done: finished.clone(),
+            })
+            .await
+    );
+    session
+        .cancel_chat_turn(Some("discard".into()), CancelMode::Hard)
+        .await;
+    let invocation =
+        StageInvocation::new_with_model(&gremlin, stage.name(), &stage, Some("discard"), None);
+    let client = gremlin.resolve_agent_client(&stage).await;
+    let mut runner = TurnRunner::new(TurnRunnerCfg {
+        id: id.clone(),
+        turn: Some("discard".into()),
+        turn_cancel,
+        persistent,
+        registry: registry.clone(),
+        session_task: session.clone(),
+        corr_id: invocation.corr_id(),
+        done: Arc::new(done),
+        notice_receipt: None,
+        producer,
+    });
+    let obstruction = Arc::new(std::sync::Mutex::new(None));
+    let blocked = obstruction.clone();
+    let obstructed_id = id.clone();
+    runner.before_accounting_flush = Some(Box::new(move || {
+        let uri = crate::artifacts::uri::Uri::parse(
+            &crate::executor::chat_conversation::conversation_uri(1),
+        )
+        .unwrap();
+        *blocked.lock().unwrap() = Some(obstruct(&obstructed_id, StoredObject::Artifact(&uri)));
+    }));
+    let (_subscription, mut events) = subscribe_run(&id);
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        runner.run(stage, gremlin, invocation, Some(client)),
+    )
+    .await
+    .expect("cancelled turn cleanup must finish");
+    assert!(*finished.borrow());
+    let events = crate::test_support::drain_events(&mut events);
+    let failures: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event.kind() {
+            EventKind::Error { message, .. } => Some(message.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(failures.len(), 1, "{events:?}");
+    assert!(
+        failures[0].starts_with("cancelled; failed to discard partial turn: "),
+        "{}",
+        failures[0]
+    );
+    let terminals: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event.kind() {
+            EventKind::Ended { reason } => Some(reason.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(terminals, failures);
+    assert!(!events
+        .iter()
+        .any(|event| matches!(event.kind(), EventKind::Done { .. })));
+    drop(obstruction.lock().unwrap().take());
+    session.teardown(true).await;
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
 async fn accounting_failure_after_done_keeps_completed_turn() {
     use super::{CancelToken, TurnRunner, TurnRunnerCfg};
     use crate::executor::gremlin::{obstruct, Gremlin};

@@ -8,7 +8,7 @@ use crate::clients::client::install_test_backend;
 use crate::clients::protocol::CompletedRun;
 use crate::clients::InteractiveSession;
 use crate::events::Recv;
-use crate::executor::gremlin::{list_runs, GremlinView};
+use crate::executor::gremlin::{list_runs, GremlinView, RunListing};
 use crate::executor::test_harness::GremlinBuilder;
 use std::sync::Arc;
 use tokio::sync::Notify;
@@ -54,10 +54,14 @@ impl Backend for PipelineBackend {
 fn assert_totals(id: &str, tokens: u64) {
     let usage = GremlinView::from(id).unwrap().status_view().usage;
     assert_eq!(usage.prompt_tokens, Some(tokens));
-    let listing = list_runs()
+    let RunListing::Readable(listing) = list_runs()
+        .unwrap()
         .into_iter()
-        .find(|run| run.view.id == id)
-        .unwrap();
+        .find(|run| run.id() == id)
+        .unwrap()
+    else {
+        panic!("expected readable listing");
+    };
     assert_eq!(listing.view.usage.prompt_tokens, Some(tokens));
 }
 

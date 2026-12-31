@@ -192,7 +192,7 @@ fn fetch_active_invocations(
         // Even failed reads complete the seed window; bus frames remain authoritative.
         let invocations = store_queries::store_read("active invocations", || {
             gremlins::executor::gremlin::GremlinView::from(&run_id)
-                .and_then(|view| view.try_active_invocations())
+                .and_then(|view| view.active_invocations())
         })
         .ok()
         .and_then(Result::ok);
@@ -616,6 +616,7 @@ mod tests {
             gremlins::executor::gremlin::GremlinView::from("parent.child")
                 .unwrap()
                 .active_invocations()
+                .unwrap()
                 .len(),
             1
         );

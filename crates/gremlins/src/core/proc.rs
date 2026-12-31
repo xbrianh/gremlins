@@ -12,7 +12,7 @@ use tokio::sync::mpsc;
 
 use tokio::io::AsyncReadExt;
 
-use crate::executor::state::contracts::StreamWriter;
+use crate::executor::state::contracts::{StateError, StreamWriter};
 
 #[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
@@ -37,6 +37,10 @@ pub struct LineEvent {
 pub enum ProcError {
     TimeoutExpired(f64, Vec<u8>, Vec<u8>),
     Io(io::Error),
+    CommandLog {
+        source: StateError,
+        outcome: Result<ProcResult, Box<ProcError>>,
+    },
     EmptyCommand,
     InvalidTimeout(f64),
 }
@@ -48,6 +52,14 @@ impl std::fmt::Display for ProcError {
                 write!(f, "Command timed out after {timeout}s")
             }
             ProcError::Io(e) => e.fmt(f),
+            ProcError::CommandLog { source, outcome } => match outcome {
+                Ok(result) => write!(
+                    f,
+                    "command log failed (command exit code {}): {source}",
+                    result.returncode
+                ),
+                Err(error) => write!(f, "command log failed (command error: {error}): {source}"),
+            },
             ProcError::EmptyCommand => write!(f, "empty command"),
             ProcError::InvalidTimeout(t) => {
                 write!(f, "timeout must be a finite non-negative number, got {t}")
@@ -56,7 +68,14 @@ impl std::fmt::Display for ProcError {
     }
 }
 
-impl std::error::Error for ProcError {}
+impl std::error::Error for ProcError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::CommandLog { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+}
 
 /// Return a process's exit code, or the negated signal number on Unix when
 /// a signal terminated it.
@@ -150,7 +169,7 @@ impl Drop for CancelToken {
 }
 
 type ShellPublication<'a, 'writer> = std::pin::Pin<
-    Box<dyn std::future::Future<Output = &'a mut (dyn StreamWriter + 'writer)> + Send + 'a>,
+    Box<dyn std::future::Future<Output = &'a mut CommandStream<'writer>> + Send + 'a>,
 >;
 
 #[derive(Clone, Copy)]
@@ -167,19 +186,22 @@ impl ShellTimeout {
     }
 }
 
-pub async fn run_shell_async(
+pub async fn run_shell_async<'a>(
     shell_cmd: &str,
     cwd: Option<&Path>,
     env: Option<&HashMap<String, String>>,
     timeout: Option<f64>,
-    stream_writer: Option<&mut (dyn StreamWriter + '_)>,
+    stream_writer: Option<&'a mut (dyn StreamWriter + 'a)>,
     line_tx: Option<mpsc::UnboundedSender<LineEvent>>,
 ) -> Result<ProcResult, ProcError> {
     if shell_cmd.is_empty() {
         return Err(ProcError::EmptyCommand);
     }
     let timeout = timeout.map(ShellTimeout::from_seconds).transpose()?;
-    run_shell_with_timeout(shell_cmd, cwd, env, timeout, stream_writer, line_tx).await
+    let mut stream = CommandStream::new(stream_writer);
+    let result =
+        run_shell_with_timeout(shell_cmd, cwd, env, timeout, Some(&mut stream), line_tx).await;
+    command_log_result(stream.error, result)
 }
 
 async fn run_shell_with_timeout(
@@ -187,7 +209,7 @@ async fn run_shell_with_timeout(
     cwd: Option<&Path>,
     env: Option<&HashMap<String, String>>,
     timeout: Option<ShellTimeout>,
-    mut stream_writer: Option<&mut (dyn StreamWriter + '_)>,
+    mut stream_writer: Option<&mut CommandStream<'_>>,
     line_tx: Option<mpsc::UnboundedSender<LineEvent>>,
 ) -> Result<ProcResult, ProcError> {
     let timeout_seconds = timeout.map(|t| t.seconds);
@@ -248,7 +270,10 @@ async fn run_shell_with_timeout(
     let mut timeout_elapsed = 0.0;
     let mut ps_snapshot = String::new();
     let mut drain_deadline = None;
-    let mut batch = stream_writer.as_ref().map(|_| Vec::new());
+    let mut batch = stream_writer
+        .as_ref()
+        .filter(|stream| stream.is_usable())
+        .map(|_| Vec::new());
     let mut publication: Option<ShellPublication<'_, '_>> = None;
     let mut warned = false;
     let mut heartbeat = tokio::time::Instant::now() + Duration::from_secs(30);
@@ -263,7 +288,11 @@ async fn run_shell_with_timeout(
         tokio::select! {
             writer = async { publication.as_mut().unwrap().as_mut().await }, if publication.is_some() => {
                 publication = None;
-                stream_writer = Some(writer);
+                if writer.is_usable() {
+                    stream_writer = Some(writer);
+                } else {
+                    batch = None;
+                }
             }
             result = child.wait(), if status.is_none() => {
                 status = Some(result.map_err(ProcError::Io)?);
@@ -368,7 +397,12 @@ async fn run_shell_with_timeout(
     emit_shell_tail(&mut stdout_line, false, &line_tx);
     emit_shell_tail(&mut stderr_line, true, &line_tx);
     if let Some(publishing) = publication {
-        stream_writer = Some(publishing.await);
+        let writer = publishing.await;
+        if writer.is_usable() {
+            stream_writer = Some(writer);
+        } else {
+            batch = None;
+        }
     }
     if let (Some(writer), Some(bytes)) = (stream_writer, batch) {
         if !bytes.is_empty() {
@@ -411,9 +445,46 @@ async fn sleep_until_optional(deadline: Option<tokio::time::Instant>) {
     }
 }
 
-async fn write_stream(writer: &mut dyn StreamWriter, bytes: &[u8]) {
-    let _ = writer.write(bytes).await;
-    let _ = writer.flush().await;
+struct CommandStream<'a> {
+    writer: Option<&'a mut (dyn StreamWriter + 'a)>,
+    error: Option<StateError>,
+}
+
+impl<'a> CommandStream<'a> {
+    fn is_usable(&self) -> bool {
+        self.writer.is_some() && self.error.is_none()
+    }
+
+    fn new(writer: Option<&'a mut (dyn StreamWriter + 'a)>) -> Self {
+        Self {
+            writer,
+            error: None,
+        }
+    }
+}
+
+async fn write_stream(stream: &mut CommandStream<'_>, bytes: &[u8]) {
+    if stream.error.is_some() {
+        return;
+    }
+    if let Some(writer) = stream.writer.as_mut() {
+        let result = match writer.write(bytes).await {
+            Ok(()) => writer.flush().await,
+            Err(error) => Err(error),
+        };
+        stream.error = result.err();
+    }
+}
+
+fn command_log_result(
+    error: Option<StateError>,
+    result: Result<ProcResult, ProcError>,
+) -> Result<ProcResult, ProcError> {
+    let Some(source) = error else { return result };
+    Err(ProcError::CommandLog {
+        source,
+        outcome: result.map_err(Box::new),
+    })
 }
 
 fn emit_shell_tail(
@@ -490,8 +561,7 @@ pub struct ShellResult {
 /// stdout/stderr to the supplied stream writer with a header and footer.
 ///
 /// Empty `cmds` is a no-op returning `ShellResult { output: "", rc: 0 }`.
-/// Header and footer writes are best-effort: a failed write logs a warning
-/// and the command still runs.
+/// Log failures are returned after the command finishes, without interrupting output.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_logged_commands(
     log_name: &str,
@@ -504,7 +574,16 @@ pub async fn run_logged_commands(
     line_tx: Option<mpsc::UnboundedSender<LineEvent>>,
 ) -> Result<ShellResult, ProcError> {
     if cmds.is_empty() {
-        close_command_stream(log_writer.take()).await;
+        close_command_stream(log_writer.take())
+            .await
+            .map_err(|source| ProcError::CommandLog {
+                source,
+                outcome: Ok(ProcResult {
+                    returncode: 0,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                }),
+            })?;
         return Ok(ShellResult {
             output: String::new(),
             stderr: String::new(),
@@ -515,16 +594,26 @@ pub async fn run_logged_commands(
     let shell_timeout = match timeout.map(ShellTimeout::from_seconds).transpose() {
         Ok(timeout) => timeout,
         Err(error) => {
-            close_command_stream(log_writer.take()).await;
-            return Err(error);
+            return Err(match close_command_stream(log_writer.take()).await {
+                Ok(()) => error,
+                Err(source) => ProcError::CommandLog {
+                    source,
+                    outcome: Err(Box::new(error)),
+                },
+            });
         }
     };
 
     let t0 = Instant::now();
 
-    if let Some(writer) = log_writer.as_mut() {
+    let mut stream = CommandStream::new(
+        log_writer
+            .as_mut()
+            .map(|writer| writer.as_mut() as &mut dyn StreamWriter),
+    );
+    if stream.writer.is_some() {
         write_log_header(
-            writer.as_mut(),
+            &mut stream,
             log_name,
             cmds,
             cwd,
@@ -544,21 +633,18 @@ pub async fn run_logged_commands(
         Some(cwd),
         Some(env),
         shell_timeout,
-        log_writer
-            .as_mut()
-            .map(|writer| writer.as_mut() as &mut dyn StreamWriter),
+        Some(&mut stream),
         line_tx,
     )
     .await;
 
     let elapsed = t0.elapsed().as_secs_f64();
-    if let Some(mut writer) = log_writer {
-        let rc = result.as_ref().map(|r| r.returncode).unwrap_or(-1);
-        write_log_footer(writer.as_mut(), rc, elapsed).await;
-        let _ = writer.close().await;
-    }
+    let rc = result.as_ref().map(|r| r.returncode).unwrap_or(-1);
+    write_log_footer(&mut stream, rc, elapsed).await;
+    let error = stream.error;
+    let close_error = close_command_stream(log_writer).await.err();
 
-    match result {
+    match command_log_result(error.or(close_error), result) {
         Ok(r) => {
             let combined_output = format!(
                 "{}{}",
@@ -576,16 +662,17 @@ pub async fn run_logged_commands(
     }
 }
 
-async fn close_command_stream(writer: Option<Box<dyn StreamWriter>>) {
-    if let Some(writer) = writer {
-        let _ = writer.close().await;
+async fn close_command_stream(writer: Option<Box<dyn StreamWriter>>) -> Result<(), StateError> {
+    match writer {
+        Some(writer) => writer.close().await,
+        None => Ok(()),
     }
 }
 
 /// Write the log header: metadata, env vars, and command listing.
 #[allow(clippy::too_many_arguments)]
 async fn write_log_header(
-    stream: &mut dyn StreamWriter,
+    stream: &mut CommandStream<'_>,
     log_name: &str,
     cmds: &[String],
     cwd: &Path,
@@ -643,7 +730,7 @@ async fn write_log_header(
 }
 
 /// Write the log footer with exit code and duration.
-async fn write_log_footer(writer: &mut dyn StreamWriter, rc: i32, elapsed: f64) {
+async fn write_log_footer(writer: &mut CommandStream<'_>, rc: i32, elapsed: f64) {
     let footer = format!("--- exit: {rc} (duration: {elapsed:.1}s) ---\n");
     write_stream(writer, footer.as_bytes()).await;
 }
@@ -1084,6 +1171,64 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
         store.drain_writers().await;
         assert_eq!(store.text(), format!("{before}sentinel\n"));
+    }
+
+    struct FailingStreamWriter {
+        failed: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl StreamWriter for FailingStreamWriter {
+        async fn write(&mut self, _: &[u8]) -> Result<(), StateError> {
+            assert!(!self.failed, "failed writes must not be retried");
+            self.failed = true;
+            Err(StateError::Other("command log unavailable".into()))
+        }
+
+        async fn flush(&mut self) -> Result<(), StateError> {
+            Ok(())
+        }
+
+        async fn sync(&mut self) -> Result<(), StateError> {
+            Ok(())
+        }
+
+        async fn close(self: Box<Self>) -> Result<(), StateError> {
+            Err(StateError::Other("later close error".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn test_logged_commands_preserve_output_after_log_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let error = run_logged_commands(
+            "failed-log",
+            &["echo still-running; echo still-error >&2".into()],
+            dir.path(),
+            &HashMap::new(),
+            &HashMap::new(),
+            None,
+            Some(Box::new(FailingStreamWriter { failed: false })),
+            None,
+        )
+        .await
+        .unwrap_err();
+        let ProcError::CommandLog {
+            source,
+            outcome:
+                Ok(ProcResult {
+                    returncode,
+                    stdout,
+                    stderr,
+                }),
+        } = error
+        else {
+            panic!("expected command log failure");
+        };
+        assert_eq!(source.to_string(), "command log unavailable");
+        assert_eq!(returncode, 0);
+        assert!(String::from_utf8_lossy(&stdout).contains("still-running\n"));
+        assert_eq!(stderr, b"still-error\n");
     }
 
     struct GatedStreamWriter {

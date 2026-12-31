@@ -145,7 +145,7 @@ pub use crate::usage::RunUsage;
 pub use land::{LandPreparation, LandPrepared};
 pub(in crate::executor) use resume::RewindSeed;
 pub use snapshot::DefinitionSnapshotError;
-pub use status::{list_runs, ActiveInvocation, GremlinStatus, RunListing};
+pub use status::{list_runs, ActiveInvocation, GremlinStatus, RunListing, RunListingStatus};
 pub use view::GremlinView;
 pub(in crate::executor) use workspace::ChildResult;
 
@@ -178,11 +178,6 @@ pub(in crate::executor) const CLOSED: &str = "closed";
 
 fn strict_checkpoint(store: &dyn StateStore) -> Result<Map<String, Value>, StateError> {
     store.read_checkpoint()?.decode_object()
-}
-
-/// Read for status display, returning an empty map when the checkpoint can't be read.
-fn status_checkpoint(store: &dyn StateStore) -> Map<String, Value> {
-    strict_checkpoint(store).unwrap_or_default()
 }
 
 fn str_field(map: &Map<String, Value>, field: &str) -> String {
@@ -581,22 +576,27 @@ impl DirectRunResult {
 }
 
 pub(in crate::executor) struct TerminalFinish {
-    pub(in crate::executor) publication: Result<i32, StateError>,
-    direct: DirectFinish,
-}
-
-struct DirectFinish {
+    publication: Result<i32, RunError>,
     accounting: Result<(), RunError>,
-    close: Result<(), StateError>,
+    close: Result<(), RunError>,
 }
 
 impl TerminalFinish {
+    pub(in crate::executor) fn into_registered(
+        self,
+    ) -> (Result<(), RunError>, Result<i32, RunError>) {
+        (self.close, self.publication)
+    }
+
     fn into_direct(self) -> Result<(), RunError> {
-        let DirectFinish { accounting, close } = self.direct;
-        if let Err(error) = self.publication {
-            let mut error = RunError::TerminalPublication(Box::new(error.into()));
+        let Self {
+            accounting,
+            close,
+            publication,
+        } = self;
+        if let Err(mut error) = publication {
             if let Err(close) = close {
-                error = RunError::from(close).with_finalization(error);
+                error = close.with_finalization(error);
             }
             if let Err(accounting) = accounting {
                 error = accounting.with_finalization(error);
@@ -604,11 +604,9 @@ impl TerminalFinish {
             return Err(error);
         }
         match (accounting, close) {
-            (Err(accounting), Err(close)) => {
-                Err(accounting.with_finalization(RunError::from(close)))
-            }
+            (Err(accounting), Err(close)) => Err(accounting.with_finalization(close)),
             (Err(error), Ok(())) => Err(error),
-            (Ok(()), close) => close.map_err(RunError::from),
+            (Ok(()), close) => close,
         }
     }
 }
@@ -637,8 +635,8 @@ impl ChatTurnCleanup {
         }
     }
 
-    pub(in crate::executor) fn report_run_error(&self, detail: &str) {
-        Gremlin::record_run_error(self.id.as_str(), &self.store, detail);
+    pub(in crate::executor) fn report_run_error(&self, detail: &str) -> Result<(), StateError> {
+        Gremlin::record_run_error(self.id.as_str(), &self.store, detail)
     }
 
     pub(in crate::executor) async fn finalize_replacement(&self) {
@@ -649,10 +647,13 @@ impl ChatTurnCleanup {
         }
     }
 
-    pub(in crate::executor) async fn discard_artifact(&self) {
+    pub(in crate::executor) async fn discard_artifact(
+        &self,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         if let Some(turn) = self.turn {
-            clear_chat_turn_artifact(self.store.as_ref(), turn).await;
+            clear_chat_turn_artifact(self.store.as_ref(), turn).await?;
         }
+        Ok(())
     }
 }
 
@@ -727,8 +728,10 @@ impl TerminalOwner {
     }
 
     /// Read the recorded definition label without status projection or history replay.
-    pub(in crate::executor) fn definition_name(&self) -> String {
-        status::definition_name(&status_checkpoint(self.store.as_ref()))
+    pub(in crate::executor) fn definition_name(&self) -> Result<String, StateError> {
+        Ok(status::definition_name(&strict_checkpoint(
+            self.store.as_ref(),
+        )?))
     }
 
     pub(in crate::executor) fn persist_log_level(
@@ -746,17 +749,23 @@ impl TerminalOwner {
         recorded_model_label(self.store.as_ref())
     }
 
-    pub(in crate::executor) fn record_error(&self, detail: &str) {
-        Gremlin::record_run_error(self.id.as_str(), &self.store, detail);
+    pub(in crate::executor) fn record_error(&self, detail: &str) -> Result<(), StateError> {
+        Gremlin::record_run_error(self.id.as_str(), &self.store, detail)
     }
 
     /// Stop calls this only after joining all admitted producers and commands.
-    pub(in crate::executor) async fn flush_accounting(&self) {
+    pub(in crate::executor) async fn flush_accounting(&self) -> Result<(), RunError> {
         if let Some(collector) = self.accounting.get() {
             if let Err(error) = collector.flush().await {
-                self.record_error(&format!("accounting flush failed: {error}"));
+                let recording = self.record_error(&format!("accounting flush failed: {error}"));
+                let error = RunError::from(error);
+                return Err(match recording {
+                    Ok(()) => error,
+                    Err(recording) => error.with_finalization(recording.into()),
+                });
             }
         }
+        Ok(())
     }
 
     /// Consume authority after all producers have stopped. Publication is the last write.
@@ -769,50 +778,51 @@ impl TerminalOwner {
             TerminalMode::Registered(log) => Some(log),
             TerminalMode::Direct { run_log, .. } => run_log.as_ref(),
         };
-        let close_result = match run_log {
-            Some(log) => log.close().await,
+        let close = match run_log {
+            Some(log) => log.close().await.map_err(RunError::from),
             None => Ok(()),
         };
-        if let Err(error) = &close_result {
-            stage_errors::record(
+        let close = close.map_err(|close| {
+            exit_code = 1;
+            match stage_errors::record(
                 self.store.as_ref(),
                 "other",
-                &format!("run log close failed: {error}"),
-            );
-            exit_code = 1;
-        }
-        let direct = match self.mode {
+                &format!("run log close failed: {close}"),
+            ) {
+                Ok(()) => close,
+                Err(recording) => close.with_finalization(recording.into()),
+            }
+        });
+        let publication =
+            Gremlin::publish_terminal_state(self.id.as_str(), self.store.as_ref(), exit_code)
+                .map(|()| exit_code)
+                .map_err(|error| RunError::TerminalPublication(Box::new(error.into())));
+        let accounting = match self.mode {
             TerminalMode::Registered(_) => {
                 crate::events::remove_run_log_level(self.id.as_str());
-                DirectFinish {
-                    accounting: Ok(()),
-                    close: Ok(()),
-                }
+                Ok(())
             }
             TerminalMode::Direct {
                 accounting_result, ..
-            } => DirectFinish {
-                accounting: accounting_result,
-                close: close_result,
-            },
+            } => accounting_result,
         };
         TerminalFinish {
-            publication: Gremlin::publish_terminal_state(
-                self.id.as_str(),
-                self.store.as_ref(),
-                exit_code,
-            )
-            .map(|()| exit_code),
-            direct,
+            publication,
+            accounting,
+            close,
         }
     }
 }
 
 impl Gremlin {
-    pub(in crate::executor) async fn invalidate_chat_turn(&self, stage_name: &str) {
+    pub(in crate::executor) async fn invalidate_chat_turn(
+        &self,
+        stage_name: &str,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         if let Some(turn) = chat_turn_from_stage_name(stage_name) {
-            clear_chat_turn_artifact(self.state.as_ref(), turn).await;
+            clear_chat_turn_artifact(self.state.as_ref(), turn).await?;
         }
+        Ok(())
     }
 
     pub(in crate::executor) fn bind_chat_turn_cleanup(&self, stage_name: &str) -> ChatTurnCleanup {
@@ -861,24 +871,43 @@ impl Gremlin {
         }
     }
 
-    pub(in crate::executor) fn record_stage_error(&self, class: &str, detail: &str) {
-        stage_errors::record(self.state.as_ref(), class, detail);
+    pub(in crate::executor) fn record_stage_error(
+        &self,
+        class: &str,
+        detail: &str,
+    ) -> Result<(), StateError> {
+        stage_errors::record(self.state.as_ref(), class, detail)
     }
 
-    pub(in crate::executor) fn report_run_error(&self, detail: &str) {
-        Self::record_run_error(self.id.as_str(), &self.state, detail);
+    pub(in crate::executor) fn report_run_error(&self, detail: &str) -> Result<(), StateError> {
+        Self::record_run_error(self.id.as_str(), &self.state, detail)
     }
 
-    /// Persist the first stage error and emit one correlated line per report.
-    fn record_run_error(id: &str, store: &Arc<dyn StateStore + Send + Sync>, detail: &str) {
-        stage_errors::record(store.as_ref(), "other", detail);
+    /// Report the error and any recording failure on the run's correlation ID.
+    fn record_run_error(
+        id: &str,
+        store: &Arc<dyn StateStore + Send + Sync>,
+        detail: &str,
+    ) -> Result<(), StateError> {
+        let corr_id = crate::events::CorrId::new().with_run(id);
         crate::events::emit_corr_event(
-            &crate::events::CorrId::new().with_run(id),
+            &corr_id,
             crate::events::EventKind::log_line(
                 crate::events::LogLevel::Error,
                 format!("error: {detail}"),
             ),
         );
+        let recording = stage_errors::record(store.as_ref(), "other", detail);
+        if let Err(error) = &recording {
+            crate::events::emit_corr_event(
+                &corr_id,
+                crate::events::EventKind::log_line(
+                    crate::events::LogLevel::Error,
+                    format!("error: failed to record stage error: {error}"),
+                ),
+            );
+        }
+        recording
     }
 
     pub(in crate::executor) fn publish_setup_failure(&self) -> Result<(), StateError> {
@@ -964,7 +993,7 @@ impl Gremlin {
         exit_code: i32,
     ) -> Result<(), StateError> {
         if store
-            .try_exists(FINISHED)
+            .exists(FINISHED)
             .map_err(|error| terminal_error("terminal publication preflight", error))?
         {
             return Err(StateError::Other(format!(
@@ -1156,20 +1185,20 @@ impl Gremlin {
     }
 }
 
-fn is_finished(store: &dyn StateStore) -> bool {
+fn is_finished(store: &dyn StateStore) -> Result<bool, StateError> {
     store.exists(FINISHED)
 }
 
-fn stored_exit_code(store: &dyn StateStore) -> Option<i64> {
-    let checkpoint = store
-        .read_checkpoint()
-        .and_then(|snapshot| snapshot.decode_object())
-        .ok()?;
+fn stored_exit_code(store: &dyn StateStore) -> Result<Option<i64>, StateError> {
+    Ok(checkpoint_exit_code(&strict_checkpoint(store)?))
+}
+
+fn checkpoint_exit_code(checkpoint: &Map<String, Value>) -> Option<i64> {
     checkpoint.get("exit_code").and_then(Value::as_i64)
 }
 
-fn exit_code(store: &dyn StateStore) -> Option<i32> {
-    stored_exit_code(store).and_then(|code| i32::try_from(code).ok())
+fn exit_code(store: &dyn StateStore) -> Result<Option<i32>, StateError> {
+    Ok(stored_exit_code(store)?.and_then(|code| i32::try_from(code).ok()))
 }
 
 fn usage_ledger(store: &dyn StateStore) -> Result<UsageLedger, AccountingError> {
@@ -1188,16 +1217,18 @@ impl Gremlin {
     }
 
     /// Read metadata without loading the definition or initializing the runtime.
-    pub fn status_view(&self) -> GremlinStatus {
+    pub fn status_view(&self) -> Result<GremlinStatus, StateError> {
         GremlinStatus::persisted(
             self.id.as_str(),
-            &status_checkpoint(self.state.as_ref()),
+            &strict_checkpoint(self.state.as_ref())?,
             self.state.as_ref(),
         )
     }
 
-    pub(in crate::executor) fn observed_usage(&self) -> RunUsage {
-        RunUsage::from_tree(&status_checkpoint(self.state.as_ref()))
+    pub(in crate::executor) fn observed_usage(&self) -> Result<RunUsage, StateError> {
+        Ok(RunUsage::from_tree(&strict_checkpoint(
+            self.state.as_ref(),
+        )?))
     }
 
     /// Read native accounting without recovery, projection writes, or runtime initialization.
@@ -1213,24 +1244,26 @@ impl Gremlin {
 
     /// True once the finished marker exists. By the finished-marker guarantee,
     /// the log is complete and `exit_code()` is set when this returns true.
-    /// Performs an uncached stat on every call.
-    pub fn is_finished(&self) -> bool {
+    /// Performs an uncached lookup on every call and returns lookup errors.
+    pub fn is_finished(&self) -> Result<bool, StateError> {
         is_finished(self.state.as_ref())
     }
 
     /// The run's recorded exit code, if any (the same field status/info read).
-    pub fn exit_code(&self) -> Option<i32> {
+    pub fn exit_code(&self) -> Result<Option<i32>, StateError> {
         exit_code(self.state.as_ref())
     }
 
     /// Successful recovery requires publication, not merely terminal fields.
-    pub(in crate::executor) fn has_published_success(&self) -> bool {
-        self.exit_code() == Some(0)
-            && self
-                .state
-                .as_ref()
-                .read_blob(FINISHED)
-                .is_ok_and(|marker| marker.is_empty())
+    pub(in crate::executor) fn has_published_success(&self) -> Result<bool, StateError> {
+        let marker = match self.state.read_blob(FINISHED) {
+            Ok(marker) => marker,
+            Err(StateError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
+        };
+        Ok(marker.is_empty() && self.exit_code()? == Some(0))
     }
 
     pub(in crate::executor) fn install_registered_run_log(
@@ -1342,7 +1375,6 @@ impl Gremlin {
                     id.as_str(),
                 )
                 .map(|(store, _)| store)
-                .map_err(RunError::from)
             }) {
                 Ok(scripts) => gremlin.scripts = Some(scripts),
                 Err(error) => {
@@ -1818,13 +1850,29 @@ mod tests {
         assert_eq!(text, "third\n");
         assert_eq!(reader.seek(SeekFrom::End(0)).unwrap(), 19);
 
-        assert!(!view.is_finished());
-        assert_eq!(view.exit_code(), None);
+        assert!(!view.is_finished().unwrap());
+        assert_eq!(view.exit_code().unwrap(), None);
         Gremlin::publish_terminal_state(gremlin.id().as_str(), gremlin.state.as_ref(), 17).unwrap();
-        assert!(view.is_finished());
-        assert_eq!(view.exit_code(), Some(17));
+        assert!(view.is_finished().unwrap());
+        assert_eq!(view.exit_code().unwrap(), Some(17));
         gremlin.admit_relaunch().unwrap();
-        assert!(!view.is_finished(), "finished checks must not be cached");
+        assert!(
+            !view.is_finished().unwrap(),
+            "finished checks must not be cached"
+        );
+    }
+
+    #[test]
+    fn finished_marker_lookup_errors_surface_in_run_reads() {
+        let _sandbox = Sandbox::new();
+        let id = "gr-finished-probe";
+        let checkpoint = serde_json::json!({"id": id, "status": "running"});
+        let _store = state::persistent_fixture(id, checkpoint.as_object().unwrap());
+        let view = GremlinView::from(id).unwrap();
+        let _obstruction = obstruct(id, state::StoredObject::BlobPresence(FINISHED));
+
+        assert!(view.is_finished().is_err());
+        assert!(GremlinView::from(id).is_err());
     }
 
     #[tokio::test]
@@ -1861,17 +1909,34 @@ mod tests {
     }
 
     #[test]
+    fn views_surface_checkpoint_decode_errors() {
+        let _sandbox = Sandbox::new();
+        use state::InvalidStateCase::{Array, BrokenJson};
+
+        for case in [BrokenJson, Array] {
+            let _fixture = state::invalid_state_fixture(case);
+            assert!(matches!(
+                GremlinView::persisted("gr-invalid-state"),
+                Err(RunError::State(StateError::Json(_)))
+            ));
+            assert!(matches!(
+                GremlinView::from("gr-invalid-state"),
+                Err(RunError::State(StateError::Json(_)))
+            ));
+        }
+    }
+
+    #[test]
     fn view_from_ignores_unidentified_checkpoints() {
         let _sandbox = Sandbox::new();
-        use state::InvalidStateCase::{Array, BrokenJson, EmptyObject};
-        // Discovery requires an identifying checkpoint, not just an attempt directory.
-        for case in [BrokenJson, Array, EmptyObject] {
-            let _fixture = state::invalid_state_fixture(case);
-            assert!(GremlinView::persisted("gr-invalid-state")
-                .unwrap()
-                .is_none());
-            assert!(GremlinView::from("gr-invalid-state").is_err());
-        }
+        let _fixture = state::invalid_state_fixture(state::InvalidStateCase::EmptyObject);
+        assert!(GremlinView::persisted("gr-invalid-state")
+            .unwrap()
+            .is_none());
+        assert!(matches!(
+            GremlinView::from("gr-invalid-state"),
+            Err(RunError::NotFound(_))
+        ));
     }
 
     // --- id validation ---
@@ -2134,7 +2199,7 @@ mod tests {
         let workdir = workspace_path(&gremlin);
         assert!(workdir.is_dir(), "{workdir:?}");
 
-        assert!(state::checkpoint_entry_present(gremlin.state.as_ref()));
+        assert!(state::checkpoint_entry_present(gremlin.state.as_ref()).unwrap());
         let raw = gremlin
             .state
             .as_ref()
@@ -2165,6 +2230,7 @@ mod tests {
         assert_eq!(gremlin.env["GREMLINS_GREMLIN_ID"], gremlin.id().as_str());
         assert!(gremlin
             .status_view()
+            .unwrap()
             .artifact_dir()
             .display()
             .to_string()
@@ -2189,7 +2255,12 @@ mod tests {
         let (_fx, mut launched) = git_fixture!(false);
         let id = launched.id().to_string();
         let scratchpad = launched.scratchpad.path().to_path_buf();
-        let state_display = launched.status_view().state_dir.display().to_string();
+        let state_display = launched
+            .status_view()
+            .unwrap()
+            .state_dir
+            .display()
+            .to_string();
         let project_root = launched.project_root.clone();
         let workdir = workspace_path(&launched);
         let definition_path = launched.definition_path.clone();
@@ -2201,7 +2272,12 @@ mod tests {
         assert_eq!(opened.id().as_str(), id);
         assert_eq!(opened.scratchpad.path(), scratchpad);
         assert_eq!(
-            opened.status_view().state_dir.display().to_string(),
+            opened
+                .status_view()
+                .unwrap()
+                .state_dir
+                .display()
+                .to_string(),
             state_display
         );
         assert_eq!(opened.project_root, project_root);
@@ -2414,10 +2490,20 @@ mod tests {
         assert_ne!(child.scratchpad.path(), parent.scratchpad.path());
         state::assert_definition_mirror_present(child.state.as_ref(), snapshot::DEFINITION, true);
 
-        let child_artifact_display = child.status_view().artifact_dir().display().to_string();
+        let child_artifact_display = child
+            .status_view()
+            .unwrap()
+            .artifact_dir()
+            .display()
+            .to_string();
         assert_ne!(
             child_artifact_display,
-            parent.status_view().artifact_dir().display().to_string()
+            parent
+                .status_view()
+                .unwrap()
+                .artifact_dir()
+                .display()
+                .to_string()
         );
         assert!(child_artifact_display.ends_with("artifacts"));
         child
@@ -2532,7 +2618,7 @@ mod tests {
         assert!(!fx.workdir.exists(), "workspace should be gone");
         assert!(state_exists(fx.state.as_ref()), "state should remain");
         assert!(
-            fx.state.as_ref().exists(CLOSED),
+            fx.state.as_ref().exists(CLOSED).unwrap(),
             "closed marker should be present"
         );
     }
@@ -2696,7 +2782,7 @@ mod tests {
 
         // State and workspace are temp-backed.
         assert!(
-            state::checkpoint_entry_present(gremlin.state.as_ref()),
+            state::checkpoint_entry_present(gremlin.state.as_ref()).unwrap(),
             "state dir exists"
         );
         let workdir = workspace_path(&gremlin);
@@ -2818,7 +2904,7 @@ mod tests {
         let child = fork_child(&parent, "gr-child", load_definition(&fx)).await;
 
         // Child state dir is temp-backed (not under config::state_root).
-        let child_state_display = child.status_view().state_dir.display().to_string();
+        let child_state_display = child.status_view().unwrap().state_dir.display().to_string();
         assert!(
             !child_state_display.starts_with(&config::state_root().to_string_lossy().into_owned()),
             "child state is temp-backed"

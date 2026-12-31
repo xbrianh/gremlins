@@ -202,7 +202,7 @@ impl PinnedAccounting {
         assert!(!self
             .store
             .as_ref()
-            .try_exists(crate::executor::gremlin::FINISHED)
+            .exists(crate::executor::gremlin::FINISHED)
             .expect("look up finished marker after startup failure"));
     }
 

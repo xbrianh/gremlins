@@ -50,11 +50,11 @@ take no lock.
 | `gremlin/snapshot.rs` | The run's definition snapshot: written at creation, replaced only when a retried fork recreates its child, read by workers, views and export. |
 | `gremlin/fork.rs` | Child construction for a destination ID whose lock the caller holds, model/client selection, inherited state and missing-field defaults, and definition snapshot. |
 | `gremlin/workspace.rs` | Workspace copying, fork and clean commands, and workspace removal. |
-| `gremlin/stage_errors.rs` | Private Gremlin-owned stage-error selection, first-writer record policy, best-effort current status, strict explicit-suffix resume reads, and authorized bail retirement over physical storage primitives. |
+| `gremlin/stage_errors.rs` | Private Gremlin-owned stage-error selection, checked first-writer recording, checked current status, strict explicit-suffix resume reads, and authorized bail retirement over physical storage primitives. |
 | `gremlin/projection.rs` | Pure private cursor interpretation from borrowed checkpoint objects: display-copy projection, root-stage and optional model-path facts. Never reads storage or writes checkpoints. |
 | `gremlin/progress.rs` | Private frame/path builders, compact history entries, occurrence admission, cursor transition, ordered output selection and checkpoint candidate updates in combined publication planning, checked worker publication and exact-path completion predicate. |
 | `state.rs` | Storage module and Namespace interface. Namespace supplies opaque-key physical operations; private Gremlin discovery owns logical identity and backing-key selection. Published artifact keys belong to Gremlin in the checkpoint’s sorted `artifacts` list; state owns only key-addressed payload storage. Gremlin privately retains the selected backing. |
-| `gremlin/history.rs` | Private progress entry encoding, boundary interpretation, checked planning, best-effort observer reconstruction and occurrence folding. Ordinary reads release their read-only observation before folding; protected rewind retains its separate namespace through publication. |
+| `gremlin/history.rs` | Private progress entry encoding, boundary interpretation, checked planning, observer reconstruction with errors surfaced on the affected run and occurrence folding. Ordinary reads release their read-only observation before folding; protected rewind retains its separate namespace through publication. |
 | `state/` | Storage behind `state.rs`: `contracts` (the `StateStore` trait and its types), `namespace` (opaque-key namespace operations and scoped test registration), `backend` (physical storage implementation), `filesystem` (`FileSystemStateStore`), private `contracts/writers` (shared blocking-job registration and drain), `durable` (atomic writes and the filesystem's internal write locks), `artifacts` (key-addressed payload I/O), `blob_names` (checkpoint name and blob-name validation). Owners name their blobs; `HISTORY_STREAM` and the checkpoint are reserved from generic writes. Companions are named by the caller. Provides exact-version conditional checkpoint replacement, same-backing namespace copies, ordered durability and registered writer drain. |
 | `gremlin/artifact_reads.rs` | Private retained-backing reader and owner of the checkpoint’s `artifacts` field; implements narrow `ArtifactRead` without write authority. |
 | `checkout.rs` | Executor-private, non-`StateStore` artifact workspace. Owns temporary files, key admission, private slots and a key → local path map for interpolation; implements `ArtifactRead`. |
@@ -81,8 +81,9 @@ take no lock.
 `gremlin::ChatPrefetchReader` captures the configured state root once and
 summarizes one chat ID at a time. It selects the attempt with Gremlin's winner
 rule, rereads only that attempt's checkpoint, and returns a detached
-`ChatAttemptSummary` of optional string facts. A nonempty string `attempt`
-selects the bail diagnostic to read; numeric attempts never do. It never opens a
+`ChatAttemptSummary` of optional string facts. A nonempty string or numeric
+`attempt` selects the bail diagnostic to read. Missing identities return no
+summary; storage and decode errors surface on the affected run. It never opens a
 writable store, locks or writes. The TUI owns matching and presentation.
 
 ## Gremlin
@@ -121,8 +122,9 @@ input registration and environment resolution happen in `Gremlin::prepare_run`
 
 Read-only access goes through `GremlinView::from(id)`, which takes no lock.
 `status_view` is an open-time snapshot; log, marker, exit,
-tries, definition, active-invocation and usage reads are live. Display locations
-are rendered by the backing for people; never parse or probe them.
+tries, definition, active-invocation and usage reads are live. Per-run reads
+propagate presence-probe failures instead of reporting a running or absent run.
+Display locations are rendered by the backing for people; never parse or probe them.
 
 ### Discovery
 
@@ -215,14 +217,16 @@ already has a finished marker.
 Private `gremlin/worker_mutations.rs` owns metadata edits:
 `save_launch_options` (escaped command and optional log level),
 `save_model_label` (the final resolved label), and `prepare_stage_attempt`. All
-go through `edit_checkpoint`.
+go through `edit_checkpoint` and propagate storage errors to fail the run.
 
 Each top-level stage turn asks Gremlin once to prepare its attempt. A saved
 attempt is reused verbatim only if it is `<stage>-<eight hex characters>`,
 optionally followed by one or more `-resume-<four hex characters>` suffixes.
 Otherwise Gremlin allocates `<stage>-<eight hex characters>`. Only after a
 successful replacement does reuse clear that attempt's bail record. Attempt
-setup failures warn and never fail the stage.
+setup and bail-clear failures fail the run before the stage is dispatched.
+Runtime installation persists the resolved model label before committing the
+in-memory runtime; a failed write leaves initialization retryable.
 
 ### Stage-error records
 
@@ -238,11 +242,18 @@ interpret bail classes. Operator and missing-artifact bails use `other`.
 The stage loop records the returned class and reason.
 
 Private `gremlin/stage_errors.rs` owns record policy; state supplies only
-physical reads, publish-if-absent and deletion. A literal nonempty string or any
-JSON number in `attempt` selects the suffix. Records are first-writer-wins
-`bail_{attempt}.json` with `class`, `detail` and `ts`. Recording and status
-reads are best-effort; resume reads strictly with the suffix from its planning
-snapshot.
+physical reads, publish-if-absent and deletion. Selection reads a fresh checkpoint;
+a literal nonempty string or any JSON number in `attempt` selects the suffix.
+Missing, null or empty attempts select nothing; other attempt types are errors.
+Records are first-writer-wins `bail_{attempt}.json` with `class`, `detail` and `ts`;
+an empty class records nothing. Recording propagates checkpoint read, decode and
+publication errors. During execution these fail the run, combined with its original
+error; a bail then becomes a failure rather than a bail completion. Losing to an
+earlier writer remains successful recording. Other runs keep going, and terminal
+publication is still attempted. Already-ending callers log recording failures on
+the run's correlation ID. Per-run status displays surface storage and decode errors
+on the affected run, including in listings. Resume reads strictly
+with the suffix from its planning snapshot.
 
 ### Active invocations
 
@@ -280,6 +291,11 @@ such as S3 were the backing:
   nothing builds, joins, canonicalizes or opens a path into a run's storage,
   and nothing relies on directories, renames, hard links, `flock`, file modes,
   file descriptors or directory listing order.
+- **Presence is fallible.** `StateStore`'s only presence probe is `exists`,
+  returning `Result<bool, StateError>`.
+  `Ok(false)` means confirmed absence; failed probes propagate, never imply
+  absence or a running attempt. During execution, storage errors fail the
+  affected run, not the daemon; terminal publication is still attempted.
 - **Displays are not locators.** `state_uri_display`, `artifact_uri_display` and
   `blob_uri_display` are for people. Never parse them, open them or compare them
   to a path.

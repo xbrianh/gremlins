@@ -151,7 +151,11 @@ impl<'a> Replay<'a> {
             reader.remember(&records);
             self.history(records);
             // Drain available history, but never wait for disk writes after wire closure.
-            if end.is_some() || (eof && (self.ended || boundary.is_none() || gremlin.is_finished()))
+            if end.is_some()
+                || (eof
+                    && (self.ended
+                        || boundary.is_none()
+                        || gremlin.is_finished().map_err(|error| error.to_string())?))
             {
                 return Ok(());
             }
@@ -243,7 +247,7 @@ impl Source {
         let request = stream::watch_request(corr.clone())?;
         let gremlin = GremlinView::from(corr.run().ok_or("watch corr must include a run")?)
             .map_err(|e| e.to_string())?;
-        if gremlin.is_finished() {
+        if gremlin.is_finished().map_err(|error| error.to_string())? {
             let (reader, tail) = Reader::open(gremlin, corr.clone(), n).await?;
             return Ok(Self::Finished(reader, tail));
         }

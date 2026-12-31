@@ -166,6 +166,22 @@ fn finished_status_and_info_preserve_keys_and_exit_code_without_socket() {
 }
 
 #[test]
+fn unknown_info_reports_how_to_list_gremlins() {
+    let root = tempfile::tempdir().unwrap();
+    seed_cli_query(&root);
+    let output = cli(root.path(), &["info", "gr-unknown-fixture"]);
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains(
+            "unknown gremlin \"gr-unknown-fixture\" — use `gremlins ls` to list gremlins"
+        ),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn persisted_crashed_status_info_and_listing_without_socket() {
     let root = tempfile::tempdir().unwrap();
     let mut child = Command::new("sh").args(["-c", "exit 0"]).spawn().unwrap();

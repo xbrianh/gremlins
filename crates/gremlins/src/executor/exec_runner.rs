@@ -14,7 +14,7 @@ use crate::definition::Exec;
 use crate::events::{emit_corr_event, CorrId};
 use crate::executor::checkout::Checkout;
 use crate::executor::outputs::{resolve_outputs, PreparedOutput};
-use crate::executor::state::contracts::{ArtifactRead, StreamWriter};
+use crate::executor::state::contracts::{ArtifactRead, StateError, StreamWriter};
 use crate::executor::vars;
 use crate::executor::RunError;
 use tokio::sync::mpsc;
@@ -50,6 +50,15 @@ pub(crate) fn exec_prepare_err(error: ExecError, name: &str) -> RunError {
             class: super::BailClass::Other,
             reason: format!("artifact not bound: {key:?}"),
         },
+        other => RunError::stage_failed(name, other),
+    }
+}
+
+pub(crate) fn exec_shell_err(error: ExecError, name: &str) -> RunError {
+    match error {
+        ExecError::Proc(ProcError::CommandLog { .. }) => {
+            RunError::State(StateError::Other(format!("stage {name}: {error}")))
+        }
         other => RunError::stage_failed(name, other),
     }
 }
@@ -236,15 +245,20 @@ pub async fn run_shell(
     prepared: &ExecPrepared,
     log_writer: Option<Box<dyn StreamWriter>>,
 ) -> Result<ShellResult, ExecError> {
+    let log_name = format!("exec-{}", prepared.name);
     if prepared.cmds.is_empty() {
-        if let Some(writer) = log_writer {
-            let _ = writer.close().await;
-        }
-        return Ok(ShellResult {
-            output: String::new(),
-            stderr: String::new(),
-            rc: 0,
-        });
+        return run_logged_commands(
+            &log_name,
+            &prepared.cmds,
+            &prepared.cwd,
+            &prepared.env,
+            &prepared.substitution_env,
+            prepared.timeout,
+            log_writer,
+            None,
+        )
+        .await
+        .map_err(ExecError::Proc);
     }
 
     // A prepared env is authoritative when present; otherwise fall back to
@@ -259,8 +273,6 @@ pub async fn run_shell(
     for (k, v) in &prepared.substitution_env {
         env.insert(k.clone(), v.clone());
     }
-
-    let log_name = format!("exec-{}", prepared.name);
 
     log::info!(
         "exec {}: running {} command(s) via instrumented script (timeout={:?})",

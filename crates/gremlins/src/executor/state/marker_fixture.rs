@@ -24,16 +24,6 @@ pub(in crate::executor::ownership::state) fn write_finished_marker(
     write_completion(directory, name, b"")
 }
 
-#[cfg(all(test, unix))]
-pub(in crate::executor::ownership::state) fn self_referential_finished_symlink(
-    directory: &Path,
-    name: &str,
-) {
-    let marker = directory.join(name);
-    std::os::unix::fs::symlink(name, &marker).unwrap();
-    assert!(marker.try_exists().is_err());
-}
-
 #[cfg(test)]
 pub(in crate::executor::ownership::state) fn write_closed(
     directory: &Path,

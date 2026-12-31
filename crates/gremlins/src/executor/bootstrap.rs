@@ -44,8 +44,25 @@ pub async fn run_bootstrap(
         .filter(|cmd| !cmd.trim().is_empty())
         .map(|cmd| cmd.trim().to_string())
         .collect();
+    let proc_error = |error: crate::core::proc::ProcError| RunError::BootstrapFailed {
+        exit_code: 1,
+        stderr: error.to_string(),
+    };
+    let empty_env = HashMap::new();
     if cmds.is_empty() {
-        return Ok(());
+        return run_logged_commands(
+            "bootstrap",
+            &cmds,
+            cwd,
+            env,
+            &empty_env,
+            None,
+            log_writer,
+            None,
+        )
+        .await
+        .map(|_| ())
+        .map_err(proc_error);
     }
 
     // Canonicalize: on macOS /var and /tmp are symlinks to /private/…,
@@ -62,7 +79,6 @@ pub async fn run_bootstrap(
         cwd.to_string_lossy().into_owned(),
     );
 
-    let empty_env = HashMap::new();
     let result = run_logged_commands(
         "bootstrap",
         &cmds,
@@ -105,10 +121,7 @@ pub async fn run_bootstrap(
                 stderr: tail,
             })
         }
-        Err(error) => Err(RunError::BootstrapFailed {
-            exit_code: 1,
-            stderr: error.to_string(),
-        }),
+        Err(error) => Err(proc_error(error)),
     }
 }
 
@@ -192,14 +205,14 @@ pub async fn run_definition_bootstrap(
             .collect();
 
         if !shell_cmds.is_empty() {
-            let log_writer = gremlin.bootstrap_log_writer().await;
-            run_bootstrap(&shell_cmds, &cwd, &env, log_writer).await?;
+            let log_writer = gremlin.bootstrap_log_writer().await?;
+            run_bootstrap(&shell_cmds, &cwd, &env, Some(log_writer)).await?;
         }
     }
 
     if !bootstrap.cmds.is_empty() {
-        let log_writer = gremlin.bootstrap_log_writer().await;
-        run_bootstrap(&bootstrap.cmds, &cwd, &env, log_writer).await?;
+        let log_writer = gremlin.bootstrap_log_writer().await?;
+        run_bootstrap(&bootstrap.cmds, &cwd, &env, Some(log_writer)).await?;
     }
 
     if let Some(checkout) = &output_checkout {

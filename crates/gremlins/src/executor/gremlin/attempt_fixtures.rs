@@ -249,7 +249,7 @@ impl Attempt {
     pub(in crate::executor) fn has_finished_marker(&self) -> bool {
         self.store
             .as_ref()
-            .try_exists(crate::executor::gremlin::FINISHED)
+            .exists(crate::executor::gremlin::FINISHED)
             .expect("look up finished marker")
     }
 
@@ -258,7 +258,7 @@ impl Attempt {
         assert!(self
             .store
             .as_ref()
-            .try_exists(crate::executor::gremlin::CLOSED)
+            .exists(crate::executor::gremlin::CLOSED)
             .expect("look up closed marker"));
     }
 
@@ -273,7 +273,7 @@ impl Attempt {
 
     pub(in crate::executor) fn has_exec_log(&self, name: &str) -> bool {
         self.store
-            .try_exists(&format!("command_logs/{name}"))
+            .exists(&format!("command_logs/{name}"))
             .expect("look up exec log")
     }
 

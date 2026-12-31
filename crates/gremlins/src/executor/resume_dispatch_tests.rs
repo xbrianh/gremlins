@@ -168,7 +168,7 @@ async fn reopening_between_top_stages_retains_completed_root_without_replaying_i
     assert_eq!(count(root, "first_child"), 1);
     assert_eq!(count(root, "second_root"), 1);
     let terminal = GremlinView::from(&id).unwrap();
-    assert!(terminal.is_finished());
+    assert!(terminal.is_finished().unwrap());
     assert_eq!(terminal.status_view().stage, "second_root");
 }
 

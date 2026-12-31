@@ -428,6 +428,6 @@ async fn parent_journal_write_failure_is_returned_before_done_marker() {
     );
     let branch_id = child_id(gremlin.id().as_str(), "group", 1, "a");
     let child = crate::executor::gremlin::GremlinView::from(&branch_id).unwrap();
-    assert!(child.is_finished());
-    assert_eq!(child.exit_code(), Some(0));
+    assert!(child.is_finished().unwrap());
+    assert_eq!(child.exit_code().unwrap(), Some(0));
 }

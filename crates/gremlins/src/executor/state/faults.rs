@@ -1,15 +1,20 @@
 //! Test-only obstruction of one stored object of a run's selected backing.
+use super::artifacts::{artifact_dir_in, artifact_path_in};
 use super::contracts::StateError;
+use crate::artifacts::uri::Uri;
 use std::path::PathBuf;
 
-/// A stored object a test can make unreadable and unwritable.
+/// A stored object a test can obstruct.
 #[derive(Clone, Copy, Debug)]
 pub(in crate::executor) enum StoredObject<'a> {
     Checkpoint,
     Blob(&'a str),
+    /// Fail presence probes, rather than atomic replacement writes.
+    BlobPresence(&'a str),
+    Artifact(&'a Uri),
 }
 
-/// Fails every read and write of the object until dropped, then restores it
+/// Obstructs the selected access until dropped, then restores the object
 /// exactly as it was.
 pub(in crate::executor) struct Obstruction {
     path: PathBuf,
@@ -29,8 +34,7 @@ impl Drop for Obstruction {
 /// Obstruct `object` of attempt `key` until the guard drops. The
 /// backend chooses how; callers name only the attempt and the object.
 pub(in crate::executor) fn obstruct(key: &str, object: StoredObject<'_>) -> Obstruction {
-    let blob_name = name(object).unwrap();
-    let path = super::attempt_fixture::location(key).join(blob_name);
+    let path = object_path(key, object).unwrap();
     let mut missing = path.clone();
     while !missing.parent().unwrap().try_exists().unwrap() {
         missing = missing.parent().unwrap().to_path_buf();
@@ -50,7 +54,11 @@ pub(in crate::executor) fn obstruct(key: &str, object: StoredObject<'_>) -> Obst
     if saved.is_some() {
         std::fs::remove_file(&path).unwrap();
     }
-    std::fs::create_dir(&path).unwrap();
+    if matches!(object, StoredObject::BlobPresence(_)) {
+        std::os::unix::fs::symlink(path.file_name().unwrap(), &path).unwrap();
+    } else {
+        std::fs::create_dir(&path).unwrap();
+    }
     Obstruction { path, saved }
 }
 
@@ -72,8 +80,7 @@ pub(in crate::executor) fn block_checkpoint_writes(key: &str) -> impl Drop {
             }
         }
     }
-    let checkpoint =
-        super::attempt_fixture::location(key).join(name(StoredObject::Checkpoint).unwrap());
+    let checkpoint = object_path(key, StoredObject::Checkpoint).unwrap();
     let lock = super::durable::lock_path(&checkpoint);
     match std::fs::remove_file(&lock) {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => panic!("{error}"),
@@ -83,13 +90,14 @@ pub(in crate::executor) fn block_checkpoint_writes(key: &str) -> impl Drop {
     Blocked(lock)
 }
 
-fn name(object: StoredObject<'_>) -> Result<String, StateError> {
-    Ok(match object {
-        StoredObject::Checkpoint => super::blob_names::CHECKPOINT,
-        StoredObject::Blob(name) => {
+fn object_path(key: &str, object: StoredObject<'_>) -> Result<PathBuf, StateError> {
+    let root = super::attempt_fixture::location(key);
+    match object {
+        StoredObject::Checkpoint => Ok(root.join(super::blob_names::CHECKPOINT)),
+        StoredObject::Blob(name) | StoredObject::BlobPresence(name) => {
             super::blob_names::validate_blob_name(name)?;
-            name
+            Ok(root.join(name))
         }
+        StoredObject::Artifact(uri) => artifact_path_in(&artifact_dir_in(&root), uri),
     }
-    .into())
 }

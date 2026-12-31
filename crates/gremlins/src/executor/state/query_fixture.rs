@@ -37,11 +37,6 @@ impl QueryDiskEvidence {
         super::marker_fixture::write_finished_bytes(&self.directory, name, b"").unwrap();
     }
 
-    #[cfg(unix)]
-    pub(in crate::executor) fn obstruct_finished_lookup(&self, name: &str) {
-        super::marker_fixture::self_referential_finished_symlink(&self.directory, name);
-    }
-
     pub(in crate::executor) fn checkpoint_bytes(&self) -> Vec<u8> {
         std::fs::read(self.directory.join("state.json")).unwrap()
     }

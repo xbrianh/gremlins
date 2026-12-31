@@ -124,10 +124,10 @@ async fn regression(nested: bool) {
     until(|| {
         assert_eq!(launched.current_status().status, "running");
         count(root, "leaf") == 2
-            && GremlinView::from(&done_id).is_ok_and(|view| view.is_finished())
+            && GremlinView::from(&done_id).is_ok_and(|view| view.is_finished().unwrap())
             && (!nested
                 || GremlinView::from(&child_id(&slow_id, "inner", 1, "inner_done"))
-                    .is_ok_and(|view| view.is_finished()))
+                    .is_ok_and(|view| view.is_finished().unwrap()))
     })
     .await;
     stop.stop_and_reap().await;
@@ -146,7 +146,8 @@ async fn regression(nested: bool) {
     }
     let (stopped, _payload) = tokio::time::timeout(Duration::from_secs(20), launched.wait())
         .await
-        .expect("stopped parent did not complete");
+        .expect("stopped parent did not complete")
+        .unwrap();
     assert_eq!(stopped.status, "stopped");
 
     let slow_lock = registry.lock_inactive(&slow_id).await.unwrap();
@@ -205,11 +206,12 @@ async fn regression(nested: bool) {
     let (launched, _) = registry.launch_child(Arc::new(lock), resumed).await;
     let (terminal, finished) = tokio::time::timeout(Duration::from_secs(20), launched.wait())
         .await
-        .expect("resumed parent did not complete");
+        .expect("resumed parent did not complete")
+        .unwrap();
     assert_eq!(terminal.status, "done");
     assert!(finished.is_some(), "completed parent result");
-    assert!(parent_view.is_finished());
-    assert_eq!(parent_view.exit_code(), Some(0));
+    assert!(parent_view.is_finished().unwrap());
+    assert_eq!(parent_view.exit_code().unwrap(), Some(0));
     for (name, expected) in [
         ("before", 1),
         ("round_start", 2),

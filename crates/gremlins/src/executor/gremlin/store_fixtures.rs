@@ -7,7 +7,7 @@ use crate::executor::state;
 impl super::Gremlin {
     pub(crate) fn assert_info_active_entries_saved(expected: &Value) {
         let record = super::discovery::required("gr-info-active")
-            .and_then(|store| store.read_checkpoint()?.decode_object())
+            .and_then(|store| Ok(store.read_checkpoint()?.decode_object()?))
             .expect("read info fixture record strictly");
         assert_eq!(record.get(super::ACTIVE_INVOCATIONS), Some(expected));
     }

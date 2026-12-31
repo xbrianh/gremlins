@@ -5,9 +5,10 @@
 //! model doesn't burn its first turn on discovery tools.
 //!
 //! Each matcher is bounded: at most N candidates, at most B output bytes per
-//! matcher. Failures (unavailable summary, malformed definition, timeout) silently omit
-//! that candidate. The overall pre-fetch block is capped at 2000 bytes so it
-//! never crowds out the operator's actual message.
+//! matcher. Run storage errors appear as status unavailable on that candidate.
+//! Missing runs, malformed definitions and timeouts omit that candidate.
+//! The overall pre-fetch block is capped at 2000 bytes so it never crowds out
+//! the operator's actual message.
 //!
 //! This module is designed to run inside `spawn_blocking` under a timeout —
 //! it performs synchronous I/O (directory scans, file reads) and must never
@@ -97,11 +98,11 @@ fn prefetch_gremlins(text: &str, deadline: Instant) -> Option<String> {
         if Instant::now() >= deadline {
             break;
         }
-        let summary = match reader.summary(id) {
-            Some(s) => s,
-            None => continue,
+        let line = match reader.summary(id) {
+            Ok(Some(summary)) => format!("{id}: {}", format_attempt_summary(&summary)),
+            Ok(None) => continue,
+            Err(error) => format!("{id}: status unavailable: {error}"),
         };
-        let line = format!("{id}: {}", format_attempt_summary(&summary));
         lines.push(cap_bytes(line, MAX_GREMLIN_LINE_BYTES));
     }
 

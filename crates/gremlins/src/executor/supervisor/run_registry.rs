@@ -20,7 +20,7 @@ use crate::executor::gremlin::{
     ChildResult, Gremlin, GremlinStatus, GremlinView, PersistedStop, ReadyPipeline, TerminalOwner,
 };
 use crate::executor::run::RunCompletion;
-use crate::executor::RunError;
+use crate::executor::{RunError, StateError};
 
 use super::lifecycle::reap_client_for;
 use super::lifecycle::{run_gremlin_task, setup_gremlin_channels};
@@ -107,7 +107,7 @@ pub(super) enum ControlStop {
 /// Child observations become available only after registry terminal cleanup.
 pub(crate) struct LaunchResult {
     state_rx: watch::Receiver<RunState>,
-    child_rx: oneshot::Receiver<ChildResult>,
+    child_rx: Result<oneshot::Receiver<Result<ChildResult, StateError>>, StateError>,
 }
 
 impl LaunchResult {
@@ -115,7 +115,9 @@ impl LaunchResult {
         self.state_rx.borrow().clone()
     }
 
-    pub(in crate::executor) async fn wait(mut self) -> (RunState, Option<ChildResult>) {
+    pub(in crate::executor) async fn wait(
+        mut self,
+    ) -> Result<(RunState, Option<ChildResult>), StateError> {
         loop {
             let state = self.current_status();
             if state.status == "done" || state.status == "stopped" {
@@ -126,7 +128,7 @@ impl LaunchResult {
             }
         }
         let state = self.current_status();
-        (state, self.child_rx.await.ok())
+        Ok((state, self.child_rx?.await.ok().transpose()?))
     }
 }
 
@@ -613,7 +615,10 @@ impl RunRegistry {
         if let Some(task) = handle.task.take() {
             if let Err(error) = task.await {
                 if !error.is_cancelled() {
-                    handle.owner.record_error(&error.to_string());
+                    // The owner has already emitted all diagnostics.
+                    match handle.owner.record_error(&error.to_string()) {
+                        Ok(()) | Err(_) => (),
+                    }
                 }
             }
         }
@@ -623,9 +628,16 @@ impl RunRegistry {
             let _ = producer.await;
         }
         handle.owner.stop_jobs().await;
-        handle.owner.flush_accounting().await;
+        // The owner has already emitted all diagnostics.
+        match handle.owner.flush_accounting().await {
+            Ok(()) | Err(_) => (),
+        }
         let model = handle.owner.recorded_model();
-        let publication = handle.owner.finish(1).await.publication.map(|_| ());
+        let (close, publication) = handle.owner.finish(1).await.into_registered();
+        if let Err(error) = close {
+            emit_cleanup_failure(id, &log_close_failure(id, &error));
+        }
+        let publication = publication.map(|_| ());
         let _ = handle.state_tx.send(terminal_state(id, "stopped"));
         if let Some(tx) = handle.launch_outcome.take() {
             let _ = tx.send(if publication.is_ok() {
@@ -779,11 +791,48 @@ impl RunRegistry {
             id: id.clone(),
             identity: Arc::clone(&common.aborted),
         };
-        let definition_name = common.owner.definition_name();
+        let definition_name = match common.owner.definition_name() {
+            Ok(name) => name,
+            Err(error) => {
+                let diagnostic =
+                    format!("failed to read definition name for gremlin {id}: {error}");
+                log::error!("{diagnostic}");
+                if let Err(recording) = common.owner.record_error(&diagnostic) {
+                    log::error!("{diagnostic}; recording failure: {recording}");
+                }
+                let registry = Arc::clone(self);
+                let child_id = id.clone();
+                let task = tokio::spawn(async move {
+                    drop(gremlin);
+                    registry
+                        .handle_run_finished(child_id, RunCompletion::Exit(1), false)
+                        .await;
+                    drop(lock);
+                });
+                let state_rx = insert_run_entry_inner(
+                    &mut runs,
+                    id.clone(),
+                    common.cancel,
+                    Some(task),
+                    common.aborted,
+                    common.interactive,
+                    common.owner,
+                    RunKind::NonChat,
+                    terminal_state(&id, "starting"),
+                );
+                drop(runs);
+                return (
+                    LaunchResult {
+                        state_rx,
+                        child_rx: Err(error),
+                    },
+                    stop,
+                );
+            }
+        };
 
         let (go_tx, go_rx) = oneshot::channel::<()>();
         let (child_tx, child_rx) = oneshot::channel();
-
         let task = spawn_run_task(
             Arc::clone(self),
             id.clone(),
@@ -824,7 +873,13 @@ impl RunRegistry {
 
         drop(lock);
         let _ = go_tx.send(());
-        (LaunchResult { state_rx, child_rx }, stop)
+        (
+            LaunchResult {
+                state_rx,
+                child_rx: Ok(child_rx),
+            },
+            stop,
+        )
     }
 
     /// Re-drive only a still-registered chat, preserving its run-owned resources.
@@ -964,13 +1019,16 @@ impl RunRegistry {
 
         // Keep liveness and terminal persistence behind the same map lock.
         // Observers must not resume a run while its completion writes are pending.
-        let publication = handle
+        let (close, publication) = handle
             .owner
             .finish(completion.exit_code())
             .await
-            .publication;
+            .into_registered();
+        let cleanup = close.err().map(|error| log_close_failure(&id, &error));
         let outcome = match &publication {
-            Ok(code) if *code == completion.exit_code() => LaunchOutcome::completed(completion),
+            Ok(code) if cleanup.is_none() && *code == completion.exit_code() => {
+                LaunchOutcome::completed(completion)
+            }
             _ => LaunchOutcome::Failure,
         };
         if let Some(tx) = handle.launch_outcome.take() {
@@ -988,6 +1046,9 @@ impl RunRegistry {
 
         match publication {
             Err(error) => {
+                if let Some(diagnostic) = cleanup {
+                    emit_cleanup_failure(&id, &diagnostic);
+                }
                 terminal_publication_failure(&id, &error);
             }
             Ok(0) => emit_corr_event(&corr_id, EventKind::RunCompleted { exit_code: 0 }),
@@ -995,7 +1056,7 @@ impl RunRegistry {
                 &corr_id,
                 EventKind::RunFailed {
                     exit_code: code,
-                    error: None,
+                    error: cleanup,
                 },
             ),
         }
@@ -1037,6 +1098,19 @@ struct LaunchCommon {
     aborted: Arc<AtomicBool>,
     interactive: InteractiveHandle,
     owner: TerminalOwner,
+}
+
+fn log_close_failure(id: &str, error: &RunError) -> String {
+    let diagnostic = format!("gremlin {id}: run log close failed: {error}");
+    log::error!("{diagnostic}");
+    diagnostic
+}
+
+fn emit_cleanup_failure(id: &str, diagnostic: &str) {
+    emit_corr_event(
+        &CorrId::new().with_run(id),
+        EventKind::log_line(crate::events::LogLevel::Error, diagnostic.to_owned()),
+    );
 }
 
 fn terminal_publication_failure(id: &str, error: &impl std::fmt::Display) -> String {
@@ -1105,17 +1179,21 @@ fn spawn_run_task(
     resume_from: Option<String>,
     notify_shutdown: bool,
     go_rx: oneshot::Receiver<()>,
-    child_tx: Option<oneshot::Sender<ChildResult>>,
+    child_tx: Option<oneshot::Sender<Result<ChildResult, StateError>>>,
 ) -> tokio::task::JoinHandle<()> {
     let fut: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> =
         Box::pin(async move {
             if go_rx.await.is_err() {
                 return;
             }
-            let (mut result, gremlin) = run_gremlin_task(gremlin, resume_from.as_deref()).await;
+            let (mut result, gremlin, storage_error) =
+                run_gremlin_task(gremlin, resume_from.as_deref()).await;
             if let Some(tx) = child_tx {
                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                    gremlin.into_child_result()
+                    match storage_error {
+                        Some(error) => Err(error),
+                        None => Ok(gremlin.into_child_result()),
+                    }
                 })) {
                     Ok(child_result) => {
                         let _ = tx.send(child_result);
@@ -1243,7 +1321,7 @@ mod lifecycle_event_tests {
                 }
             );
             assert_eq!(
-                GremlinView::from(id.as_str()).unwrap().exit_code(),
+                GremlinView::from(id.as_str()).unwrap().exit_code().unwrap(),
                 Some(published_code)
             );
 
@@ -1274,7 +1352,11 @@ mod lifecycle_event_tests {
                         assert_eq!(event.corr_id(), &corr_id);
                         assert_ne!(published_code, 0);
                         assert_eq!(*exit_code, published_code);
-                        assert!(error.is_none());
+                        assert_eq!(error.is_some(), close_fails);
+                        if let Some(error) = error {
+                            assert!(error.contains("run log close failed:"));
+                            assert!(error.contains(&id));
+                        }
                         finished += 1;
                     }
                     _ => {}
@@ -1367,7 +1449,7 @@ mod accounting_barrier_tests {
         assert!(!stopping.is_finished());
         assert_eq!(state.borrow().status, "running");
         let updated_model = "openai/late-stop-model";
-        gremlin.save_model_label(updated_model.into());
+        gremlin.save_model_label(updated_model.into()).unwrap();
         drop(last_done_tx); // panic/abort releases the barrier by sender destruction.
         let stopped = tokio::time::timeout(std::time::Duration::from_secs(2), stopping)
             .await
@@ -1397,9 +1479,10 @@ mod accounting_barrier_tests {
         let (launched_a, stop_a) = registry.launch_child(Arc::new(lock), worker_a).await;
         let (status, child) = tokio::time::timeout(Duration::from_secs(10), launched_a.wait())
             .await
+            .unwrap()
             .unwrap();
         assert_eq!(status.status, "done");
-        assert!(child.unwrap().assessment().is_ok());
+        assert!(child.unwrap().assessment().unwrap().is_ok());
         drop(sandbox_a);
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1428,9 +1511,9 @@ mod accounting_barrier_tests {
         release.unwrap().unwrap().unwrap();
         stopped.unwrap();
         assert!(registered.unwrap());
-        let (status, child) = result_b.unwrap();
+        let (status, child) = result_b.unwrap().unwrap();
         assert_eq!(status.status, "done");
-        assert!(child.unwrap().assessment().is_ok());
+        assert!(child.unwrap().assessment().unwrap().is_ok());
     }
 
     #[tokio::test]
@@ -1454,7 +1537,9 @@ mod accounting_barrier_tests {
                 Arc::new(crate::config::Config::default()),
             )
             .unwrap();
-            worker.save_model_label("openai/known-stop-model".into());
+            worker
+                .save_model_label("openai/known-stop-model".into())
+                .unwrap();
             let _worker = registry
                 .register_chat_for_test(worker, CancelToken::new())
                 .await;

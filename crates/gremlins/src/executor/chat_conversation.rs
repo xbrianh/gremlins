@@ -148,13 +148,15 @@ pub(crate) fn chat_turn_from_stage_name(name: &str) -> Option<usize> {
     name.strip_prefix("chat-").and_then(|s| s.parse().ok())
 }
 
-/// Best-effort clearing of partial messages from a cancelled turn.
-pub(crate) async fn clear_chat_turn_artifact(store: &dyn StateStore, turn: usize) {
-    if let Ok(uri) = Uri::parse(&conversation_uri(turn)) {
-        if let Ok(json) = conversation_to_json(&[], None) {
-            let _ = crate::executor::gremlin::publish_bytes(store, &uri, json.as_bytes()).await;
-        }
-    }
+/// Clear partial messages, propagating encoding and storage failures.
+pub(crate) async fn clear_chat_turn_artifact(
+    store: &dyn StateStore,
+    turn: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let uri = Uri::parse(&conversation_uri(turn))?;
+    let json = conversation_to_json(&[], None)?;
+    crate::executor::gremlin::publish_bytes(store, &uri, json.as_bytes()).await?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -399,7 +401,7 @@ mod tests {
             .unwrap(),
             serde_json::to_value(compacted).unwrap(),
         );
-        clear_chat_turn_artifact(store.as_ref(), 1).await;
+        clear_chat_turn_artifact(store.as_ref(), 1).await.unwrap();
         assert_eq!(
             ArtifactRead::content(
                 &ArtifactReader::new(store.as_ref()),
@@ -465,7 +467,7 @@ mod tests {
         assert_eq!(history.committed_prefix_len(), 0);
         assert!(content.is_empty());
 
-        clear_chat_turn_artifact(store.as_ref(), 2).await;
+        clear_chat_turn_artifact(store.as_ref(), 2).await.unwrap();
         let (messages, context, content) =
             read_chat_conversation_with_context(&ArtifactReader::new(store.as_ref()), None)
                 .await

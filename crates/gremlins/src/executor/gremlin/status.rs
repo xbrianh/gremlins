@@ -8,7 +8,7 @@ use super::{projection, str_field, ACTIVE_INVOCATIONS};
 
 use crate::usage::RunUsage;
 
-use crate::executor::state::contracts::StateStore;
+use crate::executor::state::contracts::{StateError, StateStore};
 
 mod process;
 
@@ -27,14 +27,10 @@ fn persisted_status(tree: &Map<String, Value>, finished_marker_absent: bool) -> 
 }
 
 /// Classify recorded status using only confirmed absence on the selected backing.
-/// Probe failures and marker presence both retain running without checking the PID.
-fn classify(tree: &Map<String, Value>, store: &dyn StateStore) -> String {
-    let absent = str_field(tree, "status") == "running"
-        && matches!(
-            store.try_exists(crate::executor::gremlin::FINISHED),
-            Ok(false)
-        );
-    persisted_status(tree, absent)
+/// Marker presence suppresses PID checks; lookup failures are returned.
+fn classify(tree: &Map<String, Value>, store: &dyn StateStore) -> Result<String, StateError> {
+    let absent = str_field(tree, "status") == "running" && !super::is_finished(store)?;
+    Ok(persisted_status(tree, absent))
 }
 
 /// A recorded stage invocation in a running gremlin.
@@ -48,22 +44,22 @@ pub struct ActiveInvocation {
 pub(super) fn active_invocations(
     tree: &Map<String, Value>,
     store: &dyn StateStore,
-) -> Vec<ActiveInvocation> {
+) -> Result<Vec<ActiveInvocation>, StateError> {
     // Reuse status semantics, including the marker's suppression of orphan detection.
     // Terminal writes atomically set status and remove active_invocations before
     // writing the marker, so a separate marker filter is unnecessary.
-    if classify(tree, store) != "running" {
-        return Vec::new();
+    if classify(tree, store)? != "running" {
+        return Ok(Vec::new());
     }
     let Some(entries) = tree.get(ACTIVE_INVOCATIONS).and_then(Value::as_object) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let mut invocations: Vec<_> = entries
         .iter()
         .filter_map(|(id, entry)| parse_entry(id, entry))
         .collect();
     invocations.sort_unstable_by(|a, b| a.stage_run_id.cmp(&b.stage_run_id));
-    invocations
+    Ok(invocations)
 }
 
 fn parse_entry(id: &str, entry: &Value) -> Option<ActiveInvocation> {
@@ -144,8 +140,12 @@ pub(super) fn project_root(tree: &Map<String, Value>) -> PathBuf {
 }
 
 impl GremlinStatus {
-    pub(super) fn persisted(id: &str, tree: &Map<String, Value>, store: &dyn StateStore) -> Self {
-        Self::project(
+    pub(super) fn persisted(
+        id: &str,
+        tree: &Map<String, Value>,
+        store: &dyn StateStore,
+    ) -> Result<Self, StateError> {
+        Ok(Self::project(
             id,
             tree,
             store.state_uri_display().into(),
@@ -153,9 +153,9 @@ impl GremlinStatus {
             store
                 .blob_uri_display(crate::executor::run_log::RUN_LOG)
                 .into(),
-            classify(tree, store),
-            super::stage_errors::current(store),
-        )
+            classify(tree, store)?,
+            super::stage_errors::current(store)?,
+        ))
     }
 
     fn project(
@@ -204,8 +204,12 @@ impl GremlinStatus {
         }
     }
 
-    pub(super) fn live(id: &str, tree: &Map<String, Value>, store: &dyn StateStore) -> Self {
-        Self::project(
+    pub(super) fn live(
+        id: &str,
+        tree: &Map<String, Value>,
+        store: &dyn StateStore,
+    ) -> Result<Self, StateError> {
+        Ok(Self::project(
             id,
             tree,
             store.state_uri_display().into(),
@@ -214,8 +218,8 @@ impl GremlinStatus {
                 .blob_uri_display(crate::executor::run_log::RUN_LOG)
                 .into(),
             "running".into(),
-            super::stage_errors::current(store),
-        )
+            super::stage_errors::current(store)?,
+        ))
     }
 
     /// Presentation-only location of this attempt's artifact space.
@@ -275,9 +279,39 @@ impl GremlinStatus {
     }
 }
 
-/// A persisted run and its original CLI launch command.
+/// A persisted run's identity and either its metadata or its storage error.
 #[derive(Debug, Clone)]
-pub struct RunListing {
+pub enum RunListing {
+    Readable(Box<RunListingStatus>),
+    Unreadable { id: String, error: String },
+}
+
+impl RunListing {
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Readable(status) => &status.view.id,
+            Self::Unreadable { id, .. } => id,
+        }
+    }
+
+    /// Order readable runs oldest first, followed by unreadable runs by ID.
+    pub fn compare(&self, other: &Self) -> std::cmp::Ordering {
+        match (self, other) {
+            (Self::Readable(a), Self::Readable(b)) => a
+                .view
+                .started_at
+                .cmp(&b.view.started_at)
+                .then(a.view.id.cmp(&b.view.id)),
+            (Self::Readable(_), Self::Unreadable { .. }) => std::cmp::Ordering::Less,
+            (Self::Unreadable { .. }, Self::Readable(_)) => std::cmp::Ordering::Greater,
+            (Self::Unreadable { id: a, .. }, Self::Unreadable { id: b, .. }) => a.cmp(b),
+        }
+    }
+}
+
+/// Metadata read from one persisted run snapshot.
+#[derive(Debug, Clone)]
+pub struct RunListingStatus {
     pub view: GremlinStatus,
     /// Root cursor stage from the same snapshot as the status view.
     pub root_stage: String,
@@ -285,42 +319,48 @@ pub struct RunListing {
 }
 
 /// List the latest attempt of each open persisted run, oldest first.
-/// Closed, unreadable, and empty state entries are omitted.
-pub fn list_runs() -> Vec<RunListing> {
+/// Closed and empty-object checkpoints are omitted; unreadable runs carry their errors.
+/// Only a failure to enumerate the store fails the listing. Errored runs sort last by ID.
+pub fn list_runs() -> Result<Vec<RunListing>, StateError> {
     let mut runs = Vec::new();
-    for attempt in super::discovery::catalogue() {
-        let tree = attempt.snapshot;
-        let status = persisted_status(&tree, attempt.finished_marker_absent);
-        let view = GremlinStatus::project(
-            &attempt.id,
-            &tree,
-            attempt.display_state_dir.into(),
-            attempt.display_artifact_dir.into(),
-            attempt.display_blob.into(),
-            status,
-            attempt.bail_info,
-        );
-        let launch_cmd = tree
-            .get("metadata")
-            .and_then(|v| v.get("cli"))
-            .and_then(|v| v.get("launch_cmd"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        let root_stage = projection::root_stage(&tree).unwrap_or_default().to_owned();
-        runs.push(RunListing {
-            view,
-            root_stage,
-            launch_cmd,
+    for attempt in super::discovery::catalogue()? {
+        runs.push(match attempt.status {
+            Ok(status) => RunListing::Readable(Box::new(listing_status(&attempt.id, status))),
+            Err(error) => RunListing::Unreadable {
+                id: attempt.id,
+                error: error.to_string(),
+            },
         });
     }
-    runs.sort_by(|a, b| {
-        a.view
-            .started_at
-            .cmp(&b.view.started_at)
-            .then(a.view.id.cmp(&b.view.id))
-    });
-    runs
+    runs.sort_by(RunListing::compare);
+    Ok(runs)
+}
+
+fn listing_status(id: &str, attempt: super::discovery::CatalogueStatus) -> RunListingStatus {
+    let tree = attempt.snapshot;
+    let status = persisted_status(&tree, attempt.finished_marker_absent);
+    let view = GremlinStatus::project(
+        id,
+        &tree,
+        attempt.display_state_dir.into(),
+        attempt.display_artifact_dir.into(),
+        attempt.display_blob.into(),
+        status,
+        attempt.bail_info,
+    );
+    let launch_cmd = tree
+        .get("metadata")
+        .and_then(|v| v.get("cli"))
+        .and_then(|v| v.get("launch_cmd"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let root_stage = projection::root_stage(&tree).unwrap_or_default().to_owned();
+    RunListingStatus {
+        view,
+        root_stage,
+        launch_cmd,
+    }
 }
 
 fn display_recorded(value: &Value) -> String {

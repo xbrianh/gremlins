@@ -72,7 +72,7 @@ impl Gremlin {
 pub(super) fn materialize_scripts(
     state: &dyn StateStore,
 ) -> Result<Arc<tempfile::TempDir>, RunError> {
-    materialize_scripts_with(state, |id| Ok(super::discovery::required(id)?))
+    materialize_scripts_with(state, super::discovery::required)
 }
 
 pub(super) fn materialize_scripts_with(

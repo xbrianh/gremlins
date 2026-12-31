@@ -95,7 +95,7 @@ impl Gremlin {
                 .unwrap(),
             [0x00, 0xff, 0x80, 0x41, 0x0a]
         );
-        let checkpoint = super::super::status_checkpoint(self.state.as_ref());
+        let checkpoint = super::super::strict_checkpoint(self.state.as_ref()).unwrap();
         assert_eq!(super::super::scalar_string(checkpoint.get("id")), id);
     }
 

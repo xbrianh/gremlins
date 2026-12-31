@@ -1,79 +1,93 @@
 use serde_json::{Map, Value};
 
-use crate::executor::state;
 use crate::executor::state::contracts::{StateError, StateStore};
 
-fn current_suffix(store: &dyn StateStore) -> Option<String> {
-    if !state::checkpoint_entry_present(store) {
-        return None;
-    }
-    let checkpoint = store
-        .read_checkpoint()
-        .and_then(|snapshot| snapshot.decode_object())
-        .ok()?;
-    suffix(&checkpoint)
+fn current_suffix(store: &dyn StateStore) -> Result<Option<String>, StateError> {
+    let checkpoint = store.read_checkpoint()?.decode_object()?;
+    checked_suffix(&checkpoint)
 }
 
-pub(super) fn suffix(checkpoint: &Map<String, Value>) -> Option<String> {
+pub(super) fn checked_suffix(
+    checkpoint: &Map<String, Value>,
+) -> Result<Option<String>, StateError> {
     match checkpoint.get("attempt") {
-        Some(Value::String(suffix)) if !suffix.is_empty() => Some(suffix.clone()),
-        Some(Value::Number(number)) => Some(number.to_string()),
-        _ => None,
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(suffix)) if suffix.is_empty() => Ok(None),
+        Some(Value::String(suffix)) => Ok(Some(suffix.clone())),
+        Some(Value::Number(number)) => Ok(Some(number.to_string())),
+        Some(_) => Err(StateError::Other(
+            "stage error: attempt must be a string or number".into(),
+        )),
     }
 }
 
-pub(super) fn observe_detail<E>(
+pub(super) fn observe_detail(
     checkpoint: &Map<String, Value>,
-    diagnostic: impl FnOnce(&str) -> Result<Vec<u8>, E>,
-) -> Option<String> {
-    observe(checkpoint, diagnostic)?
-        .get("detail")?
-        .as_str()
-        .map(str::to_owned)
+    diagnostic: impl FnOnce(&str) -> Result<Vec<u8>, StateError>,
+) -> Result<Option<String>, StateError> {
+    Ok(observe(checkpoint, diagnostic)?.and_then(|record| {
+        record
+            .get("detail")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    }))
 }
 
-pub(super) fn observe<E>(
+pub(super) fn observe(
     checkpoint: &Map<String, Value>,
-    diagnostic: impl FnOnce(&str) -> Result<Vec<u8>, E>,
-) -> Option<Map<String, Value>> {
-    let suffix = suffix(checkpoint)?;
-    let bytes = diagnostic(&name(&suffix)).ok()?;
-    decode(&bytes).ok()
+    diagnostic: impl FnOnce(&str) -> Result<Vec<u8>, StateError>,
+) -> Result<Option<Map<String, Value>>, StateError> {
+    let Some(suffix) = checked_suffix(checkpoint)? else {
+        return Ok(None);
+    };
+    decode_record(diagnostic(&name(&suffix)))
 }
 
-fn decode(bytes: &[u8]) -> Result<Map<String, Value>, String> {
-    serde_json::from_slice(bytes).map_err(|error| error.to_string())
+fn decode_record(
+    bytes: Result<Vec<u8>, StateError>,
+) -> Result<Option<Map<String, Value>>, StateError> {
+    match bytes {
+        Ok(bytes) => decode(&bytes).map(Some),
+        Err(StateError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
-pub(in crate::executor) fn current(store: &dyn StateStore) -> Option<Map<String, Value>> {
-    let suffix = current_suffix(store)?;
-    read(store, &suffix).ok().flatten()
+fn decode(bytes: &[u8]) -> Result<Map<String, Value>, StateError> {
+    serde_json::from_slice(bytes).map_err(StateError::from)
+}
+
+pub(in crate::executor) fn current(
+    store: &dyn StateStore,
+) -> Result<Option<Map<String, Value>>, StateError> {
+    let Some(suffix) = current_suffix(store)? else {
+        return Ok(None);
+    };
+    read(store, &suffix)
 }
 
 pub(in crate::executor) fn read(
     store: &dyn StateStore,
     suffix: &str,
-) -> Result<Option<Map<String, Value>>, String> {
-    let bytes = match store.read_blob(&name(suffix)) {
-        Ok(bytes) => bytes,
-        Err(StateError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(None);
-        }
-        Err(error) => return Err(error.to_string()),
-    };
-    decode(&bytes).map(Some)
+) -> Result<Option<Map<String, Value>>, StateError> {
+    decode_record(store.read_blob(&name(suffix)))
 }
 
-pub(in crate::executor) fn record(store: &dyn StateStore, class: &str, detail: &str) {
+pub(in crate::executor) fn record(
+    store: &dyn StateStore,
+    class: &str,
+    detail: &str,
+) -> Result<(), StateError> {
     if class.is_empty() {
-        return;
+        return Ok(());
     }
-    let Some(suffix) = current_suffix(store) else {
-        return;
+    let Some(suffix) = current_suffix(store)? else {
+        return Ok(());
     };
     let payload =
         serde_json::json!({"class": class, "detail": detail, "ts": crate::core::clock::now_iso()});
-    let _ = store.publish_blob_if_absent(&name(&suffix), payload.to_string().as_bytes());
+    store.publish_blob_if_absent(&name(&suffix), payload.to_string().as_bytes())?;
+    Ok(())
 }
 
 pub(in crate::executor) fn clear(store: &dyn StateStore, suffix: &str) -> Result<(), StateError> {
