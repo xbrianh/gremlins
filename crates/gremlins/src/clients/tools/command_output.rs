@@ -75,7 +75,7 @@ async fn foreground_display(
     stream_id: &str,
     rendered: &Rendered,
     note: Option<String>,
-) -> Result<ToolDisplay, crate::executor::state::contracts::StateError> {
+) -> Result<ToolDisplay, gremlins_state::contracts::StateError> {
     match rendered.body {
         Body::Whole { start } => {
             let body = &rendered.text[start..];
@@ -122,7 +122,7 @@ async fn render_stored(
     prefix: &str,
     end: Option<u64>,
     configured: u64,
-) -> Result<Rendered, crate::executor::state::contracts::StateError> {
+) -> Result<Rendered, gremlins_state::contracts::StateError> {
     let len = match end {
         Some(end) => end,
         None => streams.read(stream_id, 0..0).await?.len,
@@ -158,7 +158,7 @@ async fn render_excerpt(
     len: u64,
     cap: usize,
     mut text: String,
-) -> Result<Rendered, crate::executor::state::contracts::StateError> {
+) -> Result<Rendered, gremlins_state::contracts::StateError> {
     let remaining = cap.saturating_sub(text.len());
     let marker = "\n[...truncated...]\n";
     if remaining < marker.len() {

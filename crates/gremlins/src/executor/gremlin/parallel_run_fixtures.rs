@@ -2,7 +2,7 @@
 mod rewind;
 
 use super::{Attempt, Gremlin};
-use crate::executor::state::contracts::CheckpointWrite;
+use gremlins_state::contracts::CheckpointWrite;
 use serde_json::{Map, Value};
 
 async fn record(id: &str) -> Map<String, Value> {

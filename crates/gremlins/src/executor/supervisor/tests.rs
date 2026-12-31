@@ -484,7 +484,7 @@ async fn handle_artifact_put_waits_for_id_lock_and_round_trips_content() {
     let mut initial = serde_json::Map::new();
     initial.insert("id".into(), Value::String("gr-1".into()));
     initial.insert("status".into(), Value::String("done".into()));
-    crate::executor::state::persistent_fixture("gr-1", &initial).await;
+    crate::executor::gremlin::persistent_fixture("gr-1", &initial).await;
     let lock = registry.acquire_id_lock("gr-1").await;
     let request = serde_json::json!({
         "op": "artifact", "id": "gr-1", "artifact": "artifact://out",
@@ -697,7 +697,7 @@ async fn handle_artifact_returns_error_for_unpublished_artifact() {
     let (registry, _shutdown) = test_registry().await;
     let mut initial = serde_json::Map::new();
     initial.insert("id".into(), Value::String("gr-2".into()));
-    let _store = crate::executor::state::persistent_fixture("gr-2", &initial).await;
+    let _store = crate::executor::gremlin::persistent_fixture("gr-2", &initial).await;
 
     let resp = handle_artifact(
         &serde_json::json!({"op": "artifact", "id": "gr-2", "artifact": "artifact://missing"}),
@@ -861,11 +861,15 @@ async fn reserve_chat_id_skips_disk_state_after_registry_restart() {
     assert_eq!(registry.reserve_chat_id().await.unwrap(), "chat-0002");
     assert_eq!(pin.record_snapshot().await, bytes);
     // An incomplete first attempt must not be overwritten either.
-    crate::executor::state::seed_empty_attempt("chat-0003", 1);
+    crate::executor::store_fixtures::seed_empty_attempt("chat-0003", 1);
     assert_eq!(registry.reserve_chat_id().await.unwrap(), "chat-0004");
-    crate::executor::state::seed_checkpoint_attempt("chat-0005", 2, br#"{"id":"chat-0005"}"#);
+    crate::executor::store_fixtures::seed_checkpoint_attempt(
+        "chat-0005",
+        2,
+        br#"{"id":"chat-0005"}"#,
+    );
     assert_eq!(registry.reserve_chat_id().await.unwrap(), "chat-0006");
-    let empty = crate::executor::state::seed_empty_attempt("chat-0007", 7);
+    let empty = crate::executor::store_fixtures::seed_empty_attempt("chat-0007", 7);
     assert_eq!(registry.reserve_chat_id().await.unwrap(), "chat-0008");
     empty.assert_empty();
 }
@@ -1189,7 +1193,7 @@ async fn exists_scopes_are_per_invocation_and_revocable() {
     let (registry, _shutdown) = test_registry().await;
     let mut initial = serde_json::Map::new();
     initial.insert("id".into(), Value::String("gr-1".into()));
-    crate::executor::state::persistent_fixture("gr-1", &initial).await;
+    crate::executor::gremlin::persistent_fixture("gr-1", &initial).await;
 
     let uri = "artifact://out.txt";
     let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -1249,10 +1253,10 @@ async fn artifact_exists_handler_validates_the_entire_request() {
     let _sandbox = Sandbox::new();
     let (registry, _shutdown) = test_registry().await;
     let initial = serde_json::Map::from_iter([("id".into(), "gr-1".into())]);
-    let store = crate::executor::state::persistent_fixture("gr-1", &initial).await;
+    let store = crate::executor::gremlin::persistent_fixture("gr-1", &initial).await;
     crate::executor::gremlin::publish_bytes(
         store.as_ref(),
-        &crate::artifacts::uri::Uri::parse("artifact://present").unwrap(),
+        &gremlins_state::Uri::parse("artifact://present").unwrap(),
         b"present",
     )
     .await

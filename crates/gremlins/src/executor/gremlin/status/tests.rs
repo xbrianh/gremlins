@@ -1,10 +1,9 @@
 use super::*;
 use crate::executor::gremlin::history;
 use crate::executor::gremlin::GremlinView;
-use crate::executor::state;
-use crate::executor::state::contracts::StateStore;
-use crate::executor::state::QueryDiskEvidence;
+use crate::executor::store_fixtures::QueryDiskEvidence;
 use crate::test_support::Sandbox;
+use gremlins_state::contracts::StateStore;
 use serde_json::json;
 
 async fn create(id: &str, extra: Value) -> (Box<dyn StateStore>, QueryDiskEvidence) {
@@ -14,7 +13,7 @@ async fn create(id: &str, extra: Value) -> (Box<dyn StateStore>, QueryDiskEviden
             .unwrap()
             .clone();
     tree.extend(extra.as_object().unwrap().clone());
-    state::status_query_fixture(id, &tree).await
+    crate::executor::store_fixtures::status_query_fixture(id, &tree).await
 }
 
 #[tokio::test]
@@ -67,7 +66,7 @@ async fn active_invocations_skip_malformed_entries_and_sort_read_only_after_reop
                 .replace_checkpoint(snapshot.version().clone(), bytes.to_vec())
                 .await
                 .expect("replace fixture checkpoint"),
-            crate::executor::state::contracts::CheckpointWrite::Applied,
+            gremlins_state::contracts::CheckpointWrite::Applied,
         );
     }
     assert!(gremlin.active_invocations().await.unwrap().is_empty());
@@ -116,7 +115,7 @@ async fn active_invocations_filter_terminal_and_orphan_status() {
 
     let id = format!("gr-active-persisted-{}", uuid::Uuid::new_v4().simple());
     let id = id.as_str();
-    let store = state::persistent_fixture(id, &serde_json::Map::new()).await;
+    let store = crate::executor::gremlin::persistent_fixture(id, &serde_json::Map::new()).await;
     let empty = store.read_checkpoint().await.unwrap();
     let checkpoint = json!({
         "id": id, "status": "running", "pid": dead_pid,
@@ -200,7 +199,7 @@ async fn status_view_is_typed_and_preserves_output_keys() {
                 .replace_checkpoint(snapshot.version().clone(), bytes.to_vec())
                 .await
                 .expect("replace fixture checkpoint"),
-            crate::executor::state::contracts::CheckpointWrite::Applied,
+            gremlins_state::contracts::CheckpointWrite::Applied,
         );
     }
     evidence.write_finished(crate::executor::gremlin::FINISHED);
@@ -393,7 +392,7 @@ async fn listings_select_latest_and_skip_closed_and_empty() {
         ["gr-a-early", "gr-z-early", "gr-list"]
     );
 
-    crate::executor::state::seed_listing_extra_attempt(
+    crate::executor::store_fixtures::seed_listing_extra_attempt(
         json!({
             "id": "", "status": "running", "started_at": "2026",
             "cursor": {"name": "catalogue-only", "type": "exec", "done": false}
@@ -418,7 +417,10 @@ async fn listings_keep_healthy_status_when_another_checkpoint_is_unreadable() {
     create("gr-healthy", json!({})).await;
     create("gr-unreadable", json!({})).await;
     let key = super::super::discovery::fixture_attempt_key("gr-unreadable").await;
-    let _obstruction = state::obstruct(&key, state::StoredObject::Checkpoint);
+    let _obstruction = gremlins_state::obstruct(
+        &gremlins_state::RawAttempt::new(crate::config::state_root(), &key),
+        gremlins_state::StoredObject::Checkpoint,
+    );
 
     let runs = list_runs().await.unwrap();
     assert_eq!(runs.len(), 2);

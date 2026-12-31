@@ -457,7 +457,7 @@ impl ReadRange {
 mod tests {
     use super::*;
 
-    use crate::executor::state::handler_tool_streams;
+    use crate::executor::tool_streams::handler_tool_streams;
 
     #[tokio::test]
     async fn command_pages_match_file_pages_across_buffer_boundaries() {

@@ -5,8 +5,8 @@ use gremlins::{
     events::{EventKind, LogLevel},
     executor::gremlin::GremlinView,
     log_record::LogRecord,
-    StreamReader,
 };
+use gremlins_state::contracts::StreamReader;
 use serde_json::{json, Value};
 use tokio::{
     sync::{mpsc, watch, Mutex},

@@ -25,7 +25,6 @@ use crate::definition::{ExecutorStage, GremlinDefinition};
 use crate::executor::gremlin::{branch_cursor_frame, branch_cursor_path};
 use crate::executor::gremlin::{ChildResult, Gremlin, RewindSeed};
 use crate::executor::stage_boundary::stage_key;
-use crate::executor::state;
 use crate::executor::supervisor::run_registry::ChildStop;
 use crate::executor::supervisor::{self, run_registry::LaunchResult};
 use crate::executor::RunError;
@@ -204,7 +203,7 @@ impl<'a> ParallelGroup<'a> {
                     // The child's ID lock is held through preparation and registration,
                     // and by any detached storage work preparation leaves behind.
                     let lock = Arc::new(lock);
-                    let prepared = state::contracts::storage_work_scope(
+                    let prepared = gremlins_state::contracts::storage_work_scope(
                         lock.clone(),
                         Box::pin(self.prepare_child(gremlin, entry, &child_id, &child_name)),
                     )
@@ -1131,9 +1130,11 @@ mod tests {
                 }
             })
             .await;
-            let obstruction =
-                crate::executor::gremlin::obstruct(&finished_id, state::StoredObject::Checkpoint)
-                    .await;
+            let obstruction = crate::executor::gremlin::obstruct(
+                &finished_id,
+                gremlins_state::StoredObject::Checkpoint,
+            )
+            .await;
             drop(lock);
             obstruction
         };

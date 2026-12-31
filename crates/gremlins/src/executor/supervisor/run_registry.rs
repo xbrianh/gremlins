@@ -20,8 +20,8 @@ use crate::executor::gremlin::{
     ChildResult, Gremlin, GremlinStatus, GremlinView, PersistedStop, ReadyPipeline, TerminalOwner,
 };
 use crate::executor::run::RunCompletion;
-use crate::executor::state::contracts::storage_work_scope;
-use crate::executor::{RunError, StateError};
+use crate::executor::RunError;
+use gremlins_state::contracts::{storage_work_scope, StateError};
 
 use super::lifecycle::reap_client_for;
 use super::lifecycle::{run_gremlin_task, setup_gremlin_channels};
@@ -1339,9 +1339,7 @@ mod lifecycle_event_tests {
                 Some(
                     crate::executor::gremlin::obstruct(
                         &id,
-                        crate::executor::state::StoredObject::Blob(
-                            crate::executor::run_log::RUN_LOG,
-                        ),
+                        gremlins_state::StoredObject::Blob(crate::executor::run_log::RUN_LOG),
                     )
                     .await,
                 )
@@ -1592,7 +1590,7 @@ mod accounting_barrier_tests {
     #[tokio::test]
     async fn stop_publication_failure_preserves_model_read_errors_and_resolves_observers() {
         use crate::executor::gremlin::{block_checkpoint_writes, obstruct};
-        use crate::executor::state::StoredObject;
+        use gremlins_state::StoredObject;
 
         let _sandbox = crate::test_support::Sandbox::new();
         for unreadable in [false, true] {

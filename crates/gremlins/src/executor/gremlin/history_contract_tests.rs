@@ -4,7 +4,7 @@ use super::{
     },
     resume::publish_resume,
 };
-use crate::executor::state::{
+use gremlins_state::{
     contracts::{CheckpointWrite, StateStore},
     temporary_store,
 };

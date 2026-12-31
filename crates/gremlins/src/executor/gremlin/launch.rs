@@ -12,10 +12,9 @@ use crate::clients::client::Client as ModelClient;
 use crate::clients::execution_input::InputRegistry;
 use crate::config;
 use crate::definition::{ChatDefinition, StaticDefinition};
-use crate::executor::state;
-use crate::executor::state::contracts::StateStore;
 use crate::executor::RunError;
 use crate::model_uri::ModelURI;
+use gremlins_state::contracts::StateStore;
 
 use crate::events::RunLogLevel;
 use crate::executor::supervisor::run_registry::{IdLock, RunRegistry};
@@ -45,8 +44,8 @@ impl PreparedPipeline {
         self,
         command: &str,
         level: Option<RunLogLevel>,
-    ) -> Result<ReadyPipeline, (Box<Self>, state::contracts::StateError)> {
-        let saved = state::contracts::storage_work_scope(
+    ) -> Result<ReadyPipeline, (Box<Self>, gremlins_state::contracts::StateError)> {
+        let saved = gremlins_state::contracts::storage_work_scope(
             self.lock.clone(),
             self.gremlin.save_launch_options(command, level),
         )
@@ -59,7 +58,7 @@ impl PreparedPipeline {
 
     pub(in crate::executor) async fn cleanup_failed_options(self) {
         let Self { gremlin, lock } = self;
-        state::contracts::storage_work_scope(lock, gremlin.clean(true)).await;
+        gremlins_state::contracts::storage_work_scope(lock, gremlin.clean(true)).await;
     }
 }
 
@@ -134,7 +133,7 @@ impl Gremlin {
         Gremlin::initialize_progress(&mut initial);
         let scratchpad = super::scratchpad(&gremlin_id, false)
             .map_err(|e| format!("failed to prepare scratchpad: {e}"))?;
-        let namespace = state::Namespace::capture();
+        let namespace = crate::executor::gremlin::namespace();
         let key = super::discovery::first_key(gremlin_id.as_str());
         let state = create_initial_state(&namespace, &key, &initial, false)
             .await
@@ -160,7 +159,7 @@ impl Gremlin {
         env: &HashMap<String, String>,
         cfg: Arc<config::Config>,
         state: Arc<dyn StateStore + Send + Sync>,
-        location: Option<(state::Namespace, String)>,
+        location: Option<(gremlins_state::Namespace, String)>,
         scratchpad: WorkDir,
     ) -> Result<Gremlin, String> {
         // Chat definitions are never serialized — skip the definition.json blob.
@@ -231,7 +230,7 @@ impl Gremlin {
             config,
             &settings,
         )?;
-        let namespace = state::Namespace::capture();
+        let namespace = crate::executor::gremlin::namespace();
         loop {
             let candidate = generate_launch_candidate(definition_name, config.ephemeral);
             if let Some(worker) = Self::assemble_launch(
@@ -270,14 +269,14 @@ impl Gremlin {
             config,
             &settings,
         )?;
-        let namespace = state::Namespace::capture();
+        let namespace = crate::executor::gremlin::namespace();
         loop {
             let candidate = generate_launch_candidate(definition_name, config.ephemeral);
             let Some(lock) = registry.lock_inactive(candidate.as_str()).await else {
                 continue;
             };
             let lock = Arc::new(lock);
-            let Some(gremlin) = state::contracts::storage_work_scope(
+            let Some(gremlin) = gremlins_state::contracts::storage_work_scope(
                 lock.clone(),
                 Self::assemble_launch(
                     &namespace,
@@ -300,7 +299,7 @@ impl Gremlin {
 
     #[allow(clippy::too_many_arguments)]
     async fn assemble_launch(
-        namespace: &state::Namespace,
+        namespace: &gremlins_state::Namespace,
         gremlin_id: GremlinId,
         definition_path: &Path,
         definition: &StaticDefinition,
@@ -335,8 +334,8 @@ impl Gremlin {
         .await
         {
             Ok(created) => created,
-            Err(state::CreateError::Conflict) => return Ok(None),
-            Err(state::CreateError::Storage(error)) => return Err(error.into()),
+            Err(gremlins_state::CreateError::Conflict) => return Ok(None),
+            Err(gremlins_state::CreateError::Storage(error)) => return Err(error.into()),
         };
         if let WorkDir::Persistent(path) = &workdir {
             if let Err(error) = std::fs::create_dir_all(path) {
@@ -472,7 +471,7 @@ type InitialState = (Arc<dyn StateStore + Send + Sync>, Map<String, Value>);
 
 #[allow(clippy::too_many_arguments)]
 async fn create_launch_state(
-    namespace: &state::Namespace,
+    namespace: &gremlins_state::Namespace,
     key: &str,
     gremlin_id: &GremlinId,
     definition_path: &Path,
@@ -480,7 +479,7 @@ async fn create_launch_state(
     workdir_str: &str,
     stage_inputs: &HashMap<String, String>,
     config: &GremlinConfig,
-) -> Result<InitialState, state::CreateError> {
+) -> Result<InitialState, gremlins_state::CreateError> {
     let definition_path_str = definition_path.to_string_lossy().into_owned();
 
     let inputs: Map<String, Value> = stage_inputs
@@ -531,16 +530,16 @@ async fn create_launch_state(
 }
 
 async fn create_initial_state(
-    namespace: &state::Namespace,
+    namespace: &gremlins_state::Namespace,
     key: &str,
     initial: &Map<String, Value>,
     ephemeral: bool,
-) -> Result<Arc<dyn StateStore + Send + Sync>, state::CreateError> {
+) -> Result<Arc<dyn StateStore + Send + Sync>, gremlins_state::CreateError> {
     let created = if ephemeral {
         namespace
             .create_ephemeral(key, initial)
             .await
-            .map_err(state::CreateError::from)
+            .map_err(gremlins_state::CreateError::from)
     } else {
         namespace.create(key, initial).await
     };
@@ -598,7 +597,7 @@ impl Gremlin {
         .unwrap();
         crate::executor::gremlin::publish_bytes(
             disk.state.as_ref(),
-            &crate::artifacts::uri::Uri::parse("artifact://disk").unwrap(),
+            &gremlins_state::Uri::parse("artifact://disk").unwrap(),
             b"persisted artifact",
         )
         .await
@@ -606,7 +605,7 @@ impl Gremlin {
 
         let initial = serde_json::json!({"id": id, "status": "stopped", "model": "openai/echo"});
         let state: Arc<dyn StateStore + Send + Sync> = Arc::from(
-            state::Namespace::capture()
+            crate::executor::gremlin::namespace()
                 .create_ephemeral(&id, initial.as_object().unwrap())
                 .await
                 .unwrap(),
@@ -619,7 +618,7 @@ impl Gremlin {
             .unwrap();
         crate::executor::gremlin::publish_bytes(
             state.as_ref(),
-            &crate::artifacts::uri::Uri::parse("artifact://live").unwrap(),
+            &gremlins_state::Uri::parse("artifact://live").unwrap(),
             br#"{"message":"live artifact"}"#,
         )
         .await

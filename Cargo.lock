@@ -1255,6 +1255,7 @@ dependencies = [
  "glob",
  "gremlins-landscape",
  "gremlins-magic-bus",
+ "gremlins-state",
  "http",
  "indexmap",
  "libc",
@@ -1286,6 +1287,7 @@ dependencies = [
  "futures",
  "gremlins",
  "gremlins-magic-bus",
+ "gremlins-state",
  "libc",
  "log",
  "pulldown-cmark",
@@ -1319,6 +1321,21 @@ version = "0.0.0"
 dependencies = [
  "futures",
  "tokio",
+]
+
+[[package]]
+name = "gremlins-state"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "futures",
+ "libc",
+ "log",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]

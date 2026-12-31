@@ -1,7 +1,7 @@
 //! The run's definition snapshot, saved at creation.
 //! Only a retried fork recreating its child replaces it; ordinary resume never does.
 use crate::definition::{DefinitionError, StaticDefinition};
-use crate::executor::state::contracts::{StateError, StateStore};
+use gremlins_state::contracts::{StateError, StateStore};
 
 pub(in crate::executor) const DEFINITION: &str = "definition.json";
 

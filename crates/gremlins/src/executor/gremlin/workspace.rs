@@ -6,9 +6,9 @@ use serde_json::{Map, Value};
 
 use super::{system_env, Gremlin, GremlinId, WorkDir};
 use crate::core::proc::{run_logged_commands, ProcError};
-use crate::executor::state::contracts::{StateError, StateStore, StreamWriter};
 use crate::executor::{vars, RunError};
 use crate::interpolation::{placeholder_keys, resolve_key};
+use gremlins_state::contracts::{StateError, StateStore, StreamWriter};
 
 const COMMAND_LOGS: &str = "command_logs";
 const BOOTSTRAP_LOG: &str = "command_logs/bootstrap.log";
@@ -62,7 +62,7 @@ pub(in crate::executor) struct ChildResult {
 struct WorkspaceTeardown {
     id: GremlinId,
     store: Arc<dyn StateStore + Send + Sync>,
-    location: Option<(crate::executor::state::Namespace, String)>,
+    location: Option<(gremlins_state::Namespace, String)>,
     workdir: Option<WorkDir>,
     scratchpad: WorkDir,
     project_root: PathBuf,
@@ -759,9 +759,9 @@ mod shell_tests {
     use crate::events::{emit_corr_event, CorrId};
     use crate::executor::exec_runner::{run_shell, ExecError, ExecPrepared};
     use crate::executor::gremlin::{Attempt, GremlinView};
-    use crate::executor::state::StoredObject;
     use crate::executor::test_harness::GremlinBuilder;
     use crate::executor::RunError;
+    use gremlins_state::StoredObject;
     use std::collections::HashMap;
 
     #[tokio::test]

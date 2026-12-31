@@ -24,7 +24,7 @@ crates/
       core/                 Utilities: clock, discovery, durable writes, entropy, env_file, hook_process, paths, proc, text
       definition/           Definition interface + static and chat definitions
       events/               Event payloads, accounting stats and bus helpers
-      executor/             Run lifecycle, stage execution, storage and supervisor
+      executor/             Run lifecycle, stage execution and supervisor
       interpolation.rs      Placeholder parsing and resolution
       log_record.rs         Structured run log records (helpers in log_record/)
       model_uri.rs          Model identifiers
@@ -40,6 +40,7 @@ crates/
       test_support.rs       Internal test helpers (with test_support/)
       store_test_support.rs Feature-gated storage test helpers
   gremlins-cli/             `gremlins` CLI + TUI
+  gremlins-state/            Physical storage contracts, namespace and filesystem backend
   gremlins-magic-bus/        Correlated event bus
   gremlins-landscape/        Heuristic file-structure discovery
   drag/                     `gremlins-drag` source-module scoring CLI
@@ -70,7 +71,7 @@ The `Makefile` sets `MAKEFLAGS += -j$(shell sysctl -n hw.ncpu 2>/dev/null || npr
 - **Short functions.** If it doesn't fit on a screen, split it.
 - **Few comments.** Names carry meaning. Comment only when *why* is non-obvious.
 - **Errors surface.** Only agent behavior is forgiven. Storage and infrastructure errors fail the run, and status displays show them on the affected run. Log and continue only when the recovery is obvious.
-- **`StateStore` is the storage seam.** The filesystem store is its only backend, but an S3 store is planned. Outside `executor/state/`, never depend on paths, directories, renames, locks or file modes behind it; extend the trait with an operation an object store could implement instead. See "Storage seam" in `crates/gremlins/src/executor/AGENTS.md`.
+- **`StateStore` is the storage seam.** The filesystem store is its only backend, but an S3 store is planned. Outside `gremlins-state`, never depend on paths, directories, renames, locks or file modes behind it; extend the trait with an operation an object store could implement instead. Only `executor::gremlin` uses `Namespace` and `CreateError` to list, open, create or delete storage, enforced by Clippy. See "Storage seam" in `crates/gremlins-state/AGENTS.md`.
 - **Run-ID exclusion only.** Mutating a run requires a writable `Gremlin`, opened or created only under the run registry's per-run-ID lock. Never add claim, lease, ticket, reservation or "authority" types or other finer-grained locking around runs. See "Run-ID exclusion" in `crates/gremlins/src/executor/AGENTS.md`.
 - **Detached worktrees.** Gremlin worktrees run on detached HEAD throughout the run; commits accumulate on detached HEAD, and the PR-opening step pushes a remote branch directly.
 

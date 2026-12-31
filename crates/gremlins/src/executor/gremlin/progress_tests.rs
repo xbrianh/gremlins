@@ -4,10 +4,10 @@ use super::artifact_reads::{ArtifactReader, ARTIFACTS};
 use super::binding_edits::publish_bytes;
 use super::history::materialize as materialize_history;
 use super::progress::{commit_completion, commit_entry, publish_outputs, PublicationBatch};
-use crate::artifacts::uri::Uri;
 use crate::executor::checkout::Checkout;
-use crate::executor::state::contracts::{ArtifactRead, StateStore};
-use crate::executor::state::temporary_store;
+use gremlins_state::contracts::{ArtifactRead, StateStore};
+use gremlins_state::temporary_store;
+use gremlins_state::Uri;
 use serde_json::{json, Map};
 use std::sync::Arc;
 
@@ -40,7 +40,7 @@ async fn cursor_stage_changes_persist_timestamps() {
         )
         .await
         .unwrap(),
-        crate::executor::state::contracts::CheckpointWrite::Applied
+        gremlins_state::contracts::CheckpointWrite::Applied
     );
     commit_entry(main.as_ref(), &child_path, child.clone())
         .await
@@ -59,7 +59,7 @@ async fn cursor_stage_changes_persist_timestamps() {
         )
         .await
         .unwrap(),
-        crate::executor::state::contracts::CheckpointWrite::Applied
+        gremlins_state::contracts::CheckpointWrite::Applied
     );
     commit_entry(main.as_ref(), &child_path, child)
         .await
@@ -84,7 +84,7 @@ async fn cursor_stage_changes_persist_timestamps() {
         )
         .await
         .unwrap(),
-        crate::executor::state::contracts::CheckpointWrite::Applied
+        gremlins_state::contracts::CheckpointWrite::Applied
     );
     commit_completion(main.as_ref(), &[]).await.unwrap();
     assert_eq!(
@@ -107,7 +107,7 @@ async fn history_retains_completed_nested_iteration_and_repeat_enters() {
         )
         .await
         .unwrap(),
-        crate::executor::state::contracts::CheckpointWrite::Applied
+        gremlins_state::contracts::CheckpointWrite::Applied
     );
     let root = json!({"name":"outer","type":"sequence","iteration":3,
         "child_index":0,"scope":"outer~3","child":{

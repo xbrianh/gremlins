@@ -1583,7 +1583,7 @@ pub(crate) fn loop_opts_preserve_reasoning(filter: Option<&[String]>) -> LoopOpt
 #[cfg(test)]
 pub(crate) fn test_ctx(cwd: Option<std::path::PathBuf>) -> RunContext {
     use crate::clients::tools::CommandStreams;
-    use crate::executor::state::temporary_tool_streams;
+    use crate::executor::tool_streams::temporary_tool_streams;
 
     let conv: Box<dyn crate::clients::conversation::Conversation> =
         crate::conversation::new_blank_conversation("hi", false, None);
@@ -1616,7 +1616,7 @@ pub(crate) fn test_ctx(cwd: Option<std::path::PathBuf>) -> RunContext {
 #[cfg(test)]
 pub(crate) fn test_tool_ctx() -> crate::clients::tools::AgentLoopRuntime {
     use crate::clients::tools::CommandStreams;
-    use crate::executor::state::temporary_tool_streams;
+    use crate::executor::tool_streams::temporary_tool_streams;
 
     crate::clients::tools::AgentLoopRuntime {
         max_read_tokens: crate::config::RunLimits::default().max_read_tokens,

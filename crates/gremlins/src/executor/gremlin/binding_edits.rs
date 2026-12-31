@@ -1,8 +1,8 @@
 //! Payload writes followed by conditional publication of their keys.
 use super::artifact_reads::{listed_keys, set_listed_keys};
 use super::checkpoint_edit::{edit_checkpoint, Change};
-use crate::artifacts::uri::Uri;
-use crate::executor::state::contracts::{ArtifactSource, StateError, StateStore};
+use gremlins_state::contracts::{ArtifactSource, StateError, StateStore};
+use gremlins_state::Uri;
 use std::path::Path;
 
 pub(in crate::executor) async fn publish_bytes(

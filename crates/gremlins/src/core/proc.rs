@@ -12,7 +12,7 @@ use tokio::sync::mpsc;
 
 use tokio::io::AsyncReadExt;
 
-use crate::executor::state::contracts::{StateError, StreamWriter};
+use gremlins_state::contracts::{StateError, StreamWriter};
 
 #[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
@@ -961,7 +961,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_logged_commands_redact_displayed_secrets() {
-        use crate::executor::state::ProcessStreamFixture;
+        use crate::executor::tool_streams::ProcessStreamFixture;
         let dir = tempfile::tempdir().unwrap();
         let store = ProcessStreamFixture::new(&dir);
         let env = HashMap::from([
@@ -1023,7 +1023,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_run_shell_async_stream_to_file() {
-        use crate::executor::state::ProcessStreamFixture;
+        use crate::executor::tool_streams::ProcessStreamFixture;
         let dir = tempfile::tempdir().unwrap();
         let store = ProcessStreamFixture::new(&dir);
         let mut writer = store.append().await.unwrap();
@@ -1062,7 +1062,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_dropped_logged_command_drain_and_reopen() {
-        use crate::executor::state::ProcessStreamFixture;
+        use crate::executor::tool_streams::ProcessStreamFixture;
         let dir = tempfile::tempdir().unwrap();
         let store = ProcessStreamFixture::new(&dir);
         let writer = store.append().await.unwrap();
@@ -1106,7 +1106,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn test_child_holding_stdout_drain_partial_and_reopen() {
-        use crate::executor::state::ProcessStreamFixture;
+        use crate::executor::tool_streams::ProcessStreamFixture;
         let dir = tempfile::tempdir().unwrap();
         let store = ProcessStreamFixture::new(&dir);
         let writer = store.append().await.unwrap();
@@ -1243,12 +1243,12 @@ mod tests {
         async fn write(
             &mut self,
             bytes: &[u8],
-        ) -> Result<(), crate::executor::state::contracts::StateError> {
+        ) -> Result<(), gremlins_state::contracts::StateError> {
             self.pending.extend_from_slice(bytes);
             Ok(())
         }
 
-        async fn flush(&mut self) -> Result<(), crate::executor::state::contracts::StateError> {
+        async fn flush(&mut self) -> Result<(), gremlins_state::contracts::StateError> {
             self.batches.push(std::mem::take(&mut self.pending));
             if let Some(gate) = self.gate.take() {
                 gate.send(()).unwrap();
@@ -1257,13 +1257,11 @@ mod tests {
             Ok(())
         }
 
-        async fn sync(&mut self) -> Result<(), crate::executor::state::contracts::StateError> {
+        async fn sync(&mut self) -> Result<(), gremlins_state::contracts::StateError> {
             self.flush().await
         }
 
-        async fn close(
-            self: Box<Self>,
-        ) -> Result<(), crate::executor::state::contracts::StateError> {
+        async fn close(self: Box<Self>) -> Result<(), gremlins_state::contracts::StateError> {
             Ok(())
         }
     }

@@ -17,10 +17,7 @@ tokio::task_local! {
 /// Poll preparation inline, retaining its opaque resources in submitted work.
 /// Tokio restores the previous value after each poll and drops the scoped future
 /// under this value on cancellation; siblings never inherit the scope.
-pub(in crate::executor) async fn storage_work_scope<F: Future>(
-    owner: Arc<dyn Send + Sync>,
-    future: F,
-) -> F::Output {
+pub async fn storage_work_scope<F: Future>(owner: Arc<dyn Send + Sync>, future: F) -> F::Output {
     let lifetime = Arc::new(StorageLifetime {
         _owner: owner,
         _enclosing: STORAGE_LIFETIME.try_with(Arc::clone).ok(),
@@ -68,25 +65,23 @@ async fn submit_blocking<R: Send + 'static>(
 }
 
 #[derive(Clone, Debug, Default)]
-pub(in crate::executor::ownership::state) struct BlockingWriters {
+pub(crate) struct BlockingWriters {
     registrations: Arc<tokio::sync::RwLock<()>>,
 }
 
 /// Opaque cancellation admission for one registered blocking job.
-pub(in crate::executor::ownership::state) struct WriterLease(tokio::sync::oneshot::Sender<()>);
+pub(crate) struct WriterLease(tokio::sync::oneshot::Sender<()>);
 
-pub(in crate::executor::ownership::state) fn check_writer(
-    lease: &WriterLease,
-) -> Result<(), StateError> {
+pub(crate) fn check_writer(lease: &WriterLease) -> Result<(), StateError> {
     if lease.0.is_closed() {
         return Err(StateError::Other("state write cancelled".into()));
     }
     Ok(())
 }
 
-#[cfg(test)]
-pub(in crate::executor::ownership::state) fn live_test_lease(
-) -> (WriterLease, tokio::sync::oneshot::Receiver<()>) {
+#[cfg(any(test, feature = "test-support"))]
+#[cfg_attr(feature = "test-support", allow(dead_code))]
+pub(crate) fn live_test_lease() -> (WriterLease, tokio::sync::oneshot::Receiver<()>) {
     let (lease, owner) = tokio::sync::oneshot::channel();
     (WriterLease(lease), owner)
 }
@@ -127,7 +122,7 @@ async fn spawn<R: Send + 'static>(
 }
 
 impl BlockingWriters {
-    pub(in crate::executor::ownership::state) async fn run<R: Send + 'static>(
+    pub(crate) async fn run<R: Send + 'static>(
         &self,
         write: impl FnOnce(&WriterLease) -> Result<R, StateError> + Send + 'static,
     ) -> Result<R, StateError> {
@@ -140,7 +135,7 @@ impl BlockingWriters {
     }
 
     /// Wait for this group's reservations and jobs without permanently closing it.
-    pub(in crate::executor::ownership::state) async fn drain(&self) {
+    pub(crate) async fn drain(&self) {
         drop(self.registrations.write().await);
     }
 }

@@ -1,4 +1,6 @@
-//! Storage through an ownership-private Namespace and public StateStore.
+#![allow(clippy::disallowed_types)]
+
+//! Storage through Namespace and public StateStore.
 //! Only Gremlin can acquire namespace handles. Gremlin owns attempt-key conventions
 //! and selection; other executor modules acquire attempts only through Gremlin
 //! under the run's ID lock.
@@ -15,111 +17,49 @@
 //! `artifacts` key-addressed payload operations. Domain owners supply ordinary
 //! blob and stream names; state owns checkpoint and reserved history storage.
 
-#[cfg(test)]
-use std::path::{Path, PathBuf};
+#[cfg(any(test, feature = "test-support"))]
+use std::path::PathBuf;
 
-#[cfg(any(test, feature = "store-test-support"))]
+#[cfg(any(test, feature = "test-support"))]
 use serde_json::{Map, Value};
 
 mod namespace;
-pub(in crate::executor::ownership) use namespace::{CreateError, Namespace};
+pub use namespace::{CreateError, Namespace};
 mod blob_names;
-mod command_storage;
-pub(in crate::executor) use blob_names::checkpoint_entry_present;
-#[cfg(test)]
-pub(in crate::executor) use blob_names::delete_checkpoint;
-pub(crate) use command_storage::ToolStreams;
-#[cfg(test)]
-pub(crate) use command_storage::{
-    handler_tool_streams, running_bash_tool_streams, temporary_tool_streams, ProcessStreamFixture,
-};
+mod uri;
+pub use blob_names::checkpoint_entry_present;
+#[cfg(any(test, feature = "test-support"))]
+pub use blob_names::delete_checkpoint;
+pub use uri::{Uri, UriError};
 pub mod contracts;
-#[cfg(any(test, feature = "store-test-support"))]
-mod marker_fixture;
-#[cfg(any(test, feature = "store-test-support"))]
+#[cfg(any(test, feature = "test-support"))]
+mod raw_fixture;
+#[cfg(any(test, feature = "test-support"))]
 use contracts::StateStore;
+#[cfg(any(test, feature = "test-support"))]
+pub use raw_fixture::{list_attempt_keys, reserve_entry, RawAttempt};
 
 mod artifacts;
 mod durable;
-#[cfg(test)]
-pub(in crate::executor) use durable::seed_listing_extra_attempt;
 mod filesystem;
-#[cfg(any(test, feature = "store-test-support"))]
-mod query_fixture;
-#[cfg(feature = "store-test-support")]
-pub(crate) use query_fixture::persist_compact_usage_listing;
-#[cfg(test)]
-pub(in crate::executor) use query_fixture::{status_query_fixture, QueryDiskEvidence};
-#[cfg(feature = "store-test-support")]
-pub(crate) mod cli_fixture;
-#[cfg(feature = "store-test-support")]
-pub(crate) mod prefetch_fixture;
-#[cfg(feature = "store-test-support")]
-mod replay_fixture;
-#[cfg(feature = "store-test-support")]
-pub(crate) use replay_fixture::{
-    capture_reconnect, capture_run, require_sandbox as require_replay_sandbox, reserve_arrival,
-    reserve_failure, seed as seed_replay, seed_deleted, seed_replay_run,
-};
-#[cfg(feature = "store-test-support")]
-pub(crate) mod replay_types {
-    pub use super::replay_fixture::{ReplayCleanup, ReplayLog, RunReplayLog};
-}
 mod streams;
-#[cfg(feature = "store-test-support")]
-pub(crate) mod watch_fixture;
-#[cfg(feature = "store-test-support")]
-use durable::attempt_dir_path;
-#[cfg(feature = "store-test-support")]
-use durable::write_state;
 
-#[cfg(test)]
-pub(in crate::executor) use durable::{seed_checkpoint_attempt, seed_empty_attempt};
-#[cfg(feature = "store-test-support")]
-pub(crate) use durable::{write_first_entry_finished_marker, write_first_entry_record};
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 use filesystem::FileSystemStateStore;
-#[cfg(test)]
-pub(in crate::executor) async fn assert_definition_mirror_present(
-    state: &dyn StateStore,
-    name: &str,
-    expected: bool,
-) {
-    assert_eq!(
-        state
-            .exists(name)
-            .await
-            .expect("look up editable definition mirror entry"),
-        expected
-    );
-}
-
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 mod faults;
-#[cfg(test)]
-pub(in crate::executor) use faults::{
-    block_checkpoint_writes, obstruct, Obstruction, StoredObject,
-};
+#[cfg(any(test, feature = "test-support"))]
+pub use faults::{block_checkpoint_writes, obstruct, Obstruction, StoredObject};
 #[cfg(test)]
 mod journal_tests;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 mod parallel_fixture;
 #[cfg(test)]
 mod stream_tests;
-#[cfg(test)]
-pub(in crate::executor) use parallel_fixture::PreparationCopyBarrier;
-#[cfg(test)]
-mod terminal_fixture;
-#[cfg(test)]
-pub(in crate::executor) use terminal_fixture::{
-    gate_command_close, observe_terminal, TerminalObservation,
-};
-#[cfg(test)]
-mod attempt_fixture;
-#[cfg(test)]
-pub(in crate::executor) use attempt_fixture::{
-    copy_attempt, open_attempt, overwrite_checkpoint, seed_attempt,
-};
+#[cfg(any(test, feature = "test-support"))]
+pub use parallel_fixture::PreparationCopyBarrier;
+#[cfg(any(test, feature = "test-support"))]
+pub mod probe;
 
 fn validate_namespace_key(key: &str) -> Result<(), contracts::StateError> {
     if key.is_empty()
@@ -136,57 +76,33 @@ fn validate_namespace_key(key: &str) -> Result<(), contracts::StateError> {
 }
 
 /// Private temporary backing for tests, without exposing its concrete type.
-#[cfg(test)]
-pub(crate) fn temporary_store() -> impl StateStore + Clone + 'static {
+#[cfg(any(test, feature = "test-support"))]
+pub fn temporary_store() -> impl StateStore + Clone + 'static {
     FileSystemStateStore::temporary()
 }
 
-/// A persisted first attempt for `id`, selected by ID like a real run's.
-#[cfg(any(test, feature = "store-test-support"))]
-pub(in crate::executor) async fn persistent_fixture(
-    id: &str,
-    initial: &Map<String, Value>,
-) -> Box<dyn StateStore + Send + Sync> {
-    Namespace::capture()
-        .create(&format!("{id}-0001"), initial)
-        .await
-        .unwrap()
+#[cfg(any(test, feature = "test-support"))]
+pub fn shared_temporary_store() -> std::sync::Arc<dyn StateStore> {
+    std::sync::Arc::new(FileSystemStateStore::temporary())
 }
 
-#[cfg(test)]
-pub(in crate::executor) use view_fixtures::{invalid_state_fixture, InvalidStateCase};
-
-#[cfg(test)]
-mod view_fixtures {
-    use super::*;
-
-    pub(in crate::executor) enum InvalidStateCase {
-        BrokenJson,
-        Array,
-        EmptyObject,
+#[cfg(any(test, feature = "test-support"))]
+pub fn shared_store_from_path(
+    directory: PathBuf,
+    initial_checkpoint: Option<Map<String, Value>>,
+) -> std::sync::Arc<dyn StateStore> {
+    if let Some(checkpoint) = initial_checkpoint {
+        let bytes = serde_json::to_vec(&checkpoint).expect("serialize initial fixture checkpoint");
+        std::fs::write(directory.join("state.json"), bytes)
+            .expect("seed initial fixture checkpoint");
     }
-
-    pub(in crate::executor) fn invalid_state_fixture(case: InvalidStateCase) -> impl Drop {
-        let root = crate::config::state_root().join("gr-invalid-state-0001");
-        std::fs::create_dir_all(&root).unwrap();
-        let bytes = match case {
-            InvalidStateCase::BrokenJson => "{broken",
-            InvalidStateCase::Array => "[]",
-            InvalidStateCase::EmptyObject => "{}",
-        };
-        std::fs::write(root.join("state.json"), bytes).unwrap();
-        struct Cleanup(PathBuf);
-        impl Drop for Cleanup {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-        Cleanup(root)
-    }
+    std::sync::Arc::new(FileSystemStateStore::from_path(directory))
 }
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::contracts::{CheckpointWrite, StateError, StateStore};
     use super::*;
 
@@ -414,7 +330,6 @@ mod tests {
 }
 
 #[cfg(test)]
-#[path = "state/replacement_tests.rs"]
 mod replacement_tests;
 
 #[cfg(test)]

@@ -4,7 +4,7 @@ use crate::clients::tools::jobs::JobTable;
 use crate::clients::tools::runtime::SandboxMode;
 use crate::clients::tools::{CommandContext, Invocation};
 use crate::events::{CorrId, EventContext, EventRoute};
-use crate::executor::state::temporary_tool_streams;
+use crate::executor::tool_streams::temporary_tool_streams;
 
 fn runtime(jobs: Option<JobTable>) -> AgentLoopRuntime {
     AgentLoopRuntime {
@@ -117,7 +117,7 @@ async fn background_output_is_readable_after_pipe_closure_before_exit() {
     let mut ctx = runtime(Some(commands.clone()));
     ctx.command_context.cwd = Some(dir.path().to_path_buf());
     ctx.command_context.command_streams = Some(CommandStreams::new(
-        crate::executor::state::running_bash_tool_streams(&dir),
+        crate::executor::tool_streams::running_bash_tool_streams(&dir),
     ));
     let outcome = bash_invoke(
         &ctx,

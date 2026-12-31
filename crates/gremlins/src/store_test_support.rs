@@ -1,8 +1,10 @@
 //! Persisted fixtures for cross-crate query tests. Serialization details stay here.
 use crate::definition::StaticDefinition;
+use crate::executor::gremlin::Gremlin;
 use crate::executor::gremlin::RunUsage;
-use crate::executor::state::{cli_fixture, write_first_entry_record};
-use crate::executor::{gremlin::Gremlin, state::watch_fixture};
+use crate::executor::store_fixtures::{
+    cli_fixture, prefetch_fixture, replay_fixture, watch_fixture, write_first_entry_record,
+};
 use crate::log_record::LogRecord;
 use serde_json::{json, Map, Value};
 use std::io::{self, Write};
@@ -84,11 +86,11 @@ pub fn rewrite_active_nested_listing() {
     replacement.write(&serde_json::to_vec(&checkpoint).expect("encode nested checkpoint"));
 }
 
-pub use crate::executor::state::replay_types::{ReplayCleanup, ReplayLog, RunReplayLog};
+pub use crate::executor::store_fixtures::replay_fixture::{ReplayCleanup, ReplayLog, RunReplayLog};
 
 /// Overwrite only the requested identity checkpoint in the configured sandbox.
 pub fn seed_replay_log(id: &str) -> ReplayLog {
-    crate::executor::state::require_replay_sandbox();
+    replay_fixture::require_sandbox();
     crate::executor::gremlin::validate_gremlin_id(id).unwrap();
     seed_replay_checkpoint(id, json!({"id": id}))
 }
@@ -124,7 +126,7 @@ pub fn seed_completed_replay() -> (ReplayLog, ReplayCleanup) {
 
 /// Reserve a unique arrival scenario and seed its unfinished checkpoint.
 pub fn reserve_replay_arrival() -> (String, ReplayCleanup) {
-    let (id, reservation) = crate::executor::state::reserve_arrival();
+    let (id, reservation) = replay_fixture::reserve_arrival();
     crate::executor::gremlin::validate_gremlin_id(&id).unwrap();
     let cleanup =
         reservation.seed(&serde_json::to_vec(&json!({"id":id,"exit_code":null})).unwrap());
@@ -133,7 +135,7 @@ pub fn reserve_replay_arrival() -> (String, ReplayCleanup) {
 
 /// Reserve a unique read-failure scenario and seed its unfinished checkpoint.
 pub fn reserve_replay_failure() -> (String, ReplayCleanup) {
-    let (id, reservation) = crate::executor::state::reserve_failure();
+    let (id, reservation) = replay_fixture::reserve_failure();
     crate::executor::gremlin::validate_gremlin_id(&id).unwrap();
     let cleanup =
         reservation.seed(&serde_json::to_vec(&json!({"id":id,"exit_code":null})).unwrap());
@@ -200,10 +202,7 @@ pub fn seed_chat_prefetch_deduplicates_and_caps() {
         "error": "", "attempt": null
     }))
     .expect("encode hyphenated Chat prefetch checkpoint");
-    crate::executor::state::prefetch_fixture::seed_chat_prefetch_deduplicates_and_caps(
-        &checkpoint,
-        &hyphenated,
-    );
+    prefetch_fixture::seed_chat_prefetch_deduplicates_and_caps(&checkpoint, &hyphenated);
 }
 
 /// Seed the fixed Chat prefetch family with lower, empty, and mismatched entries.
@@ -247,7 +246,7 @@ pub async fn persist_compact_usage_listing() {
             "cache_creation_input_tokens": 0, "turns": 4
         }
     });
-    crate::executor::state::persist_compact_usage_listing(initial.as_object().unwrap()).await;
+    crate::executor::gremlin::persist_compact_usage_listing(initial.as_object().unwrap()).await;
 }
 
 /// Persist a fixture in the configured sandbox, with a dead process for orphan tests.

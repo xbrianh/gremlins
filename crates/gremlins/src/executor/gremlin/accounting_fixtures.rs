@@ -2,7 +2,7 @@
 
 use super::Gremlin;
 use crate::executor::accounting::UsageRecord;
-use crate::executor::state::contracts::StateStore;
+use gremlins_state::contracts::StateStore;
 use serde_json::Value;
 
 async fn checkpoint_token_usage(store: &dyn StateStore) -> serde_json::Map<String, Value> {

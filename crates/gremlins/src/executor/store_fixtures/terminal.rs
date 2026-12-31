@@ -1,10 +1,9 @@
 //! Test-only terminal publication hooks for one persisted attempt.
 
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use gremlins_state::probe::{self, CloseWait, ProbeGuard, StoreProbe};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
-    Arc, Mutex, OnceLock,
+    Arc,
 };
 
 use tokio::sync::Notify;
@@ -20,7 +19,6 @@ pub(in crate::executor) fn gate_command_close(key: &str, marker: &str) -> Termin
 }
 
 fn register(key: &str, marker: &str, gate: bool) -> TerminalObservation {
-    let directory = super::namespace::location(key);
     let state = Arc::new(TerminalState {
         gate,
         marker: marker.to_owned(),
@@ -31,19 +29,12 @@ fn register(key: &str, marker: &str, gate: bool) -> TerminalObservation {
         closed: AtomicUsize::new(0),
         drains: AtomicUsize::new(0),
     });
-    let inserted = {
-        let mut table = observations().lock().unwrap();
-        match table.entry(directory.clone()) {
-            std::collections::btree_map::Entry::Vacant(entry) => {
-                entry.insert(state.clone());
-                true
-            }
-            std::collections::btree_map::Entry::Occupied(_) => false,
-        }
-    };
-    // Panic outside the lock: a duplicate must not poison the registry.
-    assert!(inserted, "attempt already has a terminal observation");
-    TerminalObservation { directory, state }
+    let attempt = gremlins_state::RawAttempt::new(crate::config::state_root(), key);
+    let guard = probe::install(&attempt, state.clone());
+    TerminalObservation {
+        _guard: guard,
+        state,
+    }
 }
 
 struct TerminalState {
@@ -59,30 +50,12 @@ struct TerminalState {
 
 /// Owns only fixture registration, never a store or a writer.
 pub(in crate::executor) struct TerminalObservation {
-    directory: PathBuf,
+    _guard: ProbeGuard,
     state: Arc<TerminalState>,
-}
-
-fn observations() -> &'static Mutex<BTreeMap<PathBuf, Arc<TerminalState>>> {
-    static TABLE: OnceLock<Mutex<BTreeMap<PathBuf, Arc<TerminalState>>>> = OnceLock::new();
-    TABLE.get_or_init(|| Mutex::new(BTreeMap::new()))
-}
-
-fn observation(root: &Path) -> Option<Arc<TerminalState>> {
-    observations().lock().unwrap().get(root).cloned()
 }
 
 impl Drop for TerminalObservation {
     fn drop(&mut self) {
-        {
-            let mut table = observations().lock().unwrap();
-            if table
-                .get(&self.directory)
-                .is_some_and(|state| Arc::ptr_eq(state, &self.state))
-            {
-                table.remove(&self.directory);
-            }
-        }
         // Also unblock a retained close observation when a test unwinds.
         self.state.release_close.notify_one();
     }
@@ -138,57 +111,47 @@ impl TerminalState {
     }
 }
 
-pub(super) fn observe_publication(root: &Path, name: &str) {
-    if let Some(state) = observation(root) {
-        if name == state.marker {
-            state.marker_attempts.fetch_add(1, Ordering::SeqCst);
+impl TerminalState {
+    fn gates_stream(&self, name: &str) -> bool {
+        self.gate
+            && name
+                .strip_prefix("command_logs/")
+                .is_some_and(|rest| !rest.is_empty())
+    }
+}
+
+impl StoreProbe for TerminalState {
+    fn publication_admitted(&self, name: &str) {
+        if name == self.marker {
+            self.marker_attempts.fetch_add(1, Ordering::SeqCst);
         }
     }
-}
 
-pub(super) fn observe_drain(root: &Path) {
-    let Some(state) = observation(root) else {
-        return;
-    };
-    if state.gate {
-        state.assert_command_reaped();
-        assert_eq!(
-            state.closed.load(Ordering::SeqCst),
-            1,
-            "pump not joined before drain"
-        );
-        state.drains.fetch_add(1, Ordering::SeqCst);
-    }
-}
-
-pub(super) struct CloseObservation {
-    state: Arc<TerminalState>,
-}
-
-pub(super) fn command_close(root: &Path, path: &Path) -> Option<CloseObservation> {
-    let state = observation(root)?;
-    if !state.gate {
-        return None;
-    }
-    let remainder = path
-        .strip_prefix(root)
-        .ok()?
-        .strip_prefix("command_logs")
-        .ok()?;
-    if remainder.as_os_str().is_empty() {
-        return None;
-    }
-    Some(CloseObservation { state })
-}
-
-impl CloseObservation {
-    pub(super) async fn entering(&self) {
-        self.state.closing.notify_one();
-        self.state.release_close.notified().await;
+    fn draining(&self) {
+        if self.gate {
+            self.assert_command_reaped();
+            assert_eq!(
+                self.closed.load(Ordering::SeqCst),
+                1,
+                "pump not joined before drain"
+            );
+            self.drains.fetch_add(1, Ordering::SeqCst);
+        }
     }
 
-    /// Called only after successful real close and release of the real writer.
-    pub(super) fn succeeded(&self) {
-        self.state.closed.fetch_add(1, Ordering::SeqCst);
+    fn stream_closing(self: Arc<Self>, name: &str) -> CloseWait {
+        let gated = self.gates_stream(name);
+        Box::pin(async move {
+            if gated {
+                self.closing.notify_one();
+                self.release_close.notified().await;
+            }
+        })
+    }
+
+    fn stream_closed(&self, name: &str) {
+        if self.gates_stream(name) {
+            self.closed.fetch_add(1, Ordering::SeqCst);
+        }
     }
 }

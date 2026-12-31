@@ -2,7 +2,7 @@ use super::*;
 use crate::builders::composite::{ParallelBuilder, SequenceBuilder};
 use crate::executor::gremlin::cursor_frame;
 use crate::executor::gremlin::Attempt;
-use crate::executor::gremlin::GremlinView;
+use crate::executor::gremlin::{Gremlin, GremlinView};
 use crate::executor::test_harness::{exec, GremlinBuilder};
 use serde_json::json;
 
@@ -81,7 +81,7 @@ async fn nonhistorical_rewind_retains_only_selected_binary_artifact() {
         )
         .await
         .unwrap();
-    let keep = "artifact://keep.bin";
+    let keep = Gremlin::REWIND_BINARY_URI;
     child.arrange_nonhistorical_binary_rewind().await;
     let mut definition = child.clone_definition();
     let stage = definition.next_stage().await.unwrap();
@@ -203,7 +203,7 @@ async fn retains_only_selected_source_artifacts_without_mutating_source() {
 
 #[tokio::test]
 async fn cancelled_preparation_excludes_child_until_physical_copy_finishes() {
-    use crate::executor::state::PreparationCopyBarrier;
+    use gremlins_state::PreparationCopyBarrier;
     use std::time::Duration;
 
     for retained in [false, true] {
@@ -229,7 +229,7 @@ async fn cancelled_preparation_excludes_child_until_physical_copy_finishes() {
                 "name": branch_name, "type": "branch", "done": false,
                 "rewind_seed": {
                     "cursor": cursor_frame(&target),
-                    "keys": ["artifact://keep.bin"],
+                    "keys": [Gremlin::REWIND_BINARY_URI],
                 },
             });
             RewindSeed::parse(Some(&frame), branch_name).unwrap()
@@ -240,9 +240,18 @@ async fn cancelled_preparation_excludes_child_until_physical_copy_finishes() {
         let id = child_id(parent.id().as_str(), "group", 1, branch_name);
         let other_id = format!("{}.unrelated", parent.id());
         let barrier = if retained {
-            PreparationCopyBarrier::arm_retained_copy(&id)
+            PreparationCopyBarrier::arm_retained_copy(&gremlins_state::RawAttempt::new(
+                crate::config::state_root(),
+                &format!("{id}-0002"),
+            ))
         } else {
-            PreparationCopyBarrier::arm_staging(&id)
+            PreparationCopyBarrier::arm_staging(
+                &gremlins_state::RawAttempt::new(
+                    crate::config::state_root(),
+                    &format!("{id}-0001"),
+                ),
+                Some(gremlins_state::Uri::parse(Gremlin::REWIND_BINARY_URI).unwrap()),
+            )
         };
         let group = ParallelGroup {
             name: "group",
@@ -278,7 +287,7 @@ async fn cancelled_preparation_excludes_child_until_physical_copy_finishes() {
             .await
             .expect("physical copy releases the child's ID lock")
             .expect("cancelled preparation never launches the child");
-        barrier.assert_binary_copy_completed();
+        barrier.assert_copy_completed(Gremlin::REWIND_BINARY_BYTES);
         assert!(!registry.contains_run(&id).await);
         drop(relocked);
         drop(unrelated);

@@ -13,9 +13,10 @@ config-test-support = []
 # Internal endpoint routing for CLI acceptance tests.
 copilot-test-support = []
 # Persisted fixtures for cross-crate store-query tests.
-store-test-support = []
+store-test-support = ["gremlins-state/test-support"]
 
 [dependencies]
+gremlins-state = { path = "../gremlins-state" }
 libc = "0.2"
 rustix = { version = "1", features = ["fs"] }
 tokio = { version = "1", features = ["process", "time", "rt", "sync", "io-util", "macros", "net"] }
@@ -45,5 +46,6 @@ gremlins-landscape = { path = "../gremlins-landscape" }
 gremlins-magic-bus = { path = "../gremlins-magic-bus" }
 
 [dev-dependencies]
+gremlins-state = { path = "../gremlins-state", features = ["test-support"] }
 tokio = { version = "1", features = ["macros", "rt", "test-util"] }
 rig-core = { version = ">=0.46, <0.47", features = ["test-utils"] }

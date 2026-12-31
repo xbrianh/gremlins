@@ -14,9 +14,9 @@ use crate::definition::Exec;
 use crate::events::{emit_corr_event, CorrId};
 use crate::executor::checkout::Checkout;
 use crate::executor::outputs::{resolve_outputs, PreparedOutput};
-use crate::executor::state::contracts::{ArtifactRead, StateError, StreamWriter};
 use crate::executor::vars;
 use crate::executor::RunError;
+use gremlins_state::contracts::{ArtifactRead, StateError, StreamWriter};
 use tokio::sync::mpsc;
 
 #[derive(Debug)]
@@ -371,10 +371,10 @@ pub(in crate::executor) async fn commit_exec(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::artifacts::uri::Uri;
     use crate::executor::gremlin::ArtifactReader;
-    use crate::executor::state::contracts::StateStore;
-    use crate::executor::state::temporary_store;
+    use gremlins_state::contracts::StateStore;
+    use gremlins_state::temporary_store;
+    use gremlins_state::Uri;
     use std::fs;
     use std::path::Path;
 

@@ -3,10 +3,10 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::artifacts::loop_refs::replace_loop_references;
-use crate::artifacts::uri::Uri;
 use crate::executor::checkout::Checkout;
-use crate::executor::state::contracts::ArtifactRead;
 use crate::executor::vars;
+use gremlins_state::contracts::ArtifactRead;
+use gremlins_state::Uri;
 
 #[derive(Debug, Clone)]
 pub(super) struct PreparedOutput {

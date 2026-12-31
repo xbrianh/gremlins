@@ -485,7 +485,7 @@ impl RunCompletion {
 #[derive(Debug)]
 pub(in crate::executor) struct AccountingFailure {
     flush: crate::executor::accounting::AccountingError,
-    recording: Option<crate::executor::state::contracts::StateError>,
+    recording: Option<gremlins_state::contracts::StateError>,
 }
 
 impl AccountingFailure {

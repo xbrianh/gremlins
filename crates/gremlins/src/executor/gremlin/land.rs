@@ -8,9 +8,9 @@ use crate::artifacts::resolve::resolve_checkout_keys;
 use crate::definition::Exec;
 use crate::executor::checkout::Checkout;
 use crate::executor::exec_runner::{exec_prepare_err, prepare_exec};
-use crate::executor::state::contracts::StateError;
-use crate::executor::state::contracts::{ArtifactRead, StateStore};
 use crate::executor::RunError;
+use gremlins_state::contracts::StateError;
+use gremlins_state::contracts::{ArtifactRead, StateStore};
 
 /// A selected land attempt, without runtime initialization or recovery.
 /// Its private backing is used for all committed reads and script selection.

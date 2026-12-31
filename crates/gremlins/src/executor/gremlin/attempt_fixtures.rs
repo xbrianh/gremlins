@@ -5,11 +5,9 @@ use std::{fmt, fs, path::Path};
 use serde_json::{json, Map, Value};
 
 use super::{Gremlin, ACTIVE_INVOCATIONS};
-use crate::executor::state::{
-    self,
-    contracts::{CheckpointWrite, StateStore},
-    TerminalObservation,
-};
+use gremlins_state::contracts::{CheckpointWrite, StateStore};
+
+use crate::executor::store_fixtures::terminal::{self, TerminalObservation};
 
 const CONVERSATION: &str = "artifacts/turn.json";
 
@@ -100,7 +98,7 @@ impl Attempt {
         let key = super::discovery::fixture_attempt_key(id).await;
         let attempt = Self {
             id: id.to_owned(),
-            store: state::open_attempt(&key).await,
+            store: super::open_attempt(&key).await,
             key,
         };
         let record = attempt.strict_checkpoint_object().await;
@@ -146,17 +144,17 @@ impl Attempt {
     }
 
     pub(in crate::executor) fn overwrite_checkpoint(&self, bytes: Option<&[u8]>) {
-        state::overwrite_checkpoint(&self.key, bytes);
+        crate::executor::store_fixtures::overwrite_checkpoint(&self.key, bytes);
     }
 
     /// Persist run `child` as a copy of this attempt holding `checkpoint`.
     pub(in crate::executor) fn copy_to_run(&self, child: &str, checkpoint: &Map<String, Value>) {
-        state::copy_attempt(&self.key, child, checkpoint);
+        crate::executor::store_fixtures::copy_attempt(&self.key, child, checkpoint);
     }
 
     pub(in crate::executor) async fn assert_first_attempt(&self) {
         assert_eq!(
-            super::discovery::attempt_keys(&state::Namespace::capture(), &self.id)
+            super::discovery::attempt_keys(&crate::executor::gremlin::namespace(), &self.id)
                 .await
                 .expect("enumerate persisted fixture attempts")
                 .first(),
@@ -166,7 +164,7 @@ impl Attempt {
 
     pub(in crate::executor) async fn assert_removed(self) {
         assert!(
-            !super::discovery::attempt_keys(&state::Namespace::capture(), &self.id)
+            !super::discovery::attempt_keys(&crate::executor::gremlin::namespace(), &self.id)
                 .await
                 .expect("enumerate persisted fixture attempts")
                 .contains(&self.key)
@@ -202,12 +200,12 @@ impl Attempt {
 
     /// Every attempt of the run, so a rejected request can be shown to add none.
     pub(in crate::executor) async fn root_snapshot(&self) -> BlobImage {
-        let keys = super::discovery::attempt_keys(&state::Namespace::capture(), &self.id)
+        let keys = super::discovery::attempt_keys(&crate::executor::gremlin::namespace(), &self.id)
             .await
             .expect("enumerate persisted fixture attempts");
         let mut image = Vec::new();
         for key in keys {
-            let store = state::open_attempt(&key).await;
+            let store = super::open_attempt(&key).await;
             image.extend(blob_image(&format!("{key}/"), store.as_ref()).await);
         }
         BlobImage(image)
@@ -307,11 +305,11 @@ impl Attempt {
     }
 
     pub(in crate::executor) fn observe_terminal(&self) -> TerminalObservation {
-        state::observe_terminal(&self.key, super::FINISHED)
+        terminal::observe_terminal(&self.key, super::FINISHED)
     }
 
     pub(in crate::executor) fn gate_command_close(&self) -> TerminalObservation {
-        state::gate_command_close(&self.key, super::FINISHED)
+        terminal::gate_command_close(&self.key, super::FINISHED)
     }
 
     pub(in crate::executor) async fn assert_terminal(&self, status: &str, exit: i64) {

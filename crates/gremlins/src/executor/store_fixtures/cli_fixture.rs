@@ -1,39 +1,35 @@
 //! Physical CLI fixtures anchored to the subprocess sandbox's owner.
-use super::{
-    blob_names::CHECKPOINT, durable::attempt_dir_name, marker_fixture::write_finished_marker,
-    validate_namespace_key,
-};
-use std::{fmt, fs, io, path::PathBuf};
+use gremlins_state::{list_attempt_keys, RawAttempt};
+use std::{fmt, io};
 use tempfile::TempDir;
 
 pub(crate) struct Location<'a> {
     _root: &'a TempDir,
-    directory: PathBuf,
+    attempt: RawAttempt,
 }
 
 impl<'a> Location<'a> {
     pub(crate) fn first(root: &'a TempDir, id: &str) -> Self {
-        validate_namespace_key(id).unwrap();
         Self {
             _root: root,
-            directory: root.path().join("state").join(attempt_dir_name(id, 1)),
+            attempt: super::numbered_attempt(root.path().join("state"), id, 1),
         }
     }
 
     pub(crate) fn finished(&self, name: &str) -> bool {
-        self.directory.join(name).exists()
+        self.attempt.blob_exists(name)
     }
 
     pub(crate) fn log(&self, name: &str) -> io::Result<String> {
-        fs::read_to_string(self.directory.join(name))
+        self.attempt.read_blob_string(name)
     }
 
     pub(crate) fn checkpoint(&self) -> Vec<u8> {
-        fs::read(self.directory.join(CHECKPOINT)).unwrap()
+        self.attempt.read_checkpoint()
     }
 
     pub(crate) fn checkpoint_diagnostic(&self) -> CheckpointDiagnostic {
-        CheckpointDiagnostic(fs::read_to_string(self.directory.join(CHECKPOINT)))
+        CheckpointDiagnostic(self.attempt.read_checkpoint_string())
     }
 }
 
@@ -45,15 +41,15 @@ impl<'a> Seeded<'a> {
     }
 
     pub(crate) fn finish(self, name: &str) {
-        write_finished_marker(&self.0.directory, name).unwrap();
+        self.0.attempt.write_blob(name, b"");
     }
 
     pub(crate) fn close(self, name: &str) {
-        fs::write(self.0.directory.join(name), b"").unwrap();
+        self.0.attempt.write_blob(name, b"");
     }
 
     pub(crate) fn install_definition(self, name: &str, bytes: &[u8]) {
-        fs::write(self.0.directory.join(name), bytes).unwrap();
+        self.0.attempt.write_blob(name, bytes);
     }
 }
 
@@ -69,10 +65,7 @@ impl<'a> FinishedLog<'a> {
     }
 
     pub(crate) fn append_log(self, name: &str) -> (Location<'a>, impl io::Write + use<>) {
-        let log = fs::OpenOptions::new()
-            .append(true)
-            .open(self.0.directory.join(name))
-            .unwrap();
+        let log = self.0.attempt.append_blob(name, false);
         (self.0, log)
     }
 }
@@ -88,16 +81,17 @@ impl fmt::Debug for CheckpointDiagnostic {
 
 pub(crate) fn seed_checkpoint<'a>(root: &'a TempDir, id: &str, bytes: &[u8]) -> Seeded<'a> {
     let location = Location::first(root, id);
-    fs::create_dir_all(&location.directory).unwrap();
-    fs::write(location.directory.join(CHECKPOINT), bytes).unwrap();
+    location.attempt.ensure();
+    location.attempt.write_checkpoint(bytes);
     Seeded(location)
 }
 
 pub(crate) fn poll_finished_log<'a>(root: &'a TempDir, name: &str) -> Option<FinishedLog<'a>> {
-    for entry in fs::read_dir(root.path().join("state")).unwrap() {
+    let state_root = root.path().join("state");
+    for key in list_attempt_keys(&state_root) {
         let location = Location {
             _root: root,
-            directory: entry.unwrap().path(),
+            attempt: RawAttempt::new(&state_root, &key),
         };
         if location.finished(name) {
             return Some(FinishedLog(location));

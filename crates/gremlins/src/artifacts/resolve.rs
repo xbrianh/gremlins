@@ -4,8 +4,8 @@ use std::sync::LazyLock;
 use regex::Regex;
 use thiserror::Error;
 
-use crate::executor::state::contracts::{ArtifactRead, MissingArtifact};
 use crate::executor::vars;
+use gremlins_state::contracts::{ArtifactRead, MissingArtifact};
 
 use super::loop_refs::replace_loop_references;
 
@@ -209,7 +209,7 @@ pub(crate) async fn resolve_checkout_keys(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::executor::state::contracts::StateError;
+    use gremlins_state::contracts::StateError;
 
     #[derive(Default)]
     struct Artifacts(HashMap<(String, Option<String>), String>);

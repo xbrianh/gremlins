@@ -9,7 +9,7 @@ fn context(jobs: JobTable) -> CommandContext {
         base_env: None,
         extra_env: None,
         command_streams: Some(CommandStreams::new(
-            crate::executor::state::temporary_tool_streams(),
+            crate::executor::tool_streams::temporary_tool_streams(),
         )),
         jobs: Some(jobs),
         max_tool_output_bytes: 8192,

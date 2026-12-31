@@ -1,8 +1,8 @@
 use std::io;
 use std::ops::Range;
 
-use crate::executor::state::contracts::{StateError, StreamChunk, StreamWriter};
-use crate::executor::state::ToolStreams;
+use crate::executor::tool_streams::ToolStreams;
+use gremlins_state::contracts::{StateError, StreamChunk, StreamWriter};
 
 /// Command output belongs to the run store, never to the tool sandbox.
 #[derive(Clone)]

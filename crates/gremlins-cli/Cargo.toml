@@ -8,6 +8,7 @@ name = "gremlins"
 path = "src/main.rs"
 
 [dependencies]
+gremlins-state = { path = "../gremlins-state" }
 gremlins = { path = "../gremlins" }
 gremlins-magic-bus = { path = "../gremlins-magic-bus" }
 regex = "1"

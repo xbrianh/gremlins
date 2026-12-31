@@ -1,11 +1,11 @@
 //! Persisted chat turns, request-context decoding, and compacted-history replacement.
 
-use crate::artifacts::uri::Uri;
 use crate::clients::compaction::ResolvedRequestContext;
 use crate::clients::conversation::RetainedContent;
 use crate::executor::gremlin::{optional_content, ArtifactReader};
-use crate::executor::state::contracts::{ArtifactRead, StateStore};
 use crate::executor::RunError;
+use gremlins_state::contracts::{ArtifactRead, StateStore};
+use gremlins_state::Uri;
 use rig_core::completion::Message;
 
 type Conversation = (
@@ -327,11 +327,11 @@ pub(crate) async fn persist_compacted_conversation_with_context(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::executor::state::contracts::ArtifactRead;
+    use gremlins_state::contracts::ArtifactRead;
 
     #[tokio::test]
     async fn storage_round_trip_and_compaction_clear_sparse_turns() {
-        let store = Box::new(crate::executor::state::temporary_store());
+        let store = Box::new(gremlins_state::temporary_store());
         assert!(
             restore_chat_snapshot(&ArtifactReader::new(store.as_ref()), 1)
                 .await
@@ -416,7 +416,7 @@ mod tests {
 
     #[tokio::test]
     async fn automatic_replacement_can_be_discarded_or_kept() {
-        let store = Box::new(crate::executor::state::temporary_store());
+        let store = Box::new(gremlins_state::temporary_store());
         let original = vec![
             Message::user("original task"),
             Message::assistant("original answer"),

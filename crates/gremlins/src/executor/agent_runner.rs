@@ -13,9 +13,9 @@ use crate::artifacts::resolve::{resolve_interpolation_map, ResolveError};
 use crate::definition::Agent;
 use crate::executor::checkout::Checkout;
 use crate::executor::outputs::{resolve_outputs, PreparedOutput};
-use crate::executor::state::contracts::ArtifactRead;
 use crate::executor::vars;
 use crate::executor::RunError;
+use gremlins_state::contracts::ArtifactRead;
 
 // ---------------------------------------------------------------------------
 // AgentPrepared — fully resolved pre-run state
@@ -286,10 +286,10 @@ impl AgentPrepared {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::artifacts::uri::Uri;
     use crate::executor::gremlin::ArtifactReader;
-    use crate::executor::state::contracts::StateStore;
-    use crate::executor::state::temporary_store;
+    use gremlins_state::contracts::StateStore;
+    use gremlins_state::temporary_store;
+    use gremlins_state::Uri;
 
     async fn checkout_for_agent(
         agent: &Agent,

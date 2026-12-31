@@ -1,12 +1,11 @@
 use super::ArtifactReader;
-use crate::executor::state;
 
 #[tokio::test]
 async fn recorded_rewind_retains_published_child_artifact() {
-    use crate::artifacts::uri::Uri;
     use crate::builders::composite::{ParallelBuilder, SequenceBuilder};
     use crate::executor::rewind::plan;
     use crate::executor::test_harness::exec;
+    use gremlins_state::Uri;
     use serde_json::json;
 
     let _sandbox = crate::test_support::Sandbox::new();
@@ -14,7 +13,7 @@ async fn recorded_rewind_retains_published_child_artifact() {
         "rewind-registered-{}",
         crate::core::entropy::secure_token_hex(8).unwrap()
     );
-    let child = state::persistent_fixture(&id, &serde_json::Map::new()).await;
+    let child = crate::executor::gremlin::persistent_fixture(&id, &serde_json::Map::new()).await;
     let keep = "artifact://retained.bin";
     super::publish_bytes(
         child.as_ref(),
@@ -44,7 +43,7 @@ async fn recorded_rewind_retains_published_child_artifact() {
             )
             .await
             .unwrap(),
-        crate::executor::state::contracts::CheckpointWrite::Applied
+        gremlins_state::contracts::CheckpointWrite::Applied
     );
     let stages = vec![ParallelBuilder::new("group")
         .stage(
@@ -56,7 +55,7 @@ async fn recorded_rewind_retains_published_child_artifact() {
         )
         .build()
         .unwrap()];
-    let parent = state::temporary_store();
+    let parent = gremlins_state::temporary_store();
     let state = json!({
         "cursor":{"name":"group", "type":"parallel", "done":false,
             "branches":{"branch":{"name":"branch", "type":"branch",

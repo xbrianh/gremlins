@@ -1231,7 +1231,7 @@ mod tests {
         async fn chunk(
             &mut self,
             range: std::ops::Range<u64>,
-        ) -> std::io::Result<gremlins::executor::state::contracts::StreamChunk> {
+        ) -> std::io::Result<gremlins_state::contracts::StreamChunk> {
             let data = self.source.get_ref();
             let len = data.len() as u64;
             if !range.is_empty() {
@@ -1242,7 +1242,7 @@ mod tests {
                     .unwrap()
                     .unwrap();
             }
-            Ok(gremlins::executor::state::contracts::StreamChunk {
+            Ok(gremlins_state::contracts::StreamChunk {
                 bytes: data[range.start.min(len) as usize..range.end.min(len) as usize].to_vec(),
                 len,
             })

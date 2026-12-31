@@ -7,11 +7,11 @@ use serde_json::Value;
 use super::projection::{add, counters, validate_identity};
 use super::{AccountingError, AccountingEvent, UsageLedger};
 use crate::executor::run_log::RUN_LOG;
-use crate::executor::state::contracts::{
-    CheckpointReplacement, CheckpointSnapshot, CheckpointWrite, StateError, StateStore,
-};
 use crate::usage::RunUsage;
 use crate::usage_record::UsageRecord;
+use gremlins_state::contracts::{
+    CheckpointReplacement, CheckpointSnapshot, CheckpointWrite, StateError, StateStore,
+};
 
 pub(in crate::executor) const USAGE_CHECKPOINT: &str = "usage_checkpoint.json";
 pub(in crate::executor) const USAGE_ROWS: &str = "token_usage.jsonl";

@@ -10,7 +10,7 @@ use super::filesystem::FileSystemStateStore;
 type Store = Box<dyn StateStore + Send + Sync>;
 
 #[derive(Debug, thiserror::Error)]
-pub(in crate::executor::ownership) enum CreateError {
+pub enum CreateError {
     #[error("namespace checkpoint already exists")]
     Conflict,
     #[error(transparent)]
@@ -31,24 +31,21 @@ impl From<serde_json::Error> for CreateError {
 
 /// A configured namespace captured once, without creating or probing it.
 #[derive(Clone)]
-pub(in crate::executor::ownership) struct Namespace {
+pub struct Namespace {
     root: PathBuf,
     deletions: BlockingWriters,
 }
 
 impl Namespace {
-    pub(in crate::executor::ownership) fn capture() -> Self {
+    pub fn new(root: PathBuf) -> Self {
         Self {
-            root: crate::config::state_root(),
+            root,
             deletions: Default::default(),
         }
     }
 
     /// List literal physical keys holding checkpoints, excluding staging entries.
-    pub(in crate::executor::ownership) async fn list(
-        &self,
-        prefix: &str,
-    ) -> Result<Vec<String>, StateError> {
+    pub async fn list(&self, prefix: &str) -> Result<Vec<String>, StateError> {
         let namespace = self.clone();
         let prefix = prefix.to_owned();
         tokio::task::spawn_blocking(move || {
@@ -85,10 +82,7 @@ impl Namespace {
     }
 
     /// List occupied literal keys, including incomplete entries.
-    pub(in crate::executor::ownership) async fn occupied_keys(
-        &self,
-        prefix: &str,
-    ) -> std::io::Result<Vec<String>> {
+    pub async fn occupied_keys(&self, prefix: &str) -> std::io::Result<Vec<String>> {
         let namespace = self.clone();
         let prefix = prefix.to_owned();
         tokio::task::spawn_blocking(move || {
@@ -118,10 +112,7 @@ impl Namespace {
     }
 
     /// Open exactly this physical key; never select a different entry.
-    pub(in crate::executor::ownership) async fn open(
-        &self,
-        key: &str,
-    ) -> Result<Store, StateError> {
+    pub async fn open(&self, key: &str) -> Result<Store, StateError> {
         let namespace = self.clone();
         let key = key.to_owned();
         tokio::task::spawn_blocking(move || {
@@ -135,7 +126,7 @@ impl Namespace {
 
     /// Create a literal key, permitting a checkpointless directory.
     /// An existing checkpoint is never overwritten.
-    pub(in crate::executor::ownership) async fn create(
+    pub async fn create(
         &self,
         id: &str,
         initial: &Map<String, Value>,
@@ -154,7 +145,7 @@ impl Namespace {
     }
 
     /// A private backing removed when its last retained owner is dropped.
-    pub(in crate::executor::ownership) async fn create_ephemeral(
+    pub async fn create_ephemeral(
         &self,
         id: &str,
         initial: &Map<String, Value>,
@@ -172,7 +163,7 @@ impl Namespace {
     }
 
     /// Remove exactly one literal key.
-    pub(in crate::executor::ownership) async fn delete(&self, key: &str) -> Result<(), StateError> {
+    pub async fn delete(&self, key: &str) -> Result<(), StateError> {
         super::validate_namespace_key(key)?;
         let namespace = self.clone();
         let key = key.to_owned();
@@ -180,7 +171,7 @@ impl Namespace {
             .run(move |lease| {
                 check_writer(lease)?;
                 std::fs::remove_dir_all(namespace.root.join(key))?;
-                crate::core::durable::sync(&std::fs::File::open(&namespace.root)?)?;
+                super::durable::sync(&std::fs::File::open(&namespace.root)?)?;
                 Ok(())
             })
             .await
@@ -198,11 +189,6 @@ fn checked_location(namespace: &Namespace, key: &str) -> Result<PathBuf, StateEr
         .into());
     }
     Ok(path)
-}
-
-#[cfg(test)]
-pub(super) fn location(key: &str) -> PathBuf {
-    checked_location(&Namespace::capture(), key).expect("existing attempt directory")
 }
 
 #[cfg(test)]

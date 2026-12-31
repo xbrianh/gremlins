@@ -1,0 +1,4 @@
+disallowed-types = [
+    { path = "gremlins_state::Namespace", reason = "Only the gremlin module opens, creates, lists or deletes run storage." },
+    { path = "gremlins_state::CreateError", reason = "Only the gremlin module opens, creates, lists or deletes run storage." },
+]

@@ -1,7 +1,6 @@
 use super::line_follower::LineFollower;
-use gremlins::{
-    events::CorrId, executor::gremlin::GremlinView, log_record::LogRecord, StreamReader,
-};
+use gremlins::{events::CorrId, executor::gremlin::GremlinView, log_record::LogRecord};
+use gremlins_state::contracts::StreamReader;
 use std::collections::{HashSet, VecDeque};
 use tokio::sync::{mpsc, oneshot};
 

@@ -1,4 +1,4 @@
-use crate::executor::state::contracts::ArtifactRead;
+use gremlins_state::contracts::ArtifactRead;
 use serde_json::Value;
 
 use super::Gremlin;

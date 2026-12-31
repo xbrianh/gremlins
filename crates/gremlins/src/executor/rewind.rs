@@ -311,8 +311,8 @@ pub(in crate::executor) async fn recorded_child_seed(
 mod tests {
     use super::*;
     use crate::builders::composite::{ParallelBuilder, SequenceBuilder};
-    use crate::executor::state::contracts::ArtifactRead;
     use crate::executor::test_harness::exec;
+    use gremlins_state::contracts::ArtifactRead;
 
     fn sequence(name: &str, body: Vec<StageSpec>) -> StageSpec {
         SequenceBuilder::new(name).stages(body).build().unwrap()
@@ -496,15 +496,17 @@ mod tests {
     #[tokio::test]
     async fn rewind_excludes_only_target_agent_checkpoint_from_fork() {
         use super::super::gremlin::pipeline_conversation_uri;
-        use crate::artifacts::uri::Uri;
         use crate::builders::agent::AgentBuilder;
-        use crate::{executor::state, test_support::Sandbox};
+        use crate::test_support::Sandbox;
+        use gremlins_state::Uri;
 
         let agent = AgentBuilder::new("check").prompt("check").build().unwrap();
         let stages = vec![sequence("outer", vec![agent])];
         let _sandbox = Sandbox::new();
         let initial = json!({"id":"gr-test", "attempt":"test-0001", "stage":"starting", "model":"openai/true"});
-        let store = state::persistent_fixture("gr-test", initial.as_object().unwrap()).await;
+        let store =
+            crate::executor::gremlin::persistent_fixture("gr-test", initial.as_object().unwrap())
+                .await;
         let state = json!({
             "cursor": {"name":"outer", "type":"sequence", "done":true, "iteration":1,"child_index":0},
             "progress_history":[], "progress_history_complete":true,
@@ -546,11 +548,13 @@ mod tests {
 
     #[tokio::test]
     async fn plan_requires_cursor_and_publication_provenance() {
-        use crate::{executor::state, test_support::Sandbox};
+        use crate::test_support::Sandbox;
         let stages = vec![sequence("outer", vec![exec("target", "true")])];
         let _sandbox = Sandbox::new();
         let initial = json!({"id":"gr-test", "attempt":"test-0001", "stage":"starting", "model":"openai/true"});
-        let store = state::persistent_fixture("gr-test", initial.as_object().unwrap()).await;
+        let store =
+            crate::executor::gremlin::persistent_fixture("gr-test", initial.as_object().unwrap())
+                .await;
         let cursor = json!({"name":"outer", "type":"sequence", "done":false, "iteration":1, "child_index":0});
         for state in [
             json!({}),

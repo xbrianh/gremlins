@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_types)]
+
 //! The gremlin handle: identity, environment, workspace, and state.
 //!
 //! A [`Gremlin`] is the runtime handle for one run — the thing the run loop
@@ -26,6 +28,10 @@
 //! redirect the harness's own paths.
 
 const ACTIVE_INVOCATIONS: &str = "active_invocations";
+
+fn namespace() -> gremlins_state::Namespace {
+    gremlins_state::Namespace::new(crate::config::state_root())
+}
 
 #[cfg(test)]
 mod artifact_contract_tests;
@@ -81,15 +87,23 @@ pub(in crate::executor) use attempt_fixtures::Attempt;
 #[cfg(test)]
 pub(in crate::executor) async fn obstruct(
     id: &str,
-    object: state::StoredObject<'_>,
-) -> state::Obstruction {
-    state::obstruct(&discovery::fixture_attempt_key(id).await, object)
+    object: gremlins_state::StoredObject<'_>,
+) -> gremlins_state::Obstruction {
+    let attempt = gremlins_state::RawAttempt::new(
+        crate::config::state_root(),
+        &discovery::fixture_attempt_key(id).await,
+    );
+    gremlins_state::obstruct(&attempt, object)
 }
 
 /// Fail checkpoint writes of the attempt Gremlin would open for `id`, until the guard drops.
 #[cfg(test)]
 pub(in crate::executor) async fn block_checkpoint_writes(id: &str) -> impl Drop {
-    state::block_checkpoint_writes(&discovery::fixture_attempt_key(id).await)
+    let attempt = gremlins_state::RawAttempt::new(
+        crate::config::state_root(),
+        &discovery::fixture_attempt_key(id).await,
+    );
+    gremlins_state::block_checkpoint_writes(&attempt)
 }
 mod primitives;
 #[cfg(test)]
@@ -128,6 +142,8 @@ pub(in crate::executor) mod snapshot;
 #[cfg(test)]
 pub(in crate::executor) use resume::{prepare_rewind_destination, publish_rewind};
 mod discovery;
+#[cfg(any(test, feature = "store-test-support"))]
+mod namespace_fixtures;
 #[cfg(test)]
 mod required_store_tests;
 mod runtime;
@@ -137,6 +153,12 @@ mod scratchpad;
 mod script_tests;
 mod scripts;
 mod stage_errors;
+#[cfg(test)]
+pub(in crate::executor) use namespace_fixtures::open_attempt;
+#[cfg(feature = "store-test-support")]
+pub(crate) use namespace_fixtures::persist_compact_usage_listing;
+#[cfg(test)]
+pub(in crate::executor) use namespace_fixtures::persistent_fixture;
 #[cfg(feature = "store-test-support")]
 mod store_fixtures;
 pub use discovery::{ChatAttemptSummary, ChatPrefetchReader};
@@ -159,7 +181,6 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value};
 
-use crate::artifacts::uri::Uri;
 use crate::clients::cancel::CancelToken;
 use crate::clients::execution_input::InputRegistry;
 use crate::clients::interactive::{InteractiveSession, InteractiveSessionFactory};
@@ -171,11 +192,13 @@ use crate::executor::chat_conversation::{
     chat_turn_from_stage_name, clear_chat_turn_artifact, finalize_chat_conversation_turn,
 };
 use crate::executor::run::RunCompletion;
-use crate::executor::state;
-use crate::executor::state::contracts::{ArtifactRead, CheckpointWrite, StateError, StateStore};
 use crate::executor::RunError;
 use crate::model_uri::ModelURI;
 use crate::schemas::bootstrap::Bootstrap;
+#[cfg(test)]
+use gremlins_state::contracts::CheckpointWrite;
+use gremlins_state::contracts::{ArtifactRead, StateError, StateStore};
+use gremlins_state::Uri;
 
 pub(in crate::executor) const FINISHED: &str = "finished";
 pub(in crate::executor) const CLOSED: &str = "closed";
@@ -370,7 +393,7 @@ pub struct Gremlin {
     pub(in crate::executor) project_root: PathBuf,
     state: Arc<dyn StateStore + Send + Sync>,
     invocation_cleanup: InvocationCleanup,
-    location: Option<(state::Namespace, String)>,
+    location: Option<(gremlins_state::Namespace, String)>,
     pub(in crate::executor) env: HashMap<String, String>,
     pub(in crate::executor) scripts: Option<Arc<tempfile::TempDir>>,
     pub(in crate::executor) loop_iter: String,
@@ -439,7 +462,7 @@ impl DirectRunResult {
 #[cfg(test)]
 mod result_assertions {
     use super::*;
-    use crate::executor::state::contracts::ArtifactRead;
+    use gremlins_state::contracts::ArtifactRead;
 
     impl DirectRunResult {
         pub(crate) async fn assert_artifact_registered(&self, key: &str, expected: bool) {
@@ -546,7 +569,7 @@ impl Gremlin {
 
     pub(in crate::executor) async fn assert_artifact_registered(&self, key: &str, expected: bool) {
         assert_eq!(
-            crate::executor::state::contracts::ArtifactRead::contains(
+            gremlins_state::contracts::ArtifactRead::contains(
                 &ArtifactReader::new(self.state.as_ref()),
                 key
             )
@@ -558,7 +581,7 @@ impl Gremlin {
     }
 
     pub(in crate::executor) async fn assert_artifact_text(&self, uri: &str, expected: &str) {
-        let actual = crate::executor::state::contracts::ArtifactRead::content(
+        let actual = gremlins_state::contracts::ArtifactRead::content(
             &ArtifactReader::new(self.state.as_ref()),
             uri,
             None,
@@ -570,7 +593,7 @@ impl Gremlin {
 
     pub(in crate::executor) async fn saved_chat_conversation(&self, turn: usize) -> String {
         let uri = crate::executor::chat_conversation::conversation_uri(turn);
-        crate::executor::state::contracts::ArtifactRead::content(
+        gremlins_state::contracts::ArtifactRead::content(
             &ArtifactReader::new(self.state.as_ref()),
             &uri,
             None,
@@ -587,7 +610,7 @@ impl DirectRunResult {
         uri_str: &str,
         json_path: Option<&str>,
     ) -> Result<String, Box<dyn std::error::Error>> {
-        crate::executor::state::contracts::ArtifactRead::content(
+        gremlins_state::contracts::ArtifactRead::content(
             &ArtifactReader::new(self.store.as_ref()),
             uri_str,
             json_path,
@@ -1241,7 +1264,7 @@ impl Gremlin {
             base_env: Some(self.env.clone()),
             extra_env,
             command_streams: Some(crate::clients::tools::CommandStreams::new(
-                crate::executor::state::ToolStreams::new(self.state.clone()),
+                crate::executor::tool_streams::ToolStreams::new(self.state.clone()),
             )),
             jobs: self.jobs.clone(),
             max_tool_output_bytes: self.runtime_config.limits.max_tool_output_bytes,
@@ -1365,7 +1388,7 @@ impl Gremlin {
         &mut self,
     ) -> Result<
         Arc<crate::executor::accounting::AccountingCollector>,
-        crate::executor::state::contracts::StateError,
+        gremlins_state::contracts::StateError,
     > {
         if let Some(collector) = self.accounting.get() {
             return Ok(collector.clone());
@@ -1462,7 +1485,7 @@ impl Gremlin {
     fn assemble_reopened(
         id: &str,
         store: Box<dyn StateStore + Send + Sync>,
-        location: (state::Namespace, String),
+        location: (gremlins_state::Namespace, String),
         raw: Map<String, Value>,
         stage_inputs: Option<Value>,
     ) -> Result<Gremlin, RunError> {
@@ -1829,7 +1852,7 @@ mod tests {
             gremlin.install_registered_run_log();
             let _fault = obstruct(
                 id.as_str(),
-                state::StoredObject::Blob(crate::executor::run_log::RUN_LOG),
+                gremlins_state::StoredObject::Blob(crate::executor::run_log::RUN_LOG),
             )
             .await;
             crate::events::emit_corr_event(
@@ -1947,9 +1970,9 @@ mod tests {
         let _sandbox = Sandbox::new();
         let id = "gr-finished-probe";
         let checkpoint = serde_json::json!({"id": id, "status": "running"});
-        let _store = state::persistent_fixture(id, checkpoint.as_object().unwrap()).await;
+        let _store = persistent_fixture(id, checkpoint.as_object().unwrap()).await;
         let view = GremlinView::from(id).await.unwrap();
-        let _obstruction = obstruct(id, state::StoredObject::BlobPresence(FINISHED)).await;
+        let _obstruction = obstruct(id, gremlins_state::StoredObject::BlobPresence(FINISHED)).await;
 
         assert!(view.is_finished().await.is_err());
         assert!(GremlinView::from(id).await.is_err());
@@ -1964,7 +1987,7 @@ mod tests {
             if operation == "conversation" {
                 checkpoint["kind"] = serde_json::json!("chat");
             }
-            let store = state::persistent_fixture(id, checkpoint.as_object().unwrap()).await;
+            let store = persistent_fixture(id, checkpoint.as_object().unwrap()).await;
             if operation == "runtime" {
                 snapshot::save(store.as_ref(), HERMETIC_DEFINITION.as_bytes())
                     .await
@@ -1974,7 +1997,7 @@ mod tests {
             if operation == "runtime" {
                 reopened.init_runtime(None).await.unwrap();
             }
-            let _obstruction = obstruct(id, state::StoredObject::Checkpoint).await;
+            let _obstruction = obstruct(id, gremlins_state::StoredObject::Checkpoint).await;
             assert!(matches!(
                 store.read_checkpoint().await,
                 Err(StateError::Io(_))
@@ -1996,10 +2019,10 @@ mod tests {
     #[tokio::test]
     async fn views_surface_checkpoint_decode_errors() {
         let _sandbox = Sandbox::new();
-        use state::InvalidStateCase::{Array, BrokenJson};
+        use crate::executor::store_fixtures::InvalidStateCase::{Array, BrokenJson};
 
         for case in [BrokenJson, Array] {
-            let _fixture = state::invalid_state_fixture(case);
+            let _fixture = crate::executor::store_fixtures::invalid_state_fixture(case);
             assert!(matches!(
                 GremlinView::persisted("gr-invalid-state").await,
                 Err(RunError::State(StateError::Json(_)))
@@ -2014,7 +2037,9 @@ mod tests {
     #[tokio::test]
     async fn view_from_ignores_unidentified_checkpoints() {
         let _sandbox = Sandbox::new();
-        let _fixture = state::invalid_state_fixture(state::InvalidStateCase::EmptyObject);
+        let _fixture = crate::executor::store_fixtures::invalid_state_fixture(
+            crate::executor::store_fixtures::InvalidStateCase::EmptyObject,
+        );
         assert!(GremlinView::persisted("gr-invalid-state")
             .await
             .unwrap()
@@ -2297,9 +2322,11 @@ mod tests {
         let workdir = workspace_path(&gremlin);
         assert!(workdir.is_dir(), "{workdir:?}");
 
-        assert!(state::checkpoint_entry_present(gremlin.state.as_ref())
-            .await
-            .unwrap());
+        assert!(
+            gremlins_state::checkpoint_entry_present(gremlin.state.as_ref())
+                .await
+                .unwrap()
+        );
         let raw = gremlin
             .state
             .as_ref()
@@ -2447,7 +2474,8 @@ mod tests {
                 .unwrap()
                 .trim_start_matches('{')
         );
-        let confirmed = [2, 3].map(|number| state::seed_attempt(&id, number, &checkpoint));
+        let confirmed = [2, 3]
+            .map(|number| crate::executor::store_fixtures::seed_attempt(&id, number, &checkpoint));
         let ambiguous: [(u32, &[u8]); 4] = [
             (4, b"{malformed"),
             (5, b"{}"),
@@ -2456,16 +2484,12 @@ mod tests {
         ];
         let mut retained = Vec::new();
         for (number, bytes) in ambiguous {
-            let key = state::seed_attempt(&id, number, bytes);
-            let blobs = state::open_attempt(&key)
-                .await
-                .list_blobs("")
-                .await
-                .unwrap();
+            let key = crate::executor::store_fixtures::seed_attempt(&id, number, bytes);
+            let blobs = open_attempt(&key).await.list_blobs("").await.unwrap();
             retained.push((key, blobs));
         }
         let decoy = format!("{id}-prefix");
-        let decoy_key = state::seed_attempt(&decoy, 1, &checkpoint);
+        let decoy_key = crate::executor::store_fixtures::seed_attempt(&decoy, 1, &checkpoint);
         assert!(created.is_stub());
         drop(created);
 
@@ -2476,17 +2500,13 @@ mod tests {
 
         assert!(GremlinView::from(&id).await.is_err());
         attempt.assert_removed().await;
-        let namespace = state::Namespace::capture();
+        let namespace = namespace();
         let remaining = discovery::attempt_keys(&namespace, &id).await.unwrap();
         assert!(confirmed.iter().all(|key| !remaining.contains(key)));
         for (key, blobs) in retained {
             assert!(remaining.contains(&key), "ambiguous attempt {key} removed");
             assert_eq!(
-                state::open_attempt(&key)
-                    .await
-                    .list_blobs("")
-                    .await
-                    .unwrap(),
+                open_attempt(&key).await.list_blobs("").await.unwrap(),
                 blobs
             );
         }
@@ -2610,8 +2630,11 @@ mod tests {
             .await
             .unwrap();
         assert_ne!(child.scratchpad.path(), parent.scratchpad.path());
-        state::assert_definition_mirror_present(child.state.as_ref(), snapshot::DEFINITION, true)
-            .await;
+        assert!(child
+            .state
+            .exists(snapshot::DEFINITION)
+            .await
+            .expect("look up editable definition mirror entry"));
 
         let child_artifact_display = child
             .status_view()
@@ -2701,7 +2724,7 @@ mod tests {
         async fn new(id: &str, workspace: Option<&str>) -> Self {
             let sandbox = Sandbox::new();
             let initial = serde_json::json!({"id": id});
-            let state = state::Namespace::capture()
+            let state = namespace()
                 .create(&format!("{id}-0001"), initial.as_object().unwrap())
                 .await
                 .unwrap();
@@ -2915,7 +2938,7 @@ mod tests {
 
         // State and workspace are temp-backed.
         assert!(
-            state::checkpoint_entry_present(gremlin.state.as_ref())
+            gremlins_state::checkpoint_entry_present(gremlin.state.as_ref())
                 .await
                 .unwrap(),
             "state dir exists"
@@ -2993,12 +3016,11 @@ mod tests {
         let mut gremlin = init_definition(&fx, "gr-native-ok", &nested_definition(true), true)
             .await
             .unwrap();
-        state::assert_definition_mirror_present(
-            gremlin.state.as_ref(),
-            snapshot::DEFINITION,
-            false,
-        )
-        .await;
+        assert!(!gremlin
+            .state
+            .exists(snapshot::DEFINITION)
+            .await
+            .expect("look up editable definition mirror entry"));
         gremlin.init_runtime(None).await.unwrap();
         native_check(&mut gremlin).await;
     }
@@ -3021,8 +3043,11 @@ mod tests {
             nested_definition(true),
         )
         .await;
-        state::assert_definition_mirror_present(child.state.as_ref(), snapshot::DEFINITION, false)
-            .await;
+        assert!(!child
+            .state
+            .exists(snapshot::DEFINITION)
+            .await
+            .expect("look up editable definition mirror entry"));
         child.init_runtime(None).await.unwrap();
         let verdict = native_check(&mut child)
             .await

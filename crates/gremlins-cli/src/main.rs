@@ -1438,7 +1438,7 @@ async fn read_land_definition(preparation: &LandPreparation) -> Result<StaticDef
 }
 
 fn read_land_definition_bytes(
-    definition_result: Result<Vec<u8>, gremlins::executor::state::contracts::StateError>,
+    definition_result: Result<Vec<u8>, gremlins_state::contracts::StateError>,
     id: &str,
 ) -> Result<StaticDefinition, String> {
     let bytes = definition_result
