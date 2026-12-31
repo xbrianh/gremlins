@@ -289,13 +289,16 @@ pub(super) fn catalogue() -> Vec<CatalogueEntry> {
     latest
         .into_iter()
         .filter_map(|(id, (_, snapshot, store))| {
-            if store.as_ref().exists(crate::executor::gremlin::CLOSED) || snapshot.is_empty() {
+            if store
+                .as_ref()
+                .exists(crate::executor::gremlin::CLOSED)
+                .unwrap_or(false)
+                || snapshot.is_empty()
+            {
                 return None;
             }
             let finished_marker_absent = matches!(
-                store
-                    .as_ref()
-                    .try_exists(crate::executor::gremlin::FINISHED),
+                store.as_ref().exists(crate::executor::gremlin::FINISHED),
                 Ok(false)
             );
             let display_state_dir = store.state_uri_display();

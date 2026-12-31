@@ -4,15 +4,17 @@ use super::contracts::StateError;
 use crate::artifacts::uri::Uri;
 use std::path::PathBuf;
 
-/// A stored object a test can make unreadable and unwritable.
+/// A stored object a test can obstruct.
 #[derive(Clone, Copy, Debug)]
 pub(in crate::executor) enum StoredObject<'a> {
     Checkpoint,
     Blob(&'a str),
+    /// Fail presence probes, rather than atomic replacement writes.
+    BlobPresence(&'a str),
     Artifact(&'a Uri),
 }
 
-/// Fails every read and write of the object until dropped, then restores it
+/// Obstructs the selected access until dropped, then restores the object
 /// exactly as it was.
 pub(in crate::executor) struct Obstruction {
     path: PathBuf,
@@ -52,7 +54,11 @@ pub(in crate::executor) fn obstruct(key: &str, object: StoredObject<'_>) -> Obst
     if saved.is_some() {
         std::fs::remove_file(&path).unwrap();
     }
-    std::fs::create_dir(&path).unwrap();
+    if matches!(object, StoredObject::BlobPresence(_)) {
+        std::os::unix::fs::symlink(path.file_name().unwrap(), &path).unwrap();
+    } else {
+        std::fs::create_dir(&path).unwrap();
+    }
     Obstruction { path, saved }
 }
 
@@ -88,7 +94,7 @@ fn object_path(key: &str, object: StoredObject<'_>) -> Result<PathBuf, StateErro
     let root = super::attempt_fixture::location(key);
     match object {
         StoredObject::Checkpoint => Ok(root.join(super::blob_names::CHECKPOINT)),
-        StoredObject::Blob(name) => {
+        StoredObject::Blob(name) | StoredObject::BlobPresence(name) => {
             super::blob_names::validate_blob_name(name)?;
             Ok(root.join(name))
         }

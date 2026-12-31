@@ -361,7 +361,7 @@ impl StateStore for FileSystemStateStore {
         Ok(names)
     }
 
-    fn try_exists(&self, name: &str) -> Result<bool, StateError> {
+    fn exists(&self, name: &str) -> Result<bool, StateError> {
         validate_blob_name(name)?;
         Ok(self.root.path().join(name).try_exists()?)
     }

@@ -993,7 +993,7 @@ impl Gremlin {
         exit_code: i32,
     ) -> Result<(), StateError> {
         if store
-            .try_exists(FINISHED)
+            .exists(FINISHED)
             .map_err(|error| terminal_error("terminal publication preflight", error))?
         {
             return Err(StateError::Other(format!(
@@ -1185,7 +1185,7 @@ impl Gremlin {
     }
 }
 
-fn is_finished(store: &dyn StateStore) -> bool {
+fn is_finished(store: &dyn StateStore) -> Result<bool, StateError> {
     store.exists(FINISHED)
 }
 
@@ -1244,8 +1244,8 @@ impl Gremlin {
 
     /// True once the finished marker exists. By the finished-marker guarantee,
     /// the log is complete and `exit_code()` is set when this returns true.
-    /// Performs an uncached stat on every call.
-    pub fn is_finished(&self) -> bool {
+    /// Performs an uncached lookup on every call and returns lookup errors.
+    pub fn is_finished(&self) -> Result<bool, StateError> {
         is_finished(self.state.as_ref())
     }
 
@@ -1256,12 +1256,14 @@ impl Gremlin {
 
     /// Successful recovery requires publication, not merely terminal fields.
     pub(in crate::executor) fn has_published_success(&self) -> Result<bool, StateError> {
-        Ok(self.exit_code()? == Some(0)
-            && self
-                .state
-                .as_ref()
-                .read_blob(FINISHED)
-                .is_ok_and(|marker| marker.is_empty()))
+        let marker = match self.state.read_blob(FINISHED) {
+            Ok(marker) => marker,
+            Err(StateError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
+        };
+        Ok(marker.is_empty() && self.exit_code()? == Some(0))
     }
 
     pub(in crate::executor) fn install_registered_run_log(
@@ -1849,13 +1851,29 @@ mod tests {
         assert_eq!(text, "third\n");
         assert_eq!(reader.seek(SeekFrom::End(0)).unwrap(), 19);
 
-        assert!(!view.is_finished());
+        assert!(!view.is_finished().unwrap());
         assert_eq!(view.exit_code().unwrap(), None);
         Gremlin::publish_terminal_state(gremlin.id().as_str(), gremlin.state.as_ref(), 17).unwrap();
-        assert!(view.is_finished());
+        assert!(view.is_finished().unwrap());
         assert_eq!(view.exit_code().unwrap(), Some(17));
         gremlin.admit_relaunch().unwrap();
-        assert!(!view.is_finished(), "finished checks must not be cached");
+        assert!(
+            !view.is_finished().unwrap(),
+            "finished checks must not be cached"
+        );
+    }
+
+    #[test]
+    fn finished_marker_lookup_errors_surface_in_run_reads() {
+        let _sandbox = Sandbox::new();
+        let id = "gr-finished-probe";
+        let checkpoint = serde_json::json!({"id": id, "status": "running"});
+        let _store = state::persistent_fixture(id, checkpoint.as_object().unwrap());
+        let view = GremlinView::from(id).unwrap();
+        let _obstruction = obstruct(id, state::StoredObject::BlobPresence(FINISHED));
+
+        assert!(view.is_finished().is_err());
+        assert!(GremlinView::from(id).is_err());
     }
 
     #[tokio::test]
@@ -2165,7 +2183,7 @@ mod tests {
         let workdir = workspace_path(&gremlin);
         assert!(workdir.is_dir(), "{workdir:?}");
 
-        assert!(state::checkpoint_entry_present(gremlin.state.as_ref()));
+        assert!(state::checkpoint_entry_present(gremlin.state.as_ref()).unwrap());
         let raw = gremlin
             .state
             .as_ref()
@@ -2584,7 +2602,7 @@ mod tests {
         assert!(!fx.workdir.exists(), "workspace should be gone");
         assert!(state_exists(fx.state.as_ref()), "state should remain");
         assert!(
-            fx.state.as_ref().exists(CLOSED),
+            fx.state.as_ref().exists(CLOSED).unwrap(),
             "closed marker should be present"
         );
     }
@@ -2748,7 +2766,7 @@ mod tests {
 
         // State and workspace are temp-backed.
         assert!(
-            state::checkpoint_entry_present(gremlin.state.as_ref()),
+            state::checkpoint_entry_present(gremlin.state.as_ref()).unwrap(),
             "state dir exists"
         );
         let workdir = workspace_path(&gremlin);

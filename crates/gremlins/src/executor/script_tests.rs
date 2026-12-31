@@ -74,7 +74,7 @@ async fn resume(registry: &Arc<RunRegistry>, id: &str, stage: Option<&str>) -> G
     .await
     .expect("resumed run did not finish");
     let run = GremlinView::from(id).unwrap();
-    assert!(run.is_finished());
+    assert!(run.is_finished().unwrap());
     assert_eq!(run.exit_code().unwrap(), Some(0));
     run
 }
@@ -105,7 +105,7 @@ async fn saved_scripts_init_to_completion_uses_snapshot_and_makes_nonexec_runnab
     scripts(&fixture, "project-edited");
     let result = run.run(None).await.into_outcome();
     assert_eq!(result.unwrap(), 0);
-    assert!(GremlinView::from(&id).unwrap().is_finished());
+    assert!(GremlinView::from(&id).unwrap().is_finished().unwrap());
     assert_output(fixture.repo_path().join("result"), "original");
 }
 
@@ -120,7 +120,7 @@ async fn saved_scripts_failed_run_plain_resume_and_stage_fork_use_edited_blob() 
     let id = run.id().to_string();
     let result = run.run(None).await.into_outcome();
     assert!(result.is_err());
-    assert!(GremlinView::from(&id).unwrap().is_finished());
+    assert!(GremlinView::from(&id).unwrap().is_finished().unwrap());
     assert_output(fixture.repo_path().join("result"), "original");
     let (registry, _shutdown) = registry();
     let lock = registry.lock_inactive(&id).await.unwrap();
@@ -169,7 +169,7 @@ async fn saved_scripts_parallel_child_own_id_resume_and_cleanup_use_parent_scrip
     let child_id = parent.recorded_root_branch_child_id();
     let child = GremlinView::from(&child_id).unwrap();
     let output = fixture.repo_path().join("run-branch");
-    assert!(child.is_finished());
+    assert!(child.is_finished().unwrap());
     assert_eq!(child.exit_code().unwrap(), Some(1));
     assert_output(&output, "parent-saved");
     drop(child);

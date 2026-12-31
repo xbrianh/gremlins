@@ -737,8 +737,7 @@ async fn status(id: &str) -> Result<(), String> {
 
     check_gremlin_id(id)?;
 
-    let gremlin = GremlinView::from(id)
-        .map_err(|_| format!("unknown gremlin {id:?} — use `gremlins ls` to list gremlins"))?;
+    let gremlin = GremlinView::from(id).map_err(|error| error.to_string())?;
     let view = gremlin.status_view();
 
     println!("id:            {}", view.id);
@@ -768,9 +767,8 @@ async fn info(id: &str) -> Result<(), String> {
 
     check_gremlin_id(id)?;
 
-    let gremlin = GremlinView::from(id)
-        .map_err(|_| format!("unknown gremlin {id:?} — use `gremlins ls` to list gremlins"))?;
-    let response = info_response(gremlin);
+    let gremlin = GremlinView::from(id).map_err(|error| error.to_string())?;
+    let response = info_response(gremlin)?;
 
     println!(
         "{}",
@@ -779,8 +777,10 @@ async fn info(id: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn info_response(view: GremlinView) -> serde_json::Map<String, Value> {
-    let active_invocations = view.active_invocations();
+fn info_response(view: GremlinView) -> Result<serde_json::Map<String, Value>, String> {
+    let active_invocations = view
+        .active_invocations()
+        .map_err(|error| error.to_string())?;
     let mut response = view.status_view().info_json();
     response.insert(
         "active_invocations".into(),
@@ -797,7 +797,7 @@ fn info_response(view: GremlinView) -> serde_json::Map<String, Value> {
                 .collect(),
         ),
     );
-    response
+    Ok(response)
 }
 
 // ---------------------------------------------------------------------------
@@ -1428,8 +1428,7 @@ async fn land(id: &str) -> Result<(), String> {
 
     check_gremlin_id(id)?;
 
-    let preparation = LandPreparation::open(id)
-        .map_err(|_| format!("unknown gremlin {id:?} — use `gremlins ls` to list gremlins"))?;
+    let preparation = LandPreparation::open(id).map_err(|error| error.to_string())?;
     let view = preparation.status_view();
 
     let definition = read_land_definition(&preparation)?;
@@ -2487,7 +2486,7 @@ mod tests {
         persist_info_active_running();
         let view = GremlinView::from("gr-info-active").unwrap();
         assert_eq!(
-            info_response(view)["active_invocations"],
+            info_response(view).unwrap()["active_invocations"],
             json!([
                 {"stage_run_id": "a-agent", "stage": "implement", "stage_type": "agent"},
                 {"stage_run_id": "z-exec", "stage": "build", "stage_type": "exec"}
@@ -2495,7 +2494,8 @@ mod tests {
         );
         persist_info_active_done();
         assert_eq!(
-            info_response(GremlinView::from("gr-info-active").unwrap())["active_invocations"],
+            info_response(GremlinView::from("gr-info-active").unwrap()).unwrap()
+                ["active_invocations"],
             json!([])
         );
         assert_info_active_entries_saved();

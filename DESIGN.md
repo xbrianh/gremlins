@@ -359,6 +359,12 @@ outside `state/` may rely on paths, directories, renames, locks or file modes
 behind it, and display strings are never used as locators. When a caller needs
 more, the trait gains an S3-feasible operation.
 
+`StateStore` has one presence probe: `exists` returns `Result<bool, StateError>`;
+only confirmed absence returns `Ok(false)`. Failed probes propagate rather than
+implying absence or a running attempt. Per-run reads return these errors; during
+execution, storage errors fail the affected run, not the daemon, and terminal
+publication is still attempted.
+
 Storage holds key-addressed payloads; Gremlin gives them meaning. Each payload
 is addressed by its own `artifact://scope/key` URI within an attempt. Gremlin
 owns the checkpoint's sorted `artifacts` list, the sole publication record.

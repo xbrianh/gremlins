@@ -175,7 +175,7 @@ async fn real_driver_race(panic: bool) {
         .await
         .unwrap();
     assert!(!*done.borrow());
-    assert!(!view.is_finished());
+    assert!(!view.is_finished().unwrap());
     release.send(()).unwrap();
 
     if !panic {
@@ -192,7 +192,7 @@ async fn real_driver_race(panic: bool) {
         })
         .await;
         assert!(!registry.contains_run(&id).await);
-        assert!(!view.is_finished());
+        assert!(!view.is_finished().unwrap());
         assert!(!*done.borrow());
         let SessionTaskMsg::ReinsertGremlin {
             id: parked_id,
@@ -223,7 +223,7 @@ async fn real_driver_race(panic: bool) {
     assert!(Arc::ptr_eq(&cancel, &cleared));
     assert!(actual.get_current_turn().await.is_none());
     assert!(!registry.contains_run(&id).await);
-    assert!(view.is_finished());
+    assert!(view.is_finished().unwrap());
     assert!(actual.get_chat_gremlin_keys().await.is_empty());
     if panic {
         let mut failure = false;

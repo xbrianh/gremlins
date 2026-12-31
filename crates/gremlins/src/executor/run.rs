@@ -782,10 +782,10 @@ mod tests {
             accounting.map_err(RunError::from),
         ));
         assert!(futures::poll!(finish.as_mut()).is_pending());
-        assert!(!view.is_finished());
+        assert!(!view.is_finished().unwrap());
         barrier.release();
         finish.await.into_outcome().unwrap();
-        assert!(view.is_finished());
+        assert!(view.is_finished().unwrap());
     }
 
     #[tokio::test]

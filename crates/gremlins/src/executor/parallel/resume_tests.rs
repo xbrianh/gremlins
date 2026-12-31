@@ -124,10 +124,10 @@ async fn regression(nested: bool) {
     until(|| {
         assert_eq!(launched.current_status().status, "running");
         count(root, "leaf") == 2
-            && GremlinView::from(&done_id).is_ok_and(|view| view.is_finished())
+            && GremlinView::from(&done_id).is_ok_and(|view| view.is_finished().unwrap())
             && (!nested
                 || GremlinView::from(&child_id(&slow_id, "inner", 1, "inner_done"))
-                    .is_ok_and(|view| view.is_finished()))
+                    .is_ok_and(|view| view.is_finished().unwrap()))
     })
     .await;
     stop.stop_and_reap().await;
@@ -210,7 +210,7 @@ async fn regression(nested: bool) {
         .unwrap();
     assert_eq!(terminal.status, "done");
     assert!(finished.is_some(), "completed parent result");
-    assert!(parent_view.is_finished());
+    assert!(parent_view.is_finished().unwrap());
     assert_eq!(parent_view.exit_code().unwrap(), Some(0));
     for (name, expected) in [
         ("before", 1),

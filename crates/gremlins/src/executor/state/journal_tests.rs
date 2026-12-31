@@ -39,7 +39,7 @@ async fn reserved_entries_reject_generic_mutation() {
         assert!(store.delete_blob(name).is_err(), "{name}");
         assert!(store.append_stream(name).await.is_err(), "{name}");
     }
-    assert!(!store.try_exists(HISTORY_STREAM).unwrap());
+    assert!(!store.exists(HISTORY_STREAM).unwrap());
 }
 
 #[test]

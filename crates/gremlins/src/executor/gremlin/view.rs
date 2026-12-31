@@ -91,7 +91,7 @@ impl<S> GremlinView<S> {
     pub fn open_log(&self) -> Result<Option<StreamReader>, StateError> {
         match StreamReader::new(self.store.clone(), crate::executor::run_log::RUN_LOG) {
             Err(StateError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-                if state::checkpoint_entry_present(self.store.as_ref()) {
+                if state::checkpoint_entry_present(self.store.as_ref())? {
                     Ok(None)
                 } else {
                     Err(StateError::Other("run state no longer exists".into()))
@@ -103,7 +103,7 @@ impl<S> GremlinView<S> {
 
     /// Read the finished marker live, never the open-time status.
     /// Once present, all run-owned streams are complete and the exit code is set.
-    pub fn is_finished(&self) -> bool {
+    pub fn is_finished(&self) -> Result<bool, StateError> {
         super::is_finished(self.store.as_ref())
     }
 
@@ -173,19 +173,13 @@ impl<S> GremlinView<S> {
         super::snapshot::load(self.store.as_ref())
     }
 
-    /// Read a fresh tree and checked marker presence from the selected backing.
-    /// Only confirmed absence permits orphan classification; probe errors retain running.
-    pub fn active_invocations(&self) -> Vec<ActiveInvocation> {
-        self.try_active_invocations().unwrap_or_default()
-    }
-
-    /// Read current active invocations, preserving checkpoint read and validation failures.
-    pub fn try_active_invocations(&self) -> Result<Vec<ActiveInvocation>, RunError> {
+    /// Read current active invocations, preserving checkpoint and marker lookup failures.
+    pub fn active_invocations(&self) -> Result<Vec<ActiveInvocation>, RunError> {
         let tree = self.validated_checkpoint()?;
         Ok(super::status::active_invocations(
             &tree,
             self.store.as_ref(),
-        ))
+        )?)
     }
 
     /// Read current native accounting without recovery, writes, or runtime initialization.

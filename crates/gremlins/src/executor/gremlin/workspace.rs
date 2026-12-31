@@ -773,7 +773,7 @@ mod shell_tests {
 
         assert!(matches!(error, RunError::State(_)));
         let view = GremlinView::from(&id).unwrap();
-        assert!(view.is_finished());
+        assert!(view.is_finished().unwrap());
         assert_eq!(view.exit_code().unwrap(), Some(1));
         assert!(!sandbox.path().join("command-started").exists());
     }

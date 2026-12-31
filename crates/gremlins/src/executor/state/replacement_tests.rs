@@ -145,7 +145,7 @@ async fn missing_checkpoint_is_not_an_empty_object() {
     let empty = super::contracts::CheckpointSnapshot::from_bytes(b"{}".to_vec());
     {
         let store = &filesystem as &dyn StateStore;
-        assert!(!store.try_exists("state.json").unwrap());
+        assert!(!store.exists("state.json").unwrap());
         assert!(store.list_blobs("").unwrap().is_empty());
         assert!(
             matches!(store.read_checkpoint(), Err(StateError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound)
@@ -160,8 +160,8 @@ async fn missing_checkpoint_is_not_an_empty_object() {
             )
             .await
             .is_err());
-        assert!(!store.exists("state.json"));
-        assert!(!store.exists("companion-checkpoint"));
+        assert!(!store.exists("state.json").unwrap());
+        assert!(!store.exists("companion-checkpoint").unwrap());
     }
 }
 

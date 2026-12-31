@@ -121,8 +121,9 @@ input registration and environment resolution happen in `Gremlin::prepare_run`
 
 Read-only access goes through `GremlinView::from(id)`, which takes no lock.
 `status_view` is an open-time snapshot; log, marker, exit,
-tries, definition, active-invocation and usage reads are live. Display locations
-are rendered by the backing for people; never parse or probe them.
+tries, definition, active-invocation and usage reads are live. Per-run reads
+propagate presence-probe failures instead of reporting a running or absent run.
+Display locations are rendered by the backing for people; never parse or probe them.
 
 ### Discovery
 
@@ -289,6 +290,11 @@ such as S3 were the backing:
   nothing builds, joins, canonicalizes or opens a path into a run's storage,
   and nothing relies on directories, renames, hard links, `flock`, file modes,
   file descriptors or directory listing order.
+- **Presence is fallible.** `StateStore`'s only presence probe is `exists`,
+  returning `Result<bool, StateError>`.
+  `Ok(false)` means confirmed absence; failed probes propagate, never imply
+  absence or a running attempt. During execution, storage errors fail the
+  affected run, not the daemon; terminal publication is still attempted.
 - **Displays are not locators.** `state_uri_display`, `artifact_uri_display` and
   `blob_uri_display` are for people. Never parse them, open them or compare them
   to a path.

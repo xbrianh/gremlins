@@ -27,14 +27,10 @@ fn persisted_status(tree: &Map<String, Value>, finished_marker_absent: bool) -> 
 }
 
 /// Classify recorded status using only confirmed absence on the selected backing.
-/// Probe failures and marker presence both retain running without checking the PID.
-fn classify(tree: &Map<String, Value>, store: &dyn StateStore) -> String {
-    let absent = str_field(tree, "status") == "running"
-        && matches!(
-            store.try_exists(crate::executor::gremlin::FINISHED),
-            Ok(false)
-        );
-    persisted_status(tree, absent)
+/// Marker presence suppresses PID checks; lookup failures are returned.
+fn classify(tree: &Map<String, Value>, store: &dyn StateStore) -> Result<String, StateError> {
+    let absent = str_field(tree, "status") == "running" && !super::is_finished(store)?;
+    Ok(persisted_status(tree, absent))
 }
 
 /// A recorded stage invocation in a running gremlin.
@@ -48,22 +44,22 @@ pub struct ActiveInvocation {
 pub(super) fn active_invocations(
     tree: &Map<String, Value>,
     store: &dyn StateStore,
-) -> Vec<ActiveInvocation> {
+) -> Result<Vec<ActiveInvocation>, StateError> {
     // Reuse status semantics, including the marker's suppression of orphan detection.
     // Terminal writes atomically set status and remove active_invocations before
     // writing the marker, so a separate marker filter is unnecessary.
-    if classify(tree, store) != "running" {
-        return Vec::new();
+    if classify(tree, store)? != "running" {
+        return Ok(Vec::new());
     }
     let Some(entries) = tree.get(ACTIVE_INVOCATIONS).and_then(Value::as_object) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let mut invocations: Vec<_> = entries
         .iter()
         .filter_map(|(id, entry)| parse_entry(id, entry))
         .collect();
     invocations.sort_unstable_by(|a, b| a.stage_run_id.cmp(&b.stage_run_id));
-    invocations
+    Ok(invocations)
 }
 
 fn parse_entry(id: &str, entry: &Value) -> Option<ActiveInvocation> {
@@ -157,7 +153,7 @@ impl GremlinStatus {
             store
                 .blob_uri_display(crate::executor::run_log::RUN_LOG)
                 .into(),
-            classify(tree, store),
+            classify(tree, store)?,
             super::stage_errors::current(store)?,
         ))
     }

@@ -87,7 +87,7 @@ pub(in crate::executor) fn assert_definition_mirror_present(
 ) {
     assert_eq!(
         state
-            .try_exists(name)
+            .exists(name)
             .expect("look up editable definition mirror entry"),
         expected
     );

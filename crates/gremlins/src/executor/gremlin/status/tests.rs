@@ -48,11 +48,11 @@ fn active_invocations_skip_malformed_entries_and_sort_read_only_after_reopening(
     .collect::<Vec<_>>();
     for _ in 0..2 {
         let gremlin = GremlinView::from("gr-active-sort").unwrap();
-        assert_eq!(gremlin.active_invocations(), expected);
+        assert_eq!(gremlin.active_invocations().unwrap(), expected);
         assert_eq!(history::materialize(store.as_ref()).unwrap(), before);
     }
     let gremlin = GremlinView::from("gr-active-sort").unwrap();
-    assert_eq!(gremlin.active_invocations(), expected);
+    assert_eq!(gremlin.active_invocations().unwrap(), expected);
     {
         let snapshot = store.read_checkpoint().expect("read fixture checkpoint");
         let mut candidate = snapshot.decode_object().expect("decode fixture checkpoint");
@@ -65,7 +65,7 @@ fn active_invocations_skip_malformed_entries_and_sort_read_only_after_reopening(
             crate::executor::state::contracts::CheckpointWrite::Applied,
         );
     }
-    assert!(gremlin.active_invocations().is_empty());
+    assert!(gremlin.active_invocations().unwrap().is_empty());
 }
 
 #[test]
@@ -101,7 +101,7 @@ fn active_invocations_filter_terminal_and_orphan_status() {
         let before = history::materialize(store.as_ref()).unwrap();
         let gremlin = GremlinView::from(&id).unwrap();
         assert_eq!(
-            gremlin.active_invocations().len(),
+            gremlin.active_invocations().unwrap().len(),
             usize::from(visible),
             "{id}"
         );
@@ -120,13 +120,13 @@ fn active_invocations_filter_terminal_and_orphan_status() {
         .replace_checkpoint(empty.version(), &serde_json::to_vec(&checkpoint).unwrap())
         .unwrap();
     let view = GremlinView::from(id).unwrap();
-    assert!(view.active_invocations().is_empty());
+    assert!(view.active_invocations().unwrap().is_empty());
     assert!(store
         .as_ref()
         .publish_blob_if_absent(crate::executor::gremlin::FINISHED, b"")
         .unwrap());
     assert_eq!(
-        view.active_invocations(),
+        view.active_invocations().unwrap(),
         vec![ActiveInvocation {
             stage_run_id: "run".into(),
             stage: "test".into(),
@@ -249,28 +249,6 @@ fn persisted_status_reports_only_unfinished_abandoned_processes_as_orphan() {
         assert_eq!(listing.view.status, expected, "{id}");
         assert_eq!(history::materialize(store.as_ref()).unwrap(), before);
     }
-}
-
-#[cfg(unix)]
-#[test]
-fn persisted_status_preserves_running_when_finished_marker_lookup_fails() {
-    let _sandbox = Sandbox::new();
-    let mut child = std::process::Command::new("sh")
-        .args(["-c", "exit 0"])
-        .spawn()
-        .unwrap();
-    let dead_pid = child.id();
-    child.wait().unwrap();
-    let (_store, evidence) = create("gr-marker-error", json!({"pid": dead_pid}));
-    evidence.obstruct_finished_lookup(crate::executor::gremlin::FINISHED);
-    assert_eq!(
-        GremlinView::from("gr-marker-error")
-            .unwrap()
-            .status_view()
-            .status,
-        "running"
-    );
-    assert_eq!(list_runs()[0].view.status, "running");
 }
 
 #[tokio::test]

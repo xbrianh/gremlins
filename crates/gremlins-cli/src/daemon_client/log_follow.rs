@@ -455,7 +455,10 @@ impl LogFollow {
         mut self,
         open: impl FnOnce(&mut Self) -> Result<Vec<String>, String>,
     ) -> Result<(Self, Vec<String>), String> {
-        let done = self.gremlin.is_finished();
+        let done = self
+            .gremlin
+            .is_finished()
+            .map_err(|error| error.to_string())?;
         let lines = open(&mut self)?;
         if !self.has_reader() && done {
             self.ended = true;
@@ -479,7 +482,16 @@ impl LogFollow {
         if self.ended {
             return Tick::default();
         }
-        let done = self.gremlin.is_finished();
+        let done = match self.gremlin.is_finished() {
+            Ok(done) => done,
+            Err(error) => {
+                self.ended = true;
+                return Tick {
+                    lines: Vec::new(),
+                    end: Some(End::Error(error.to_string())),
+                };
+            }
+        };
         let result = if let Some(follower) = &mut self.follower {
             follower
                 .read_new()
@@ -940,7 +952,10 @@ mod tests {
         let result = runtime.block_on(gremlin.run(None)).into_outcome();
         assert!(result.is_err());
         let view = GremlinView::from(&id).unwrap();
-        assert!(view.is_finished(), "run did not finish: {result:?}");
+        assert!(
+            view.is_finished().unwrap(),
+            "run did not finish: {result:?}"
+        );
         // Exec failures finish the run with code 1 and may append diagnostics.
         let log = fixture.read_to_string();
         let remaining = log.strip_prefix(&first).unwrap();

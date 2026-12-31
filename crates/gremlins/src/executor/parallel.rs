@@ -648,7 +648,7 @@ mod tests {
         gremlin.arrange_parallel_new_attempt();
         let resumed = run_group(&stage, &mut gremlin).await.unwrap_err();
         assert!(matches!(resumed, RunError::StageFailed { .. }), "{resumed}");
-        assert!(GremlinView::from(&first).unwrap().is_finished());
+        assert!(GremlinView::from(&first).unwrap().is_finished().unwrap());
         assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "preserved");
         gremlin
             .enter_cursor(&[], crate::executor::gremlin::cursor_frame(&stage))
@@ -656,7 +656,7 @@ mod tests {
         assert!(run_group(&stage, &mut gremlin).await.is_err());
         let second = child_id(gremlin.id().as_str(), "group", 2, "bad");
         assert_ne!(first, second);
-        assert!(GremlinView::from(&second).unwrap().is_finished());
+        assert!(GremlinView::from(&second).unwrap().is_finished().unwrap());
     }
 
     async fn assert_recorded_child_rejected(damage: fn(&str)) {
@@ -731,7 +731,7 @@ mod tests {
                     .unwrap();
                 assert_eq!(signal, "ready");
                 let child = GremlinView::from(&observed_id).unwrap();
-                assert!(!child.is_finished());
+                assert!(!child.is_finished().unwrap());
                 assert!(child.status_view().stage.contains("actual-leaf"));
                 std::fs::OpenOptions::new()
                     .write(true)
@@ -746,7 +746,7 @@ mod tests {
         let (result, ()) = tokio::join!(run_group(&stage, &mut gremlin), inspect);
         result.unwrap();
         let child = GremlinView::from(&slow_id).unwrap();
-        assert!(child.is_finished());
+        assert!(child.is_finished().unwrap());
         assert_eq!(child.exit_code().unwrap(), Some(0));
         run_group(&stage, &mut gremlin).await.unwrap();
     }
@@ -798,7 +798,7 @@ mod tests {
         assert!(run_group(&stage, &mut gremlin).await.is_err());
 
         let failed_child = GremlinView::from(&id).unwrap();
-        assert!(failed_child.is_finished());
+        assert!(failed_child.is_finished().unwrap());
         assert_eq!(failed_child.exit_code().unwrap(), Some(1));
 
         let ExecutorStage::Parallel { fork, .. } = &mut stage else {
@@ -807,7 +807,7 @@ mod tests {
         *fork = None;
         run_group(&stage, &mut gremlin).await.unwrap();
         let child = GremlinView::from(&id).unwrap();
-        assert!(child.is_finished());
+        assert!(child.is_finished().unwrap());
         assert_eq!(child.exit_code().unwrap(), Some(0));
     }
 
@@ -827,7 +827,7 @@ mod tests {
         assert!(dispatch.await.is_err());
 
         let child = GremlinView::from(&id).unwrap();
-        assert!(child.is_finished());
+        assert!(child.is_finished().unwrap());
         assert_eq!(child.exit_code().unwrap(), Some(1));
         let workdir = &child.status_view().workdir;
         assert!(!workdir.as_os_str().is_empty());
@@ -1043,7 +1043,7 @@ mod tests {
         let (terminal, _result) = launched.wait().await.unwrap();
         assert_eq!(terminal.status, "done");
         let child = GremlinView::from(&id).unwrap();
-        assert!(child.is_finished());
+        assert!(child.is_finished().unwrap());
         assert_eq!(child.exit_code().unwrap(), Some(0));
         run_group(&stage, &mut gremlin).await.unwrap();
         run_group(&stage, &mut gremlin).await.unwrap();
@@ -1069,7 +1069,8 @@ mod tests {
         let inspect = async {
             within(10, "first child terminal publication", async {
                 loop {
-                    if GremlinView::from(&finished_id).is_ok_and(|view| view.is_finished()) {
+                    if GremlinView::from(&finished_id).is_ok_and(|view| view.is_finished().unwrap())
+                    {
                         break;
                     }
                     tokio::task::yield_now().await;
