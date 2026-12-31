@@ -20,6 +20,7 @@ use crate::executor::gremlin::{
     ChildResult, Gremlin, GremlinStatus, GremlinView, PersistedStop, ReadyPipeline, TerminalOwner,
 };
 use crate::executor::run::RunCompletion;
+use crate::executor::state::contracts::storage_work_scope;
 use crate::executor::{RunError, StateError};
 
 use super::lifecycle::reap_client_for;
@@ -407,12 +408,16 @@ impl RunRegistry {
         artifact: &str,
         content: &str,
     ) -> Result<(), String> {
-        let _lock = self
+        let lock = self
             .lock_for_mutation(id, || {
                 format!("gremlin {id} is running — cannot write artifacts to an active gremlin")
             })
             .await?;
-        Gremlin::put_finished_artifact(id, artifact, content).await
+        storage_work_scope(
+            Arc::new(lock),
+            Gremlin::put_finished_artifact(id, artifact, content),
+        )
+        .await
     }
 
     /// Publish and register a resume while holding the run's ID lock.
@@ -426,13 +431,7 @@ impl RunRegistry {
             .await?;
         let lock = Arc::new(lock);
         let (gremlin, resume_stage, definition_name) =
-            crate::executor::state::contracts::storage_work_scope(
-                lock.clone(),
-                Gremlin::prepare_resume(id, requested_stage),
-            )
-            .await?;
-        let lock = Arc::try_unwrap(lock)
-            .map_err(|_| format!("gremlin {id}: resume storage work is still running"))?;
+            storage_work_scope(lock.clone(), Gremlin::prepare_resume(id, requested_stage)).await?;
         self.launch_locked(
             lock,
             gremlin,
@@ -453,11 +452,7 @@ impl RunRegistry {
             })
             .await?;
         let lock = Arc::new(lock);
-        crate::executor::state::contracts::storage_work_scope(
-            lock.clone(),
-            Gremlin::remove(id, purge),
-        )
-        .await?;
+        storage_work_scope(lock.clone(), Gremlin::remove(id, purge)).await?;
         emit_corr_event(&CorrId::new().with_run(id), EventKind::RunRemoved {});
         drop(lock);
         Ok(())
@@ -508,9 +503,31 @@ impl RunRegistry {
         Some(Arc::new(done))
     }
 
+    /// Persist and apply a run's log level as one task that a dropped request
+    /// cannot split, so the saved and live levels never disagree.
+    pub(crate) async fn apply_run_log_level(
+        self: &Arc<Self>,
+        id: &str,
+        parse_level: impl FnOnce() -> Result<Option<crate::events::RunLogLevel>, String>
+            + Send
+            + 'static,
+    ) -> Result<
+        (
+            crate::events::RunLogLevel,
+            Option<crate::events::RunLogLevel>,
+        ),
+        String,
+    > {
+        let registry = Arc::clone(self);
+        let id = id.to_owned();
+        tokio::spawn(async move { registry.change_run_log_level(&id, parse_level).await })
+            .await
+            .map_err(|error| format!("log level change failed: {error}"))?
+    }
+
     /// Check membership before parsing, holding `runs` through the change.
     /// Lock order: `runs` -> events `LEVELS`; never acquire them in reverse.
-    pub(crate) async fn apply_run_log_level(
+    async fn change_run_log_level(
         &self,
         id: &str,
         parse_level: impl FnOnce() -> Result<Option<crate::events::RunLogLevel>, String>,
@@ -546,8 +563,8 @@ impl RunRegistry {
         match self.take_stop(id, lock, None, StopEffects::Control).await {
             Ok(task) => ControlStop::Live(task.await.expect("registry stop cleanup task failed")),
             Err(lock) => {
-                let stopped = Gremlin::stop_orphan(id).await;
-                drop(lock);
+                // Admitted stop writes keep the ID excluded even if this caller is dropped.
+                let stopped = storage_work_scope(Arc::new(lock), Gremlin::stop_orphan(id)).await;
                 ControlStop::Persisted(stopped)
             }
         }
@@ -722,10 +739,11 @@ impl RunRegistry {
     }
 
     /// Register a top-level run, releasing its ID lock once it is live.
+    /// The lock is shared with any storage work its preparation left admitted.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::executor) async fn launch_locked(
         self: &Arc<Self>,
-        lock: IdLock,
+        lock: Arc<IdLock>,
         mut gremlin: Gremlin,
         stage_label: String,
         resume_from: Option<String>,
@@ -804,7 +822,11 @@ impl RunRegistry {
             Err(error) => {
                 let diagnostic =
                     format!("failed to read definition name for gremlin {id}: {error}");
-                let recording = gremlin.record_stage_error("other", &diagnostic).await;
+                let recording = storage_work_scope(
+                    lock.clone(),
+                    gremlin.record_stage_error("other", &diagnostic),
+                )
+                .await;
                 Err((error, diagnostic, recording))
             }
         };

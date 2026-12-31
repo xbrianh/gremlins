@@ -145,7 +145,12 @@ async fn real_driver_race(panic: bool) {
     let handle = within(
         10,
         "spawn real chat driver",
-        spawn_chat_gremlin(gremlin, lock, registry.clone(), session),
+        spawn_chat_gremlin(
+            gremlin,
+            std::sync::Arc::new(lock),
+            registry.clone(),
+            session,
+        ),
     )
     .await
     .unwrap();
@@ -612,7 +617,7 @@ async fn replacement_cancels_waits_and_retires_without_closing_session() {
     .unwrap();
     let handle = crate::executor::supervisor::chat::spawn_chat_gremlin(
         gremlin,
-        lock,
+        std::sync::Arc::new(lock),
         registry.clone(),
         session.clone(),
     )

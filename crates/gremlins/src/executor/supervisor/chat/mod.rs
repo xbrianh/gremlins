@@ -483,7 +483,6 @@ async fn spawn_fresh_chat_gremlin(
     )
     .await
     .map_err(|error| error_response(&error))?;
-    let lock = Arc::try_unwrap(lock).expect("chat creation storage work completed");
     if session_task.is_closed().await {
         return Err(error_response("session closed"));
     }

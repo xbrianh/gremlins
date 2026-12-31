@@ -54,7 +54,7 @@ use super::{ok_response, CurrentTurn};
 /// of the requesting waiter.
 pub(in crate::executor::supervisor) async fn spawn_chat_gremlin(
     gremlin: Gremlin,
-    lock: IdLock,
+    lock: Arc<IdLock>,
     registry: Arc<RunRegistry>,
     session_task: SessionTaskHandle,
 ) -> Option<ChatGremlinHandle> {
@@ -660,9 +660,14 @@ mod tests {
         )
         .await
         .unwrap();
-        let handle = spawn_chat_gremlin(gremlin, lock, registry.clone(), session.clone())
-            .await
-            .unwrap();
+        let handle = spawn_chat_gremlin(
+            gremlin,
+            std::sync::Arc::new(lock),
+            registry.clone(),
+            session.clone(),
+        )
+        .await
+        .unwrap();
         let (_client, server) = tokio::net::UnixStream::pair().unwrap();
         let (_, write) = server.into_split();
         let writer = SharedWriter::new(write);
@@ -709,9 +714,14 @@ mod tests {
         )
         .await
         .unwrap();
-        let first = spawn_chat_gremlin(gremlin, lock, registry.clone(), session.clone())
-            .await
-            .unwrap();
+        let first = spawn_chat_gremlin(
+            gremlin,
+            std::sync::Arc::new(lock),
+            registry.clone(),
+            session.clone(),
+        )
+        .await
+        .unwrap();
         let mut parked = session.take_gremlin(&first.id).await.unwrap();
         let assert_prompt_tokens = parked.bind_prompt_tokens_assertion();
         let view = registry
@@ -817,9 +827,14 @@ mod tests {
         )
         .await
         .unwrap();
-        let first = spawn_chat_gremlin(gremlin, lock, registry.clone(), session.clone())
-            .await
-            .unwrap();
+        let first = spawn_chat_gremlin(
+            gremlin,
+            std::sync::Arc::new(lock),
+            registry.clone(),
+            session.clone(),
+        )
+        .await
+        .unwrap();
         registry.stop_run(&first.id).await.unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             while !first.is_finished() {
@@ -886,9 +901,14 @@ mod tests {
             .await;
         let assert_invocations_absent = gremlin.bind_active_invocations_absence_assertion();
 
-        let handle = spawn_chat_gremlin(gremlin, lock, registry.clone(), session.clone())
-            .await
-            .unwrap();
+        let handle = spawn_chat_gremlin(
+            gremlin,
+            std::sync::Arc::new(lock),
+            registry.clone(),
+            session.clone(),
+        )
+        .await
+        .unwrap();
 
         assert_invocations_absent().await;
         assert!(registry.contains_run(&handle.id).await);

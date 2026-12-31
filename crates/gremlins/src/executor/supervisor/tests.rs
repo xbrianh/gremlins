@@ -88,9 +88,14 @@ async fn reusable_chat_gremlin_id_returns_none_when_done_turn_has_no_gremlin() {
     )
     .await
     .unwrap();
-    spawn_chat_gremlin(gremlin, lock, registry.clone(), session_task.clone())
-        .await
-        .unwrap();
+    spawn_chat_gremlin(
+        gremlin,
+        std::sync::Arc::new(lock),
+        registry.clone(),
+        session_task.clone(),
+    )
+    .await
+    .unwrap();
 
     let (_tx, rx) = watch::channel(true); // already completed
     let turn = CurrentTurn {
@@ -625,9 +630,14 @@ async fn handle_artifact_reads_live_run_map_store() {
         .display()
         .to_string();
 
-    spawn_chat_gremlin(gremlin, lock, registry.clone(), session_task.clone())
-        .await
-        .unwrap();
+    spawn_chat_gremlin(
+        gremlin,
+        std::sync::Arc::new(lock),
+        registry.clone(),
+        session_task.clone(),
+    )
+    .await
+    .unwrap();
 
     let status = handle_status(&serde_json::json!({"id": id}), &registry).await;
     assert_eq!(status["status"], "running");
@@ -731,9 +741,14 @@ async fn stop_session_chat_gremlin_removes_ownership_and_cancels_turn() {
     )
     .await
     .unwrap();
-    spawn_chat_gremlin(gremlin, lock, registry.clone(), session_task.clone())
-        .await
-        .unwrap();
+    spawn_chat_gremlin(
+        gremlin,
+        std::sync::Arc::new(lock),
+        registry.clone(),
+        session_task.clone(),
+    )
+    .await
+    .unwrap();
     let cancel = CancelToken::new();
     let (done_tx, done_rx) = watch::channel(true);
     let _done_tx = Arc::new(done_tx);
@@ -900,9 +915,14 @@ async fn handle_compact_parked_gremlin_no_history_returns_nothing_to_compact() {
     )
     .await
     .unwrap();
-    spawn_chat_gremlin(gremlin, lock, registry.clone(), session_task.clone())
-        .await
-        .unwrap();
+    spawn_chat_gremlin(
+        gremlin,
+        std::sync::Arc::new(lock),
+        registry.clone(),
+        session_task.clone(),
+    )
+    .await
+    .unwrap();
 
     let resp = handle_compact(&serde_json::Value::Null, &session_task).await;
     // Fresh chat gremlin has no conversation history, so there is nothing
@@ -989,9 +1009,14 @@ async fn compact_short_chat(summary: &str, succeeds: bool) {
         Message::assistant("short answer"),
     ];
     let assert_history = gremlin.arrange_short_chat(&original).await;
-    spawn_chat_gremlin(gremlin, lock, registry.clone(), session.clone())
-        .await
-        .unwrap();
+    spawn_chat_gremlin(
+        gremlin,
+        std::sync::Arc::new(lock),
+        registry.clone(),
+        session.clone(),
+    )
+    .await
+    .unwrap();
 
     let response = handle_compact(&Value::Null, &session).await;
     if succeeds {

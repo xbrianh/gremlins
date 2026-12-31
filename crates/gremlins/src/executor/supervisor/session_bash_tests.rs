@@ -75,7 +75,7 @@ async fn session_background_lifecycle() {
         let streams = gremlin.command_context(None).command_streams;
         let handle = super::super::chat::spawn_chat_gremlin(
             gremlin,
-            lock,
+            std::sync::Arc::new(lock),
             registry.clone(),
             session.clone(),
         )

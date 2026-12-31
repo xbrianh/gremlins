@@ -31,9 +31,14 @@ async fn stopping_owned_chat_ends_its_persistent_task() {
     )
     .await
     .unwrap();
-    let handle = spawn_chat_gremlin(worker, lock, registry.clone(), session.clone())
-        .await
-        .unwrap();
+    let handle = spawn_chat_gremlin(
+        worker,
+        std::sync::Arc::new(lock),
+        registry.clone(),
+        session.clone(),
+    )
+    .await
+    .unwrap();
     let sessions = Arc::new(Mutex::new(HashMap::from([(
         "sess-owned-stop".into(),
         session.clone(),

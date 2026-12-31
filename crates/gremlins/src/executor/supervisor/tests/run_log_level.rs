@@ -275,7 +275,7 @@ async fn stop_waits_for_resume_launch_and_stops_the_resumed_run() {
 
     registry
         .launch_locked(
-            resume_lock,
+            std::sync::Arc::new(resume_lock),
             gremlin,
             "wait".into(),
             None,

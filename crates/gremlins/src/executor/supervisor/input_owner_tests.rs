@@ -58,9 +58,14 @@ impl Fixture {
             );
             assert!(owner.reserve_chat_run_id(run_id.clone()).await);
             let lock = registry.lock_inactive(&run_id).await.unwrap();
-            spawn_chat_gremlin(gremlin, lock, registry.clone(), owner.clone())
-                .await
-                .unwrap();
+            spawn_chat_gremlin(
+                gremlin,
+                std::sync::Arc::new(lock),
+                registry.clone(),
+                owner.clone(),
+            )
+            .await
+            .unwrap();
             session = Some(owner);
             None
         };

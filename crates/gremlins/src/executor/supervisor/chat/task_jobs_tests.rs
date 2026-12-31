@@ -145,9 +145,14 @@ async fn chat_background_tasks_outlive_done_and_soft_interrupt_until_run_stop() 
     let scratchpad_probe = gremlin.ensure_scratchpad().unwrap().join("worker-note");
     let jobs = gremlin.command_context(None).jobs.unwrap();
     let persisted_tokens = gremlin.bind_prompt_tokens_assertion();
-    super::spawn_chat_gremlin(gremlin, lock, registry.clone(), session.clone())
-        .await
-        .unwrap();
+    super::spawn_chat_gremlin(
+        gremlin,
+        std::sync::Arc::new(lock),
+        registry.clone(),
+        session.clone(),
+    )
+    .await
+    .unwrap();
     let (_subscription, mut events) = subscribe_run(&id);
     let (server, client) = tokio::net::UnixStream::pair().unwrap();
     let (_, output) = server.into_split();

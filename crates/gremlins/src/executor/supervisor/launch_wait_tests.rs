@@ -37,7 +37,7 @@ async fn launch_wait_immediate_executor_result_is_retained() {
     let (tx, rx) = oneshot::channel();
     let id = registry
         .launch_locked(
-            lock,
+            std::sync::Arc::new(lock),
             gremlin,
             "starting".into(),
             None,

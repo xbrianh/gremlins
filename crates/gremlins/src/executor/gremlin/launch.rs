@@ -23,7 +23,7 @@ use crate::executor::supervisor::run_registry::{IdLock, RunRegistry};
 /// An initialized worker that still holds its run's ID lock until registration.
 pub(in crate::executor) struct PreparedPipeline {
     gremlin: Gremlin,
-    lock: IdLock,
+    lock: Arc<IdLock>,
 }
 
 /// Only successful options publication makes a pipeline ready for admission.
@@ -46,7 +46,12 @@ impl PreparedPipeline {
         command: &str,
         level: Option<RunLogLevel>,
     ) -> Result<ReadyPipeline, (Box<Self>, state::contracts::StateError)> {
-        match self.gremlin.save_launch_options(command, level).await {
+        let saved = state::contracts::storage_work_scope(
+            self.lock.clone(),
+            self.gremlin.save_launch_options(command, level),
+        )
+        .await;
+        match saved {
             Ok(()) => Ok(ReadyPipeline { prepared: self }),
             Err(error) => Err((Box::new(self), error)),
         }
@@ -54,13 +59,12 @@ impl PreparedPipeline {
 
     pub(in crate::executor) async fn cleanup_failed_options(self) {
         let Self { gremlin, lock } = self;
-        gremlin.clean(true).await;
-        drop(lock);
+        state::contracts::storage_work_scope(lock, gremlin.clean(true)).await;
     }
 }
 
 impl ReadyPipeline {
-    pub(in crate::executor) fn into_parts(self) -> (Gremlin, IdLock) {
+    pub(in crate::executor) fn into_parts(self) -> (Gremlin, Arc<IdLock>) {
         (self.prepared.gremlin, self.prepared.lock)
     }
 }
@@ -290,7 +294,6 @@ impl Gremlin {
             else {
                 continue;
             };
-            let lock = Arc::try_unwrap(lock).expect("launch storage work completed");
             return Ok(PreparedPipeline { gremlin, lock });
         }
     }
@@ -567,7 +570,10 @@ impl Gremlin {
         gremlin: Gremlin,
         lock: IdLock,
     ) -> PreparedPipeline {
-        PreparedPipeline { gremlin, lock }
+        PreparedPipeline {
+            gremlin,
+            lock: Arc::new(lock),
+        }
     }
 
     pub(in crate::executor) async fn arrange_registered_artifact_chat(

@@ -34,10 +34,14 @@ async fn soft_interrupt_before_stage_emits_interrupted_terminal() {
     );
     assert!(session.reserve_chat_run_id(id.clone()).await);
     let lock = registry.lock_inactive(&id).await.unwrap();
-    let handle =
-        super::super::turn::spawn_chat_gremlin(gremlin, lock, registry.clone(), session.clone())
-            .await
-            .unwrap();
+    let handle = super::super::turn::spawn_chat_gremlin(
+        gremlin,
+        std::sync::Arc::new(lock),
+        registry.clone(),
+        session.clone(),
+    )
+    .await
+    .unwrap();
     let persistent = handle.cancel.clone();
     let turn_cancel = CancelToken::new();
     let gremlin = session.take_gremlin(&id).await.unwrap();
@@ -191,10 +195,14 @@ async fn check_background_notice_delivery(soft_interrupt: bool) {
         .unwrap();
         assert_eq!(outcome.status, crate::events::ToolStatus::Running);
     }
-    let handle =
-        super::super::turn::spawn_chat_gremlin(gremlin, lock, registry.clone(), session.clone())
-            .await
-            .unwrap();
+    let handle = super::super::turn::spawn_chat_gremlin(
+        gremlin,
+        std::sync::Arc::new(lock),
+        registry.clone(),
+        session.clone(),
+    )
+    .await
+    .unwrap();
 
     for index in 0..6 {
         if index == 2 {
@@ -390,10 +398,14 @@ async fn background_notices_follow_wake_delivery() {
     .await
     .unwrap();
     assert_eq!(outcome.status, crate::events::ToolStatus::Running);
-    let handle =
-        super::super::turn::spawn_chat_gremlin(gremlin, lock, registry.clone(), session.clone())
-            .await
-            .unwrap();
+    let handle = super::super::turn::spawn_chat_gremlin(
+        gremlin,
+        std::sync::Arc::new(lock),
+        registry.clone(),
+        session.clone(),
+    )
+    .await
+    .unwrap();
 
     let (server, client) = tokio::net::UnixStream::pair().unwrap();
     let (_, output) = server.into_split();
@@ -1378,10 +1390,14 @@ async fn cancelled_turn_discard_failure_emits_failed_terminal() {
         None,
     );
     assert!(session.reserve_chat_run_id(id.clone()).await);
-    let handle =
-        super::super::turn::spawn_chat_gremlin(gremlin, lock, registry.clone(), session.clone())
-            .await
-            .unwrap();
+    let handle = super::super::turn::spawn_chat_gremlin(
+        gremlin,
+        std::sync::Arc::new(lock),
+        registry.clone(),
+        session.clone(),
+    )
+    .await
+    .unwrap();
     let persistent = handle.cancel.clone();
     let mut gremlin = session.take_gremlin(&id).await.unwrap();
     let turn_cancel = CancelToken::new();
@@ -1518,10 +1534,14 @@ async fn accounting_failure_after_done_keeps_completed_turn() {
         None,
     );
     assert!(session.reserve_chat_run_id(id.clone()).await);
-    let handle =
-        super::super::turn::spawn_chat_gremlin(gremlin, lock, registry.clone(), session.clone())
-            .await
-            .unwrap();
+    let handle = super::super::turn::spawn_chat_gremlin(
+        gremlin,
+        std::sync::Arc::new(lock),
+        registry.clone(),
+        session.clone(),
+    )
+    .await
+    .unwrap();
     let persistent = handle.cancel.clone();
     let mut gremlin = session.take_gremlin(&id).await.unwrap();
     let turn_cancel = CancelToken::new();

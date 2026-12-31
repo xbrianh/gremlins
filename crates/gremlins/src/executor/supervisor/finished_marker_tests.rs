@@ -121,7 +121,7 @@ async fn race(stop: bool) {
     }));
     registry
         .launch_locked(
-            lock,
+            std::sync::Arc::new(lock),
             gremlin,
             "starting".into(),
             None,
@@ -299,7 +299,7 @@ async fn stop_joins_background_command_before_drain_and_finished_marker() {
         let (receipt_tx, mut receipt) = oneshot::channel();
         registry
             .launch_locked(
-                lock,
+                std::sync::Arc::new(lock),
                 gremlin,
                 "starting".into(),
                 None,

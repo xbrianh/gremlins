@@ -1,19 +1,21 @@
 //! Live run log-level control; daemon-level control stays in dispatch.
 
 use serde_json::Value;
+use std::sync::Arc;
 
 use crate::events::RunLogLevel;
 
 use super::super::run_registry::RunRegistry;
 use super::super::{error_response, ok_response, valid_id};
 
-pub(crate) async fn handle_log_level(request: &Value, registry: &RunRegistry) -> Value {
+pub(crate) async fn handle_log_level(request: &Value, registry: &Arc<RunRegistry>) -> Value {
     let id = match valid_id(request) {
         Ok(id) => id,
         Err(response) => return response,
     };
+    let request = request.clone();
     match registry
-        .apply_run_log_level(id, || parse_level(request))
+        .apply_run_log_level(id, move || parse_level(&request))
         .await
     {
         Err(message) => error_response(&message),
@@ -41,7 +43,7 @@ mod tests {
     #[tokio::test]
     async fn rejects_missing_and_invalid_ids() {
         let (shutdown, _rx) = watch::channel(false);
-        let registry = RunRegistry::new(shutdown);
+        let registry = Arc::new(RunRegistry::new(shutdown));
         for request in [
             json!({}),
             json!({"id": null}),
