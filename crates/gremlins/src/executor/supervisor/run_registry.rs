@@ -431,7 +431,8 @@ impl RunRegistry {
                 Gremlin::prepare_resume(id, requested_stage),
             )
             .await?;
-        let lock = Arc::try_unwrap(lock).expect("resume storage work completed");
+        let lock = Arc::try_unwrap(lock)
+            .map_err(|_| format!("gremlin {id}: resume storage work is still running"))?;
         self.launch_locked(
             lock,
             gremlin,

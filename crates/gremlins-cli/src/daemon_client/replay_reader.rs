@@ -2,13 +2,7 @@ use super::line_follower::LineFollower;
 use gremlins::{
     events::CorrId, executor::gremlin::GremlinView, log_record::LogRecord, StreamReader,
 };
-use std::{
-    collections::{HashSet, VecDeque},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
-};
+use std::collections::{HashSet, VecDeque};
 use tokio::sync::{mpsc, oneshot};
 
 pub(super) type Key = (u64, u64, String);
@@ -23,14 +17,12 @@ type Snapshot = Result<(Vec<LogRecord>, HashSet<Key>), String>;
 pub(super) struct Reader {
     requests: mpsc::Sender<(oneshot::Sender<Batch>, Option<StreamReader>)>,
     gremlin: Option<GremlinView>,
-    cancelled: Arc<AtomicBool>,
     keys: HashSet<Key>,
     _worker: tokio::task::JoinHandle<()>,
 }
 
 impl Drop for Reader {
     fn drop(&mut self) {
-        self.cancelled.store(true, Ordering::Relaxed);
         self._worker.abort();
     }
 }
@@ -47,8 +39,6 @@ impl Reader {
         }
         let (requests, receiver) = mpsc::channel(1);
         let (ready, snapshot) = oneshot::channel();
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let stop = cancelled.clone();
         let blob = gremlin
             .open_log()
             .await
@@ -59,7 +49,6 @@ impl Reader {
                 corr,
                 follower: blob.map(LineFollower::new),
                 cut: None,
-                cancelled: stop,
             }
             .run(n, ready, receiver)
             .await;
@@ -68,7 +57,6 @@ impl Reader {
         let mut reader = Reader {
             requests,
             gremlin,
-            cancelled,
             keys: HashSet::new(),
             _worker: worker,
         };
@@ -111,7 +99,6 @@ impl Reader {
 struct Worker {
     corr: CorrId,
     follower: Option<LineFollower<StreamReader>>,
-    cancelled: Arc<AtomicBool>,
     cut: Option<u64>,
 }
 
@@ -131,9 +118,6 @@ impl Worker {
             if self.follower.is_none() {
                 self.follower = blob.map(LineFollower::new);
             }
-            if self.cancelled.load(Ordering::Relaxed) {
-                return;
-            }
             let _ = reply.send(self.read().await);
         }
     }
@@ -146,9 +130,6 @@ impl Worker {
         };
         let end = follower.end_position().await.map_err(|e| e.to_string())?;
         loop {
-            if self.cancelled.load(Ordering::Relaxed) {
-                return Err("log reader cancelled".to_owned());
-            }
             let (lines, eof) = follower
                 .read_chunk(CHUNK_BYTES, end)
                 .await
@@ -206,7 +187,6 @@ pub(super) fn scripted_reader(
     let reader = Reader {
         requests,
         gremlin: None,
-        cancelled: Arc::new(AtomicBool::new(false)),
         keys: tail.iter().map(key).collect(),
         _worker: tokio::spawn(std::future::pending()),
     };
@@ -243,7 +223,6 @@ pub(super) async fn with_scripted<T>(
     let reader = Reader {
         requests,
         gremlin: None,
-        cancelled: Arc::new(AtomicBool::new(false)),
         keys,
         _worker: worker,
     };
