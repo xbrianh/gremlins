@@ -15,7 +15,7 @@
 //! visible frame. The closure paints the visible tail into `curr` —
 //! the overflow content was already committed separately.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Stdout};
 use std::ops::Range;
 
@@ -112,6 +112,86 @@ impl Default for RenderTargetState {
     }
 }
 
+#[derive(Default)]
+struct InvocationStates {
+    states: Vec<(Target, RenderTargetState)>,
+    last_source: Option<Target>,
+}
+
+impl InvocationStates {
+    fn prune(&mut self, live: &HashSet<Target>) {
+        let eligible = |target: &Target, state: &RenderTargetState| {
+            !live.contains(target) && !state.transcript.has_current_turn()
+        };
+        let ended = self
+            .states
+            .iter()
+            .filter(|(target, state)| eligible(target, state))
+            .count();
+        let excess = ended.saturating_sub(ENDED_INVOCATIONS_PER_SELECTOR);
+        if excess == 0 {
+            return;
+        }
+        let shown = self.shown_completed();
+        let eviction_key = |index, target: &Target, state: &RenderTargetState| {
+            (Some(index) != shown && eligible(target, state))
+                .then(|| (state.reasoning.ended(), index))
+        };
+        let mut keys: Vec<_> = self
+            .states
+            .iter()
+            .enumerate()
+            .filter_map(|(index, (target, state))| eviction_key(index, target, state))
+            .collect();
+        let cutoff = *keys.select_nth_unstable(excess - 1).1;
+        let mut index = 0;
+        self.states.retain(|(target, state)| {
+            let keep = eviction_key(index, target, state).is_none_or(|key| key > cutoff);
+            index += 1;
+            keep
+        });
+    }
+
+    fn shown_completed(&self) -> Option<usize> {
+        if self
+            .states
+            .iter()
+            .any(|(_, state)| state.reasoning.active())
+        {
+            return None;
+        }
+        self.states
+            .iter()
+            .enumerate()
+            .filter_map(|(index, (_, state))| state.reasoning.ended().map(|ended| (index, ended)))
+            .max_by_key(|(_, ended)| *ended)
+            .map(|(index, _)| index)
+    }
+}
+
+impl std::ops::Deref for InvocationStates {
+    type Target = Vec<(Target, RenderTargetState)>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.states
+    }
+}
+
+impl std::ops::DerefMut for InvocationStates {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.states
+    }
+}
+
+impl<'a> IntoIterator for &'a mut InvocationStates {
+    type Item = &'a mut (Target, RenderTargetState);
+    type IntoIter = std::slice::IterMut<'a, (Target, RenderTargetState)>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.states.iter_mut()
+    }
+}
+
 /// Owns the main terminal screen with diff-driven double buffering.
 pub struct LiveArea<B: Backend = CrosstermBackend<Stdout>> {
     backend: B,
@@ -142,7 +222,7 @@ pub struct LiveArea<B: Backend = CrosstermBackend<Stdout>> {
     /// The target whose widgets are currently loaded into `scene`.
     active_target: Option<Target>,
     /// Aggregate selectors own independent invocation widgets, in first-seen order.
-    invocation_states: std::collections::HashMap<Target, Vec<(Target, RenderTargetState)>>,
+    invocation_states: std::collections::HashMap<Target, InvocationStates>,
 }
 
 impl<B: Backend> LiveArea<B> {
@@ -416,37 +496,24 @@ impl<B: Backend> LiveArea<B> {
         {
             return;
         }
-        let live: std::collections::HashSet<_> = live_executions
+        let live: HashSet<_> = live_executions
             .values()
             .map(|execution| execution.target())
             .collect();
         for states in self.invocation_states.values_mut() {
-            let protected = |target: &Target, state: &RenderTargetState| {
-                live.contains(target) || state.transcript.has_current_turn()
-            };
-            let ended = states
-                .iter()
-                .filter(|(target, state)| !protected(target, state))
-                .count();
-            let mut excess = ended.saturating_sub(ENDED_INVOCATIONS_PER_SELECTOR);
-            // Exact target state and drafts remain independent of aggregate history.
-            states.retain(|(target, state)| {
-                if excess > 0 && !protected(target, state) && !state.reasoning.completed() {
-                    excess -= 1;
-                    false
-                } else {
-                    true
-                }
-            });
+            states.prune(&live);
         }
     }
 
-    pub(super) fn has_active_reasoning(&self) -> bool {
+    pub(super) fn is_animating(&self) -> bool {
         self.last_screen_was_chat
             && (self.scene.reasoning.active()
+                || self.scene.transcript.has_live_call_row()
                 || self.active_target.as_ref().is_some_and(|target| {
                     self.invocation_states.get(target).is_some_and(|states| {
-                        states.iter().any(|(_, state)| state.reasoning.active())
+                        states.iter().any(|(_, state)| {
+                            state.reasoning.active() || state.transcript.has_live_call_row()
+                        })
                     })
                 }))
     }
@@ -456,12 +523,13 @@ impl<B: Backend> LiveArea<B> {
         let mut invocations = self.invocation_states.remove(&target).unwrap_or_default();
         let mut widgets: Vec<&mut dyn LiveAreaWidget> = vec![&mut scene.transcript];
         widgets.push(&mut scene.reasoning);
+        let shown_completed = invocations.shown_completed();
         let mut completed = None;
-        for (_, state) in &mut invocations {
+        for (index, (_, state)) in invocations.iter_mut().enumerate() {
             widgets.push(&mut state.transcript);
             if state.reasoning.active() {
                 widgets.push(&mut state.reasoning);
-            } else if state.reasoning.completed() {
+            } else if shown_completed == Some(index) {
                 completed = Some(&mut state.reasoning);
             }
         }
@@ -600,6 +668,9 @@ impl<B: Backend> LiveArea<B> {
         target: &Target,
         f: impl FnOnce(&mut TranscriptWidget, &mut ReasoningBand) -> R,
     ) -> R {
+        if let Some(states) = self.invocation_states.get_mut(target) {
+            states.last_source = None;
+        }
         if self
             .active_target
             .as_ref()
@@ -624,24 +695,25 @@ impl<B: Backend> LiveArea<B> {
             self.with_target_transcript(target, f);
             return;
         }
-        let states = self.invocation_states.entry(target.clone()).or_default();
+        let mut states = self.invocation_states.remove(target).unwrap_or_default();
         let index = states.iter().position(|(key, _)| key == invocation);
-        let inserted = index.is_none();
         let index = index.unwrap_or_else(|| {
             states.push((invocation.clone(), RenderTargetState::new()));
             states.len() - 1
         });
         let state = &mut states[index].1;
-        let was_active = state.reasoning.active();
         f(&mut state.transcript, &mut state.reasoning);
-        let completed = was_active && state.reasoning.completed();
-        if inserted || completed {
-            for (other_index, (_, state)) in states.iter_mut().enumerate() {
-                if other_index != index && state.reasoning.completed() {
-                    state.reasoning.supersede();
-                }
-            }
+        let source_changed = states.last_source.as_ref() != Some(invocation);
+        let moved = self.with_target_transcript(target, |history, _| {
+            states[index]
+                .1
+                .transcript
+                .move_settled_into(history, source_changed)
+        });
+        if moved {
+            states.last_source = Some(invocation.clone());
         }
+        self.invocation_states.insert(target.clone(), states);
     }
 
     /// Whether the given target's transcript has an active (pinned) turn.
@@ -664,6 +736,17 @@ impl<B: Backend> LiveArea<B> {
 
     fn transcript_mut(&mut self) -> &mut TranscriptWidget {
         &mut self.scene.transcript
+    }
+
+    fn notice_transcript_mut(&mut self) -> &mut TranscriptWidget {
+        if let Some(states) = self
+            .active_target
+            .as_ref()
+            .and_then(|target| self.invocation_states.get_mut(target))
+        {
+            states.last_source = None;
+        }
+        self.transcript_mut()
     }
 
     /// Clear the live reasoning band's title and body for a new turn.
@@ -741,18 +824,18 @@ impl<B: Backend> LiveArea<B> {
     /// Append a system message to the transcript with default style and
     /// blank-line padding from the previous entry.
     pub fn push_transcript_line(&mut self, line: String) {
-        self.transcript_mut().push_transcript_line(line);
+        self.notice_transcript_mut().push_transcript_line(line);
     }
 
     /// Append a block of system messages to the transcript with default
     /// style, applying blank-line padding once before the block.
     pub fn push_transcript_block(&mut self, block: Vec<String>) {
-        self.transcript_mut().push_transcript_block(block);
+        self.notice_transcript_mut().push_transcript_block(block);
     }
 
     /// Append a pre-styled line to the transcript (e.g. the startup spire).
     pub fn push_styled_line(&mut self, line: ratatui::text::Line<'static>) {
-        self.transcript_mut().push_styled_line(line);
+        self.notice_transcript_mut().push_styled_line(line);
     }
 
     // ── Full-screen view mutation ───────────────────────────────
@@ -2855,6 +2938,167 @@ mod tests {
     }
 
     #[test]
+    fn whole_run_history_follows_arrival_with_only_live_content_below() {
+        use crate::tui::widgets::TurnEnding;
+        use gremlins::events::{DisplayEnd, ToolDisplay, ToolStatus};
+
+        let (mut live, mut app) = chat_test_area(100, 36);
+        let selector = Target::from_run("run");
+        app.selected_target = selector.clone();
+        live.bind_target(&selector);
+        let now = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        let invocation = |stage: &str| Target::invocation("run", stage, stage);
+        let settle = |transcript: &mut TranscriptWidget, id: &str, body: &str| {
+            transcript.settle_tool_result(
+                id,
+                id,
+                &ToolDisplay::new(body, DisplayEnd::Start, None),
+                ToolStatus::Succeeded,
+                1.0,
+            );
+        };
+        live.with_invocation_transcript(&selector, &invocation("p"), |transcript, _| {
+            transcript.push_transcript_line("stage p: started".into());
+        });
+        live.with_invocation_transcript(&selector, &invocation("p.a"), |transcript, _| {
+            transcript.push_transcript_line("stage p.a: started".into());
+        });
+        live.with_invocation_transcript(&selector, &invocation("p.a"), |transcript, _| {
+            transcript.push_exec_output_record("exec one", false);
+            transcript.push_exec_output_record("exec two", false);
+        });
+        live.with_invocation_transcript(&selector, &invocation("p.a"), |transcript, _| {
+            transcript.finish_turn(TurnEnding::Completed);
+            transcript.push_transcript_line("stage p.a: ended".into());
+        });
+        live.with_invocation_transcript(&selector, &invocation("p.b"), |transcript, _| {
+            transcript.push_transcript_line("stage p.b: started".into());
+        });
+        live.with_invocation_transcript(&selector, &invocation("p.b"), |transcript, _| {
+            transcript.push_response("sealed response");
+            settle(transcript, "b first", "");
+        });
+        live.with_invocation_transcript(&selector, &invocation("p.b"), |transcript, _| {
+            settle(transcript, "b second", "");
+        });
+        live.with_target_transcript(&selector, |transcript, _| {
+            transcript.push_transcript_line("operator notice".into());
+        });
+        live.with_invocation_transcript(&selector, &invocation("p.b"), |transcript, _| {
+            settle(transcript, "b after notice", "");
+        });
+        live.with_invocation_transcript(&selector, &invocation("p.c"), |transcript, _| {
+            settle(transcript, "c call", "c body");
+        });
+        live.with_invocation_transcript(&selector, &invocation("p.b"), |transcript, _| {
+            settle(transcript, "b third", "");
+        });
+        live.push_transcript_line("blocked submission".into());
+        live.with_invocation_transcript(&selector, &invocation("p.b"), |transcript, _| {
+            settle(transcript, "b after blocked submission", "");
+        });
+        live.with_invocation_transcript(&selector, &invocation("p.b"), |transcript, _| {
+            transcript.push_tool_output_chunk("live", "b live", "live output\n", now);
+            transcript.push_response("streaming response");
+        });
+        live.with_invocation_transcript(&selector, &invocation("p"), |transcript, _| {
+            transcript.finish_turn(TurnEnding::Completed);
+            transcript.push_transcript_line("stage p: ended".into());
+        });
+
+        let mut ctx = render_context(&app, "0", None, |_| false);
+        ctx.now = now;
+        live.compose_context(&ctx).unwrap();
+        assert!(backend_scrollback(live.backend()).is_empty());
+        let rendered = dump_buffer(live.backend().buffer());
+        let lines: Vec<_> = rendered.lines().collect();
+        let end = lines
+            .iter()
+            .position(|line| line.contains("live output"))
+            .unwrap();
+        assert_eq!(
+            &lines[..=end],
+            &[
+                " stage p: started",
+                "",
+                " stage p.a: started",
+                " exec one",
+                " exec two",
+                "",
+                " stage p.a: ended",
+                "",
+                " stage p.b: started",
+                "",
+                " sealed response",
+                "",
+                " ◇ b first  1s",
+                " ◇ b second  1s",
+                "",
+                " operator notice",
+                "",
+                " ◇ b after notice  1s",
+                "",
+                " ◇ c call  1s",
+                "     c body",
+                "",
+                " ◇ b third  1s",
+                "",
+                " blocked submission",
+                "",
+                " ◇ b after blocked submission  1s",
+                "",
+                " stage p: ended",
+                "",
+                " streaming response",
+                "",
+                &format!(" {} b live  <1s", crate::tui::motif::spinner_frame(now)),
+                "     live output",
+            ]
+        );
+    }
+
+    #[test]
+    fn whole_run_live_call_keeps_its_gap_above_after_history_moves() {
+        use gremlins::events::{DisplayEnd, ToolDisplay, ToolStatus};
+
+        let (mut live, mut app) = chat_test_area(100, 8);
+        let selector = Target::from_run("run");
+        let invocation = Target::invocation("run", "implement", "implement");
+        app.selected_target = selector.clone();
+        live.bind_target(&selector);
+        let now = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        live.with_invocation_transcript(&selector, &invocation, |transcript, _| {
+            transcript.settle_tool_result(
+                "finished",
+                "finished call",
+                &ToolDisplay::new("finished output", DisplayEnd::Start, None),
+                ToolStatus::Succeeded,
+                1.0,
+            );
+        });
+        live.with_invocation_transcript(&selector, &invocation, |transcript, _| {
+            transcript.push_tool_output_chunk("live", "live call", "live output\n", now);
+        });
+
+        let mut ctx = render_context(&app, "0", None, |_| false);
+        ctx.now = now;
+        ctx.queued_texts = vec!["next correction"];
+        live.compose_context(&ctx).unwrap();
+        let rendered = dump_buffer(live.backend().buffer());
+        let lines: Vec<_> = rendered.lines().collect();
+        let title = format!("{} live call  <1s", crate::tui::motif::spinner_frame(now));
+        let title_row = lines.iter().position(|line| line.trim() == title).unwrap();
+        let body_row = lines
+            .iter()
+            .position(|line| line.trim() == "live output")
+            .unwrap();
+        assert_eq!(lines[title_row - 1], "", "{rendered}");
+        assert_eq!(lines[title_row - 2].trim(), "finished output", "{rendered}");
+        assert_eq!(body_row, title_row + 1, "{rendered}");
+        assert_eq!(lines[body_row + 1], "queued: next correction", "{rendered}");
+    }
+
+    #[test]
     fn aggregate_idle_transcripts_drain_fully_into_scrollback() {
         let (mut live, mut app) = chat_test_area(90, 12);
         let selector = Target::from_run("run");
@@ -2910,10 +3154,26 @@ mod tests {
         });
         compose(&mut live, &app, None).unwrap();
         let mut expected = scrollback;
+        expected.push(String::new());
         expected.push("late plan event".into());
         assert_eq!(backend_scrollback(live.backend()), expected);
         assert!(!dump_buffer(live.backend().buffer()).contains("late plan event"));
         compose(&mut live, &app, None).unwrap();
+        assert_eq!(backend_scrollback(live.backend()), expected);
+
+        let invocation = Target::invocation("run", "notify", "unseen");
+        live.with_invocation_transcript(&selector, &invocation, |transcript, _| {
+            transcript.push_transcript_line("first unseen notice".into());
+        });
+        compose(&mut live, &app, None).unwrap();
+        expected.push(String::new());
+        expected.push("first unseen notice".into());
+        assert_eq!(backend_scrollback(live.backend()), expected);
+
+        live.push_transcript_line("direct notice after drain".into());
+        compose(&mut live, &app, None).unwrap();
+        expected.push(String::new());
+        expected.push("direct notice after drain".into());
         assert_eq!(backend_scrollback(live.backend()), expected);
     }
 
@@ -3959,7 +4219,7 @@ mod tests {
                 stage: "build".to_string(),
                 sub_stage: String::new(),
                 definition: "def".to_string(),
-                project: "gremlins".to_string(),
+                project_root: Some("gremlins".into()),
                 usage_revision: None,
                 prompt_tokens: None,
                 completion_tokens: None,
@@ -4249,7 +4509,7 @@ mod tests {
                 stage: "build".to_string(),
                 sub_stage: String::new(),
                 definition: "def".to_string(),
-                project: "gremlins".to_string(),
+                project_root: Some("gremlins".into()),
                 usage_revision: None,
                 prompt_tokens: None,
                 completion_tokens: None,

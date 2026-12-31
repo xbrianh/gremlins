@@ -76,7 +76,12 @@ fn painted_text(live: &LiveArea<TestBackend>, needle: &str) -> Vec<Cell> {
     panic!("missing painted text {needle:?}: {buffer:?}");
 }
 
-fn assert_completed(live: &LiveArea<TestBackend>, title: &str, color: Color) {
+fn assert_completed(
+    live: &LiveArea<TestBackend>,
+    title: &str,
+    marker_color: Color,
+    title_color: Color,
+) {
     let buffer = live.backend().buffer();
     let row = buffer
         .content
@@ -92,9 +97,9 @@ fn assert_completed(live: &LiveArea<TestBackend>, title: &str, color: Color) {
         .iter()
         .find(|cell| cell.symbol() == "◇")
         .expect("completed title must have a painted diamond marker");
-    assert_eq!(marker.fg, color, "marker for {title}");
+    assert_eq!(marker.fg, marker_color, "marker for {title}");
     for cell in painted_text(live, title) {
-        assert_eq!(cell.fg, color, "title {title}");
+        assert_eq!(cell.fg, title_color, "title {title}");
         assert!(
             cell.modifier.contains(Modifier::ITALIC),
             "title {title}: {cell:?}"
@@ -111,9 +116,9 @@ fn tool_status_is_painted_across_session_execution_and_inline_watch() {
         DrawingPath::Execution,
         DrawingPath::Watch,
     ] {
-        for (status, color) in [
-            ("failed", DEFAULT_THEME.danger),
-            ("succeeded", DEFAULT_THEME.subtle),
+        for (status, marker_color, title_color) in [
+            ("failed", DEFAULT_THEME.danger, DEFAULT_THEME.danger),
+            ("succeeded", DEFAULT_THEME.subtle, DEFAULT_THEME.text),
         ] {
             let mut app = App::new("test-project".to_owned());
             let mut live = LiveArea::with_backend(TestBackend::new(100, 40), 100, 40);
@@ -160,7 +165,7 @@ fn tool_status_is_painted_across_session_execution_and_inline_watch() {
             } else {
                 "Bash(check)"
             };
-            assert_completed(&live, title, color);
+            assert_completed(&live, title, marker_color, title_color);
         }
     }
 }
@@ -258,6 +263,7 @@ fn recorded_tool_display_settles_identically_in_session_chat_and_execution() {
         assert_completed(
             &live,
             "live title  <1s  exit 2",
+            theme::DEFAULT_THEME.danger,
             theme::DEFAULT_THEME.danger,
         );
         committed.push(block);

@@ -199,7 +199,14 @@
             "{visible}"
         );
         assert_eq!(app.conversations.session_chat_turn(), None);
-        assert!(!live.has_active_reasoning());
+        assert!(!live.is_animating());
+        live.with_target_transcript(&app.selected_target, |transcript, reasoning| {
+            assert!(!reasoning.active());
+            transcript.push_tool_output_chunk(
+                "live", "Bash(command=\"inspect\")", "working\n", chrono::Utc::now(),
+            );
+        });
+        assert!(live.is_animating());
 
         // Done retires ownership, so a late Ended must be ignored, not reset the band.
         assert!(

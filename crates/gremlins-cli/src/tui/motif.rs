@@ -5,6 +5,7 @@
 //! are built by repeating a short pattern to a target width, so they survive
 //! any terminal width without wide-glyph surprises.
 
+use chrono::{DateTime, Utc};
 use ratatui::{
     style::Style,
     text::{Line, Span},
@@ -53,6 +54,14 @@ pub mod glyph {
     pub const KIND_CHILD: &str = "◦";
     /// Column separator.
     pub const COLUMN: &str = "│";
+}
+
+pub fn spinner_frame(now: DateTime<Utc>) -> &'static str {
+    let frame = now
+        .timestamp_millis()
+        .div_euclid(200)
+        .rem_euclid(glyph::SPINNER.len() as i64) as usize;
+    glyph::SPINNER[frame]
 }
 
 /// Repeat a single-width pattern to fill `width` cells.

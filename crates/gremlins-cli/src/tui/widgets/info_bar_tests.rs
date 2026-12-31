@@ -100,7 +100,8 @@ fn info_bar_keeps_follow_indicator_when_shortcuts_do_not_fit() {
     let mut ctx = input_ctx("", 0);
     ctx.identity.run_id = "run".into();
     ctx.following_log = Some("followed-run");
-    let expected = "Gremlin: run  status: idle  project:   0 running  following: followed-run";
+    ctx.project_name = None;
+    let expected = "Gremlin: run  status: idle  0 running  following: followed-run";
     let width = expected.width() as u16;
     let area = Rect::new(0, 0, width, 1);
     let mut buf = Buffer::empty(area);
@@ -135,7 +136,7 @@ fn info_bar_wide_chat_and_watch_share_identity_and_stay_one_row() {
     ctx.identity = example_identity();
     ctx.chat_model = Some("chat-model");
     ctx.following_log = Some("followed-run");
-    ctx.project_name = "project-name";
+    ctx.project_name = Some("project-name");
     let area = Rect::new(0, 0, 250, 3);
     for watch in [false, true] {
         ctx.watch_screen = watch;

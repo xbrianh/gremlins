@@ -1,4 +1,5 @@
 use super::*;
+use crate::tui::motif::spinner_frame;
 use chrono::{DateTime, Duration, Utc};
 use gremlins::events::{CorrId, DisplayEnd};
 
@@ -42,14 +43,20 @@ fn narrow_titles_keep_facts_and_activity_settles_to_the_answer_head() {
     let mut buffer = Buffer::empty(area);
     transcript.render(area, &mut buffer, &ctx);
     let rows = crate::tui::widgets::test_support::rendered_rows(&buffer, 65, area.height);
-    let titles: Vec<_> = rows.iter().filter(|row| row.contains('◆')).collect();
+    let titles: Vec<_> = rows
+        .iter()
+        .filter(|row| row.contains(spinner_frame(ctx.now)))
+        .collect();
     assert_eq!(titles.len(), 1, "{rows:?}");
     let title = titles[0];
     assert!(title.contains('…'), "{title}");
     for fact in ["(m)", "↑1.2k", "↓30", "12s"] {
         assert!(title.contains(fact), "{title}");
     }
-    let title_index = rows.iter().position(|row| row.contains('◆')).unwrap();
+    let title_index = rows
+        .iter()
+        .position(|row| row.contains(spinner_frame(ctx.now)))
+        .unwrap();
     assert!(rows[title_index + 1].contains("▸ Read(file)"), "{rows:?}");
     let oversized_context = EventContext {
         model: Some("model-with-facts-that-exceed-the-entire-narrow-title-budget".into()),
@@ -64,7 +71,10 @@ fn narrow_titles_keep_facts_and_activity_settles_to_the_answer_head() {
     );
     for width in [40, 200] {
         let rows = render_rows(&mut transcript, width);
-        let index = rows.iter().position(|row| row.contains('◆')).unwrap();
+        let index = rows
+            .iter()
+            .position(|row| row.contains(spinner_frame(DateTime::UNIX_EPOCH)))
+            .unwrap();
         assert!(rows[index + 1].contains("▸ Read(file)"), "{rows:?}");
         assert_eq!(rows[index].contains('…'), width == 40, "{rows:?}");
         if width == 200 {
@@ -116,7 +126,8 @@ fn narrow_titles_keep_facts_and_activity_settles_to_the_answer_head() {
 
 fn render_rows(transcript: &mut TranscriptWidget, width: u16) -> Vec<String> {
     transcript.finalize(width);
-    let ctx = crate::tui::widgets::test_support::input_ctx("", 0);
+    let mut ctx = crate::tui::widgets::test_support::input_ctx("", 0);
+    ctx.now = DateTime::UNIX_EPOCH;
     let area = Rect::new(0, 0, width, transcript.desired_height(width, &ctx));
     let mut buffer = Buffer::empty(area);
     transcript.render(area, &mut buffer, &ctx);
@@ -129,8 +140,12 @@ fn live_tool_time_advances_without_output_and_settles_to_reported_duration() {
     let start = DateTime::UNIX_EPOCH;
     transcript.push_tool_output_chunk("sleep", "Bash(sleep)", "", start);
     for (seconds, elapsed) in [(12, "12s"), (65, "1m05s")] {
-        let rows = render_rows_at(&mut transcript, start + Duration::seconds(seconds));
-        let title = rows.iter().find(|row| row.contains('◆')).unwrap();
+        let now = start + Duration::seconds(seconds);
+        let rows = render_rows_at(&mut transcript, now);
+        let title = rows
+            .iter()
+            .find(|row| row.contains(spinner_frame(now)))
+            .unwrap();
         assert!(
             title.contains(&format!("Bash(sleep)  {elapsed}")),
             "{rows:?}"
@@ -163,12 +178,17 @@ fn worker_only_task_has_no_live_time_and_settles_to_reported_duration() {
         },
     ));
     for seconds in [12, 65] {
-        let rows = render_rows_at(
-            &mut transcript,
-            DateTime::UNIX_EPOCH + Duration::seconds(seconds),
+        let now = DateTime::UNIX_EPOCH + Duration::seconds(seconds);
+        let rows = render_rows_at(&mut transcript, now);
+        let title = rows
+            .iter()
+            .find(|row| row.contains(spinner_frame(now)))
+            .unwrap();
+        assert_eq!(
+            title.trim(),
+            format!("{}  (m)", spinner_frame(now)),
+            "{rows:?}"
         );
-        let title = rows.iter().find(|row| row.contains('◆')).unwrap();
-        assert_eq!(title.trim(), "◆  (m)", "{rows:?}");
     }
     transcript.settle_tool_result(
         "launch",
@@ -197,4 +217,48 @@ fn render_rows_at(transcript: &mut TranscriptWidget, now: DateTime<Utc>) -> Vec<
     let mut buffer = Buffer::empty(area);
     transcript.render(area, &mut buffer, &ctx);
     crate::tui::widgets::test_support::rendered_rows(&buffer, width, area.height)
+}
+
+#[test]
+fn live_call_animates_its_title_prefix() {
+    let mut row = CallRow::new("read", "Read(file)");
+    let mut prefixes = Vec::new();
+    for millis in [0, 200] {
+        let mut ctx = crate::tui::widgets::test_support::input_ctx("", 0);
+        ctx.now = DateTime::UNIX_EPOCH + Duration::milliseconds(millis);
+        let area = Rect::new(0, 0, 40, 1);
+        let mut buffer = Buffer::empty(area);
+        row.render(area, &mut buffer, &ctx);
+        assert_eq!(buffer[(0, 0)].symbol(), spinner_frame(ctx.now));
+        assert_eq!(buffer[(0, 0)].fg, DEFAULT_THEME.chrome);
+        prefixes.push(buffer[(0, 0)].symbol().to_owned());
+    }
+    assert_ne!(prefixes[0], prefixes[1]);
+}
+
+#[test]
+fn committed_titles_fit_marker_only_widths() {
+    for (status, color) in [
+        (ToolStatus::Succeeded, DEFAULT_THEME.subtle),
+        (ToolStatus::Failed, DEFAULT_THEME.danger),
+    ] {
+        let (title, _) = CallRow::new("read", "Read(file)").settle(
+            "Read(file)",
+            &ToolDisplay::new("", DisplayEnd::End, None),
+            status,
+            1.0,
+            40,
+        );
+        for (width, expected) in [(0, ""), (1, "◇"), (2, "◇ ")] {
+            let line = title.line(width);
+            assert_eq!(line.to_string(), expected);
+            assert_eq!(line.width(), width as usize);
+            let area = Rect::new(0, 0, 2, 1);
+            let mut buffer = Buffer::empty(area);
+            ratatui::widgets::Widget::render(line, area, &mut buffer);
+            for x in 0..width {
+                assert_eq!(buffer[(x, 0)].fg, color);
+            }
+        }
+    }
 }

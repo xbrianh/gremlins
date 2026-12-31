@@ -2073,7 +2073,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                     &mut watch_follow, &store_tx,
                     &mut status_reads, &mut watch_seeds);
             }
-            _ = frame_tick.tick(), if log_follow.is_some() || watch_log.is_active() || live_area.has_active_reasoning()
+            _ = frame_tick.tick(), if log_follow.is_some() || watch_log.is_active() || live_area.is_animating()
                 || app.watch_clock_running() => {
                 watch_log.tick(live_area);
                 if let Some(follow) = log_follow.as_mut() {

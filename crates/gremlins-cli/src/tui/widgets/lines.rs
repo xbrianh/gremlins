@@ -4,7 +4,7 @@ use gremlins::events::ToolStatus;
 use ratatui::{
     buffer::{Buffer, CellWidth},
     layout::Rect,
-    style::{Color, Modifier, Style},
+    style::{Modifier, Style},
     text::{Line, Span},
     widgets::{Paragraph, Widget, Wrap},
 };
@@ -34,20 +34,51 @@ pub(super) fn tool_chrome_line(prefix: &str, text: &str) -> Line<'static> {
 
 /// Historical tool title: status-coloured outlined marker and italic text.
 pub(crate) fn completed_tool_line(text: &str, status: ToolStatus) -> Line<'static> {
-    let color = if status.is_unsuccessful() {
-        DEFAULT_THEME.danger
-    } else {
-        DEFAULT_THEME.subtle
-    };
-    committed_tool_title(text, color)
+    let tone = CommittedTitleTone::from_status(status);
+    committed_tool_title(text, tone)
 }
 
-pub(super) fn committed_tool_title(text: &str, color: Color) -> Line<'static> {
+#[derive(Clone, Copy)]
+pub(super) enum CommittedTitleTone {
+    Settled,
+    Failed,
+}
+
+impl CommittedTitleTone {
+    pub(super) fn from_status(status: ToolStatus) -> Self {
+        if status.is_unsuccessful() {
+            Self::Failed
+        } else {
+            Self::Settled
+        }
+    }
+
+    pub(super) fn marker(self, width: u16) -> Span<'static> {
+        let text = match width {
+            0 => "",
+            1 => "◇",
+            _ => "◇ ",
+        };
+        let color = match self {
+            Self::Settled => DEFAULT_THEME.subtle,
+            Self::Failed => DEFAULT_THEME.danger,
+        };
+        Span::styled(text, Style::default().fg(color))
+    }
+}
+
+pub(super) fn committed_tool_title(text: &str, tone: CommittedTitleTone) -> Line<'static> {
+    let text_color = match tone {
+        CommittedTitleTone::Settled => DEFAULT_THEME.text,
+        CommittedTitleTone::Failed => DEFAULT_THEME.danger,
+    };
     Line::from(vec![
-        Span::styled("◇ ", Style::default().fg(color)),
+        tone.marker(2),
         Span::styled(
             text.to_string(),
-            Style::default().fg(color).add_modifier(Modifier::ITALIC),
+            Style::default()
+                .fg(text_color)
+                .add_modifier(Modifier::ITALIC),
         ),
     ])
 }

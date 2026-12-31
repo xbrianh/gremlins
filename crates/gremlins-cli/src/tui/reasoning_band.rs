@@ -54,7 +54,6 @@ enum ReasoningPhase {
     Idle,
     Active(Turn),
     Completed { turn: Turn, ended: DateTime<Utc> },
-    Superseded,
 }
 
 pub(super) struct ReasoningBand {
@@ -87,9 +86,10 @@ impl ReasoningBand {
         matches!(self.phase, ReasoningPhase::Completed { .. })
     }
 
-    pub(super) fn supersede(&mut self) {
-        if self.completed() {
-            self.phase = ReasoningPhase::Superseded;
+    pub(super) fn ended(&self) -> Option<DateTime<Utc>> {
+        match &self.phase {
+            ReasoningPhase::Completed { ended, .. } => Some(*ended),
+            _ => None,
         }
     }
 
@@ -243,10 +243,8 @@ impl ReasoningBand {
         )];
         match &self.phase {
             ReasoningPhase::Active(turn) => {
-                let frame = (now.timestamp_millis().div_euclid(200))
-                    .rem_euclid(glyph::SPINNER.len() as i64) as usize;
                 spans.push(Span::styled(
-                    format!("{} clanking · ", glyph::SPINNER[frame]),
+                    format!("{} clanking · ", crate::tui::motif::spinner_frame(now)),
                     gold,
                 ));
                 let stale = !matches!(turn.activity, Activity::RunningTool { .. })
@@ -441,7 +439,7 @@ mod tests {
             gremlin_count: "0",
             background_count: 0,
             has_running_runs: false,
-            project_name: "",
+            project_name: Some(""),
             chat_model: None,
             identity: Default::default(),
             watch_screen: false,

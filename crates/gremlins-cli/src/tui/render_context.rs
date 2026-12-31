@@ -1,6 +1,7 @@
 //! Read-only presentation state shared by the screen and its widgets.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -120,7 +121,7 @@ pub struct ActiveRun {
     pub stage: String,
     pub sub_stage: String,
     pub definition: String,
-    pub project: String,
+    pub project_root: Option<PathBuf>,
     pub usage_revision: Option<u64>,
     pub prompt_tokens: Option<u64>,
     pub completion_tokens: Option<u64>,
@@ -329,7 +330,7 @@ pub struct RenderContext<'a> {
     /// Whether the daemon run table contains a running gremlin.
     /// Computed by the screen without allocating a display collection.
     pub has_running_runs: bool,
-    pub project_name: &'a str,
+    pub project_name: Option<&'a str>,
     pub chat_model: Option<&'a str>,
     pub identity: ConversationIdentity,
     pub watch_screen: bool,

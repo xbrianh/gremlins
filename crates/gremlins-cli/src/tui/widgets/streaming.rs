@@ -100,6 +100,13 @@ impl StreamingWidget {
         self
     }
 
+    /// Set the title prefix without changing it when it already matches.
+    pub fn set_title_prefix(&mut self, prefix: &str) {
+        if self.title_prefix != prefix {
+            self.title_prefix = prefix.to_string();
+        }
+    }
+
     /// Render the title row live even when the stream body is empty.
     pub fn render_title_when_empty(mut self) -> Self {
         self.render_title_when_empty = true;

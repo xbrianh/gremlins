@@ -1216,7 +1216,7 @@ mod tests {
             let mut app = App::new("test-project".to_owned());
             app.on_run_started("run".into(), "live-definition".into(), "live-stage".into());
             let run = app.active_runs.get_mut("run").unwrap();
-            run.project = "/live".into();
+            run.project_root = Some("/live".into());
             run.sub_stage = "live-substage".into();
             run.prompt_tokens = Some(7);
             run.turns = Some(1);
@@ -1226,7 +1226,7 @@ mod tests {
             assert_eq!(run.stage, "live-stage");
             assert_eq!(run.sub_stage, "live-substage");
             assert_eq!(run.definition, "live-definition");
-            assert_eq!(run.project, "/live");
+            assert_eq!(run.project_root, Some("/live".into()));
             assert_eq!(run.prompt_tokens, Some(100));
             assert_eq!(run.turns, Some(3));
         }

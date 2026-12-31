@@ -41,7 +41,7 @@
             "{frame}"
         );
         assert!(header.contains("clanking · waiting for model"), "{frame}");
-        assert!(live.has_active_reasoning());
+        assert!(live.is_animating());
         assert!(!frame.contains("clawnked"), "{frame}");
     }
 

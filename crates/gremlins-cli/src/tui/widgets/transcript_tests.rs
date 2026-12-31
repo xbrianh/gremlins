@@ -3,13 +3,18 @@ fn display(text: &str) -> gremlins::events::ToolDisplay {
 }
 
 use super::*;
+use crate::tui::motif::spinner_frame;
 use crate::tui::widgets::test_support::*;
-use gremlins::events::{CorrId, EventContext, EventKind, ToolStatus};
+use gremlins::events::{CorrId, EventContext, EventKind, TaskOutcome, ToolStatus};
 
 fn transcript_ctx(input: &str, cursor: usize) -> crate::tui::render_context::RenderContext<'_> {
     let mut ctx = input_ctx(input, cursor);
     ctx.now = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
     ctx
+}
+
+fn live_title(text: &str) -> String {
+    format!("{} {text}", spinner_frame(transcript_ctx("", 0).now))
 }
 
 fn transcript_rows(transcript: &TranscriptWidget) -> Vec<String> {
@@ -451,7 +456,7 @@ fn transcript_insertion_cases() {
             false,
             false,
             vec!["line one", "line two"],
-            vec!["prior", "", "", "line one", "line two"],
+            vec!["prior", "", "line one", "line two"],
         ),
         (
             "block_inserted_before_pinned_turn",
@@ -775,7 +780,7 @@ fn transcript_tool_desired_height_caps_at_stream_max_rows() {
     LiveAreaWidget::finalize(&mut transcript, cols);
 
     // The tool stream has 8 lines pushed but its body is capped at
-    // STREAM_MAX_ROWS (5). With the title "◆ bash", desired height is
+    // STREAM_MAX_ROWS (5). With the live title for "bash", desired height is
     // 1 (title) + 5 (body cap) = 6.
     let tool_rows = transcript.tools_desired_height(cols - 1, &ctx);
     assert_eq!(tool_rows, 6);
@@ -812,9 +817,9 @@ fn transcript_render_orders_fifo_then_live_tools() {
             "",
             "answer",
             "",
-            "◆ bash one  <1s",
+            &live_title("bash one  <1s"),
             "",
-            "◆ bash two  <1s",
+            &live_title("bash two  <1s"),
         ]
     );
 
@@ -836,8 +841,11 @@ fn transcript_render_orders_fifo_then_live_tools() {
         "◇ bash one  <1s",
         "    stdout line",
         "",
-        "◆ bash two  <1s",
-    ];
+        &live_title("bash two  <1s"),
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect::<Vec<_>>();
     assert_eq!(render(&mut transcript, 40, 11), expected);
 
     LiveAreaWidget::finalize(&mut transcript, 24);
@@ -869,7 +877,7 @@ fn transcript_render_orders_fifo_then_live_tools() {
     transcript.finish_turn(TurnEnding::Completed);
     let mut finished = combined[..drained].to_vec();
     finished.extend(transcript_rows(&transcript));
-    let mut expected = expected.into_iter().map(String::from).collect::<Vec<_>>();
+    let mut expected = expected.into_iter().collect::<Vec<_>>();
     *expected.last_mut().unwrap() = "◇ bash two  no result".into();
     assert_eq!(finished, expected);
     assert_eq!(
@@ -974,7 +982,7 @@ fn transcript_render_orders_fifo_then_live_tools() {
         let desired = content + u16::from(!blank);
         assert_eq!(live.desired_height(40, &ctx), desired, "{output:?}");
         let rows = render(&mut live, 40, desired);
-        assert_eq!(rows.last().unwrap(), "◆ second  <1s");
+        assert_eq!(rows.last().unwrap(), &live_title("second  <1s"));
         assert_eq!(rows.iter().filter(|row| row.is_empty()).count(), 1);
         assert!(live.take_overflow(desired, 40, &ctx).is_empty());
     }
@@ -985,7 +993,14 @@ fn transcript_render_orders_fifo_then_live_tools() {
     live.push_tool_output_chunk("b", "second", "", transcript_ctx("", 0).now);
     assert_eq!(
         render(&mut live, 40, 6),
-        ["» hi", "", "◆ first  <1s", "    one", "", "◆ second  <1s"]
+        [
+            "» hi",
+            "",
+            &live_title("first  <1s"),
+            "    one",
+            "",
+            &live_title("second  <1s")
+        ]
     );
     assert_eq!(live.desired_height(40, &ctx), 6);
     assert!(live.take_overflow(6, 40, &ctx).is_empty());
@@ -1010,11 +1025,11 @@ fn transcript_render_orders_fifo_then_live_tools() {
         let rows = render(&mut live, cols, content + u16::from(!tail_blank));
         assert_eq!(
             rows.last().unwrap(),
-            if cols == 12 {
-                "◆ sec…  <1s"
+            &live_title(if cols == 12 {
+                "sec…  <1s"
             } else {
-                "◆ second  <1s"
-            }
+                "second  <1s"
+            })
         );
     }
 }
@@ -1054,7 +1069,7 @@ fn same_name_tools_keep_identity_and_live_completed_styles_across_resize() {
             let rows = rendered_rows(&buf, width, 12);
             for (index, title) in calls.iter().enumerate() {
                 let done = completed && index == 0;
-                let glyph = if done { "◇" } else { "◆" };
+                let glyph = if done { "◇" } else { spinner_frame(ctx.now) };
                 let row = rows.iter().position(|row| row.contains(title)).unwrap();
                 assert!(rows[row].contains(glyph), "{rows:?}");
                 assert_eq!(rows.iter().filter(|row| row.contains(title)).count(), 1);
@@ -1072,14 +1087,7 @@ fn same_name_tools_keep_identity_and_live_completed_styles_across_resize() {
                 );
                 for x in glyph_x + 2..glyph_x + 2 + title.len() as u16 {
                     let cell = &buf[(x, row as u16)];
-                    assert_eq!(
-                        cell.fg,
-                        if done {
-                            DEFAULT_THEME.subtle
-                        } else {
-                            DEFAULT_THEME.text
-                        }
-                    );
+                    assert_eq!(cell.fg, DEFAULT_THEME.text);
                     assert_eq!(cell.modifier.contains(Modifier::ITALIC), done);
                     assert!(!cell.modifier.contains(Modifier::BOLD));
                 }
@@ -1117,7 +1125,7 @@ fn same_name_tools_keep_identity_and_live_completed_styles_across_resize() {
     for line in transcript.scrollable.visible_lines() {
         if line.to_string().starts_with("◇ ") {
             assert_eq!(line.spans[0].style.fg, Some(DEFAULT_THEME.subtle));
-            assert_eq!(line.spans[1].style.fg, Some(DEFAULT_THEME.subtle));
+            assert_eq!(line.spans[1].style.fg, Some(DEFAULT_THEME.text));
             assert!(line.spans[1].style.add_modifier.contains(Modifier::ITALIC));
         }
     }
@@ -1437,7 +1445,7 @@ fn silent_live_tool_renders_in_one_row_with_empty_fifo() {
     let mut buf = Buffer::empty(area);
     LiveAreaWidget::render(&mut transcript, area, &mut buf, &ctx);
     let rows = rendered_rows(&buf, 40, 1);
-    assert_eq!(rows[0].trim(), "◆ Bash(command=\"one\")  <1s");
+    assert_eq!(rows[0].trim(), &live_title("Bash(command=\"one\")  <1s"));
 }
 
 #[test]
@@ -1469,7 +1477,10 @@ fn multi_tool_render_clamped_to_area_keeps_fifo_row() {
             1,
             "prompt must survive once: {visible:?}"
         );
-        let titles: Vec<_> = visible.iter().filter(|row| row.contains('◆')).collect();
+        let titles: Vec<_> = visible
+            .iter()
+            .filter(|row| row.contains(spinner_frame(ctx.now)))
+            .collect();
         assert_eq!(titles.len(), 2, "{visible:?}");
         if cols == 40 {
             for title in calls {
@@ -1517,15 +1528,21 @@ fn multi_tool_render_clamped_to_area_keeps_fifo_row() {
         LiveAreaWidget::render(&mut transcript, area, &mut buf, &ctx);
         let rows = rendered_rows(&buf, 40, height);
         assert!(rows[0].contains("» hi"), "{rows:?}");
-        assert!(rows.iter().any(|row| row.contains("◆ first")), "{rows:?}");
-        assert!(rows.last().unwrap().contains("◆ second"), "{rows:?}");
+        assert!(
+            rows.iter().any(|row| row.contains(&live_title("first"))),
+            "{rows:?}"
+        );
+        assert!(
+            rows.last().unwrap().contains(&live_title("second")),
+            "{rows:?}"
+        );
     }
 }
 
 #[test]
 fn turn_end_tool_titles_and_retained_live_output_cases() {
     let ctx = transcript_ctx("", 0);
-    for (name, live, call, ending, title, fg) in [
+    for (name, live, call, ending, title, marker_fg, title_fg) in [
         (
             "never_started_completed",
             false,
@@ -1533,6 +1550,7 @@ fn turn_end_tool_titles_and_retained_live_output_cases() {
             TurnEnding::Completed,
             "◇ Bash(run)",
             DEFAULT_THEME.subtle,
+            DEFAULT_THEME.text,
         ),
         (
             "never_started_cut_short",
@@ -1540,6 +1558,7 @@ fn turn_end_tool_titles_and_retained_live_output_cases() {
             "Bash(run)",
             TurnEnding::CutShort,
             "◇ Bash(run)  interrupted",
+            DEFAULT_THEME.danger,
             DEFAULT_THEME.danger,
         ),
         (
@@ -1549,6 +1568,7 @@ fn turn_end_tool_titles_and_retained_live_output_cases() {
             TurnEnding::Completed,
             "◇ Bash(run)  no result",
             DEFAULT_THEME.subtle,
+            DEFAULT_THEME.text,
         ),
         (
             "live_cut_short",
@@ -1556,6 +1576,7 @@ fn turn_end_tool_titles_and_retained_live_output_cases() {
             "Bash(run)",
             TurnEnding::CutShort,
             "◇ Bash(run)  interrupted",
+            DEFAULT_THEME.danger,
             DEFAULT_THEME.danger,
         ),
     ] {
@@ -1587,12 +1608,19 @@ fn turn_end_tool_titles_and_retained_live_output_cases() {
             transcript.render(area, &mut buf, &ctx);
             let rows = rendered_rows(&buf, width, height);
             assert!(
-                !rows.iter().any(|row| row.trim().starts_with("◆ ")),
+                !rows
+                    .iter()
+                    .any(|row| row.trim().starts_with(spinner_frame(ctx.now))),
                 "{name}, width={width}: {rows:?}"
             );
             let y = rows.iter().position(|row| row.trim() == title).unwrap();
             for x in 1..1 + title.chars().count() as u16 {
-                assert_eq!(buf[(x, y as u16)].fg, fg, "{name}, width={width}, x={x}");
+                let expected = if x < 3 { marker_fg } else { title_fg };
+                assert_eq!(
+                    buf[(x, y as u16)].fg,
+                    expected,
+                    "{name}, width={width}, x={x}"
+                );
             }
         }
     }
@@ -1606,12 +1634,16 @@ fn live_calls_keep_start_order_after_middle_call_finishes() {
     }
     assert_eq!(
         render_transcript_rows(&mut transcript),
-        ["◆ z  <1s", "◆ a  <1s", "◆ m  <1s"]
+        [
+            live_title("z  <1s"),
+            live_title("a  <1s"),
+            live_title("m  <1s")
+        ]
     );
     transcript.settle_tool_result("a", "a", &display(""), ToolStatus::Succeeded, 0.0);
     assert_eq!(
         render_transcript_rows(&mut transcript),
-        ["◇ a  <1s", "◆ z  <1s", "◆ m  <1s"]
+        ["◇ a  <1s", &live_title("z  <1s"), &live_title("m  <1s")]
     );
 }
 
@@ -1637,7 +1669,7 @@ fn title_only_completion_seals_once_and_commits_unified_history() {
     assert!(transcript.response_is_empty());
     assert!(render_transcript_rows(&mut transcript)
         .iter()
-        .any(|row| row == "◆ Task(find)  <1s"));
+        .any(|row| row == &live_title("Task(find)  <1s")));
     transcript.push_response("after");
     assert!(transcript.apply_task_event(&corr, &context, &event));
     assert_eq!(transcript.response_accumulator(), "after");
@@ -1651,6 +1683,156 @@ fn title_only_completion_seals_once_and_commits_unified_history() {
     assert_eq!(scout_rows[0], "◇ Task(find)  <1s  0 calls");
     assert!(transcript.apply_task_event(&corr, &context, &event));
     assert_eq!(render_transcript_rows(&mut transcript), rows);
+}
+
+#[test]
+fn background_worker_stays_live_across_turns_until_finished() {
+    for worker_starts_first in [false, true] {
+        let mut transcript = TranscriptWidget::new();
+        transcript.submit_prompt("start".into());
+        let corr = CorrId::new().with_task("1.worker").with_launch("L");
+        let context = EventContext::default();
+        let worker_call = EventKind::ToolOutputChunk {
+            id: "read".into(),
+            name: "Read".into(),
+            call: "Read(file)".into(),
+            text: String::new(),
+        };
+        if worker_starts_first {
+            transcript.apply_task_event(&corr, &context, &worker_call);
+        }
+        transcript.settle_tool_result(
+            "L",
+            "Task(find)",
+            &display("task://job"),
+            ToolStatus::Running,
+            0.0,
+        );
+        if worker_starts_first {
+            assert!(transcript.has_live_call_row());
+        } else {
+            assert!(!transcript.has_live_call_row());
+            transcript.apply_task_event(&corr, &context, &worker_call);
+        }
+        transcript.apply_task_event(
+            &corr,
+            &context,
+            &EventKind::TurnComplete {
+                turn: 1,
+                text: "answer".into(),
+                tool_calls: Vec::new(),
+                stats: None,
+                totals: None,
+                invocation_totals: None,
+            },
+        );
+        transcript.reconcile_tool_calls(&["Task(find)".into()]);
+        transcript.finish_turn(TurnEnding::Completed);
+        transcript.clear_tool_output();
+        transcript.submit_prompt("next".into());
+        assert!(transcript.has_live_call_row());
+        assert!(render_transcript_rows(&mut transcript).contains(&live_title("Task(find)")));
+        let launch_rows = transcript_rows(&transcript);
+        assert_eq!(
+            launch_rows
+                .iter()
+                .filter(|row| row.starts_with("◇ Task(find)"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            launch_rows
+                .iter()
+                .filter(|row| row.contains("task://job"))
+                .count(),
+            1
+        );
+        assert!(!launch_rows.iter().any(|row| row.contains("no result")));
+
+        transcript.apply_task_event(
+            &corr,
+            &context,
+            &EventKind::TaskFinished {
+                outcome: TaskOutcome::Succeeded,
+            },
+        );
+        assert!(!transcript.has_live_call_row());
+        let rows = render_transcript_rows(&mut transcript);
+        assert_eq!(
+            rows.iter()
+                .filter(|row| *row == "◇ Task(find)  1 call")
+                .count(),
+            1
+        );
+        assert_eq!(rows.iter().filter(|row| *row == "answer").count(), 1);
+        assert_eq!(
+            rows.iter().filter(|row| row.contains("task://job")).count(),
+            1
+        );
+        transcript.apply_task_event(&corr, &context, &worker_call);
+        assert_eq!(render_transcript_rows(&mut transcript), rows);
+        assert!(!transcript.has_live_call_row());
+    }
+}
+
+#[test]
+fn background_worker_unsuccessful_outcomes_settle_with_failed_titles() {
+    for (outcome, note, finishes_first) in [
+        (TaskOutcome::Failed, "failed", true),
+        (TaskOutcome::Cancelled, "cancelled", false),
+    ] {
+        let mut transcript = TranscriptWidget::new();
+        let corr = CorrId::new().with_task("1.worker").with_launch("L");
+        let context = EventContext::default();
+        let event = EventKind::TaskFinished { outcome };
+        if finishes_first {
+            transcript.apply_task_event(&corr, &context, &event);
+            assert!(transcript_rows(&transcript).is_empty());
+        }
+        transcript.settle_tool_result(
+            "L",
+            "Task(find)",
+            &display("task://job"),
+            ToolStatus::Running,
+            0.0,
+        );
+        if !finishes_first {
+            transcript.apply_task_event(&corr, &context, &event);
+        }
+        assert!(!transcript.has_live_call_row());
+        let ctx = transcript_ctx("", 0);
+        LiveAreaWidget::finalize(&mut transcript, 60);
+        let height = transcript.desired_height(60, &ctx);
+        let area = Rect::new(0, 0, 60, height);
+        let mut buf = Buffer::empty(area);
+        transcript.render(area, &mut buf, &ctx);
+        let rows = rendered_rows(&buf, 60, height);
+        let title = format!("◇ Task(find)  {note}  0 calls");
+        let y = rows.iter().position(|row| row.trim() == title).unwrap();
+        assert_eq!(rows.iter().filter(|row| row.trim() == title).count(), 1);
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.trim() == "◇ Task(find)  <1s")
+                .count(),
+            1
+        );
+        let launch = rows
+            .iter()
+            .position(|row| row.contains("task://job"))
+            .unwrap();
+        assert_eq!(
+            rows.iter().filter(|row| row.contains("task://job")).count(),
+            1
+        );
+        assert!(launch < y);
+        for x in 1..1 + title.chars().count() as u16 {
+            assert_eq!(buf[(x, y as u16)].fg, DEFAULT_THEME.danger);
+        }
+        let settled = transcript_rows(&transcript);
+        transcript.apply_task_event(&corr, &context, &event);
+        assert_eq!(transcript_rows(&transcript), settled);
+        assert!(!transcript.has_live_call_row());
+    }
 }
 
 #[test]

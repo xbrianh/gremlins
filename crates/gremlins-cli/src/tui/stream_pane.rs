@@ -424,7 +424,7 @@ mod tests {
         assert!(!marker.modifier.contains(Modifier::ITALIC));
         for column in 2..area.width {
             let cell = &buffer[(column, 0)];
-            assert_eq!(cell.fg, DEFAULT_THEME.subtle);
+            assert_eq!(cell.fg, DEFAULT_THEME.text);
             assert!(cell.modifier.contains(Modifier::ITALIC));
         }
     }

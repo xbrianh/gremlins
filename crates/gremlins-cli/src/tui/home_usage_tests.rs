@@ -123,7 +123,7 @@ fn idle_home_saved_usage_does_not_change_the_rendered_frame() {
             .expect("composer draft is visible");
         assert_eq!(composer_row, transcript_row + 1, "{rendered}");
         home.assert_cumulative_accounting();
-        assert!(!home.live.has_active_reasoning());
+        assert!(!home.live.is_animating());
         assert!(!home
             .live
             .target_has_current_turn(&home.app.session_chat_target()));
