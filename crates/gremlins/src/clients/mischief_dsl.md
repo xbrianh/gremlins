@@ -477,7 +477,7 @@ an explicit `model` argument.
 For example, settings can declare:
 
 ```yaml
-default-task-models:
+task-models:
   opus: model://anthropic/claude-opus-5-5
   sonnet: profile/fast-review
 ```

@@ -36,7 +36,7 @@ use super::StaticDefinition;
 /// The message emitted when no layer supplied a default model.
 const MISSING_DEFAULT_MODEL: &str = "gremlin definition is missing a default model — set \
      'model' in Markdown front matter or 'default_model' in expanded JSON, pass --model \
-     on the command line, or set 'default-model' in settings.yaml";
+     on the command line, or set 'model' in settings.yaml";
 
 // ---------------------------------------------------------------------------
 // Public constructors
@@ -207,7 +207,7 @@ fn from_expanded_value(
 
     let raw_stages = stages_from_json(root)?;
 
-    // Capture profile names from raw default-model sources before
+    // Capture profile names from raw model sources before
     // resolution. The effective profile contributes definition task-model defaults.
     let json_default_profile: Option<String> = raw_json_default_model
         .as_ref()
@@ -293,7 +293,7 @@ fn from_expanded_value(
     // If the JSON already contains a `default_task_models` key (from a
     // previously expanded definition), use it directly — values are
     // already resolved.  Otherwise resolve the global
-    // `default-task-models` and effective profile task-models through profiles
+    // settings `task-models` and effective profile task-models through profiles
     // so the expanded output includes only concrete `provider/model[?k=v]` strings.
     let default_task_models = json_default_task_models(root, settings, effective_profile)?;
 
@@ -1068,7 +1068,7 @@ fn json_default_task_models(
                 config::resolve_model_reference(value, settings).map_err(SchemaError::Generic)?;
             validate_task_model_spec(&resolved_value).map_err(|message| {
                 SchemaError::Generic(format!(
-                    "invalid default-task-models entry {key:?} ({resolved_value:?}): {message}"
+                    "invalid settings task-models entry {key:?} ({resolved_value:?}): {message}"
                 ))
             })?;
             resolved.insert(key.clone(), resolved_value);
@@ -1232,7 +1232,7 @@ mod tests {
     // ------------------------------------------------------------------
 
     const PROFILE_SETTINGS: &str = r#"
-default-task-models:
+task-models:
   Scout: openai/global-scout
 model-profiles:
   demo:
@@ -1383,7 +1383,7 @@ model-profiles:
         config_default_model: Option<&str>,
     ) -> (Sandbox, StaticDefinition) {
         let settings_yaml = match config_default_model {
-            Some(model) => format!("{PROFILE_SETTINGS}\ndefault-model: {model}\n"),
+            Some(model) => format!("{PROFILE_SETTINGS}\nmodel: {model}\n"),
             None => PROFILE_SETTINGS.to_owned(),
         };
         let sandbox = Sandbox::with_config(Some(&settings_yaml));
@@ -1595,7 +1595,7 @@ model-profiles:
     fn from_expanded_bytes_does_not_load_settings() {
         // Expanded definitions are already concrete and must deserialize even
         // when settings.yaml is malformed / unavailable.
-        let _sandbox = crate::test_support::Sandbox::with_config(Some("default-model: [\n"));
+        let _sandbox = crate::test_support::Sandbox::with_config(Some("model: [\n"));
 
         let json = r#"{"name": "resume-me", "default_model": "openai/gpt-4", "stages": []}"#;
         let def = StaticDefinition::from_expanded_bytes(json.as_bytes()).unwrap();
@@ -1677,9 +1677,9 @@ model-profiles:
     }
 
     #[test]
-    fn settings_default_task_models_invalid_spec_fails_definition_load() {
+    fn settings_task_models_invalid_spec_fails_definition_load() {
         for spec in ["no-slash", "fake/model"] {
-            let settings = format!("default-task-models:\n  Scout: {spec}\n");
+            let settings = format!("task-models:\n  Scout: {spec}\n");
             let sandbox = Sandbox::with_config(Some(&settings));
             let definition_path = write_definition(
                 &sandbox,
@@ -1691,11 +1691,11 @@ model-profiles:
                 None,
                 &crate::config::Config::load().unwrap(),
             )
-            .expect_err("an invalid settings default-task-models spec must fail the load");
+            .expect_err("an invalid settings task-models spec must fail the load");
             let msg = err.to_string();
             assert!(
-                msg.contains("invalid default-task-models entry"),
-                "error must name the bad default-task-models entry, got: {msg}"
+                msg.contains("invalid settings task-models entry"),
+                "error must name the bad settings task-models entry, got: {msg}"
             );
             assert!(
                 msg.contains("Scout") && msg.contains(spec),

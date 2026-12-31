@@ -419,7 +419,7 @@ impl DefinitionBuilder {
         self
     }
 
-    /// Set the global default-task-models (resolved through profiles).
+    /// Set the settings `task-models` (resolved through profiles).
     pub fn default_task_models(mut self, dtc: Option<IndexMap<String, String>>) -> Self {
         self.default_task_models = dtc;
         self

@@ -50,9 +50,9 @@ mod tests {
     async fn config_shows_effective_project_settings() {
         let sandbox = Sandbox::with_config(Some(
             "paths:\n  work-root: /work/gremlins\n\
-             default-model: profile/simple\n\
-             default-task-models:\n  Scout: chatgpt/global-scout\n  Implement: profile/heavy\n\
-             default-model-by-stage:\n  review-final: chatgpt/final-reviewer\n  plan: profile/talk\n\
+             model: profile/simple\n\
+             task-models:\n  Scout: chatgpt/global-scout\n  Implement: profile/heavy\n\
+             model-by-stage:\n  review-final: chatgpt/final-reviewer\n  plan: profile/talk\n\
              model-profiles:\n\
              \x20\x20talk:\n    model: chatgpt/chat-model\n    task-models:\n      Scout: chatgpt/chat-scout\n\
              \x20\x20simple:\n    model: chatgpt/run-model\n    task-models:\n      Scout: chatgpt/run-scout\n    model-by-stage:\n      review-*: chatgpt/reviewer\n      '*': chatgpt/ignored\n\
@@ -74,7 +74,7 @@ mod tests {
         let expected = format!(
             "# user: {}\n# project: {}\n\
              chat:\n  model: chatgpt/chat-model\n  profile: talk\n  source: tui.json\n  task-models:\n    Scout: chatgpt/chat-scout\n    Implement: chatgpt/heavy\n\
-             runs:\n  model: chatgpt/run-model\n  profile: simple\n  task-models:\n    Scout: chatgpt/run-scout\n    Implement: chatgpt/heavy\n  model-by-stage:\n    review-*: chatgpt/reviewer\n  default-model-by-stage:\n    plan: chatgpt/chat-model\n    review-final: chatgpt/final-reviewer\n\
+             runs:\n  model: chatgpt/run-model\n  profile: simple\n  task-models:\n    Scout: chatgpt/run-scout\n    Implement: chatgpt/heavy\n  model-by-stage:\n    plan: chatgpt/chat-model\n    review-final: chatgpt/final-reviewer\n  profile-model-by-stage:\n    review-*: chatgpt/reviewer\n\
              unselected-profiles:\n- heavy\n\
              skill-overrides:\n  review: name-only\n\
              hooks:\n  pre-tool-use:\n  - command: user-guard\n    tool: Bash\n  - command: project-guard\n  stop:\n  - command: make check\n\

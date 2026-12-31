@@ -69,7 +69,7 @@ struct InspectedRuns {
     #[serde(skip_serializing_if = "IndexMap::is_empty")]
     model_by_stage: IndexMap<String, String>,
     #[serde(skip_serializing_if = "IndexMap::is_empty")]
-    default_model_by_stage: IndexMap<String, String>,
+    profile_model_by_stage: IndexMap<String, String>,
 }
 
 impl InspectedRuns {
@@ -78,7 +78,7 @@ impl InspectedRuns {
             && self.profile.is_none()
             && self.task_models.is_empty()
             && self.model_by_stage.is_empty()
-            && self.default_model_by_stage.is_empty()
+            && self.profile_model_by_stage.is_empty()
     }
 }
 
@@ -140,12 +140,12 @@ impl Config {
             .map_err(ConfigError::Profile)?
             .unwrap_or_default(),
             model_by_stage: inspected_stage_models(
-                &config.profile_exact_stage_models,
-                &config.profile_prefix_stage_models,
-            ),
-            default_model_by_stage: inspected_stage_models(
                 &config.exact_stage_models,
                 &config.prefix_stage_models,
+            ),
+            profile_model_by_stage: inspected_stage_models(
+                &config.profile_exact_stage_models,
+                &config.profile_prefix_stage_models,
             ),
         };
         let unselected_profiles = config

@@ -209,7 +209,7 @@ fn resolve_filepath_source_values_preserves_mixed_inline_text() {
 
 #[tokio::test]
 async fn handle_launch_resolves_relative_filepath_against_project_root() {
-    let sandbox = Sandbox::with_config(Some(r#"{"default-model": "openai/echo"}"#));
+    let sandbox = Sandbox::with_config(Some(r#"{"model": "openai/echo"}"#));
     let project_root = sandbox.path().join("project");
     std::fs::create_dir_all(&project_root).unwrap();
     std::fs::write(project_root.join("plan.md"), "plan").unwrap();
@@ -274,7 +274,7 @@ async fn handle_launch_resolves_relative_filepath_against_project_root() {
 #[tokio::test]
 async fn model_op_show_set_clear_round_trip() {
     let sandbox = Sandbox::with_config(Some(
-        r#"default-model: "openai/default"
+        r#"model: "openai/default"
 tui-model: "openai/tui"
 model-profiles:
   fast:
@@ -287,7 +287,7 @@ model-profiles:
     model: openai/echo
     task-models:
       Scout: profile/missing
-default-task-models:
+task-models:
   Implement: openai/global
   Scout: openai/scout
 "#,
@@ -428,9 +428,9 @@ async fn model_op_overrides_are_isolated_by_project() {
 #[tokio::test]
 async fn model_op_reports_profile_from_winning_settings_layer() {
     for (settings, source) in [
-        ("default-model: profile/fast\n", "default-model"),
+        ("model: profile/fast\n", "model"),
         (
-            "default-model: openai/default\ntui-model: profile/fast\n",
+            "model: openai/default\ntui-model: profile/fast\n",
             "tui-model",
         ),
     ] {

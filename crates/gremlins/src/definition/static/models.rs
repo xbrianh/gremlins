@@ -106,7 +106,7 @@ mod tests {
     use crate::config::Config;
     use crate::test_support::Sandbox;
 
-    const SETTINGS: &str = r#"default-model-by-stage:
+    const SETTINGS: &str = r#"model-by-stage:
   global: openai/global
   plan: openai/global-plan
   plan-*: openai/global-prefix

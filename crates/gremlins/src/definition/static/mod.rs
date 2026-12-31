@@ -55,7 +55,7 @@ pub struct StaticDefinition {
     pub(crate) land: Option<StageSpec>,
     /// Commands to run during `gremlins clean`, before workspace removal.
     pub(crate) clean_cmds: Vec<String>,
-    /// Global `default-task-models` from settings.yaml, resolved through
+    /// Settings `task-models` from settings.yaml, resolved through
     /// profiles at load time. Included in serialized output so child
     /// processes do not depend on the current config.
     pub(crate) default_task_models: Option<IndexMap<String, String>>,

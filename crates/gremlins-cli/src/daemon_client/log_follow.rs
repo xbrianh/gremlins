@@ -894,11 +894,7 @@ mod tests {
         assert!(LogFollow::start("gr-missing", None, Format::Text, None).is_err());
         let root = std::path::PathBuf::from(std::env::var_os("GREMLINS_SANDBOX_ROOT").unwrap());
         fs::create_dir_all(root.join("config")).unwrap();
-        fs::write(
-            root.join("config/settings.yaml"),
-            "default-model: openai/gpt-4\n",
-        )
-        .unwrap();
+        fs::write(root.join("config/settings.yaml"), "model: openai/gpt-4\n").unwrap();
         gremlins::config::clear_global();
         let definition = StaticDefinition::from_expanded_bytes(
             br#"{"default_model":"openai/gpt-4","stages":[{"name":"fail","type":"exec","options":{"cmds":["exit 7"]}}]}"#,

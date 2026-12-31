@@ -337,7 +337,7 @@ async fn project_daemon_settings_fail_before_launch() {
     fs::create_dir(&overlay).unwrap();
     fs::write(
         overlay.join("demo.gremlin.md"),
-        "---\ndefault-model: openai/true\n---\n# work\n```sh\ntrue\n```\n",
+        "---\nmodel: openai/true\n---\n# work\n```sh\ntrue\n```\n",
     )
     .unwrap();
     let settings = overlay.join("settings.yaml");

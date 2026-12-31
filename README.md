@@ -575,11 +575,11 @@ Commit `settings.yaml` beside your gremlin definitions in the project's overlay
 project's runs and chat, layered over `~/.config/gremlins/settings.yaml`.
 Use `/config` in the TUI to show the models chat and runs resolve to, the other
 settings in effect for the current project, and the files read. Under `runs`,
-`model-by-stage` beats `default-model-by-stage`; a definition or `--model` can
+`profile-model-by-stage` beats `model-by-stage`; a definition or `--model` can
 choose other models.
 
-The project file accepts `default-model`, `tui-model`, `default-model-by-stage`,
-`default-task-models`, `model-profiles`, `skill-overrides`, `max-tool-output-bytes`,
+The project file accepts `model`, `tui-model`, `model-by-stage`,
+`task-models`, `model-profiles`, `skill-overrides`, `max-tool-output-bytes`,
 `max-prompt-bytes`, `compaction`, `done-nudge`, `landscape`, `read`, `backoff`, `hooks`, and `scratchpad`.
 Unknown keys are errors. `paths` configures the daemon and is an error in a project file, with
 any value; set it only in the user's `~/.config/gremlins/settings.yaml`.
@@ -587,7 +587,7 @@ any value; set it only in the user's `~/.config/gremlins/settings.yaml`.
 For each setting, precedence is project file, user file, environment variable,
 then built-in default, with these merge rules:
 
-- `default-model-by-stage`, `default-task-models`, and `skill-overrides` merge
+- Settings `model-by-stage`, settings `task-models`, and `skill-overrides` merge
   entry by entry; project entries win.
 - `model-profiles` merge by name. A project profile replaces the entire user
   profile of that name, rather than inheriting its fields. A project can refer
@@ -603,7 +603,7 @@ then built-in default, with these merge rules:
   project key inherits the user value. The two compaction keys are independent
   and both default to `150000`; `0` disables automatic compaction for that scope
   in either settings file.
-- Empty `default-model` and `tui-model` values count as unset, so the user's
+- Empty `model` and `tui-model` values count as unset, so the user's
   value still applies. `paths` always comes from the user file.
 - Pipeline config loading applies a valid `GREMLINS_COMPACTION_THRESHOLD_TOKENS`
   override to the merged pipeline value; pipeline execution retains its stage
@@ -1053,9 +1053,9 @@ Supported providers include `openai`, `chatgpt`, `xai`, `openrouter`, `anthropic
 
 At launch, model precedence is: per-stage model, enclosing composite's explicit
 model, selected default profile's `model-by-stage`, settings
-`default-model-by-stage`, then the definition default. Maps prefer exact matches,
+`model-by-stage`, then the definition default. Maps prefer exact matches,
 then the longest matching prefix. The header's `model` supplies the definition
-default; launch `--model` or settings `default-model` fills it only when absent.
+default; launch `--model` or settings `model` fills it only when absent.
 An agent's task models layer the default task models, then its own
 `task-models`, then its enclosing composites'. Launch writes every agent's final
 model and task models into the run's definition snapshot, and the run reads them
@@ -1065,7 +1065,7 @@ the edited file as a new run.
 
 #### Named Task models
 
-`task-models` and settings `default-task-models` accept built-in kind keys
+Stage `task-models` and settings `task-models` accept built-in kind keys
 `Scout`/`scout` and `Implement`/`implement`, plus nonempty, case-sensitive names.
 A Task call can select a named entry with `model: "fast"`; this is a configured
 name, not a model URI or profile reference. Explicit names take precedence over
@@ -1077,7 +1077,7 @@ are invalid keys, and `Fork` cannot be configured. Fork tasks always inherit
 the parent model and do not accept a `model` selection.
 
 ```yaml
-default-task-models:
+task-models:
   opus: model://anthropic/claude-opus-5-5
   sonnet: profile/fast-review
 ```

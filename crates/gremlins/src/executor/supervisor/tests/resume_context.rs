@@ -61,7 +61,7 @@ pub(super) fn initial_cursor(fixture: &ResumeFixture, name: &str) -> Value {
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn resume_reloads_project_settings_but_keeps_launch_models() {
-    let sandbox = Sandbox::with_config(Some("default-model: openai/true\n"));
+    let sandbox = Sandbox::with_config(Some("model: openai/true\n"));
     let suffix = crate::core::entropy::token_hex(8);
     let specs: Vec<_> = ["first", "second"]
         .into_iter()
@@ -85,7 +85,7 @@ async fn resume_reloads_project_settings_but_keeps_launch_models() {
         fs::create_dir_all(&overlay).unwrap();
         fs::write(
             overlay.join("settings.yaml"),
-            format!("default-model-by-stage:\n  run: {spec}\n"),
+            format!("model-by-stage:\n  run: {spec}\n"),
         )
         .unwrap();
         let path = overlay.join("project.json");
@@ -109,7 +109,7 @@ async fn resume_reloads_project_settings_but_keeps_launch_models() {
     let (id, launch_pin, overlay) = &runs[0];
     fs::write(
         overlay.join("settings.yaml"),
-        format!("default-model-by-stage:\n  run: openai/project-unused-{suffix}\n"),
+        format!("model-by-stage:\n  run: openai/project-unused-{suffix}\n"),
     )
     .unwrap();
     let response = handle_resume(&json!({"id": id, "stage": "run"}), &registry).await;
