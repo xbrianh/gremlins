@@ -1,9 +1,8 @@
 //! Required opens and their logical storage consumers stay with Gremlin.
 
 use super::{discovery, stage_errors};
-use crate::executor::state;
-use crate::executor::state::contracts::{CheckpointWrite, StateStore};
 use crate::test_support::Sandbox;
+use gremlins_state::contracts::{CheckpointWrite, StateStore};
 use serde_json::{Map, Value};
 
 const SEED: &str =
@@ -11,7 +10,7 @@ const SEED: &str =
 
 async fn assert_checkpoint_replaced(
     store: &dyn StateStore,
-    version: &crate::executor::state::contracts::CheckpointVersion,
+    version: &gremlins_state::contracts::CheckpointVersion,
     value: &Map<String, Value>,
 ) {
     assert_eq!(
@@ -99,7 +98,7 @@ async fn record_stage_error_requires_attempt() {
 
 #[tokio::test]
 async fn stage_error_selection_and_strict_read_contracts() {
-    let store: Box<dyn StateStore> = Box::new(state::temporary_store());
+    let store: Box<dyn StateStore> = Box::new(gremlins_state::temporary_store());
     let select = async |attempt: &str| {
         let predecessor = store.read_checkpoint().await.unwrap().version().clone();
         assert_checkpoint_replaced(
@@ -160,7 +159,9 @@ async fn stage_error_selection_and_strict_read_contracts() {
         )
         .await
         .unwrap();
-    state::delete_checkpoint(store.as_ref()).await.unwrap();
+    gremlins_state::delete_checkpoint(store.as_ref())
+        .await
+        .unwrap();
     assert_eq!(
         stage_errors::read(store.as_ref(), "old")
             .await
@@ -179,10 +180,10 @@ async fn stage_error_selection_and_strict_read_contracts() {
 #[tokio::test]
 async fn bail_record_storage_failure_fails_the_run() {
     use crate::builders::agent::AgentBuilder;
-    use crate::executor::state::StoredObject;
     use crate::executor::test_harness::GremlinBuilder;
     use crate::executor::RunError;
     use crate::model_uri::ModelURI;
+    use gremlins_state::StoredObject;
     use std::sync::Arc;
 
     let model = ModelURI::parse("openai/obstructed-bail-record").unwrap();
@@ -225,8 +226,8 @@ async fn bail_record_storage_failure_fails_the_run() {
             .decode_object()
             .unwrap();
         let attempt = checkpoint["attempt"].as_str().unwrap();
-        let obstruction = state::obstruct(
-            &state::RawAttempt::new(crate::config::state_root(), &key),
+        let obstruction = gremlins_state::obstruct(
+            &gremlins_state::RawAttempt::new(crate::config::state_root(), &key),
             StoredObject::Blob(&stage_errors::name(attempt)),
         );
         release.send(()).unwrap();

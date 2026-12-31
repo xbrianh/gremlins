@@ -1,10 +1,9 @@
 use super::*;
 use crate::executor::gremlin::history;
 use crate::executor::gremlin::GremlinView;
-use crate::executor::state;
-use crate::executor::state::contracts::StateStore;
 use crate::executor::store_fixtures::QueryDiskEvidence;
 use crate::test_support::Sandbox;
+use gremlins_state::contracts::StateStore;
 use serde_json::json;
 
 async fn create(id: &str, extra: Value) -> (Box<dyn StateStore>, QueryDiskEvidence) {
@@ -67,7 +66,7 @@ async fn active_invocations_skip_malformed_entries_and_sort_read_only_after_reop
                 .replace_checkpoint(snapshot.version().clone(), bytes.to_vec())
                 .await
                 .expect("replace fixture checkpoint"),
-            crate::executor::state::contracts::CheckpointWrite::Applied,
+            gremlins_state::contracts::CheckpointWrite::Applied,
         );
     }
     assert!(gremlin.active_invocations().await.unwrap().is_empty());
@@ -200,7 +199,7 @@ async fn status_view_is_typed_and_preserves_output_keys() {
                 .replace_checkpoint(snapshot.version().clone(), bytes.to_vec())
                 .await
                 .expect("replace fixture checkpoint"),
-            crate::executor::state::contracts::CheckpointWrite::Applied,
+            gremlins_state::contracts::CheckpointWrite::Applied,
         );
     }
     evidence.write_finished(crate::executor::gremlin::FINISHED);
@@ -418,9 +417,9 @@ async fn listings_keep_healthy_status_when_another_checkpoint_is_unreadable() {
     create("gr-healthy", json!({})).await;
     create("gr-unreadable", json!({})).await;
     let key = super::super::discovery::fixture_attempt_key("gr-unreadable").await;
-    let _obstruction = state::obstruct(
-        &state::RawAttempt::new(crate::config::state_root(), &key),
-        state::StoredObject::Checkpoint,
+    let _obstruction = gremlins_state::obstruct(
+        &gremlins_state::RawAttempt::new(crate::config::state_root(), &key),
+        gremlins_state::StoredObject::Checkpoint,
     );
 
     let runs = list_runs().await.unwrap();

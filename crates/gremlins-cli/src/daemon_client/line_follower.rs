@@ -1,9 +1,6 @@
 use std::{future::Future, io, ops::Range};
 
-use gremlins::{
-    executor::state::contracts::{StateError, StreamChunk},
-    StreamReader,
-};
+use gremlins_state::contracts::{StateError, StreamChunk, StreamReader};
 
 pub(crate) trait RangeSource {
     fn chunk(&mut self, range: Range<u64>) -> impl Future<Output = io::Result<StreamChunk>> + Send;

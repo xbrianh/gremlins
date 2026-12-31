@@ -5,8 +5,8 @@ use std::io::{Error as IoError, ErrorKind};
 use std::path::{Component, Path, PathBuf};
 
 use super::gremlin::{decode_artifact_content, ArtifactReader};
-use super::state::contracts::{ArtifactRead, MissingArtifact, StateError};
-use crate::executor::state::Uri;
+use gremlins_state::contracts::{ArtifactRead, MissingArtifact, StateError};
+use gremlins_state::Uri;
 
 #[derive(Debug)]
 pub(super) struct Checkout {

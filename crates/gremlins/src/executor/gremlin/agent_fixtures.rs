@@ -8,9 +8,9 @@ use serde_json::{json, Value};
 
 use super::Gremlin;
 use crate::executor::chat_conversation::conversation_to_json;
-use crate::executor::state::contracts::CheckpointWrite;
-use crate::executor::state::Uri;
 use crate::executor::RunError;
+use gremlins_state::contracts::CheckpointWrite;
+use gremlins_state::Uri;
 
 enum AgentArrangement<'a> {
     Chat,
@@ -154,7 +154,7 @@ impl Gremlin {
                 checkpoint.get("id").and_then(Value::as_str),
                 Some(id.as_str())
             );
-            use crate::executor::state::contracts::ArtifactRead;
+            use gremlins_state::contracts::ArtifactRead;
             let saved = ArtifactRead::content(
                 &crate::executor::gremlin::ArtifactReader::new(store.as_ref()),
                 &crate::executor::chat_conversation::conversation_uri(1),

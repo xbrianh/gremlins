@@ -8,8 +8,8 @@ use super::str_field;
 use super::{inherit, validate_gremlin_id, Gremlin, GremlinId, RewindSeed, WorkDir};
 use crate::config;
 use crate::definition::GremlinDefinition;
-use crate::executor::state::contracts::{CheckpointWrite, StateStore};
 use crate::executor::RunError;
+use gremlins_state::contracts::{CheckpointWrite, StateError, StateStore};
 
 impl Gremlin {
     /// Compute the complete child model scope before fork commands can run.
@@ -333,9 +333,7 @@ impl Gremlin {
         .map_err(|error| RunError::Message(error.to_string()))?;
         let existing = match forked_store.read_checkpoint().await {
             Ok(snapshot) => Some(snapshot),
-            Err(super::StateError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-                None
-            }
+            Err(StateError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(failed(&error).into()),
         };
         if let Some(existing) = existing {

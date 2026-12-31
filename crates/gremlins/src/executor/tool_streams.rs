@@ -3,7 +3,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use crate::executor::state::contracts::{StateError, StateStore, StreamChunk, StreamWriter};
+use gremlins_state::contracts::{StateError, StateStore, StreamChunk, StreamWriter};
 
 /// Retains only command-stream authority on the originally selected backing.
 #[derive(Clone)]
@@ -41,7 +41,7 @@ fn tool_stream_name(id: &[u8; 16]) -> String {
 
 #[cfg(test)]
 pub(crate) fn temporary_tool_streams() -> ToolStreams {
-    ToolStreams::new(crate::executor::state::shared_temporary_store())
+    ToolStreams::new(gremlins_state::shared_temporary_store())
 }
 
 #[cfg(test)]
@@ -53,7 +53,7 @@ pub(crate) struct ProcessStreamFixture {
 impl ProcessStreamFixture {
     pub(crate) fn new(owner: &tempfile::TempDir) -> Self {
         Self {
-            store: crate::executor::state::shared_store_from_path(
+            store: gremlins_state::shared_store_from_path(
                 owner.path().to_path_buf(),
                 Some(Default::default()),
             ),
@@ -92,7 +92,7 @@ pub(crate) fn running_bash_tool_streams(owner: &tempfile::TempDir) -> ToolStream
 
 #[cfg(test)]
 fn nested_tool_streams(owner: &tempfile::TempDir, name: &str) -> ToolStreams {
-    ToolStreams::new(crate::executor::state::shared_store_from_path(
+    ToolStreams::new(gremlins_state::shared_store_from_path(
         owner.path().join(name),
         None,
     ))

@@ -15,9 +15,9 @@ use std::path::Path;
 use crate::core::proc::run_logged_commands;
 use crate::core::text::truncate_tail;
 use crate::executor::gremlin::Gremlin;
-use crate::executor::state::contracts::StreamWriter;
 use crate::executor::RunError;
 use crate::schemas::bootstrap::substitute_bootstrap_vars;
+use gremlins_state::contracts::StreamWriter;
 
 // ---------------------------------------------------------------------------
 // Shell runner

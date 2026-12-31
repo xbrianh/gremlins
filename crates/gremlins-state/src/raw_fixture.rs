@@ -7,12 +7,12 @@ use std::{
 };
 
 #[derive(Clone)]
-pub(crate) struct RawAttempt {
+pub struct RawAttempt {
     directory: PathBuf,
 }
 
 impl RawAttempt {
-    pub(crate) fn new(root: impl AsRef<Path>, key: &str) -> Self {
+    pub fn new(root: impl AsRef<Path>, key: &str) -> Self {
         validate_namespace_key(key).expect("valid raw fixture key");
         Self {
             directory: std::path::absolute(root.as_ref().join(key))
@@ -20,63 +20,63 @@ impl RawAttempt {
         }
     }
 
-    pub(crate) fn create(&self) {
+    pub fn create(&self) {
         fs::create_dir_all(self.directory.parent().expect("fixture root"))
             .expect("ensure fixture root");
         fs::create_dir(&self.directory).expect("create fixture directory");
     }
 
-    pub(crate) fn ensure(&self) {
+    pub fn ensure(&self) {
         fs::create_dir_all(&self.directory).expect("ensure fixture directory");
     }
 
-    pub(crate) fn write_checkpoint(&self, bytes: &[u8]) {
+    pub fn write_checkpoint(&self, bytes: &[u8]) {
         self.write_blob(CHECKPOINT, bytes);
     }
 
-    pub(crate) fn write_checkpoint_map(&self, checkpoint: &Map<String, Value>) {
+    pub fn write_checkpoint_map(&self, checkpoint: &Map<String, Value>) {
         super::durable::write_state(&self.directory, checkpoint)
             .expect("write locked fixture checkpoint");
     }
 
-    pub(crate) fn read_checkpoint(&self) -> Vec<u8> {
+    pub fn read_checkpoint(&self) -> Vec<u8> {
         fs::read(self.directory.join(CHECKPOINT)).expect("read fixture checkpoint")
     }
 
-    pub(crate) fn read_checkpoint_string(&self) -> io::Result<String> {
+    pub fn read_checkpoint_string(&self) -> io::Result<String> {
         self.read_blob_string(CHECKPOINT)
     }
 
-    pub(crate) fn write_blob(&self, name: &str, bytes: &[u8]) {
+    pub fn write_blob(&self, name: &str, bytes: &[u8]) {
         fs::write(self.directory.join(name), bytes).expect("write fixture blob");
     }
 
-    pub(crate) fn read_blob_string(&self, name: &str) -> io::Result<String> {
+    pub fn read_blob_string(&self, name: &str) -> io::Result<String> {
         fs::read_to_string(self.directory.join(name))
     }
 
-    pub(crate) fn blob_exists(&self, name: &str) -> bool {
+    pub fn blob_exists(&self, name: &str) -> bool {
         self.directory
             .join(name)
             .try_exists()
             .expect("probe fixture blob")
     }
 
-    pub(crate) fn blob_len(&self, name: &str) -> u64 {
+    pub fn blob_len(&self, name: &str) -> u64 {
         fs::metadata(self.directory.join(name))
             .expect("measure fixture blob")
             .len()
     }
 
-    pub(crate) fn remove_blob(&self, name: &str) {
+    pub fn remove_blob(&self, name: &str) {
         fs::remove_file(self.directory.join(name)).expect("remove fixture blob");
     }
 
-    pub(crate) fn obstruct_blob(&self, name: &str) {
+    pub fn obstruct_blob(&self, name: &str) {
         fs::create_dir(self.directory.join(name)).expect("obstruct fixture blob");
     }
 
-    pub(crate) fn append_blob(&self, name: &str, create: bool) -> impl io::Write + use<> {
+    pub fn append_blob(&self, name: &str, create: bool) -> impl io::Write + use<> {
         fs::OpenOptions::new()
             .create(create)
             .append(true)
@@ -84,19 +84,19 @@ impl RawAttempt {
             .expect("open fixture blob for append")
     }
 
-    #[cfg(test)]
-    pub(crate) fn copy_to(&self, destination: &Self) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn copy_to(&self, destination: &Self) {
         super::durable::copy_dir_sync(existing_directory(self), &destination.directory)
             .expect("copy fixture attempt");
     }
 
-    #[cfg(test)]
-    pub(crate) fn delete_checkpoint(&self) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn delete_checkpoint(&self) {
         self.remove_blob(CHECKPOINT);
     }
 
-    #[cfg(test)]
-    pub(crate) fn assert_empty(&self) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn assert_empty(&self) {
         assert_eq!(
             fs::read_dir(&self.directory)
                 .expect("list fixture directory")
@@ -106,17 +106,17 @@ impl RawAttempt {
         );
     }
 
-    pub(crate) fn remove(&self) {
+    pub fn remove(&self) {
         fs::remove_dir_all(&self.directory).expect("remove fixture directory");
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(super) fn directory(attempt: &RawAttempt) -> &Path {
     &attempt.directory
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(super) fn existing_directory(attempt: &RawAttempt) -> &Path {
     let path = directory(attempt);
     let metadata = fs::metadata(path).expect("read existing fixture attempt directory metadata");
@@ -128,7 +128,7 @@ pub(super) fn existing_directory(attempt: &RawAttempt) -> &Path {
     path
 }
 
-pub(crate) fn list_attempt_keys(root: impl AsRef<Path>) -> Vec<String> {
+pub fn list_attempt_keys(root: impl AsRef<Path>) -> Vec<String> {
     fs::read_dir(root)
         .expect("list fixture entries")
         .filter_map(|entry| {
@@ -144,7 +144,7 @@ pub(crate) fn list_attempt_keys(root: impl AsRef<Path>) -> Vec<String> {
         .collect()
 }
 
-pub(crate) fn reserve_entry(root: impl AsRef<Path>, prefix: &str) -> (String, tempfile::TempDir) {
+pub fn reserve_entry(root: impl AsRef<Path>, prefix: &str) -> (String, tempfile::TempDir) {
     let root = std::path::absolute(root).expect("capture absolute fixture root");
     fs::create_dir_all(&root).expect("ensure fixture reservation root");
     let reservation = tempfile::Builder::new()

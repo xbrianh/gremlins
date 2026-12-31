@@ -8,7 +8,7 @@ use super::{projection, str_field, ACTIVE_INVOCATIONS};
 
 use crate::usage::RunUsage;
 
-use crate::executor::state::contracts::{StateError, StateStore};
+use gremlins_state::contracts::{StateError, StateStore};
 
 mod process;
 

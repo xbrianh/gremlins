@@ -12,7 +12,7 @@ use tokio::sync::mpsc;
 
 use tokio::io::AsyncReadExt;
 
-use crate::executor::state::contracts::{StateError, StreamWriter};
+use gremlins_state::contracts::{StateError, StreamWriter};
 
 #[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
@@ -1243,12 +1243,12 @@ mod tests {
         async fn write(
             &mut self,
             bytes: &[u8],
-        ) -> Result<(), crate::executor::state::contracts::StateError> {
+        ) -> Result<(), gremlins_state::contracts::StateError> {
             self.pending.extend_from_slice(bytes);
             Ok(())
         }
 
-        async fn flush(&mut self) -> Result<(), crate::executor::state::contracts::StateError> {
+        async fn flush(&mut self) -> Result<(), gremlins_state::contracts::StateError> {
             self.batches.push(std::mem::take(&mut self.pending));
             if let Some(gate) = self.gate.take() {
                 gate.send(()).unwrap();
@@ -1257,13 +1257,11 @@ mod tests {
             Ok(())
         }
 
-        async fn sync(&mut self) -> Result<(), crate::executor::state::contracts::StateError> {
+        async fn sync(&mut self) -> Result<(), gremlins_state::contracts::StateError> {
             self.flush().await
         }
 
-        async fn close(
-            self: Box<Self>,
-        ) -> Result<(), crate::executor::state::contracts::StateError> {
+        async fn close(self: Box<Self>) -> Result<(), gremlins_state::contracts::StateError> {
             Ok(())
         }
     }

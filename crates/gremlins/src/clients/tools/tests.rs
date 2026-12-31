@@ -1558,8 +1558,8 @@ async fn compacted_skills_remain_recallable_after_restore() {
         Err(CompactionFailure::NothingToCompact)
     ));
 
-    let store: Box<dyn crate::executor::state::contracts::StateStore + Send + Sync> =
-        Box::new(crate::executor::state::temporary_store());
+    let store: Box<dyn gremlins_state::contracts::StateStore + Send + Sync> =
+        Box::new(gremlins_state::temporary_store());
     persist_chat_conversation_turn_with_context(
         store.as_ref(),
         1,
@@ -1569,21 +1569,16 @@ async fn compacted_skills_remain_recallable_after_restore() {
     )
     .await
     .unwrap();
-    struct ConversationReader<'a>(&'a dyn crate::executor::state::contracts::StateStore);
+    struct ConversationReader<'a>(&'a dyn gremlins_state::contracts::StateStore);
 
     #[async_trait::async_trait]
-    impl crate::executor::state::contracts::ArtifactRead for ConversationReader<'_> {
-        async fn contains(
-            &self,
-            key: &str,
-        ) -> Result<bool, crate::executor::state::contracts::StateError> {
+    impl gremlins_state::contracts::ArtifactRead for ConversationReader<'_> {
+        async fn contains(&self, key: &str) -> Result<bool, gremlins_state::contracts::StateError> {
             Ok(self
                 .0
                 .regular_artifacts(&[key.to_owned()])
                 .await
-                .map_err(|error| {
-                    crate::executor::state::contracts::StateError::Other(error.to_string())
-                })?
+                .map_err(|error| gremlins_state::contracts::StateError::Other(error.to_string()))?
                 .contains(key))
         }
 

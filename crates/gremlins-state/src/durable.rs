@@ -1,16 +1,16 @@
 //! Filesystem discovery, locking, and atomic persistence primitives.
 use super::contracts::StateError;
-#[cfg(any(test, feature = "store-test-support"))]
+#[cfg(any(test, feature = "test-support"))]
 use serde_json::{Map, Value};
 use std::fs::File;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
-/// Flush `file` to stable storage. Unit tests skip the flush: they never
-/// survive a power loss, and a full drive flush per state write dominates
-/// their run time.
+/// Flush `file` to stable storage. Tests and test-support builds skip the
+/// flush: they never survive a power loss, and a full drive flush per state
+/// write dominates their run time.
 pub(crate) fn sync(file: &File) -> std::io::Result<()> {
-    if cfg!(test) {
+    if cfg!(any(test, feature = "test-support")) {
         return Ok(());
     }
     file.sync_all()
@@ -23,7 +23,7 @@ impl Drop for RemoveOnDrop {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ReplaceFault {
     Start,
@@ -34,15 +34,16 @@ pub(super) enum ReplaceFault {
     BeforeDirectorySync,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 thread_local! {
     static REPLACE_PROBE: std::cell::RefCell<Option<ReplaceProbe>> = const { std::cell::RefCell::new(None) };
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 type ReplaceProbe = Box<dyn FnMut(&Path, ReplaceFault) -> Result<(), StateError>>;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
+#[cfg_attr(feature = "test-support", allow(dead_code))]
 pub(super) fn with_replace_probe<T>(probe: ReplaceProbe, operation: impl FnOnce() -> T) -> T {
     struct Restore(Option<ReplaceProbe>);
     impl Drop for Restore {
@@ -54,7 +55,7 @@ pub(super) fn with_replace_probe<T>(probe: ReplaceProbe, operation: impl FnOnce(
     operation()
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 fn replacement_probe(path: &Path, point: ReplaceFault) -> Result<(), StateError> {
     REPLACE_PROBE.with(|probe| match probe.borrow_mut().as_mut() {
         Some(probe) => probe(path, point),
@@ -62,11 +63,12 @@ fn replacement_probe(path: &Path, point: ReplaceFault) -> Result<(), StateError>
     })
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 static REPLACE_FAULTS: std::sync::Mutex<Vec<(PathBuf, ReplaceFault)>> =
     std::sync::Mutex::new(Vec::new());
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
+#[cfg_attr(feature = "test-support", allow(dead_code))]
 pub(super) async fn with_replace_fault<T>(
     root: &Path,
     point: ReplaceFault,
@@ -89,7 +91,7 @@ pub(super) async fn with_replace_fault<T>(
     operation.await
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 fn fault_armed(path: &Path, point: ReplaceFault) -> bool {
     REPLACE_FAULTS
         .lock()
@@ -98,7 +100,7 @@ fn fault_armed(path: &Path, point: ReplaceFault) -> bool {
         .any(|(root, fault)| path.parent() == Some(root.as_path()) && *fault == point)
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 fn replace_fault(path: &Path, point: ReplaceFault) -> Result<(), StateError> {
     if fault_armed(path, point) {
         return Err(StateError::Io(std::io::Error::other(format!(
@@ -148,7 +150,7 @@ pub(super) fn durable_append(
     }
     file.set_len(append.committed_bytes())?;
     file.seek(SeekFrom::Start(append.committed_bytes()))?;
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     if fault_armed(path, ReplaceFault::DuringAppend) {
         file.write_all(&append.suffix()[..append.suffix().len().div_ceil(2)])?;
         replace_fault(path, ReplaceFault::DuringAppend)?;
@@ -156,7 +158,7 @@ pub(super) fn durable_append(
     file.write_all(append.suffix())?;
     sync(&file)?;
     sync(&File::open(path.parent().unwrap())?)?;
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     replace_fault(path, ReplaceFault::AfterAppendDirectorySync)?;
     Ok(())
 }
@@ -195,7 +197,7 @@ fn durable_replace_with_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<(),
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     let (_cleanup, _file) = (|| -> Result<_, StateError> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         replacement_probe(path, ReplaceFault::Start)?;
         let tmp = path.with_file_name(format!(
             "{}{}.tmp",
@@ -210,7 +212,7 @@ fn durable_replace_with_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<(),
         let cleanup = RemoveOnDrop(tmp.clone());
         file.write_all(bytes)?;
         sync(&file)?;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         {
             replacement_probe(path, ReplaceFault::BeforeRename)?;
             replace_fault(path, ReplaceFault::BeforeRename)?;
@@ -220,20 +222,20 @@ fn durable_replace_with_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<(),
     })()
     .map_err(ReplaceError::BeforeRename)?;
     (|| -> Result<(), StateError> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         {
             replacement_probe(path, ReplaceFault::BeforeDirectorySync)?;
             replace_fault(path, ReplaceFault::BeforeDirectorySync)?;
         }
         sync(&File::open(path.parent().unwrap())?)?;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         replacement_probe(path, ReplaceFault::AfterDirectorySync)?;
         Ok(())
     })()
     .map_err(ReplaceError::AfterRename)
 }
 
-#[cfg(any(test, feature = "store-test-support"))]
+#[cfg(any(test, feature = "test-support"))]
 pub(super) fn write_state(state_dir: &Path, data: &Map<String, Value>) -> Result<(), StateError> {
     let sf = state_dir.join("state.json");
     let _lock = acquire_lock(&sf)?;
@@ -255,11 +257,12 @@ pub(super) fn lock_path(sf: &Path) -> PathBuf {
     sf.with_file_name(format!("{name}.lock"))
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 static LOCK_ATTEMPTS: std::sync::Mutex<Vec<(PathBuf, tokio::sync::oneshot::Sender<()>)>> =
     std::sync::Mutex::new(Vec::new());
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
+#[cfg_attr(feature = "test-support", allow(dead_code))]
 pub(super) fn signal_lock_attempt(path: &Path) -> tokio::sync::oneshot::Receiver<()> {
     let (signal, observed) = tokio::sync::oneshot::channel();
     LOCK_ATTEMPTS
@@ -269,7 +272,7 @@ pub(super) fn signal_lock_attempt(path: &Path) -> tokio::sync::oneshot::Receiver
     observed
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 fn notify_lock_attempt(path: &Path) {
     let signal = {
         let mut attempts = LOCK_ATTEMPTS.lock().unwrap();
@@ -288,7 +291,7 @@ pub(super) fn acquire_lock(sf: &Path) -> Result<File, StateError> {
         .create(true)
         .append(true)
         .open(lock_path(sf))?;
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     notify_lock_attempt(sf);
     let rc = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) };
     if rc != 0 {

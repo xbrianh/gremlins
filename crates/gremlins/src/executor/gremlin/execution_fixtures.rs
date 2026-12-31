@@ -2,7 +2,7 @@
 
 use super::super::{projection, strict_checkpoint, Gremlin};
 use crate::definition::StageSpec;
-use crate::executor::state::Uri;
+use gremlins_state::Uri;
 use serde_json::json;
 
 impl Gremlin {

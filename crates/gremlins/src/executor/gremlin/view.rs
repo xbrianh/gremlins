@@ -6,9 +6,8 @@ use super::{
 };
 use crate::definition::StaticDefinition;
 use crate::executor::accounting::AccountingError;
-use crate::executor::state;
-use crate::executor::state::contracts::{ArtifactRead, StateError, StateStore, StreamReader};
 use crate::executor::RunError;
+use gremlins_state::contracts::{ArtifactRead, StateError, StateStore, StreamReader};
 use serde_json::{Map, Value};
 use std::sync::Arc;
 
@@ -92,7 +91,7 @@ impl<S> GremlinView<S> {
         let probe = StreamReader::open(self.store.clone(), crate::executor::run_log::RUN_LOG).await;
         match probe {
             Err(StateError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-                if state::checkpoint_entry_present(self.store.as_ref()).await? {
+                if gremlins_state::checkpoint_entry_present(self.store.as_ref()).await? {
                     Ok(None)
                 } else {
                     Err(StateError::Other("run state no longer exists".into()))
@@ -165,7 +164,7 @@ impl<S> GremlinView<S> {
     /// Read authoritative committed bytes independently of status validity.
     pub(in crate::executor) async fn definition_bytes(
         &self,
-    ) -> Result<Vec<u8>, crate::executor::state::contracts::StateError> {
+    ) -> Result<Vec<u8>, gremlins_state::contracts::StateError> {
         super::snapshot::read(self.store.as_ref()).await
     }
 
@@ -204,7 +203,7 @@ pub(super) async fn persisted_status(
 type OpenedRunState = (
     GremlinId,
     Box<dyn StateStore + Send + Sync>,
-    (state::Namespace, String),
+    (gremlins_state::Namespace, String),
     Map<String, Value>,
 );
 

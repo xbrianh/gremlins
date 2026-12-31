@@ -1,7 +1,7 @@
 //! The executor runtime layer.
 //!
-//! Gremlin alone accesses physical namespaces inside the private ownership module.
-//! [`state::contracts::StateStore`] supplies operations on an exact selected backing.
+//! Gremlin alone selects physical namespaces through `gremlins_state`.
+//! [`gremlins_state::contracts::StateStore`] supplies operations on an exact selected backing.
 //! [`gremlin`] owns logical run and backing-key selection and retains the store.
 //! Callers open, create or delete runs only through [`gremlin::Gremlin`] while
 //! holding that run ID's lock in the run registry; views and projections
@@ -20,7 +20,7 @@ use thiserror::Error;
 
 use self::accounting::AccountingError;
 use crate::clients::backend::ClientError;
-use crate::executor::state::contracts::StateError;
+use gremlins_state::contracts::StateError;
 
 /// Byte-stable classification stored in a stage's bail record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -195,12 +195,7 @@ mod checkout;
 pub mod daemon_log_level;
 pub(crate) mod dsl_done;
 pub mod exec_runner;
-#[path = "."]
-mod ownership {
-    pub mod gremlin;
-    pub mod state;
-}
-pub use ownership::{gremlin, state};
+pub mod gremlin;
 pub(crate) mod model_resolution;
 mod outputs;
 pub mod parallel;

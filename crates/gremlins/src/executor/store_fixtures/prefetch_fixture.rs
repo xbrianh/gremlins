@@ -1,5 +1,5 @@
 //! Fixed Chat prefetch placement; record contents are owned by the public bridge.
-use crate::executor::state::RawAttempt;
+use gremlins_state::RawAttempt;
 
 fn entry(id: &str, n: u32) -> RawAttempt {
     super::numbered_attempt(crate::config::state_root(), id, n)

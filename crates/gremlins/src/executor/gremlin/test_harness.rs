@@ -1,18 +1,13 @@
 //! Shared seeded executor fixtures.
 use super::{validate_gremlin_id, Gremlin, RuntimeConfig, WorkDir};
-use crate::executor::{
-    state::{
-        self,
-        contracts::{CheckpointWrite, StateError, StateStore},
-    },
-    supervisor::run_registry::RunRegistry,
-};
+use crate::executor::supervisor::run_registry::RunRegistry;
 use crate::{
     definition::{GremlinDefinition, StageSpec, StaticDefinition},
     model_uri::ModelURI,
     schemas::bootstrap::Bootstrap,
     test_support::Sandbox,
 };
+use gremlins_state::contracts::{CheckpointWrite, StateError, StateStore};
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
 
 use crate::test_support::Subscription;
@@ -100,7 +95,7 @@ impl GremlinBuilder {
         self,
         workdir: &tempfile::TempDir,
     ) -> (Gremlin, Arc<dyn StateStore + Send + Sync>) {
-        let store = state::temporary_store();
+        let store = gremlins_state::temporary_store();
         let gremlin = self.assemble(
             Box::new(store.clone()),
             None,
@@ -130,7 +125,7 @@ impl GremlinBuilder {
             .unwrap();
         let (selected, location) = super::discovery::required_location(&self.id).await.unwrap();
         let evidence = BoundaryEvidence {
-            obstruction: super::obstruct(&self.id, state::StoredObject::Checkpoint).await,
+            obstruction: super::obstruct(&self.id, gremlins_state::StoredObject::Checkpoint).await,
             store,
         };
         let worker = self.assemble(
@@ -147,7 +142,7 @@ impl GremlinBuilder {
         self,
         (state, location): (
             Box<dyn StateStore + Send + Sync>,
-            (state::Namespace, String),
+            (gremlins_state::Namespace, String),
         ),
         workdir: Option<WorkDir>,
     ) -> Gremlin {
@@ -210,7 +205,7 @@ impl GremlinBuilder {
     fn assemble(
         mut self,
         state: Box<dyn StateStore + Send + Sync>,
-        location: Option<(state::Namespace, String)>,
+        location: Option<(gremlins_state::Namespace, String)>,
         workdir: Option<WorkDir>,
         project_root: PathBuf,
         runtime_config: RuntimeConfig,
@@ -271,7 +266,7 @@ pub(in crate::executor) struct LargeLimits<'a> {
 }
 pub(in crate::executor) async fn prepare_large_limits(sandbox: &Sandbox) -> LargeLimits<'_> {
     let initial = serde_json::json!({"id": "gr-large-limits", "attempt": "test-0001"});
-    let store = state::temporary_store();
+    let store = gremlins_state::temporary_store();
     let empty = store.read_checkpoint().await.unwrap();
     store
         .replace_checkpoint(
@@ -299,7 +294,7 @@ impl LargeLimits<'_> {
 
 pub(in crate::executor) struct BoundaryEvidence {
     store: Arc<dyn StateStore>,
-    obstruction: state::Obstruction,
+    obstruction: gremlins_state::Obstruction,
 }
 impl BoundaryEvidence {
     pub(in crate::executor) async fn checkpoint_text(self) -> String {

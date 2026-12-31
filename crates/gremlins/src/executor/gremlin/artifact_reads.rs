@@ -1,6 +1,6 @@
 //! Published artifact selection on one retained backing.
 
-use crate::executor::state::contracts::{ArtifactRead, MissingArtifact, StateError, StateStore};
+use gremlins_state::contracts::{ArtifactRead, MissingArtifact, StateError, StateStore};
 use serde_json::{Map, Value};
 use std::collections::{BTreeSet, HashSet};
 use std::path::Path;

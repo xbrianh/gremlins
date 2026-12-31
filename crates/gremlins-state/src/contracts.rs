@@ -1,11 +1,12 @@
 //! Storage contracts shared by executor state backends.
 
 mod writers;
-pub(in crate::executor::ownership::state) use writers::check_writer;
-#[cfg(test)]
-pub(in crate::executor::ownership::state) use writers::live_test_lease;
-pub(in crate::executor) use writers::storage_work_scope;
-pub(in crate::executor::ownership::state) use writers::{BlockingWriters, WriterLease};
+pub(crate) use writers::check_writer;
+#[cfg(any(test, feature = "test-support"))]
+#[cfg_attr(feature = "test-support", allow(unused_imports))]
+pub(crate) use writers::live_test_lease;
+pub use writers::storage_work_scope;
+pub(crate) use writers::{BlockingWriters, WriterLease};
 
 use std::collections::HashSet;
 use std::fmt::Debug;
@@ -15,10 +16,10 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value};
 
-use crate::executor::state::Uri;
+use crate::Uri;
 
 /// The history stream appended only through checkpoint publication.
-pub(in crate::executor) const HISTORY_STREAM: &str = "progress-history.jsonl";
+pub const HISTORY_STREAM: &str = "progress-history.jsonl";
 
 // ---------------------------------------------------------------------------
 // Error types
@@ -57,7 +58,7 @@ pub struct CheckpointSnapshot {
 impl CheckpointSnapshot {
     /// Build a coherent snapshot from bytes observed by a backend.
     /// The matching precondition is derived internally from the same immutable bytes.
-    pub(in crate::executor::ownership::state) fn from_bytes(bytes: impl Into<Arc<[u8]>>) -> Self {
+    pub(crate) fn from_bytes(bytes: impl Into<Arc<[u8]>>) -> Self {
         Self {
             version: CheckpointVersion(bytes.into()),
         }
@@ -71,7 +72,7 @@ impl CheckpointSnapshot {
         &self.version
     }
 
-    pub(in crate::executor) fn decode_object(&self) -> Result<Map<String, Value>, StateError> {
+    pub fn decode_object(&self) -> Result<Map<String, Value>, StateError> {
         Ok(serde_json::from_slice(self.bytes())?)
     }
 }
@@ -83,7 +84,7 @@ impl CheckpointSnapshot {
 pub struct CheckpointVersion(Arc<[u8]>);
 
 impl CheckpointVersion {
-    pub fn matches(&self, bytes: &[u8]) -> bool {
+    pub(crate) fn matches(&self, bytes: &[u8]) -> bool {
         self.0.as_ref() == bytes
     }
 }
@@ -96,18 +97,18 @@ pub struct CheckpointReplacement {
 }
 
 impl CheckpointReplacement {
-    pub(in crate::executor) fn new(name: impl Into<String>, bytes: Vec<u8>) -> Self {
+    pub fn new(name: impl Into<String>, bytes: Vec<u8>) -> Self {
         Self {
             name: name.into(),
             bytes: Arc::new(bytes),
         }
     }
 
-    pub fn name(&self) -> &str {
+    pub(crate) fn name(&self) -> &str {
         &self.name
     }
 
-    pub fn bytes(&self) -> &[u8] {
+    pub(crate) fn bytes(&self) -> &[u8] {
         &self.bytes
     }
 }
@@ -144,7 +145,7 @@ pub struct CheckpointAppend {
 }
 
 impl CheckpointAppend {
-    pub(in crate::executor) fn new(committed_bytes: u64, suffix: Vec<u8>) -> Self {
+    pub fn new(committed_bytes: u64, suffix: Vec<u8>) -> Self {
         assert!(
             !suffix.is_empty(),
             "checkpoint append suffix must be nonempty"
@@ -212,10 +213,10 @@ impl StreamReader {
 }
 
 /// The size of a stream part, in bytes (1 MiB).
-pub const STREAM_PART_SIZE: usize = 1024 * 1024;
+pub(crate) const STREAM_PART_SIZE: usize = 1024 * 1024;
 
 /// A stream only grows and has one writer at a time. `write` may buffer, but
-/// once a writer holds at least a part of unflushed bytes, `write` flushes them
+/// once a writer holds at least 1 MiB of unflushed bytes, `write` flushes them
 /// before it returns, as `flush` would. Flushing early only makes bytes visible
 /// sooner. `flush` returns once all bytes written so far are visible to readers. `close`
 /// flushes, then gives up the stream. `sync` flushes and makes all prior bytes

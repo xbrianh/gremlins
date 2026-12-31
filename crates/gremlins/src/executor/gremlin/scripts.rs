@@ -4,8 +4,8 @@ use std::sync::Arc;
 use super::Gremlin;
 use crate::config;
 use crate::definition::StaticDefinition;
-use crate::executor::state::contracts::{StateError, StateStore};
 use crate::executor::RunError;
+use gremlins_state::contracts::{StateError, StateStore};
 
 const SAVED_PREFIX: &str = "bin/";
 

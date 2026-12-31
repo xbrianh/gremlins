@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 type Flush = Pin<Box<dyn Future<Output = Result<(), StateError>> + Send>>;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 struct WriteHook {
     entered: tokio::sync::oneshot::Sender<()>,
     release: std::sync::mpsc::Receiver<()>,
@@ -34,9 +34,9 @@ pub(super) struct AppendWriter {
     root: PathBuf,
     directory_synced: bool,
     owner: Option<Arc<tempfile::TempDir>>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     hook: Option<WriteHook>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     close_observation: Option<super::probe::CloseObservation>,
 }
 
@@ -64,17 +64,17 @@ impl AppendWriter {
             flushing: None,
             poisoned: false,
             directory: path.parent().unwrap().to_path_buf(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             close_observation: None,
             root,
             directory_synced: false,
             owner: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             hook: None,
         })
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) fn with_close_observation(
         mut self,
         observation: Option<super::probe::CloseObservation>,
@@ -131,7 +131,7 @@ impl StreamWriter for AppendWriter {
             let file = self.file.clone();
             let writers = self.writers.clone();
             let owner = self.owner.clone();
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             let hook = self.hook.take();
             self.flushing = Some(Box::pin(async move {
                 writers
@@ -140,7 +140,7 @@ impl StreamWriter for AppendWriter {
                         let result = (|| {
                             check_writer(lease)?;
                             let mut file = &file.0;
-                            #[cfg(test)]
+                            #[cfg(any(test, feature = "test-support"))]
                             if let Some(hook) = hook {
                                 file.write_all(&bytes[..1])?;
                                 let _ = hook.entered.send(());
@@ -149,7 +149,7 @@ impl StreamWriter for AppendWriter {
                             } else {
                                 file.write_all(&bytes)?;
                             }
-                            #[cfg(not(test))]
+                            #[cfg(not(any(test, feature = "test-support")))]
                             file.write_all(&bytes)?;
                             file.flush()?;
                             Ok(())
@@ -202,11 +202,11 @@ impl StreamWriter for AppendWriter {
     }
 
     async fn close(mut self: Box<Self>) -> Result<(), StateError> {
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-support")))]
         {
             self.flush().await
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         {
             let observation = self.close_observation.take();
             if let Some(observation) = &observation {
@@ -244,7 +244,7 @@ fn read_file(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::executor::state::{contracts::StateStore, FileSystemStateStore};
+    use crate::{contracts::StateStore, FileSystemStateStore};
 
     #[tokio::test]
     async fn dropped_writer_unlocks_while_fork_child_holds_descriptor() {

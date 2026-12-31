@@ -1,12 +1,12 @@
 //! Test-only obstruction of one stored object of a run's selected backing.
 use super::artifacts::{artifact_dir_in, artifact_path_in};
 use super::contracts::StateError;
-use crate::executor::state::Uri;
+use crate::Uri;
 use std::path::PathBuf;
 
 /// A stored object a test can obstruct.
 #[derive(Clone, Copy, Debug)]
-pub(in crate::executor) enum StoredObject<'a> {
+pub enum StoredObject<'a> {
     Checkpoint,
     Blob(&'a str),
     /// Fail presence probes, rather than atomic replacement writes.
@@ -16,7 +16,7 @@ pub(in crate::executor) enum StoredObject<'a> {
 
 /// Obstructs the selected access until dropped, then restores the object
 /// exactly as it was.
-pub(in crate::executor) struct Obstruction {
+pub struct Obstruction {
     path: PathBuf,
     saved: Option<Vec<u8>>,
 }
@@ -33,10 +33,7 @@ impl Drop for Obstruction {
 
 /// Obstruct `object` of `attempt` until the guard drops. The
 /// backend chooses how; callers name only the attempt and the object.
-pub(in crate::executor) fn obstruct(
-    attempt: &super::RawAttempt,
-    object: StoredObject<'_>,
-) -> Obstruction {
+pub fn obstruct(attempt: &super::RawAttempt, object: StoredObject<'_>) -> Obstruction {
     let path = object_path(attempt, object).unwrap();
     let mut missing = path.clone();
     while !missing.parent().unwrap().try_exists().unwrap() {
@@ -68,7 +65,7 @@ pub(in crate::executor) fn obstruct(
 /// Fail every checkpoint write of `attempt`, while reads still succeed,
 /// until the guard drops. Tolerates the run
 /// being removed meanwhile.
-pub(in crate::executor) fn block_checkpoint_writes(attempt: &super::RawAttempt) -> impl Drop {
+pub fn block_checkpoint_writes(attempt: &super::RawAttempt) -> impl Drop {
     struct Blocked(PathBuf);
     impl Drop for Blocked {
         fn drop(&mut self) {

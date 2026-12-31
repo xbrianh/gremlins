@@ -94,7 +94,7 @@ impl Gremlin {
 /// the summary request; its correlation supplies the accounting stage.
 fn register_compaction_route(
     gremlin: &mut crate::executor::gremlin::Gremlin,
-) -> Result<CorrId, crate::executor::state::contracts::StateError> {
+) -> Result<CorrId, gremlins_state::contracts::StateError> {
     let stage_run_id = uuid::Uuid::new_v4().to_string();
     gremlin.ensure_accounting()?;
     Ok(CorrId::new()
@@ -289,7 +289,6 @@ mod tests {
     async fn manual_compaction_preserves_turns_when_history_is_unreadable() {
         use crate::executor::chat_conversation::conversation_uri;
         use crate::executor::gremlin::obstruct;
-        use crate::executor::state;
 
         let (_sandbox, mut gremlin) = crate::executor::test_harness::GremlinBuilder::new([])
             .random_id()
@@ -300,7 +299,11 @@ mod tests {
         let first = gremlin.saved_chat_conversation(1).await;
         let second = gremlin.saved_chat_conversation(2).await;
 
-        let obstruction = obstruct(gremlin.id().as_str(), state::StoredObject::Checkpoint).await;
+        let obstruction = obstruct(
+            gremlin.id().as_str(),
+            gremlins_state::StoredObject::Checkpoint,
+        )
+        .await;
         let error = gremlin
             .compact_chat(CompactionState::default(), "test system")
             .await

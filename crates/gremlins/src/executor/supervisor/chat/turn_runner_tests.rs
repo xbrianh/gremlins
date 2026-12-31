@@ -1332,12 +1332,12 @@ async fn cancelled_turn_discard_failure_emits_failed_terminal() {
     use super::{CancelToken, TurnRunner, TurnRunnerCfg};
     use crate::executor::gremlin::{obstruct, Gremlin};
     use crate::executor::stage_boundary::StageInvocation;
-    use crate::executor::state::StoredObject;
     use crate::executor::supervisor::{
         chat::CurrentTurn,
         run_registry::RunRegistry,
         session_task::{spawn_session_task, CancelMode, TurnCancellation},
     };
+    use gremlins_state::StoredObject;
     use tokio::sync::watch;
 
     struct CancelBackend;
@@ -1441,7 +1441,7 @@ async fn cancelled_turn_discard_failure_emits_failed_terminal() {
     let obstructed_id = id.clone();
     runner.before_accounting_flush = Some(Box::new(move || {
         Box::pin(async move {
-            let uri = crate::executor::state::Uri::parse(
+            let uri = gremlins_state::Uri::parse(
                 &crate::executor::chat_conversation::conversation_uri(1),
             )
             .unwrap();
@@ -1492,10 +1492,10 @@ async fn accounting_failure_after_done_keeps_completed_turn() {
     use super::{CancelToken, TurnRunner, TurnRunnerCfg};
     use crate::executor::gremlin::{obstruct, Gremlin};
     use crate::executor::stage_boundary::StageInvocation;
-    use crate::executor::state::StoredObject;
     use crate::executor::supervisor::{
         run_registry::RunRegistry, session_task::spawn_session_task,
     };
+    use gremlins_state::StoredObject;
     use tokio::sync::watch;
 
     let sandbox = crate::test_support::Sandbox::new();

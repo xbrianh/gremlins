@@ -6,17 +6,17 @@ use crate::executor::accounting::{AccountingCollector, UsageRecord};
 use crate::executor::accounting::{USAGE_CHECKPOINT, USAGE_ROWS};
 use crate::executor::gremlin::obstruct;
 use crate::executor::run_log::{RunLog, RUN_LOG};
-use crate::executor::state::contracts::{CheckpointWrite, StateStore};
-use crate::executor::state::{Obstruction, StoredObject};
 use crate::executor::test_harness::GremlinBuilder;
 use crate::test_support::Sandbox;
+use gremlins_state::contracts::{CheckpointWrite, StateStore};
+use gremlins_state::{Obstruction, StoredObject};
 use serde_json::{json, Value};
 use std::rc::Rc;
 use std::sync::Arc;
 
 async fn log_bytes(
     store: &dyn StateStore,
-) -> Result<Vec<u8>, crate::executor::state::contracts::StateError> {
+) -> Result<Vec<u8>, gremlins_state::contracts::StateError> {
     Ok(store.read_stream(RUN_LOG, 0..u64::MAX).await?.bytes)
 }
 
@@ -49,8 +49,7 @@ pub(crate) fn accounting_run() -> (
     Arc<AccountingCollector>,
 ) {
     let run = uuid::Uuid::new_v4().to_string();
-    let store: Arc<dyn StateStore + Send + Sync> =
-        Arc::new(crate::executor::state::temporary_store());
+    let store: Arc<dyn StateStore + Send + Sync> = Arc::new(gremlins_state::temporary_store());
     let collector = AccountingCollector::start(
         &run,
         store.clone(),
@@ -348,7 +347,7 @@ impl LedgerFixture {
     }
 
     async fn replace_summary(&self, mut initial: Value) {
-        use crate::executor::state::contracts::CheckpointWrite;
+        use gremlins_state::contracts::CheckpointWrite;
         let checkpoint = self.writer.read_checkpoint().await.unwrap();
         let raw = checkpoint.decode_object().unwrap();
         assert_eq!(
@@ -527,28 +526,24 @@ impl SeededLedger {
         self.store.read_checkpoint().await.unwrap().bytes().to_vec()
     }
 
-    pub(crate) async fn log(
-        &self,
-    ) -> Result<Vec<u8>, crate::executor::state::contracts::StateError> {
+    pub(crate) async fn log(&self) -> Result<Vec<u8>, gremlins_state::contracts::StateError> {
         log_bytes(self.store()).await
     }
 
-    pub(crate) async fn journal(
-        &self,
-    ) -> Result<Vec<u8>, crate::executor::state::contracts::StateError> {
+    pub(crate) async fn journal(&self) -> Result<Vec<u8>, gremlins_state::contracts::StateError> {
         self.store().read_blob(USAGE_CHECKPOINT).await
     }
 
     pub(crate) async fn rows_bytes(
         &self,
-    ) -> Result<Vec<u8>, crate::executor::state::contracts::StateError> {
+    ) -> Result<Vec<u8>, gremlins_state::contracts::StateError> {
         self.store().read_blob(USAGE_ROWS).await
     }
 
     pub(crate) async fn overwrite_log(
         &self,
         bytes: &[u8],
-    ) -> Result<(), crate::executor::state::contracts::StateError> {
+    ) -> Result<(), gremlins_state::contracts::StateError> {
         self.store().delete_blob(RUN_LOG).await?;
         self.store()
             .publish_blob_if_absent(RUN_LOG, bytes.to_vec())
@@ -566,7 +561,7 @@ impl SeededLedger {
     pub(crate) async fn overwrite_journal(
         &self,
         bytes: &[u8],
-    ) -> Result<(), crate::executor::state::contracts::StateError> {
+    ) -> Result<(), gremlins_state::contracts::StateError> {
         self.store().delete_blob(USAGE_CHECKPOINT).await?;
         self.store()
             .publish_blob_if_absent(USAGE_CHECKPOINT, bytes.to_vec())
@@ -580,16 +575,16 @@ impl SeededLedger {
 
     #[must_use]
     pub(in crate::executor) fn block_rows(&self) -> Obstruction {
-        crate::executor::state::obstruct(
-            &crate::executor::state::RawAttempt::new(crate::config::state_root(), &self.key),
+        gremlins_state::obstruct(
+            &gremlins_state::RawAttempt::new(crate::config::state_root(), &self.key),
             StoredObject::Blob(USAGE_ROWS),
         )
     }
 
     #[must_use]
     pub(in crate::executor) fn block_log(&self) -> Obstruction {
-        crate::executor::state::obstruct(
-            &crate::executor::state::RawAttempt::new(crate::config::state_root(), &self.key),
+        gremlins_state::obstruct(
+            &gremlins_state::RawAttempt::new(crate::config::state_root(), &self.key),
             StoredObject::Blob(RUN_LOG),
         )
     }

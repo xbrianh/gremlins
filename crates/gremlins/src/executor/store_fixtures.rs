@@ -32,8 +32,8 @@ fn numbered_attempt(
     root: impl AsRef<std::path::Path>,
     id: &str,
     n: u32,
-) -> crate::executor::state::RawAttempt {
-    crate::executor::state::RawAttempt::new(root, &numbered_key(id, n))
+) -> gremlins_state::RawAttempt {
+    gremlins_state::RawAttempt::new(root, &numbered_key(id, n))
 }
 
 #[cfg(feature = "store-test-support")]

@@ -7,18 +7,19 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::{Map, Value};
 
-use crate::executor::state::{
-    self,
-    contracts::{StateError, StateStore},
-};
 use crate::executor::RunError;
+use gremlins_state::contracts::{StateError, StateStore};
 
 type Store = Box<dyn StateStore + Send + Sync>;
-type ConfirmedStore = (Store, (state::Namespace, String), Map<String, Value>);
+type ConfirmedStore = (
+    Store,
+    (gremlins_state::Namespace, String),
+    Map<String, Value>,
+);
 
 /// Chat observations within one captured namespace, preserving storage errors.
 pub struct ChatPrefetchReader {
-    namespace: state::Namespace,
+    namespace: gremlins_state::Namespace,
 }
 
 impl ChatPrefetchReader {
@@ -87,7 +88,7 @@ fn attempt_base(key: &str) -> Option<&str> {
 }
 
 pub(super) async fn attempt_keys(
-    namespace: &state::Namespace,
+    namespace: &gremlins_state::Namespace,
     id: &str,
 ) -> Result<Vec<String>, StateError> {
     super::check_gremlin_id(id)?;
@@ -100,14 +101,14 @@ pub(super) async fn attempt_keys(
 }
 
 async fn select(
-    namespace: &state::Namespace,
+    namespace: &gremlins_state::Namespace,
     id: &str,
 ) -> Result<Option<(String, Store)>, StateError> {
     scan(namespace, id, Err).await
 }
 
 async fn select_for_purge(
-    namespace: &state::Namespace,
+    namespace: &gremlins_state::Namespace,
     id: &str,
 ) -> Result<Option<(String, Store)>, StateError> {
     let mut first_error = None;
@@ -123,7 +124,7 @@ async fn select_for_purge(
 }
 
 async fn scan(
-    namespace: &state::Namespace,
+    namespace: &gremlins_state::Namespace,
     id: &str,
     mut checkpoint_error: impl FnMut(StateError) -> Result<(), StateError>,
 ) -> Result<Option<(String, Store)>, StateError> {
@@ -183,7 +184,7 @@ fn identifies(checkpoint: &Map<String, Value>, id: &str) -> bool {
 
 pub(super) fn confirmed_checkpoint(
     id: &super::GremlinId,
-    snapshot: &state::contracts::CheckpointSnapshot,
+    snapshot: &gremlins_state::contracts::CheckpointSnapshot,
 ) -> Result<Map<String, Value>, String> {
     let checkpoint = decode_object(snapshot.bytes()).map_err(|error| error.to_string())?;
     if identifies(&checkpoint, id.as_str()) {
@@ -217,7 +218,7 @@ pub(super) async fn occupied_ids(prefix: &str) -> std::io::Result<HashSet<String
 }
 
 pub(super) async fn remove_exact(
-    namespace: &state::Namespace,
+    namespace: &gremlins_state::Namespace,
     key: &str,
     id: &super::GremlinId,
     proposed: Option<&Map<String, Value>>,
@@ -237,7 +238,7 @@ pub(super) async fn remove_exact(
     }
 }
 
-pub(super) async fn purge(namespace: &state::Namespace, id: &super::GremlinId) {
+pub(super) async fn purge(namespace: &gremlins_state::Namespace, id: &super::GremlinId) {
     match attempt_keys(namespace, id.as_str()).await {
         Ok(keys) => {
             for key in keys {
@@ -250,7 +251,7 @@ pub(super) async fn purge(namespace: &state::Namespace, id: &super::GremlinId) {
 
 pub(super) async fn required_location(
     id: &str,
-) -> Result<(Store, (state::Namespace, String)), RunError> {
+) -> Result<(Store, (gremlins_state::Namespace, String)), RunError> {
     let namespace = crate::executor::gremlin::namespace();
     required_in(&namespace, id)
         .await
@@ -258,7 +259,7 @@ pub(super) async fn required_location(
 }
 
 pub(super) async fn required_in(
-    namespace: &state::Namespace,
+    namespace: &gremlins_state::Namespace,
     id: &str,
 ) -> Result<(Store, String), RunError> {
     super::check_gremlin_id(id)?;

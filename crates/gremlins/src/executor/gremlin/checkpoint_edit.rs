@@ -1,9 +1,7 @@
 //! Conditional checkpoint edits: read, change, replace, and retry on a version conflict.
 use serde_json::{Map, Value};
 
-use crate::executor::state::contracts::{
-    CheckpointAppend, CheckpointWrite, StateError, StateStore,
-};
+use gremlins_state::contracts::{CheckpointAppend, CheckpointWrite, StateError, StateStore};
 
 /// What an edit decided for one freshly read checkpoint.
 pub(super) enum Change<T> {
@@ -60,6 +58,7 @@ pub(super) async fn try_edit_checkpoint<T, E: From<StateError>>(
 mod tests {
     use super::*;
     use crate::executor::test_harness::GremlinBuilder;
+    use gremlins_state::contracts::StateError;
 
     #[tokio::test]
     async fn a_conflict_reapplies_the_edit_to_the_current_checkpoint() {

@@ -5,7 +5,7 @@ use std::{fmt, fs, path::Path};
 use serde_json::{json, Map, Value};
 
 use super::{Gremlin, ACTIVE_INVOCATIONS};
-use crate::executor::state::contracts::{CheckpointWrite, StateStore};
+use gremlins_state::contracts::{CheckpointWrite, StateStore};
 
 use crate::executor::store_fixtures::terminal::{self, TerminalObservation};
 

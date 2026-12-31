@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 
 use super::checkpoint_edit::{edit_checkpoint, Change};
 use super::Gremlin;
-use crate::executor::state::contracts::StateError;
+use gremlins_state::contracts::StateError;
 
 pub(in crate::executor) enum PersistedStop {
     Unknown,

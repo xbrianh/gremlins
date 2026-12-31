@@ -1,7 +1,7 @@
 //! Opaque physical interventions for cross-crate replay fixtures.
 use std::io::Write;
 
-use crate::executor::state::{reserve_entry, RawAttempt};
+use gremlins_state::{reserve_entry, RawAttempt};
 
 /// Authority over only one fixture's operational log and completion marker.
 pub struct ReplayLog {

@@ -352,11 +352,19 @@ run's artifact reader; stage-local paths belong to checkouts.
 
 ### 4.1 Storage and artifact readers
 
-The `StateStore` trait is the physical storage seam for checkpoint, blob and
-artifact operations. The filesystem store is its only implementation, but the
+The `gremlins-state` crate owns the physical storage seam: `Namespace` for
+opaque-key storage acquisition and `StateStore` for checkpoint,
+blob and artifact operations on an exact selected backing. Gremlin owns logical
+run identity, backing-key selection and the retained store. Only
+`executor::gremlin` uses `Namespace` and `CreateError` to list, open, create or
+delete storage; Clippy's `disallowed_types` enforces this boundary with a narrow
+allowance in that module. Other callers acquire runs through Gremlin under the
+run's ID lock; read-only views and projections use Gremlin's observation
+operations without a lock. See `crates/gremlins-state/AGENTS.md` for the storage
+contract rules. The filesystem store is its only implementation, but the
 trait is written for an object store too (an S3 backend is planned): keyed blobs,
 conditional whole-object replacement, append streams and prefix listing. Nothing
-outside `state/` may rely on paths, directories, renames, locks or file modes
+outside `gremlins-state` may rely on paths, directories, renames, locks or file modes
 behind it, and display strings are never used as locators. When a caller needs
 more, the trait gains an S3-feasible operation.
 
@@ -376,7 +384,7 @@ through `ArtifactReader`, enumerated by `keys()` or checked out.
 and checkout. `contains` tests publication independently of payload availability;
 reading a listed key with no payload fails with `MissingArtifact`.
 
-Physical payload I/O lives in `executor/state/artifacts.rs`. State never
+Physical payload I/O lives in `crates/gremlins-state/src/artifacts.rs`. State never
 interprets the checkpoint's `artifacts` field. `write_artifact` durably writes a
 file or byte source under its key and returns no payload location.
 Gremlin implements direct publication in two steps: write the payload, then

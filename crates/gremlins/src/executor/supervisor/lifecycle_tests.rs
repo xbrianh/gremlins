@@ -1,9 +1,8 @@
 use super::*;
 use crate::events::{emit_corr_event, init_bus, CorrId, EventKind, Recv, SubscriberRegistration};
 use crate::executor::run_log::RUN_LOG;
-use crate::executor::state;
-use crate::executor::state::contracts::StateStore;
 use crate::executor::test_harness::GremlinBuilder;
+use gremlins_state::contracts::StateStore;
 
 #[tokio::test]
 async fn record_run_error_publishes_one_error_log() {
@@ -229,7 +228,7 @@ async fn writer_records_nonusage_events_with_dispatch_metadata_and_dot_descendan
         .with_stage_run_id("stage-instance")
         .with_turn_token("turn-token")
         .with_stage_type("agent");
-    let store = std::sync::Arc::new(state::temporary_store());
+    let store = std::sync::Arc::new(gremlins_state::temporary_store());
     let run_corr = CorrId::new().with_run(&id);
     let (sub, rx) = init_bus()
         .subscribe(SubscriberRegistration::lossless(run_corr.clone()))
@@ -341,7 +340,7 @@ async fn independent_writers_persist_self_and_dot_descendants_once_without_relay
         .unwrap();
     let mut writers = Vec::new();
     for id in &ids {
-        let store = std::sync::Arc::new(state::temporary_store());
+        let store = std::sync::Arc::new(gremlins_state::temporary_store());
         let (sub, rx) = init_bus()
             .subscribe(SubscriberRegistration::lossless(CorrId::new().with_run(id)))
             .unwrap();

@@ -1,5 +1,5 @@
 //! Physical CLI fixtures anchored to the subprocess sandbox's owner.
-use crate::executor::state::{list_attempt_keys, RawAttempt};
+use gremlins_state::{list_attempt_keys, RawAttempt};
 use std::{fmt, io};
 use tempfile::TempDir;
 

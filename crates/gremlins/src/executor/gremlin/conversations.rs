@@ -43,7 +43,7 @@ impl AgentConversation {
 }
 
 pub(super) async fn pipeline_history(
-    store: &dyn crate::executor::state::contracts::ArtifactRead,
+    store: &dyn gremlins_state::contracts::ArtifactRead,
     uri: &str,
 ) -> Result<Option<Vec<Message>>, RunError> {
     match crate::executor::gremlin::optional_content(store, uri).await {
@@ -130,7 +130,7 @@ impl Gremlin {
     ) -> Result<(), RunError> {
         let json = conversation_to_json(messages, None)
             .map_err(|error| RunError::stage_failed(stage, error))?;
-        let uri = crate::executor::state::Uri::parse(uri)
+        let uri = gremlins_state::Uri::parse(uri)
             .map_err(|error| RunError::stage_failed(stage, error))?;
         crate::executor::gremlin::publish_bytes(self.state.as_ref(), &uri, json.as_bytes())
             .await
@@ -221,11 +221,11 @@ fn conversation_diff(messages: &[Message], prefix: &[Message]) -> Vec<Message> {
 mod tests {
     use super::*;
 
-    use crate::executor::state::Uri;
+    use gremlins_state::Uri;
 
     #[tokio::test]
     async fn saved_agent_history_is_isolated_by_stage_and_structural_iteration() {
-        let store = Box::new(crate::executor::state::temporary_store());
+        let store = Box::new(gremlins_state::temporary_store());
         let saved = pipeline_conversation_uri("1~outer~2~inner~3", "outer/inner/check");
         crate::executor::gremlin::publish_bytes(
             store.as_ref(),
@@ -268,7 +268,7 @@ mod tests {
 
     #[tokio::test]
     async fn long_structural_paths_can_save_and_reload_checkpoints() {
-        let store = Box::new(crate::executor::state::temporary_store());
+        let store = Box::new(gremlins_state::temporary_store());
         let name = "a".repeat(40);
         let path = format!("{name}/{name}/{name}");
         let uri = pipeline_conversation_uri("1", &path);
@@ -294,7 +294,7 @@ mod tests {
 
     #[tokio::test]
     async fn unsaved_agent_execution_starts_without_history() {
-        let store = Box::new(crate::executor::state::temporary_store());
+        let store = Box::new(gremlins_state::temporary_store());
         let uri = pipeline_conversation_uri("1~loop~2", "loop/build");
         assert!(pipeline_history(
             &crate::executor::gremlin::ArtifactReader::new(store.as_ref()),

@@ -1,7 +1,7 @@
 //! Gremlin-owned progress encoding, checked planning and observer reconstruction.
 use serde_json::{Map, Value};
 
-use crate::executor::state::contracts::{
+use gremlins_state::contracts::{
     CheckpointAppend, CheckpointSnapshot, StateError, StateStore, HISTORY_STREAM,
 };
 

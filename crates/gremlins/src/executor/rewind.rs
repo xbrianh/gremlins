@@ -311,8 +311,8 @@ pub(in crate::executor) async fn recorded_child_seed(
 mod tests {
     use super::*;
     use crate::builders::composite::{ParallelBuilder, SequenceBuilder};
-    use crate::executor::state::contracts::ArtifactRead;
     use crate::executor::test_harness::exec;
+    use gremlins_state::contracts::ArtifactRead;
 
     fn sequence(name: &str, body: Vec<StageSpec>) -> StageSpec {
         SequenceBuilder::new(name).stages(body).build().unwrap()
@@ -497,8 +497,8 @@ mod tests {
     async fn rewind_excludes_only_target_agent_checkpoint_from_fork() {
         use super::super::gremlin::pipeline_conversation_uri;
         use crate::builders::agent::AgentBuilder;
-        use crate::executor::state::Uri;
         use crate::test_support::Sandbox;
+        use gremlins_state::Uri;
 
         let agent = AgentBuilder::new("check").prompt("check").build().unwrap();
         let stages = vec![sequence("outer", vec![agent])];

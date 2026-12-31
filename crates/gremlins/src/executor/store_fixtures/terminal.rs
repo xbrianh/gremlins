@@ -1,6 +1,6 @@
 //! Test-only terminal publication hooks for one persisted attempt.
 
-use crate::executor::state::probe::{self, CloseWait, ProbeGuard, StoreProbe};
+use gremlins_state::probe::{self, CloseWait, ProbeGuard, StoreProbe};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
@@ -29,7 +29,7 @@ fn register(key: &str, marker: &str, gate: bool) -> TerminalObservation {
         closed: AtomicUsize::new(0),
         drains: AtomicUsize::new(0),
     });
-    let attempt = crate::executor::state::RawAttempt::new(crate::config::state_root(), key);
+    let attempt = gremlins_state::RawAttempt::new(crate::config::state_root(), key);
     let guard = probe::install(&attempt, state.clone());
     TerminalObservation {
         _guard: guard,

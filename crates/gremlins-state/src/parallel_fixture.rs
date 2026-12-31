@@ -1,11 +1,8 @@
 //! Physical fixture interventions, and copy synchronization.
-use super::RawAttempt;
+use super::{RawAttempt, Uri};
 
 impl dyn super::contracts::StateStore + Send + Sync {
-    pub(in crate::executor) async fn assert_output_outside_backing(
-        &self,
-        output: &std::path::Path,
-    ) {
+    pub async fn assert_output_outside_backing(&self, output: &std::path::Path) {
         let parent = output
             .parent()
             .expect("output has a parent")
@@ -44,6 +41,7 @@ enum PreparationCopyPoint {
 }
 
 struct CopyBarrier {
+    staged_artifact: Option<Uri>,
     released: std::sync::Mutex<bool>,
     release: std::sync::Condvar,
     entered: tokio::sync::Notify,
@@ -59,22 +57,27 @@ static PREPARATION_COPIES: std::sync::Mutex<
 > = std::sync::Mutex::new(Vec::new());
 
 /// Synchronizes physical work only; retains no worker, source or scoped owner.
-pub(in crate::executor) struct PreparationCopyBarrier {
+pub struct PreparationCopyBarrier {
     barrier: std::sync::Arc<CopyBarrier>,
 }
 
 impl PreparationCopyBarrier {
-    pub(in crate::executor) fn arm_staging(attempt: &RawAttempt) -> Self {
-        Self::arm(attempt, PreparationCopyPoint::Staging)
+    pub fn arm_staging(attempt: &RawAttempt, staged_artifact: Option<Uri>) -> Self {
+        Self::arm(attempt, PreparationCopyPoint::Staging, staged_artifact)
     }
 
-    pub(in crate::executor) fn arm_retained_copy(attempt: &RawAttempt) -> Self {
-        Self::arm(attempt, PreparationCopyPoint::Retained)
+    pub fn arm_retained_copy(attempt: &RawAttempt) -> Self {
+        Self::arm(attempt, PreparationCopyPoint::Retained, None)
     }
 
-    fn arm(attempt: &RawAttempt, point: PreparationCopyPoint) -> Self {
+    fn arm(
+        attempt: &RawAttempt,
+        point: PreparationCopyPoint,
+        staged_artifact: Option<Uri>,
+    ) -> Self {
         let target = super::raw_fixture::directory(attempt).to_path_buf();
         let barrier = std::sync::Arc::new(CopyBarrier {
+            staged_artifact,
             released: std::sync::Mutex::new(false),
             release: std::sync::Condvar::new(),
             entered: tokio::sync::Notify::new(),
@@ -87,19 +90,19 @@ impl PreparationCopyBarrier {
         Self { barrier }
     }
 
-    pub(in crate::executor) async fn entered(&self) {
+    pub async fn entered(&self) {
         self.barrier.entered.notified().await;
     }
 
-    pub(in crate::executor) fn release(&self) {
+    pub fn release(&self) {
         *self.barrier.released.lock().unwrap() = true;
         self.barrier.release.notify_all();
     }
 
-    pub(in crate::executor) fn assert_binary_copy_completed(&self) {
+    pub fn assert_copy_completed(&self, expected: &[u8]) {
         assert_eq!(
             self.barrier.evidence.lock().unwrap().as_deref(),
-            Some([0x00, 0xff, 0x80, 0x41, 0x0a].as_slice()),
+            Some(expected),
             "the admitted physical copy must finish before destination reacquisition"
         );
     }
@@ -123,9 +126,14 @@ impl PreparationCopyObservation {
         Ok(())
     }
 
-    /// Record the rewind test's payload from a staged artifact namespace.
+    /// Record the requested payload from a staged artifact namespace.
     pub(super) fn staged(self, artifacts: &std::path::Path) -> std::io::Result<()> {
-        self.completed(&artifacts.join("keep.bin"))
+        let Some(uri) = self.0.staged_artifact.as_ref() else {
+            return Ok(());
+        };
+        let path =
+            super::artifacts::artifact_path_in(artifacts, uri).map_err(std::io::Error::other)?;
+        self.completed(&path)
     }
 }
 

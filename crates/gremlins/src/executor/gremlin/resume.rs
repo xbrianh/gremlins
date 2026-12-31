@@ -9,10 +9,9 @@ use super::{history, stage_errors, validate_gremlin_id, Gremlin};
 use crate::config;
 use crate::definition::StaticDefinition;
 use crate::executor::checkout::Checkout;
-use crate::executor::state;
-use crate::executor::state::contracts::{ArtifactRead, StateError, SuccessorWrite};
 use crate::executor::RunError;
 use crate::stage_spec::node::StageSpec;
+use gremlins_state::contracts::{ArtifactRead, StateError, SuccessorWrite};
 
 /// A validated branch seed. Only the resume owner interprets its payload.
 pub(in crate::executor) struct RewindSeed(SeedPayload);
@@ -86,12 +85,13 @@ const SUCCESSOR_COPIES: [&str; 3] = [
 ];
 
 pub(in crate::executor) async fn publish_rewind(
-    source: &dyn state::contracts::StateStore,
+    source: &dyn gremlins_state::contracts::StateStore,
     destination_key: &str,
     expected: &serde_json::Map<String, Value>,
     keys: &[String],
     checkpoint: &[u8],
-) -> Result<Box<dyn state::contracts::StateStore + Send + Sync>, Box<dyn std::error::Error>> {
+) -> Result<Box<dyn gremlins_state::contracts::StateStore + Send + Sync>, Box<dyn std::error::Error>>
+{
     let (snapshot, observed) = history::read_planning_pair(source).await?;
     if &observed != expected {
         return Err(RESUME_CONFLICT.into());
@@ -119,7 +119,7 @@ pub(in crate::executor) async fn publish_rewind(
 /// Publish `fields` over the planned state if it is unchanged since planning.
 /// The finished marker goes first: a crash between the two leaves a stopped run.
 pub(super) async fn publish_resume(
-    store: &dyn state::contracts::StateStore,
+    store: &dyn gremlins_state::contracts::StateStore,
     expected: &serde_json::Map<String, Value>,
     fields: &serde_json::Map<String, Value>,
 ) -> Result<(), String> {
@@ -142,8 +142,8 @@ pub(super) async fn publish_resume(
         .await
         .map_err(|error| error.to_string())?
     {
-        state::contracts::CheckpointWrite::Applied => Ok(()),
-        state::contracts::CheckpointWrite::Conflict => Err(conflict()),
+        gremlins_state::contracts::CheckpointWrite::Applied => Ok(()),
+        gremlins_state::contracts::CheckpointWrite::Conflict => Err(conflict()),
     }
 }
 
@@ -341,7 +341,7 @@ impl Gremlin {
             if let Some(retained) = retained {
                 // Detached imports retain their source and the enclosing exclusion.
                 let retained = Arc::new(retained);
-                state::contracts::storage_work_scope(
+                gremlins_state::contracts::storage_work_scope(
                     retained.clone(),
                     successor.import_retained_inputs(retained.as_ref()),
                 )
@@ -357,7 +357,7 @@ impl Gremlin {
                         .read_bound_bytes(&key)
                         .await
                         .map_err(|error| RunError::Message(error.to_string()))?;
-                    let uri = crate::executor::state::Uri::parse(&key)
+                    let uri = gremlins_state::Uri::parse(&key)
                         .map_err(|error| RunError::Message(error.to_string()))?;
                     super::publish_bytes(successor.state.as_ref(), &uri, &bytes)
                         .await
@@ -384,10 +384,10 @@ impl Gremlin {
                 .map_err(|error| RunError::Message(error.to_string()))?
             {
                 return Err(RunError::Message(
-                    state::contracts::DuplicateArtifact { key }.to_string(),
+                    gremlins_state::contracts::DuplicateArtifact { key }.to_string(),
                 ));
             }
-            let uri = crate::executor::state::Uri::parse(&key)
+            let uri = gremlins_state::Uri::parse(&key)
                 .map_err(|error| RunError::Message(error.to_string()))?;
             crate::executor::gremlin::publish_file(self.state.as_ref(), &uri, &file)
                 .await
@@ -502,7 +502,7 @@ impl Gremlin {
 }
 
 async fn snapshot_attempt_and_bail(
-    store: &dyn state::contracts::StateStore,
+    store: &dyn gremlins_state::contracts::StateStore,
     snapshot: &serde_json::Map<String, Value>,
 ) -> Result<(Option<String>, bool), StateError> {
     let attempt = stage_errors::checked_suffix(snapshot)?;
@@ -522,7 +522,7 @@ async fn load_definition_snapshot(gremlin: &Gremlin) -> Result<StaticDefinition,
 #[cfg(test)]
 mod snapshot_tests {
     use super::*;
-    use state::contracts::StateStore;
+    use gremlins_state::contracts::StateStore;
 
     #[tokio::test]
     async fn snapshot_bail_lookup_distinguishes_missing_corrupt_and_unreadable() {
@@ -550,7 +550,7 @@ mod snapshot_tests {
         );
         let _obstruction = super::super::obstruct(
             &id,
-            state::StoredObject::Blob(&super::super::stage_errors::name("1")),
+            gremlins_state::StoredObject::Blob(&super::super::stage_errors::name("1")),
         )
         .await;
         assert!(snapshot_attempt_and_bail(store.as_ref(), &snapshot)
@@ -560,7 +560,7 @@ mod snapshot_tests {
 
     #[tokio::test]
     async fn snapshot_bail_lookup_selects_numeric_attempt_zero() {
-        let store = state::temporary_store();
+        let store = gremlins_state::temporary_store();
         let snapshot = serde_json::json!({"attempt": 0})
             .as_object()
             .unwrap()
@@ -592,7 +592,7 @@ mod snapshot_tests {
 
     #[tokio::test]
     async fn stale_resume_snapshot_is_rejected_at_publication_boundary() {
-        let store: Box<dyn StateStore + Send + Sync> = Box::new(state::temporary_store());
+        let store: Box<dyn StateStore + Send + Sync> = Box::new(gremlins_state::temporary_store());
         let original = serde_json::json!({
             "status": "stopped", "stage": "review", "attempt": 1, "kind": "pipeline"
         })
@@ -633,7 +633,7 @@ mod snapshot_tests {
                 )
                 .await
                 .unwrap(),
-            crate::executor::state::contracts::CheckpointWrite::Applied
+            gremlins_state::contracts::CheckpointWrite::Applied
         );
 
         // Bail lookup and all planning fields remain tied to the original attempt.

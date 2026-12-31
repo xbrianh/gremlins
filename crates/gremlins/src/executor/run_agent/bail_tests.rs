@@ -20,7 +20,7 @@ struct BailBackend {
     handle: InteractiveHandle,
     registry: Option<InputRegistry>,
     fail_accounting: Option<String>,
-    blocked: std::sync::Mutex<Option<crate::executor::state::Obstruction>>,
+    blocked: std::sync::Mutex<Option<gremlins_state::Obstruction>>,
     bailed: Notify,
     release: Notify,
 }
@@ -42,7 +42,7 @@ impl Backend for BailBackend {
             *self.blocked.lock().unwrap() = Some(
                 crate::executor::gremlin::obstruct(
                     id,
-                    crate::executor::state::StoredObject::Blob(
+                    gremlins_state::StoredObject::Blob(
                         crate::executor::accounting::USAGE_CHECKPOINT,
                     ),
                 )

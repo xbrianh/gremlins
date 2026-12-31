@@ -1,9 +1,9 @@
-use crate::executor::state::contracts::ArtifactRead;
+use gremlins_state::contracts::ArtifactRead;
 use std::path::Path;
 use std::sync::{Arc, Weak};
 
 use super::Gremlin;
-use crate::executor::state::contracts::StateStore;
+use gremlins_state::contracts::StateStore;
 
 pub(crate) struct ChatGptOutputObserver {
     store: Weak<dyn StateStore + Send + Sync>,

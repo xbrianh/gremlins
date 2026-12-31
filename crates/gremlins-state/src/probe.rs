@@ -6,23 +6,20 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
 
-pub(in crate::executor) type CloseWait = Pin<Box<dyn Future<Output = ()> + Send>>;
+pub type CloseWait = Pin<Box<dyn Future<Output = ()> + Send>>;
 
-pub(in crate::executor) trait StoreProbe: Send + Sync {
+pub trait StoreProbe: Send + Sync {
     fn publication_admitted(&self, name: &str);
     fn draining(&self);
     fn stream_closing(self: Arc<Self>, name: &str) -> CloseWait;
     fn stream_closed(&self, name: &str);
 }
 
-pub(in crate::executor) struct ProbeGuard {
+pub struct ProbeGuard {
     directory: PathBuf,
 }
 
-pub(in crate::executor) fn install(
-    attempt: &super::RawAttempt,
-    probe: Arc<dyn StoreProbe>,
-) -> ProbeGuard {
+pub fn install(attempt: &super::RawAttempt, probe: Arc<dyn StoreProbe>) -> ProbeGuard {
     let directory = super::raw_fixture::existing_directory(attempt).to_path_buf();
     let inserted = {
         let mut table = probes().lock().unwrap();

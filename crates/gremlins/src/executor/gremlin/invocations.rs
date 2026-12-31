@@ -2,7 +2,7 @@
 
 use super::checkpoint_edit::{edit_checkpoint, try_edit_checkpoint, Change};
 use super::{Gremlin, TerminalOwner, ACTIVE_INVOCATIONS};
-use crate::executor::state::contracts::{StateError, StateStore};
+use gremlins_state::contracts::{StateError, StateStore};
 use serde_json::{Map, Value};
 use std::sync::Arc;
 

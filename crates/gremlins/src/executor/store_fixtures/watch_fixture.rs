@@ -1,5 +1,5 @@
 //! Physical Watch fixture installation and checked byte replacement.
-use crate::executor::state::RawAttempt;
+use gremlins_state::RawAttempt;
 use serde_json::{Map, Value};
 use std::io::Write;
 

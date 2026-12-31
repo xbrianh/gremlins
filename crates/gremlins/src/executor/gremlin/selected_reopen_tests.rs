@@ -2,9 +2,9 @@
 use serde_json::{Map, Value};
 
 use super::{discovery, materialize_history, ArtifactReader, ACTIVE_INVOCATIONS};
-use crate::executor::state::contracts::{self, ArtifactRead, CheckpointWrite, StateStore};
-use crate::executor::state::Uri;
 use crate::test_support::with_sandbox;
+use gremlins_state::contracts::{self, ArtifactRead, CheckpointWrite, StateStore};
+use gremlins_state::Uri;
 
 async fn blob_image(store: &dyn StateStore) -> Vec<(String, Vec<u8>)> {
     let mut names = store.list_blobs("").await.unwrap();

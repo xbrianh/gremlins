@@ -1,7 +1,7 @@
 use super::runtime::LiveOutputTarget;
 use super::{command_streams::CommandStreams, CommandContext};
 use crate::core::paths::project_root;
-use crate::executor::state::contracts::StreamWriter;
+use gremlins_state::contracts::StreamWriter;
 use std::{
     future::{poll_fn, Future},
     io::Read,

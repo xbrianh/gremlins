@@ -3,8 +3,8 @@ use std::path::Path;
 
 use super::Gremlin;
 use crate::executor::checkout::Checkout;
-use crate::executor::state::Uri;
 use crate::executor::RunError;
+use gremlins_state::Uri;
 
 pub(in crate::executor) struct BootstrapOutputs {
     checkout: Checkout,

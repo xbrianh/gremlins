@@ -1,13 +1,17 @@
 use super::Gremlin;
-use crate::executor::state::Uri;
+use gremlins_state::Uri;
 
 impl Gremlin {
+    pub(in crate::executor) const REWIND_BINARY_URI: &'static str = "artifact://keep.bin";
+    pub(in crate::executor) const REWIND_BINARY_BYTES: &'static [u8] =
+        &[0x00, 0xff, 0x80, 0x41, 0x0a];
+
     pub(in crate::executor) async fn arrange_nonhistorical_binary_rewind(&self) {
         let source = tempfile::NamedTempFile::new().unwrap();
-        std::fs::write(source.path(), [0x00, 0xff, 0x80, 0x41, 0x0a]).unwrap();
+        std::fs::write(source.path(), Self::REWIND_BINARY_BYTES).unwrap();
         crate::executor::gremlin::publish_file(
             self.state.as_ref(),
-            &Uri::parse("artifact://keep.bin").unwrap(),
+            &Uri::parse(Self::REWIND_BINARY_URI).unwrap(),
             source.path(),
         )
         .await
@@ -94,10 +98,10 @@ impl Gremlin {
     pub(in crate::executor) async fn assert_rewind_binary_checkout_retained(&self) {
         assert_eq!(
             crate::executor::gremlin::ArtifactReader::new(self.state.as_ref())
-                .read_bound_bytes("artifact://keep.bin")
+                .read_bound_bytes(Self::REWIND_BINARY_URI)
                 .await
                 .unwrap(),
-            [0x00, 0xff, 0x80, 0x41, 0x0a]
+            Self::REWIND_BINARY_BYTES
         );
     }
 

@@ -1,8 +1,8 @@
 //! Named run-loop fixture arrangements; backing storage stays with its owner.
 
 use super::{Gremlin, ACTIVE_INVOCATIONS};
-use crate::executor::state::contracts::CheckpointWrite;
-use crate::executor::state::Uri;
+use gremlins_state::contracts::CheckpointWrite;
+use gremlins_state::Uri;
 use serde_json::Value;
 
 impl Gremlin {
@@ -103,11 +103,12 @@ impl Gremlin {
     /// Abandon a binding-namespace copy paused inside the store's writer group.
     pub(in crate::executor) async fn arrange_abandoned_storage_write(
         &self,
-    ) -> crate::executor::state::PreparationCopyBarrier {
+    ) -> gremlins_state::PreparationCopyBarrier {
         let child = format!("{}.drain", self.id());
         let key = super::discovery::first_key(&child);
-        let barrier = crate::executor::state::PreparationCopyBarrier::arm_staging(
-            &crate::executor::state::RawAttempt::new(crate::config::state_root(), &key),
+        let barrier = gremlins_state::PreparationCopyBarrier::arm_staging(
+            &gremlins_state::RawAttempt::new(crate::config::state_root(), &key),
+            None,
         );
         let mut write = Box::pin(super::prepare_binding_namespace(self.state.as_ref(), &key));
         tokio::select! {

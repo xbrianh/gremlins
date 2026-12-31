@@ -1,4 +1,6 @@
-//! Storage through an ownership-private Namespace and public StateStore.
+#![allow(clippy::disallowed_types)]
+
+//! Storage through Namespace and public StateStore.
 //! Only Gremlin can acquire namespace handles. Gremlin owns attempt-key conventions
 //! and selection; other executor modules acquire attempts only through Gremlin
 //! under the run's ID lock.
@@ -15,68 +17,49 @@
 //! `artifacts` key-addressed payload operations. Domain owners supply ordinary
 //! blob and stream names; state owns checkpoint and reserved history storage.
 
-#[cfg(test)]
-use std::path::{Path, PathBuf};
+#[cfg(any(test, feature = "test-support"))]
+use std::path::PathBuf;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 use serde_json::{Map, Value};
 
 mod namespace;
-pub(in crate::executor::ownership) use namespace::{CreateError, Namespace};
+pub use namespace::{CreateError, Namespace};
 mod blob_names;
 mod uri;
-pub(in crate::executor) use blob_names::checkpoint_entry_present;
-#[cfg(test)]
-pub(in crate::executor) use blob_names::delete_checkpoint;
+pub use blob_names::checkpoint_entry_present;
+#[cfg(any(test, feature = "test-support"))]
+pub use blob_names::delete_checkpoint;
 pub use uri::{Uri, UriError};
 pub mod contracts;
-#[cfg(any(test, feature = "store-test-support"))]
-#[cfg_attr(not(feature = "store-test-support"), allow(dead_code))]
+#[cfg(any(test, feature = "test-support"))]
 mod raw_fixture;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 use contracts::StateStore;
-#[cfg(any(test, feature = "store-test-support"))]
-#[cfg_attr(not(feature = "store-test-support"), allow(unused_imports))]
-pub(crate) use raw_fixture::{list_attempt_keys, reserve_entry, RawAttempt};
+#[cfg(any(test, feature = "test-support"))]
+pub use raw_fixture::{list_attempt_keys, reserve_entry, RawAttempt};
 
 mod artifacts;
 mod durable;
 mod filesystem;
 mod streams;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 use filesystem::FileSystemStateStore;
-#[cfg(test)]
-pub(in crate::executor) async fn assert_definition_mirror_present(
-    state: &dyn StateStore,
-    name: &str,
-    expected: bool,
-) {
-    assert_eq!(
-        state
-            .exists(name)
-            .await
-            .expect("look up editable definition mirror entry"),
-        expected
-    );
-}
-
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 mod faults;
-#[cfg(test)]
-pub(in crate::executor) use faults::{
-    block_checkpoint_writes, obstruct, Obstruction, StoredObject,
-};
+#[cfg(any(test, feature = "test-support"))]
+pub use faults::{block_checkpoint_writes, obstruct, Obstruction, StoredObject};
 #[cfg(test)]
 mod journal_tests;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 mod parallel_fixture;
 #[cfg(test)]
 mod stream_tests;
-#[cfg(test)]
-pub(in crate::executor) use parallel_fixture::PreparationCopyBarrier;
-#[cfg(test)]
-pub(in crate::executor) mod probe;
+#[cfg(any(test, feature = "test-support"))]
+pub use parallel_fixture::PreparationCopyBarrier;
+#[cfg(any(test, feature = "test-support"))]
+pub mod probe;
 
 fn validate_namespace_key(key: &str) -> Result<(), contracts::StateError> {
     if key.is_empty()
@@ -93,18 +76,18 @@ fn validate_namespace_key(key: &str) -> Result<(), contracts::StateError> {
 }
 
 /// Private temporary backing for tests, without exposing its concrete type.
-#[cfg(test)]
-pub(crate) fn temporary_store() -> impl StateStore + Clone + 'static {
+#[cfg(any(test, feature = "test-support"))]
+pub fn temporary_store() -> impl StateStore + Clone + 'static {
     FileSystemStateStore::temporary()
 }
 
-#[cfg(test)]
-pub(crate) fn shared_temporary_store() -> std::sync::Arc<dyn StateStore> {
+#[cfg(any(test, feature = "test-support"))]
+pub fn shared_temporary_store() -> std::sync::Arc<dyn StateStore> {
     std::sync::Arc::new(FileSystemStateStore::temporary())
 }
 
-#[cfg(test)]
-pub(crate) fn shared_store_from_path(
+#[cfg(any(test, feature = "test-support"))]
+pub fn shared_store_from_path(
     directory: PathBuf,
     initial_checkpoint: Option<Map<String, Value>>,
 ) -> std::sync::Arc<dyn StateStore> {
@@ -118,6 +101,8 @@ pub(crate) fn shared_store_from_path(
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::contracts::{CheckpointWrite, StateError, StateStore};
     use super::*;
 
@@ -345,7 +330,6 @@ mod tests {
 }
 
 #[cfg(test)]
-#[path = "state/replacement_tests.rs"]
 mod replacement_tests;
 
 #[cfg(test)]

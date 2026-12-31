@@ -3,26 +3,22 @@ use std::path::Path;
 
 pub(super) const CHECKPOINT: &str = "state.json";
 
-pub(in crate::executor) async fn checkpoint_entry_present(
-    store: &dyn StateStore,
-) -> Result<bool, StateError> {
+pub async fn checkpoint_entry_present(store: &dyn StateStore) -> Result<bool, StateError> {
     store.exists(CHECKPOINT).await
 }
 
 /// Remove the checkpoint around its writer lock, for loss scenarios only.
-#[cfg(test)]
-pub(in crate::executor) async fn delete_checkpoint(
-    store: &dyn StateStore,
-) -> Result<(), StateError> {
+#[cfg(any(test, feature = "test-support"))]
+pub async fn delete_checkpoint(store: &dyn StateStore) -> Result<(), StateError> {
     DAMAGE_SCOPE.scope((), store.delete_blob(CHECKPOINT)).await
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 tokio::task_local! {
     static DAMAGE_SCOPE: ();
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(super) fn with_damage_context<T, R>(job: impl FnOnce(&T) -> R) -> impl FnOnce(&T) -> R {
     let admitted = damage_admitted();
     move |arg| {
@@ -35,9 +31,9 @@ pub(super) fn with_damage_context<T, R>(job: impl FnOnce(&T) -> R) -> impl FnOnc
 }
 
 fn damage_admitted() -> bool {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     return DAMAGE_SCOPE.try_with(|()| ()).is_ok();
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-support")))]
     false
 }
 

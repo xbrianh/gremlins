@@ -7,7 +7,8 @@ use crate::clients::interactive::{InteractiveHandle, InteractiveSessionFactory};
 use crate::executor::gremlin::Gremlin;
 use crate::executor::run::RunCompletion;
 use crate::executor::run_log::RunLog;
-use crate::executor::{RunError, StateError};
+use crate::executor::RunError;
+use gremlins_state::contracts::StateError;
 
 /// Set up interactive channels and the run-owned log.
 pub(crate) fn setup_gremlin_channels(gremlin: &mut Gremlin) -> (InteractiveHandle, RunLog) {

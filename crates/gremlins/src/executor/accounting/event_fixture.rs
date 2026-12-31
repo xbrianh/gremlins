@@ -2,7 +2,7 @@ use super::journal::NativeJournal;
 use super::{AccountingCollector, AccountingError, UsageRecord};
 use crate::events::EventKind;
 use crate::executor::run_log::RunLog;
-use crate::executor::state::contracts::StateStore;
+use gremlins_state::contracts::StateStore;
 use std::sync::Arc;
 
 pub(super) fn fixture_block_on<T: Send>(future: impl std::future::Future<Output = T> + Send) -> T {

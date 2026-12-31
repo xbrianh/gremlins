@@ -1,5 +1,5 @@
 //! Persisted attempt scenarios over raw physical fixture operations.
-use crate::executor::state::RawAttempt;
+use gremlins_state::RawAttempt;
 use serde_json::{Map, Value};
 
 fn attempt(key: &str) -> RawAttempt {

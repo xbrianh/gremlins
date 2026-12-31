@@ -2,7 +2,7 @@ use super::{
     discovery, materialize_history, prepare_history_append, prepare_rewind_destination,
     publish_rewind, read_planning_state, snapshot,
 };
-use crate::executor::state::contracts::{CheckpointAppend, CheckpointWrite, StateStore};
+use gremlins_state::contracts::{CheckpointAppend, CheckpointWrite, StateStore};
 use serde_json::{Map, Value};
 
 async fn install_history_bytes(

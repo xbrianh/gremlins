@@ -5,7 +5,7 @@ use serde_json::{Map, Value};
 use super::checkpoint_edit::{edit_checkpoint, Change};
 use super::{stage_errors, Gremlin};
 use crate::events::RunLogLevel;
-use crate::executor::state::contracts::StateError;
+use gremlins_state::contracts::StateError;
 
 fn owns_attempt(stage: &str, attempt: &str) -> bool {
     let Some(suffix) = attempt

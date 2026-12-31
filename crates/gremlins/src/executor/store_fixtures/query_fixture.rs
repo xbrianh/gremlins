@@ -1,7 +1,6 @@
 //! Physical evidence for status and session query scenarios.
-use crate::executor::{
-    gremlin::persistent_fixture, state::contracts::StateStore, state::RawAttempt,
-};
+use crate::executor::gremlin::persistent_fixture;
+use gremlins_state::{contracts::StateStore, RawAttempt};
 use serde_json::{Map, Value};
 
 pub(in crate::executor) struct QueryDiskEvidence {

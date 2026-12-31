@@ -1,6 +1,6 @@
 use serde_json::{Map, Value};
 
-use crate::executor::state::contracts::{StateError, StateStore};
+use gremlins_state::contracts::{StateError, StateStore};
 
 async fn current_suffix(store: &dyn StateStore) -> Result<Option<String>, StateError> {
     let checkpoint = store.read_checkpoint().await?.decode_object()?;

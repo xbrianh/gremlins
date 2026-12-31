@@ -8,7 +8,7 @@ use super::contracts::{
 use super::durable::sync_blob_directory;
 use super::durable::{acquire_lock, copy_dir_sync, durable_replace, RemoveOnDrop};
 use super::namespace::CreateError;
-use crate::executor::state::Uri;
+use crate::Uri;
 use serde_json::{Map, Value};
 use std::collections::HashSet;
 use std::io::Read;
@@ -16,17 +16,17 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 struct AdmissionPause {
     root: PathBuf,
     admitted: tokio::sync::oneshot::Sender<()>,
     release: std::sync::mpsc::Receiver<()>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 static ADMISSION_PAUSES: std::sync::Mutex<Vec<AdmissionPause>> = std::sync::Mutex::new(Vec::new());
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 fn pause_admitted_mutation(root: &Path) {
     let pause = {
         let mut pauses = ADMISSION_PAUSES.lock().unwrap();
@@ -302,13 +302,13 @@ impl FileSystemStateStore {
     }
 
     /// A private temporary backing seeded with `{}`, removed with its last clone.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) fn temporary() -> Self {
         Self::ephemeral(&Map::new(), Default::default()).expect("temporary state store")
     }
 
     /// Open an explicit backing for internal storage tests.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) fn from_path(state_dir: PathBuf) -> Self {
         Self::selected(state_dir)
     }
@@ -345,7 +345,7 @@ impl StateStore for FileSystemStateStore {
                 let path = root.checkpoint_path();
                 let _lock = acquire_lock(&path)?;
                 check_writer(lease)?;
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-support"))]
                 pause_admitted_mutation(root.path());
                 if path.try_exists()? {
                     return Ok(CheckpointWrite::Conflict);
@@ -358,7 +358,7 @@ impl StateStore for FileSystemStateStore {
 
     async fn append_stream(&self, name: &str) -> Result<Box<dyn StreamWriter>, StateError> {
         validate_blob_write_name(name)?;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         let observation = super::probe::stream_close(self.root.path(), name);
         let root = self.root.path().to_owned();
         let owner = match &self.root {
@@ -375,7 +375,7 @@ impl StateStore for FileSystemStateStore {
                 super::streams::AppendWriter::new_owned(path, root, writers, owner)
             })
             .await?;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         let writer = writer.with_close_observation(observation);
         Ok(Box::new(writer))
     }
@@ -394,7 +394,7 @@ impl StateStore for FileSystemStateStore {
     }
 
     async fn drain_writers(&self) {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         super::probe::observe_drain(self.root.path());
         self.writers.drain().await;
     }
@@ -417,7 +417,7 @@ impl StateStore for FileSystemStateStore {
                 let path = root.checkpoint_path();
                 let _lock = acquire_lock(&path)?;
                 check_writer(lease)?;
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-support"))]
                 pause_admitted_mutation(root.path());
                 if !checkpoint_matches(&path, &expected, &replacement)? {
                     return Ok(CheckpointWrite::Conflict);
@@ -441,7 +441,7 @@ impl StateStore for FileSystemStateStore {
                 let path = root.checkpoint_path();
                 let _lock = acquire_lock(&path)?;
                 check_writer(lease)?;
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-support"))]
                 pause_admitted_mutation(root.path());
                 if !checkpoint_matches(&path, &expected, &replacement)? {
                     return Ok(CheckpointWrite::Conflict);
@@ -497,9 +497,9 @@ impl StateStore for FileSystemStateStore {
                 use std::io::Write;
                 validate_blob_write_name(&name)?;
                 check_writer(lease)?;
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-support"))]
                 pause_admitted_mutation(root.path());
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-support"))]
                 super::probe::observe_publication(root.path(), &name);
                 let path = root.path().join(&name);
                 let parent = path
@@ -549,11 +549,11 @@ impl StateStore for FileSystemStateStore {
         let job = move |lease: &WriterLease| {
             validate_blob_write_name(&name)?;
             check_writer(lease)?;
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             pause_admitted_mutation(root.path());
             delete_blob_file(&root, &name)
         };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         let job = super::blob_names::with_damage_context(job);
         self.writers.run(job).await
     }
@@ -637,7 +637,7 @@ impl StateStore for FileSystemStateStore {
                     StateRoot::Path(destination)
                 };
                 check_writer(lease)?;
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-support"))]
                 let copy_observation = super::parallel_fixture::pause_staging_copy(root.path());
                 std::fs::create_dir_all(root.path())?;
                 let child = FileSystemStateStore {
@@ -651,7 +651,7 @@ impl StateStore for FileSystemStateStore {
                 if parent_ad.is_dir() {
                     copy_dir_sync(&parent_ad, &child_ad)?;
                 }
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-support"))]
                 if let Some(observation) = copy_observation {
                     observation.staged(&child_ad)?;
                 }

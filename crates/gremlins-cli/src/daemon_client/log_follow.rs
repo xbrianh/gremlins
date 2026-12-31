@@ -1,7 +1,8 @@
 use super::LineFollower;
 use gremlins::events::CorrId;
 use gremlins::executor::gremlin::GremlinView;
-use gremlins::{log_record::LogRecord, StreamReader};
+use gremlins::log_record::LogRecord;
+use gremlins_state::contracts::StreamReader;
 use std::{
     collections::VecDeque,
     str::FromStr,

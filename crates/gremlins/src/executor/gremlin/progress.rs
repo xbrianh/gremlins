@@ -5,8 +5,11 @@ use std::collections::{HashSet, VecDeque};
 use super::artifact_reads::{listed_keys, set_listed_keys};
 use crate::core::clock::now_stamp;
 use crate::executor::checkout::Checkout;
-use crate::executor::state::contracts::{ArtifactSource, CheckpointAppend, DuplicateArtifact};
 use futures::future::Either;
+use gremlins_state::contracts::{
+    ArtifactSource, CheckpointAppend, CheckpointWrite, DuplicateArtifact, StateError, StateStore,
+};
+use gremlins_state::Uri;
 
 /// Shared execution cancellation used by transactional publication.
 type CancellationToken = Arc<crate::clients::CancelToken>;
@@ -669,6 +672,7 @@ pub(in crate::executor) async fn commit_completion(
 mod tests {
     use super::*;
     use crate::executor::test_harness::GremlinBuilder;
+    use gremlins_state::contracts::{CheckpointWrite, StateError};
 
     #[test]
     fn branch_named_child_is_not_a_sequence_slot() {

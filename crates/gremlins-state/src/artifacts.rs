@@ -1,7 +1,7 @@
 //! Key-addressed artifact payload storage.
 use super::contracts::{check_writer, ArtifactSource, MissingArtifact, StateError};
 use super::filesystem::FileSystemStateStore;
-use crate::executor::state::Uri;
+use crate::Uri;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -93,10 +93,10 @@ impl FileSystemStateStore {
         match source {
             ArtifactSource::Bytes(bytes) => std::fs::write(&destination, bytes)?,
             ArtifactSource::File(source) => {
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-support"))]
                 let observation = super::parallel_fixture::pause_retained_copy(&destination);
                 std::fs::copy(source, &destination)?;
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-support"))]
                 if let Some(observation) = observation {
                     observation.completed(&destination)?;
                 }

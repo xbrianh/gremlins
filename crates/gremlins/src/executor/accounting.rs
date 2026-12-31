@@ -8,7 +8,7 @@ use futures::FutureExt;
 use crate::events::{CorrId, DispatchEvent, EventKind, Recv, Subscriber};
 
 use super::run_log::RunLog;
-use super::state::contracts::{StateError, StateStore};
+use gremlins_state::contracts::{StateError, StateStore};
 
 pub(super) mod journal;
 #[cfg(any(test, feature = "store-test-support"))]
@@ -305,7 +305,7 @@ fn subscription_failed(subscribed: &mut bool, accounting: &mut Accounting) {
 #[tokio::test]
 async fn subscription_failure_survives_barriers() {
     let run = uuid::Uuid::new_v4().to_string();
-    let store = Arc::new(crate::executor::state::temporary_store());
+    let store = Arc::new(gremlins_state::temporary_store());
     let log = RunLog::start(store.clone(), run.clone(), None);
     let collector = AccountingCollector::start(&run, store, log.clone());
     collector.subscriber.lock().unwrap().take();

@@ -1,5 +1,6 @@
 //! Namespace-backed persisted fixture acquisition.
-use super::{namespace, StateStore};
+use super::namespace;
+use gremlins_state::contracts::StateStore;
 use serde_json::{Map, Value};
 
 #[cfg(test)]
