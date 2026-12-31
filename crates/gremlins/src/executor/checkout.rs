@@ -6,7 +6,7 @@ use std::path::{Component, Path, PathBuf};
 
 use super::gremlin::{decode_artifact_content, ArtifactReader};
 use super::state::contracts::{ArtifactRead, MissingArtifact, StateError};
-use crate::artifacts::uri::Uri;
+use crate::executor::state::Uri;
 
 #[derive(Debug)]
 pub(super) struct Checkout {

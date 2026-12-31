@@ -8,7 +8,7 @@ use super::contracts::{
 use super::durable::sync_blob_directory;
 use super::durable::{acquire_lock, copy_dir_sync, durable_replace, RemoveOnDrop};
 use super::namespace::CreateError;
-use crate::artifacts::uri::Uri;
+use crate::executor::state::Uri;
 use serde_json::{Map, Value};
 use std::collections::HashSet;
 use std::io::Read;
@@ -95,7 +95,7 @@ fn delete_blob_file(root: &StateRoot, name: &str) -> Result<(), StateError> {
         Err(error) if absent && error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
     };
-    Ok(crate::core::durable::sync(&directory)?)
+    Ok(super::durable::sync(&directory)?)
 }
 
 fn prepare_blob_parent(root: &Path, path: &Path) -> Result<(), StateError> {
@@ -247,8 +247,8 @@ impl FileSystemStateStore {
         initial: &Map<String, Value>,
         lease: &WriterLease,
     ) -> Result<Self, CreateError> {
+        use super::durable::sync;
         use super::durable::{durable_replace_phased, ReplaceError};
-        use crate::core::durable::sync;
         use std::fs::File;
 
         let bytes = serde_json::to_vec(initial)?;
@@ -512,10 +512,7 @@ impl StateStore for FileSystemStateStore {
                     containing.push(component);
                 }
                 let (mut file, cleanup, tmp) = loop {
-                    let tmp = parent.join(format!(
-                        ".blob_..{}.tmp",
-                        crate::core::entropy::token_hex(16)
-                    ));
+                    let tmp = parent.join(format!(".blob_..{}.tmp", uuid::Uuid::new_v4().simple()));
                     match std::fs::OpenOptions::new()
                         .write(true)
                         .create_new(true)
@@ -711,7 +708,7 @@ impl StateStore for FileSystemStateStore {
                         check_writer(lease)?;
                         std::fs::rename(child.root.path(), &child_dir)?;
                         let parent = child_dir.parent().expect("attempt has a parent");
-                        crate::core::durable::sync(&std::fs::File::open(parent)?)?;
+                        super::durable::sync(&std::fs::File::open(parent)?)?;
                         Ok(SuccessorWrite::Published(Box::new(Self::selected(
                             child_dir,
                         ))))
@@ -754,7 +751,7 @@ impl FileSystemStateStore {
             Err(error) => return Err(error.into()),
         };
         std::io::copy(&mut source, &mut target)?;
-        crate::core::durable::sync(&target)?;
+        super::durable::sync(&target)?;
         let parent = destination.parent().expect("blob has a parent");
         let relative = parent
             .strip_prefix(child.root.path())

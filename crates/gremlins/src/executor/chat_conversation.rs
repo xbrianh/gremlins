@@ -1,10 +1,10 @@
 //! Persisted chat turns, request-context decoding, and compacted-history replacement.
 
-use crate::artifacts::uri::Uri;
 use crate::clients::compaction::ResolvedRequestContext;
 use crate::clients::conversation::RetainedContent;
 use crate::executor::gremlin::{optional_content, ArtifactReader};
 use crate::executor::state::contracts::{ArtifactRead, StateStore};
+use crate::executor::state::Uri;
 use crate::executor::RunError;
 use rig_core::completion::Message;
 

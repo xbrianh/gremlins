@@ -37,9 +37,9 @@ pub(in crate::executor::ownership) struct Namespace {
 }
 
 impl Namespace {
-    pub(in crate::executor::ownership) fn capture() -> Self {
+    pub(in crate::executor::ownership) fn new(root: PathBuf) -> Self {
         Self {
-            root: crate::config::state_root(),
+            root,
             deletions: Default::default(),
         }
     }
@@ -180,7 +180,7 @@ impl Namespace {
             .run(move |lease| {
                 check_writer(lease)?;
                 std::fs::remove_dir_all(namespace.root.join(key))?;
-                crate::core::durable::sync(&std::fs::File::open(&namespace.root)?)?;
+                super::durable::sync(&std::fs::File::open(&namespace.root)?)?;
                 Ok(())
             })
             .await
@@ -202,7 +202,8 @@ fn checked_location(namespace: &Namespace, key: &str) -> Result<PathBuf, StateEr
 
 #[cfg(test)]
 pub(super) fn location(key: &str) -> PathBuf {
-    checked_location(&Namespace::capture(), key).expect("existing attempt directory")
+    checked_location(&Namespace::new(crate::config::state_root()), key)
+        .expect("existing attempt directory")
 }
 
 #[cfg(test)]

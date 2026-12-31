@@ -1252,7 +1252,7 @@ async fn artifact_exists_handler_validates_the_entire_request() {
     let store = crate::executor::state::persistent_fixture("gr-1", &initial).await;
     crate::executor::gremlin::publish_bytes(
         store.as_ref(),
-        &crate::artifacts::uri::Uri::parse("artifact://present").unwrap(),
+        &crate::executor::state::Uri::parse("artifact://present").unwrap(),
         b"present",
     )
     .await

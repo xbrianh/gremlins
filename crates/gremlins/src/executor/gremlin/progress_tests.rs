@@ -4,10 +4,10 @@ use super::artifact_reads::{ArtifactReader, ARTIFACTS};
 use super::binding_edits::publish_bytes;
 use super::history::materialize as materialize_history;
 use super::progress::{commit_completion, commit_entry, publish_outputs, PublicationBatch};
-use crate::artifacts::uri::Uri;
 use crate::executor::checkout::Checkout;
 use crate::executor::state::contracts::{ArtifactRead, StateStore};
 use crate::executor::state::temporary_store;
+use crate::executor::state::Uri;
 use serde_json::{json, Map};
 use std::sync::Arc;
 

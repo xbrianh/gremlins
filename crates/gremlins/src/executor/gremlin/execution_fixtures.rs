@@ -1,8 +1,8 @@
 //! Focused arrangements for dispatch, scratchpad and invocation scenarios.
 
 use super::super::{projection, strict_checkpoint, Gremlin};
-use crate::artifacts::uri::Uri;
 use crate::definition::StageSpec;
+use crate::executor::state::Uri;
 use serde_json::json;
 
 impl Gremlin {

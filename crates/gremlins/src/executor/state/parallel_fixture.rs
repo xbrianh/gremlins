@@ -11,10 +11,7 @@ impl dyn super::contracts::StateStore + Send + Sync {
             .expect("output has a parent")
             .canonicalize()
             .expect("canonicalize existing output parent");
-        let probe = format!(
-            "checkout-isolation-{}",
-            crate::core::entropy::secure_token_hex(16).expect("generate isolation probe name")
-        );
+        let probe = format!("checkout-isolation-{}", uuid::Uuid::new_v4().simple());
         assert!(
             self.publish_blob_if_absent(&probe, b"probe".to_vec())
                 .await

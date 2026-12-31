@@ -23,7 +23,7 @@ use crate::events::{
     subscribe_run, CorrId, DispatchEvent, EventContext, EventKind, EventRoute, ReceiverHalf, Recv,
     ToolStatus,
 };
-use crate::executor::state::temporary_tool_streams;
+use crate::executor::tool_streams::temporary_tool_streams;
 use crate::test_support::EnvGuard;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;

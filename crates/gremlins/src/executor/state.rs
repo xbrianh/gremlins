@@ -24,15 +24,11 @@ use serde_json::{Map, Value};
 mod namespace;
 pub(in crate::executor::ownership) use namespace::{CreateError, Namespace};
 mod blob_names;
-mod command_storage;
+mod uri;
 pub(in crate::executor) use blob_names::checkpoint_entry_present;
 #[cfg(test)]
 pub(in crate::executor) use blob_names::delete_checkpoint;
-pub(crate) use command_storage::ToolStreams;
-#[cfg(test)]
-pub(crate) use command_storage::{
-    handler_tool_streams, running_bash_tool_streams, temporary_tool_streams, ProcessStreamFixture,
-};
+pub use uri::{Uri, UriError};
 pub mod contracts;
 #[cfg(any(test, feature = "store-test-support"))]
 mod marker_fixture;
@@ -141,13 +137,31 @@ pub(crate) fn temporary_store() -> impl StateStore + Clone + 'static {
     FileSystemStateStore::temporary()
 }
 
+#[cfg(test)]
+pub(crate) fn shared_temporary_store() -> std::sync::Arc<dyn StateStore> {
+    std::sync::Arc::new(FileSystemStateStore::temporary())
+}
+
+#[cfg(test)]
+pub(crate) fn shared_store_from_path(
+    directory: PathBuf,
+    initial_checkpoint: Option<Map<String, Value>>,
+) -> std::sync::Arc<dyn StateStore> {
+    if let Some(checkpoint) = initial_checkpoint {
+        let bytes = serde_json::to_vec(&checkpoint).expect("serialize initial fixture checkpoint");
+        std::fs::write(directory.join("state.json"), bytes)
+            .expect("seed initial fixture checkpoint");
+    }
+    std::sync::Arc::new(FileSystemStateStore::from_path(directory))
+}
+
 /// A persisted first attempt for `id`, selected by ID like a real run's.
 #[cfg(any(test, feature = "store-test-support"))]
 pub(in crate::executor) async fn persistent_fixture(
     id: &str,
     initial: &Map<String, Value>,
 ) -> Box<dyn StateStore + Send + Sync> {
-    Namespace::capture()
+    Namespace::new(crate::config::state_root())
         .create(&format!("{id}-0001"), initial)
         .await
         .unwrap()

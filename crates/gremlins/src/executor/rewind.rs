@@ -496,8 +496,8 @@ mod tests {
     #[tokio::test]
     async fn rewind_excludes_only_target_agent_checkpoint_from_fork() {
         use super::super::gremlin::pipeline_conversation_uri;
-        use crate::artifacts::uri::Uri;
         use crate::builders::agent::AgentBuilder;
+        use crate::executor::state::Uri;
         use crate::{executor::state, test_support::Sandbox};
 
         let agent = AgentBuilder::new("check").prompt("check").build().unwrap();

@@ -1,7 +1,7 @@
 //! Test-only obstruction of one stored object of a run's selected backing.
 use super::artifacts::{artifact_dir_in, artifact_path_in};
 use super::contracts::StateError;
-use crate::artifacts::uri::Uri;
+use crate::executor::state::Uri;
 use std::path::PathBuf;
 
 /// A stored object a test can obstruct.

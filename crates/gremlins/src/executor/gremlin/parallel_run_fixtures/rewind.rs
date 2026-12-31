@@ -1,5 +1,5 @@
 use super::Gremlin;
-use crate::artifacts::uri::Uri;
+use crate::executor::state::Uri;
 
 impl Gremlin {
     pub(in crate::executor) async fn arrange_nonhistorical_binary_rewind(&self) {

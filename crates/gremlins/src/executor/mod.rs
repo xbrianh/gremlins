@@ -216,6 +216,7 @@ pub(crate) mod stage_boundary;
 #[cfg(test)]
 mod stage_invocation_tests;
 pub mod supervisor;
+pub(crate) mod tool_streams;
 pub mod vars;
 
 #[cfg(test)]

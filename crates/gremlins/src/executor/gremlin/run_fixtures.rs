@@ -1,8 +1,8 @@
 //! Named run-loop fixture arrangements; backing storage stays with its owner.
 
 use super::{Gremlin, ACTIVE_INVOCATIONS};
-use crate::artifacts::uri::Uri;
 use crate::executor::state::contracts::CheckpointWrite;
+use crate::executor::state::Uri;
 use serde_json::Value;
 
 impl Gremlin {

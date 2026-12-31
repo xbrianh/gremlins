@@ -3,9 +3,9 @@ use crate::executor::state;
 
 #[tokio::test]
 async fn recorded_rewind_retains_published_child_artifact() {
-    use crate::artifacts::uri::Uri;
     use crate::builders::composite::{ParallelBuilder, SequenceBuilder};
     use crate::executor::rewind::plan;
+    use crate::executor::state::Uri;
     use crate::executor::test_harness::exec;
     use serde_json::json;
 

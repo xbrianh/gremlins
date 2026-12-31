@@ -172,12 +172,12 @@ impl StreamWriter for AppendWriter {
                 .run(move |lease| {
                     let _owner = owner;
                     check_writer(lease)?;
-                    crate::core::durable::sync(&file.0)?;
+                    super::durable::sync(&file.0)?;
                     if let Some((directory, root)) = directories {
                         // Persist each directory entry that makes the stream reachable,
                         // including shared directories created by another writer.
                         for directory in directory.ancestors() {
-                            crate::core::durable::sync(&std::fs::File::open(directory)?)?;
+                            super::durable::sync(&std::fs::File::open(directory)?)?;
                             if directory == root {
                                 break;
                             }

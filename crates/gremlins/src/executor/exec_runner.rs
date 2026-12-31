@@ -371,10 +371,10 @@ pub(in crate::executor) async fn commit_exec(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::artifacts::uri::Uri;
     use crate::executor::gremlin::ArtifactReader;
     use crate::executor::state::contracts::StateStore;
     use crate::executor::state::temporary_store;
+    use crate::executor::state::Uri;
     use std::fs;
     use std::path::Path;
 

@@ -73,7 +73,7 @@ impl GremlinBuilder {
         let initial = serde_json::json!({
             "id": self.id, "attempt": "test-0001", "stage": "starting", "model": self.model
         });
-        let namespace = state::Namespace::capture();
+        let namespace = crate::executor::gremlin::namespace();
         let key = super::discovery::first_key(&self.id);
         let state = namespace
             .create(&key, initial.as_object().unwrap())
@@ -249,7 +249,7 @@ impl GremlinBuilder {
 
 pub(super) async fn log_reader(_sandbox: &Sandbox) -> Gremlin {
     let initial = serde_json::json!({"id": "gr-log-reader"});
-    let namespace = state::Namespace::capture();
+    let namespace = crate::executor::gremlin::namespace();
     let key = super::discovery::first_key("gr-log-reader");
     let state = namespace
         .create(&key, initial.as_object().unwrap())
@@ -433,7 +433,7 @@ impl ResumeFixture {
 
     /// The run's attempts, oldest first.
     pub(in crate::executor) async fn attempts(&self) -> Vec<String> {
-        super::discovery::attempt_keys(&state::Namespace::capture(), &self.id)
+        super::discovery::attempt_keys(&crate::executor::gremlin::namespace(), &self.id)
             .await
             .expect("enumerate persisted fixture attempts")
     }

@@ -2,9 +2,9 @@
 use serde_json::{Map, Value};
 
 use super::{discovery, materialize_history, ArtifactReader, ACTIVE_INVOCATIONS};
-use crate::artifacts::uri::Uri;
 use crate::executor::state;
 use crate::executor::state::contracts::{self, ArtifactRead, CheckpointWrite, StateStore};
+use crate::executor::state::Uri;
 use crate::test_support::with_sandbox;
 
 async fn blob_image(store: &dyn StateStore) -> Vec<(String, Vec<u8>)> {
@@ -112,7 +112,7 @@ fn successor_success_cases() {
                 serde_json::json!({"name": initial_stage, "type": "agent", "done": false}),
             );
             initial.insert("status".into(), Value::String("stopped".into()));
-            let store = state::Namespace::capture()
+            let store = crate::executor::gremlin::namespace()
                 .create(&format!("{id}-0001"), &initial)
                 .await
                 .unwrap();

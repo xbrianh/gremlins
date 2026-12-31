@@ -3,9 +3,9 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::artifacts::loop_refs::replace_loop_references;
-use crate::artifacts::uri::Uri;
 use crate::executor::checkout::Checkout;
 use crate::executor::state::contracts::ArtifactRead;
+use crate::executor::state::Uri;
 use crate::executor::vars;
 
 #[derive(Debug, Clone)]

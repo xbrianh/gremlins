@@ -961,7 +961,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_logged_commands_redact_displayed_secrets() {
-        use crate::executor::state::ProcessStreamFixture;
+        use crate::executor::tool_streams::ProcessStreamFixture;
         let dir = tempfile::tempdir().unwrap();
         let store = ProcessStreamFixture::new(&dir);
         let env = HashMap::from([
@@ -1023,7 +1023,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_run_shell_async_stream_to_file() {
-        use crate::executor::state::ProcessStreamFixture;
+        use crate::executor::tool_streams::ProcessStreamFixture;
         let dir = tempfile::tempdir().unwrap();
         let store = ProcessStreamFixture::new(&dir);
         let mut writer = store.append().await.unwrap();
@@ -1062,7 +1062,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_dropped_logged_command_drain_and_reopen() {
-        use crate::executor::state::ProcessStreamFixture;
+        use crate::executor::tool_streams::ProcessStreamFixture;
         let dir = tempfile::tempdir().unwrap();
         let store = ProcessStreamFixture::new(&dir);
         let writer = store.append().await.unwrap();
@@ -1106,7 +1106,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn test_child_holding_stdout_drain_partial_and_reopen() {
-        use crate::executor::state::ProcessStreamFixture;
+        use crate::executor::tool_streams::ProcessStreamFixture;
         let dir = tempfile::tempdir().unwrap();
         let store = ProcessStreamFixture::new(&dir);
         let writer = store.append().await.unwrap();

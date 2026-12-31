@@ -6,7 +6,7 @@ use super::Namespace;
 
 /// Open exactly attempt `key`, whether or not it is selected.
 pub(in crate::executor) async fn open_attempt(key: &str) -> Box<dyn StateStore + Send + Sync> {
-    Namespace::capture()
+    Namespace::new(crate::config::state_root())
         .open(key)
         .await
         .expect("open persisted attempt")

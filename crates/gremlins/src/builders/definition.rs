@@ -485,7 +485,7 @@ impl DefinitionBuilder {
                     "bootstrap binding for argument {arg} to URI {uri} references an undeclared source"
                 )));
             }
-            let parsed = crate::artifacts::uri::Uri::parse(uri).map_err(|err| {
+            let parsed = crate::executor::state::Uri::parse(uri).map_err(|err| {
                 error(format!(
                     "bootstrap binding for argument {arg} has invalid URI {uri}: {err}"
                 ))

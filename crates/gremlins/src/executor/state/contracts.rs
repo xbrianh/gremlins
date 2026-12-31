@@ -15,10 +15,7 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value};
 
-use crate::artifacts::uri::Uri;
-
-/// Shared execution cancellation used by transactional publication.
-pub type CancellationToken = Arc<crate::clients::CancelToken>;
+use crate::executor::state::Uri;
 
 /// The history stream appended only through checkpoint publication.
 pub(in crate::executor) const HISTORY_STREAM: &str = "progress-history.jsonl";

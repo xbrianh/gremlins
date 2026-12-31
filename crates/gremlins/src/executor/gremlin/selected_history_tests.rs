@@ -2,7 +2,6 @@ use super::{
     discovery, materialize_history, prepare_history_append, prepare_rewind_destination,
     publish_rewind, read_planning_state, snapshot,
 };
-use crate::executor::state;
 use crate::executor::state::contracts::{CheckpointAppend, CheckpointWrite, StateStore};
 use serde_json::{Map, Value};
 
@@ -168,7 +167,7 @@ fn committed_history_publication_rejects_stale_observations() {
             let filesystem_initial = serde_json::json!({
                 "id": id, "progress_history_complete": true, "progress_history": []
             });
-            let filesystem = state::Namespace::capture()
+            let filesystem = crate::executor::gremlin::namespace()
                 .create(
                     &format!("{id}-0001"),
                     filesystem_initial.as_object().unwrap(),

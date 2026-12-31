@@ -5,7 +5,7 @@ use super::dispatch::invoke;
 use super::{invoke_with_conversation, AgentLoopRuntime, CommandContext, SandboxMode};
 use crate::config::RunLimits;
 use crate::events::{CorrId, EventContext, EventRoute, ToolStatus};
-use crate::executor::state::temporary_tool_streams;
+use crate::executor::tool_streams::temporary_tool_streams;
 
 fn runtime(cwd: &Path) -> AgentLoopRuntime {
     let limits = RunLimits::default();

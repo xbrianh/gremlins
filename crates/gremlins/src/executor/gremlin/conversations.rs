@@ -130,7 +130,7 @@ impl Gremlin {
     ) -> Result<(), RunError> {
         let json = conversation_to_json(messages, None)
             .map_err(|error| RunError::stage_failed(stage, error))?;
-        let uri = crate::artifacts::uri::Uri::parse(uri)
+        let uri = crate::executor::state::Uri::parse(uri)
             .map_err(|error| RunError::stage_failed(stage, error))?;
         crate::executor::gremlin::publish_bytes(self.state.as_ref(), &uri, json.as_bytes())
             .await
@@ -221,7 +221,7 @@ fn conversation_diff(messages: &[Message], prefix: &[Message]) -> Vec<Message> {
 mod tests {
     use super::*;
 
-    use crate::artifacts::uri::Uri;
+    use crate::executor::state::Uri;
 
     #[tokio::test]
     async fn saved_agent_history_is_isolated_by_stage_and_structural_iteration() {

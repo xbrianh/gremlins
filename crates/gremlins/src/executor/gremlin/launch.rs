@@ -134,7 +134,7 @@ impl Gremlin {
         Gremlin::initialize_progress(&mut initial);
         let scratchpad = super::scratchpad(&gremlin_id, false)
             .map_err(|e| format!("failed to prepare scratchpad: {e}"))?;
-        let namespace = state::Namespace::capture();
+        let namespace = crate::executor::gremlin::namespace();
         let key = super::discovery::first_key(gremlin_id.as_str());
         let state = create_initial_state(&namespace, &key, &initial, false)
             .await
@@ -231,7 +231,7 @@ impl Gremlin {
             config,
             &settings,
         )?;
-        let namespace = state::Namespace::capture();
+        let namespace = crate::executor::gremlin::namespace();
         loop {
             let candidate = generate_launch_candidate(definition_name, config.ephemeral);
             if let Some(worker) = Self::assemble_launch(
@@ -270,7 +270,7 @@ impl Gremlin {
             config,
             &settings,
         )?;
-        let namespace = state::Namespace::capture();
+        let namespace = crate::executor::gremlin::namespace();
         loop {
             let candidate = generate_launch_candidate(definition_name, config.ephemeral);
             let Some(lock) = registry.lock_inactive(candidate.as_str()).await else {
@@ -598,7 +598,7 @@ impl Gremlin {
         .unwrap();
         crate::executor::gremlin::publish_bytes(
             disk.state.as_ref(),
-            &crate::artifacts::uri::Uri::parse("artifact://disk").unwrap(),
+            &crate::executor::state::Uri::parse("artifact://disk").unwrap(),
             b"persisted artifact",
         )
         .await
@@ -606,7 +606,7 @@ impl Gremlin {
 
         let initial = serde_json::json!({"id": id, "status": "stopped", "model": "openai/echo"});
         let state: Arc<dyn StateStore + Send + Sync> = Arc::from(
-            state::Namespace::capture()
+            crate::executor::gremlin::namespace()
                 .create_ephemeral(&id, initial.as_object().unwrap())
                 .await
                 .unwrap(),
@@ -619,7 +619,7 @@ impl Gremlin {
             .unwrap();
         crate::executor::gremlin::publish_bytes(
             state.as_ref(),
-            &crate::artifacts::uri::Uri::parse("artifact://live").unwrap(),
+            &crate::executor::state::Uri::parse("artifact://live").unwrap(),
             br#"{"message":"live artifact"}"#,
         )
         .await

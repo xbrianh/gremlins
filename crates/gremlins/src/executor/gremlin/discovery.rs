@@ -25,7 +25,7 @@ impl ChatPrefetchReader {
     /// Capture the configured namespace once.
     pub fn capture() -> Self {
         Self {
-            namespace: state::Namespace::capture(),
+            namespace: crate::executor::gremlin::namespace(),
         }
     }
 
@@ -208,7 +208,7 @@ pub(super) fn next_key(key: &str) -> Result<String, String> {
 }
 
 pub(super) async fn occupied_ids(prefix: &str) -> std::io::Result<HashSet<String>> {
-    Ok(state::Namespace::capture()
+    Ok(crate::executor::gremlin::namespace()
         .occupied_keys(prefix)
         .await?
         .into_iter()
@@ -251,7 +251,7 @@ pub(super) async fn purge(namespace: &state::Namespace, id: &super::GremlinId) {
 pub(super) async fn required_location(
     id: &str,
 ) -> Result<(Store, (state::Namespace, String)), RunError> {
-    let namespace = state::Namespace::capture();
+    let namespace = crate::executor::gremlin::namespace();
     required_in(&namespace, id)
         .await
         .map(|(store, key)| (store, (namespace, key)))
@@ -271,7 +271,7 @@ pub(super) async fn required_in(
 pub(super) async fn confirmed_store(
     id: &super::GremlinId,
 ) -> Result<ConfirmedStore, crate::executor::RunError> {
-    let namespace = state::Namespace::capture();
+    let namespace = crate::executor::gremlin::namespace();
     let (key, store) = select_for_purge(&namespace, id.as_str())
         .await?
         .ok_or_else(|| RunError::NotFound(id.to_string()))?;
@@ -287,7 +287,7 @@ pub(super) async fn required(id: &str) -> Result<Store, RunError> {
 
 pub(super) async fn optional(id: &str) -> Result<Option<Store>, StateError> {
     super::check_gremlin_id(id)?;
-    select(&state::Namespace::capture(), id)
+    select(&crate::executor::gremlin::namespace(), id)
         .await
         .map(|selected| selected.map(|(_, store)| store))
 }
@@ -307,7 +307,7 @@ pub(super) struct CatalogueStatus {
 }
 
 pub(super) async fn catalogue() -> Result<Vec<CatalogueEntry>, StateError> {
-    let namespace = state::Namespace::capture();
+    let namespace = crate::executor::gremlin::namespace();
     let keys = namespace.list("").await?;
     let mut latest = HashMap::new();
     for key in keys {
@@ -381,7 +381,7 @@ async fn catalogue_status(
 #[cfg(test)]
 pub(super) async fn fixture_attempt_key(id: &str) -> String {
     super::check_gremlin_id(id).expect("valid fixture ID");
-    select(&state::Namespace::capture(), id)
+    select(&crate::executor::gremlin::namespace(), id)
         .await
         .expect("enumerate persisted fixture attempts")
         .expect("select persisted fixture attempt")

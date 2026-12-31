@@ -156,7 +156,7 @@ impl Attempt {
 
     pub(in crate::executor) async fn assert_first_attempt(&self) {
         assert_eq!(
-            super::discovery::attempt_keys(&state::Namespace::capture(), &self.id)
+            super::discovery::attempt_keys(&crate::executor::gremlin::namespace(), &self.id)
                 .await
                 .expect("enumerate persisted fixture attempts")
                 .first(),
@@ -166,7 +166,7 @@ impl Attempt {
 
     pub(in crate::executor) async fn assert_removed(self) {
         assert!(
-            !super::discovery::attempt_keys(&state::Namespace::capture(), &self.id)
+            !super::discovery::attempt_keys(&crate::executor::gremlin::namespace(), &self.id)
                 .await
                 .expect("enumerate persisted fixture attempts")
                 .contains(&self.key)
@@ -202,7 +202,7 @@ impl Attempt {
 
     /// Every attempt of the run, so a rejected request can be shown to add none.
     pub(in crate::executor) async fn root_snapshot(&self) -> BlobImage {
-        let keys = super::discovery::attempt_keys(&state::Namespace::capture(), &self.id)
+        let keys = super::discovery::attempt_keys(&crate::executor::gremlin::namespace(), &self.id)
             .await
             .expect("enumerate persisted fixture attempts");
         let mut image = Vec::new();

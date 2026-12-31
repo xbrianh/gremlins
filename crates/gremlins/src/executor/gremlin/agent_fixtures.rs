@@ -7,9 +7,9 @@ use rig_core::completion::Message;
 use serde_json::{json, Value};
 
 use super::Gremlin;
-use crate::artifacts::uri::Uri;
 use crate::executor::chat_conversation::conversation_to_json;
 use crate::executor::state::contracts::CheckpointWrite;
+use crate::executor::state::Uri;
 use crate::executor::RunError;
 
 enum AgentArrangement<'a> {

@@ -8,6 +8,16 @@ use std::fs::File;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
+/// Flush `file` to stable storage. Unit tests skip the flush: they never
+/// survive a power loss, and a full drive flush per state write dominates
+/// their run time.
+pub(crate) fn sync(file: &File) -> std::io::Result<()> {
+    if cfg!(test) {
+        return Ok(());
+    }
+    file.sync_all()
+}
+
 pub(super) struct RemoveOnDrop(pub(super) PathBuf);
 impl Drop for RemoveOnDrop {
     fn drop(&mut self) {
@@ -101,7 +111,7 @@ fn replace_fault(path: &Path, point: ReplaceFault) -> Result<(), StateError> {
 }
 
 pub(super) fn sync_blob_directory(root: &Path, relative: &Path) -> std::io::Result<()> {
-    crate::core::durable::sync(&File::open(root.join(relative))?)
+    sync(&File::open(root.join(relative))?)
 }
 
 /// Caller holds the checkpoint writer lock. This never publishes a boundary.
@@ -146,8 +156,8 @@ pub(super) fn durable_append(
         replace_fault(path, ReplaceFault::DuringAppend)?;
     }
     file.write_all(append.suffix())?;
-    crate::core::durable::sync(&file)?;
-    crate::core::durable::sync(&File::open(path.parent().unwrap())?)?;
+    sync(&file)?;
+    sync(&File::open(path.parent().unwrap())?)?;
     #[cfg(test)]
     replace_fault(path, ReplaceFault::AfterAppendDirectorySync)?;
     Ok(())
@@ -192,7 +202,7 @@ fn durable_replace_with_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<(),
         let tmp = path.with_file_name(format!(
             "{}{}.tmp",
             replacement_temp_prefix(path)?,
-            crate::core::entropy::token_hex(12)
+            &uuid::Uuid::new_v4().simple().to_string()[..24]
         ));
         let mut file = std::fs::OpenOptions::new()
             .create_new(true)
@@ -201,7 +211,7 @@ fn durable_replace_with_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<(),
             .open(&tmp)?;
         let cleanup = RemoveOnDrop(tmp.clone());
         file.write_all(bytes)?;
-        crate::core::durable::sync(&file)?;
+        sync(&file)?;
         #[cfg(test)]
         {
             replacement_probe(path, ReplaceFault::BeforeRename)?;
@@ -217,7 +227,7 @@ fn durable_replace_with_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<(),
             replacement_probe(path, ReplaceFault::BeforeDirectorySync)?;
             replace_fault(path, ReplaceFault::BeforeDirectorySync)?;
         }
-        crate::core::durable::sync(&File::open(path.parent().unwrap())?)?;
+        sync(&File::open(path.parent().unwrap())?)?;
         #[cfg(test)]
         replacement_probe(path, ReplaceFault::AfterDirectorySync)?;
         Ok(())
@@ -290,7 +300,7 @@ pub(super) fn write_state(state_dir: &Path, data: &Map<String, Value>) -> Result
     let tmp = state_dir.join(format!(
         "state.json.{}.{}.tmp",
         std::process::id(),
-        crate::core::entropy::token_hex(4)
+        uuid::Uuid::new_v4().simple()
     ));
     std::fs::write(&tmp, serde_json::to_string(data)?)?;
     std::fs::rename(&tmp, &sf)?;

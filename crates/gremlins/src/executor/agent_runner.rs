@@ -286,10 +286,10 @@ impl AgentPrepared {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::artifacts::uri::Uri;
     use crate::executor::gremlin::ArtifactReader;
     use crate::executor::state::contracts::StateStore;
     use crate::executor::state::temporary_store;
+    use crate::executor::state::Uri;
 
     async fn checkout_for_agent(
         agent: &Agent,

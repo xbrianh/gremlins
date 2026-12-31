@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 
 use super::Gremlin;
 use crate::executor::gremlin::Attempt;
-use crate::executor::{state, RunError};
+use crate::executor::RunError;
 
 impl Gremlin {
     pub(in crate::executor) async fn commit_fixture_entry(
@@ -58,7 +58,7 @@ impl Gremlin {
             "project_root": project_root,
             "workdir": workspace
         });
-        let state = state::Namespace::capture()
+        let state = crate::executor::gremlin::namespace()
             .create(&format!("{id}-0001"), initial.as_object().unwrap())
             .await
             .unwrap();

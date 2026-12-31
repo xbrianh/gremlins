@@ -430,7 +430,7 @@ mod tests {
 
     #[tokio::test]
     async fn command_context_matches_file_context_across_buffer_boundaries() {
-        use crate::executor::state::handler_tool_streams;
+        use crate::executor::tool_streams::handler_tool_streams;
 
         let dir = tempfile::tempdir().unwrap();
         let streams = CommandStreams::new(handler_tool_streams(&dir));

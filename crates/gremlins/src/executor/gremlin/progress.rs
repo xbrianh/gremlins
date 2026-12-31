@@ -5,10 +5,11 @@ use std::collections::{HashSet, VecDeque};
 use super::artifact_reads::{listed_keys, set_listed_keys};
 use crate::core::clock::now_stamp;
 use crate::executor::checkout::Checkout;
-use crate::executor::state::contracts::{
-    ArtifactSource, CancellationToken, CheckpointAppend, DuplicateArtifact,
-};
+use crate::executor::state::contracts::{ArtifactSource, CheckpointAppend, DuplicateArtifact};
 use futures::future::Either;
+
+/// Shared execution cancellation used by transactional publication.
+type CancellationToken = Arc<crate::clients::CancelToken>;
 
 /// A recorded parallel-group occurrence at its structural stage path.
 #[derive(Debug, Clone, PartialEq, Eq)]

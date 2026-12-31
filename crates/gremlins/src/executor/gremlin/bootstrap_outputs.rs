@@ -2,8 +2,8 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use super::Gremlin;
-use crate::artifacts::uri::Uri;
 use crate::executor::checkout::Checkout;
+use crate::executor::state::Uri;
 use crate::executor::RunError;
 
 pub(in crate::executor) struct BootstrapOutputs {

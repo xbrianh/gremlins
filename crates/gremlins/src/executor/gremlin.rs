@@ -27,6 +27,10 @@
 
 const ACTIVE_INVOCATIONS: &str = "active_invocations";
 
+fn namespace() -> state::Namespace {
+    state::Namespace::new(crate::config::state_root())
+}
+
 #[cfg(test)]
 mod artifact_contract_tests;
 mod artifact_reads;
@@ -159,7 +163,6 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value};
 
-use crate::artifacts::uri::Uri;
 use crate::clients::cancel::CancelToken;
 use crate::clients::execution_input::InputRegistry;
 use crate::clients::interactive::{InteractiveSession, InteractiveSessionFactory};
@@ -173,6 +176,7 @@ use crate::executor::chat_conversation::{
 use crate::executor::run::RunCompletion;
 use crate::executor::state;
 use crate::executor::state::contracts::{ArtifactRead, CheckpointWrite, StateError, StateStore};
+use crate::executor::state::Uri;
 use crate::executor::RunError;
 use crate::model_uri::ModelURI;
 use crate::schemas::bootstrap::Bootstrap;
@@ -1241,7 +1245,7 @@ impl Gremlin {
             base_env: Some(self.env.clone()),
             extra_env,
             command_streams: Some(crate::clients::tools::CommandStreams::new(
-                crate::executor::state::ToolStreams::new(self.state.clone()),
+                crate::executor::tool_streams::ToolStreams::new(self.state.clone()),
             )),
             jobs: self.jobs.clone(),
             max_tool_output_bytes: self.runtime_config.limits.max_tool_output_bytes,
@@ -2476,7 +2480,7 @@ mod tests {
 
         assert!(GremlinView::from(&id).await.is_err());
         attempt.assert_removed().await;
-        let namespace = state::Namespace::capture();
+        let namespace = namespace();
         let remaining = discovery::attempt_keys(&namespace, &id).await.unwrap();
         assert!(confirmed.iter().all(|key| !remaining.contains(key)));
         for (key, blobs) in retained {
@@ -2701,7 +2705,7 @@ mod tests {
         async fn new(id: &str, workspace: Option<&str>) -> Self {
             let sandbox = Sandbox::new();
             let initial = serde_json::json!({"id": id});
-            let state = state::Namespace::capture()
+            let state = namespace()
                 .create(&format!("{id}-0001"), initial.as_object().unwrap())
                 .await
                 .unwrap();

@@ -1441,7 +1441,7 @@ async fn cancelled_turn_discard_failure_emits_failed_terminal() {
     let obstructed_id = id.clone();
     runner.before_accounting_flush = Some(Box::new(move || {
         Box::pin(async move {
-            let uri = crate::artifacts::uri::Uri::parse(
+            let uri = crate::executor::state::Uri::parse(
                 &crate::executor::chat_conversation::conversation_uri(1),
             )
             .unwrap();

@@ -357,7 +357,7 @@ impl Gremlin {
                         .read_bound_bytes(&key)
                         .await
                         .map_err(|error| RunError::Message(error.to_string()))?;
-                    let uri = crate::artifacts::uri::Uri::parse(&key)
+                    let uri = crate::executor::state::Uri::parse(&key)
                         .map_err(|error| RunError::Message(error.to_string()))?;
                     super::publish_bytes(successor.state.as_ref(), &uri, &bytes)
                         .await
@@ -387,7 +387,7 @@ impl Gremlin {
                     state::contracts::DuplicateArtifact { key }.to_string(),
                 ));
             }
-            let uri = crate::artifacts::uri::Uri::parse(&key)
+            let uri = crate::executor::state::Uri::parse(&key)
                 .map_err(|error| RunError::Message(error.to_string()))?;
             crate::executor::gremlin::publish_file(self.state.as_ref(), &uri, &file)
                 .await

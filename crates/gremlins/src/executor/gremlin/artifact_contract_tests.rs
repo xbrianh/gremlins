@@ -1,10 +1,10 @@
 //! Live artifact contracts on a temporary backing.
 
 use super::{publish_bytes, publish_file, ArtifactReader};
-use crate::artifacts::uri::Uri;
 use crate::executor::checkout::Checkout;
 use crate::executor::state::contracts::{ArtifactRead, ArtifactSource, StateStore};
 use crate::executor::state::temporary_store;
+use crate::executor::state::Uri;
 use std::collections::HashSet;
 
 async fn write_file(store: &dyn StateStore, name: &str, content: &str) {
