@@ -25,7 +25,8 @@ async fn full_trees_suppress_failed_replay_without_changing_checkpoints() {
             let predecessor = store.read_checkpoint().await.unwrap().version().clone();
             assert_eq!(
                 store
-                    .replace_checkpoint(&predecessor, &serde_json::to_vec(&state).unwrap())
+                    .replace_checkpoint(predecessor, serde_json::to_vec(&state).unwrap())
+                    .await
                     .unwrap(),
                 CheckpointWrite::Applied
             );
@@ -67,7 +68,8 @@ async fn zero_history_boundary_preserves_inline_history_and_conditional_publicat
             let predecessor = store.read_checkpoint().await.unwrap().version().clone();
             assert_eq!(
                 store
-                    .replace_checkpoint(&predecessor, &serde_json::to_vec(&state).unwrap())
+                    .replace_checkpoint(predecessor, serde_json::to_vec(&state).unwrap())
+                    .await
                     .unwrap(),
                 CheckpointWrite::Applied
             );
@@ -124,10 +126,11 @@ async fn appended_history_replays_and_survives_resume() {
         assert_eq!(
             store
                 .replace_checkpoint_with_append(
-                    current.version(),
-                    &serde_json::to_vec(&proposed).unwrap(),
-                    &append
+                    current.version().clone(),
+                    serde_json::to_vec(&proposed).unwrap(),
+                    append.clone()
                 )
+                .await
                 .unwrap(),
             CheckpointWrite::Applied
         );
@@ -175,10 +178,11 @@ async fn publication_history_does_not_grow_state_checkpoint() {
         assert_eq!(
             store
                 .replace_checkpoint_with_append(
-                    snapshot.version(),
-                    &serde_json::to_vec(&state).unwrap(),
-                    &append,
+                    snapshot.version().clone(),
+                    serde_json::to_vec(&state).unwrap(),
+                    append.clone()
                 )
+                .await
                 .unwrap(),
             CheckpointWrite::Applied
         );

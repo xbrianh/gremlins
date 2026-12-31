@@ -35,7 +35,7 @@ async fn until<F: std::future::Future<Output = bool>>(mut predicate: impl FnMut(
 }
 
 async fn regression(nested: bool) {
-    let (sandbox, seed) = GremlinBuilder::new([]).random_id().build();
+    let (sandbox, seed) = GremlinBuilder::new([]).random_id().build().await;
     let root = sandbox.path();
     let review = ExecBuilder::new("review")
         .cmd(format!(
@@ -207,7 +207,7 @@ async fn regression(nested: bool) {
     }
     std::fs::write(root.join("release"), "go").unwrap();
     resumed.init_runtime(None).await.unwrap();
-    resumed.admit_relaunch().unwrap();
+    resumed.admit_relaunch().await.unwrap();
     resumed.cancel_token = Some(crate::clients::CancelToken::new());
     resumed.runtime_config.registry = Some(registry.clone());
     let (launched, _) = registry.launch_child(Arc::new(lock), resumed).await;

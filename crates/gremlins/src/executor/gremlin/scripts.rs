@@ -13,7 +13,7 @@ pub(super) async fn saved_script_names(store: &dyn StateStore) -> Result<Vec<Str
     store.list_blobs(SAVED_PREFIX).await
 }
 
-pub(super) fn save_scripts(path: &Path, store: &dyn StateStore) -> Result<(), RunError> {
+pub(super) async fn save_scripts(path: &Path, store: &dyn StateStore) -> Result<(), RunError> {
     let root = StaticDefinition::overlay_for(path).join("bin");
     match std::fs::symlink_metadata(&root) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -21,20 +21,24 @@ pub(super) fn save_scripts(path: &Path, store: &dyn StateStore) -> Result<(), Ru
         Ok(metadata) if metadata.is_dir() => {}
         Ok(_) => return Err(path_error(&root, "not a directory")),
     }
-    save_directory(&root, &root, store)
+    save_directory(&root, &root, store).await
 }
 
 fn path_error(path: &Path, error: impl std::fmt::Display) -> RunError {
     RunError::Message(format!("scripts {}: {error}", path.display()))
 }
 
-fn save_directory(root: &Path, directory: &Path, store: &dyn StateStore) -> Result<(), RunError> {
+async fn save_directory(
+    root: &Path,
+    directory: &Path,
+    store: &dyn StateStore,
+) -> Result<(), RunError> {
     for entry in std::fs::read_dir(directory).map_err(|e| path_error(directory, e))? {
         let entry = entry.map_err(|e| path_error(directory, e))?;
         let path = entry.path();
         let file_type = entry.file_type().map_err(|e| path_error(&path, e))?;
         if file_type.is_dir() {
-            save_directory(root, &path, store)?;
+            Box::pin(save_directory(root, &path, store)).await?;
         } else if file_type.is_file()
             || (file_type.is_symlink()
                 && std::fs::metadata(&path)
@@ -47,7 +51,8 @@ fn save_directory(root: &Path, directory: &Path, store: &dyn StateStore) -> Resu
                 .to_str()
                 .ok_or_else(|| path_error(&path, "non-UTF-8 path"))?;
             if !store
-                .publish_blob_if_absent(&format!("{SAVED_PREFIX}{relative}"), &bytes)
+                .publish_blob_if_absent(&format!("{SAVED_PREFIX}{relative}"), bytes)
+                .await
                 .map_err(|e| path_error(&path, e))?
             {
                 return Err(path_error(&path, "blob already exists"));

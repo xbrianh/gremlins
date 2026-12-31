@@ -63,7 +63,7 @@ async fn interrupt(stage: &ExecutorStage, gremlin: &mut Gremlin, root: &Path, ta
 
 #[tokio::test]
 async fn nested_repeat_resumes_later_iteration_twice_without_replaying_committed_work() {
-    let (sandbox, seed) = GremlinBuilder::new([]).build();
+    let (sandbox, seed) = GremlinBuilder::new([]).build().await;
     let root = sandbox.path();
     let leaf = ExecBuilder::new("leaf")
         .cmd(format!("echo start >> {}/first_command", root.display()))
@@ -149,7 +149,7 @@ async fn nested_repeat_resumes_later_iteration_twice_without_replaying_committed
 
 #[tokio::test]
 async fn reopening_between_top_stages_retains_completed_root_without_replaying_it() {
-    let (sandbox, seed) = GremlinBuilder::new([]).build();
+    let (sandbox, seed) = GremlinBuilder::new([]).build().await;
     let root = sandbox.path();
     let stages = vec![
         SequenceBuilder::new("first_root")
@@ -176,7 +176,7 @@ async fn reopening_between_top_stages_retains_completed_root_without_replaying_i
 
 #[tokio::test]
 async fn committed_last_child_boundary_finishes_parent_without_replaying_child() {
-    let (sandbox, gremlin) = GremlinBuilder::new([]).build();
+    let (sandbox, gremlin) = GremlinBuilder::new([]).build().await;
     let root = sandbox.path();
     let child = ExecBuilder::new("child")
         .cmd(format!(
@@ -218,7 +218,7 @@ async fn committed_last_child_boundary_finishes_parent_without_replaying_child()
 
 #[tokio::test]
 async fn fresh_sequence_honors_guard_but_saved_position_continues() {
-    let (sandbox, gremlin) = GremlinBuilder::new([]).build();
+    let (sandbox, gremlin) = GremlinBuilder::new([]).build().await;
     let root = sandbox.path();
     gremlin.arrange_present_dispatch_guard().await;
     let stages = vec![SequenceBuilder::new("guarded")
@@ -256,7 +256,7 @@ async fn fresh_sequence_honors_guard_but_saved_position_continues() {
 
 #[tokio::test]
 async fn repeat_sequence_fresh_cursor_frame_still_checks_guard() {
-    let (sandbox, seed) = GremlinBuilder::new([]).build();
+    let (sandbox, seed) = GremlinBuilder::new([]).build().await;
     let root = sandbox.path();
     seed.arrange_present_dispatch_guard().await;
     let stages = vec![SequenceBuilder::new("guarded")
@@ -289,7 +289,7 @@ async fn repeat_sequence_fresh_cursor_frame_still_checks_guard() {
 
 #[tokio::test]
 async fn admitted_exec_retry_runs_even_after_guard_is_registered() {
-    let (sandbox, seed) = GremlinBuilder::new([]).build();
+    let (sandbox, seed) = GremlinBuilder::new([]).build().await;
     let root = sandbox.path();
     let stages = vec![ExecBuilder::new("guarded")
         .skip_if_exists("artifact://guard.txt")
@@ -360,7 +360,7 @@ fn invalid_resume_cursors_are_rejected_before_dispatch() {
 #[tokio::test]
 async fn rewind_into_guarded_parallel_branch_reaches_target() {
     use crate::builders::composite::ParallelBuilder;
-    let (sandbox, seed) = GremlinBuilder::new([]).build();
+    let (sandbox, seed) = GremlinBuilder::new([]).build().await;
     let root = sandbox.path();
     let stages = vec![ParallelBuilder::new("group")
         .skip_if_exists("artifact://guard.txt")
@@ -377,7 +377,7 @@ async fn rewind_into_guarded_parallel_branch_reaches_target() {
 
 #[tokio::test]
 async fn missing_required_input_fails_before_command_and_can_resume_after_binding() {
-    let (sandbox, seed) = GremlinBuilder::new([]).build();
+    let (sandbox, seed) = GremlinBuilder::new([]).build().await;
     let root = sandbox.path();
     let stage = ExecBuilder::new("consumer")
         .cmd(format!(

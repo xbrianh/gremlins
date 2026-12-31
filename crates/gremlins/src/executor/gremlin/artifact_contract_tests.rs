@@ -147,7 +147,11 @@ async fn artifact_key_lookups_reject_malformed_publication_list() {
     let mut state = snapshot.decode_object().unwrap();
     state.insert("artifacts".into(), "corrupt".into());
     store
-        .replace_checkpoint(snapshot.version(), &serde_json::to_vec(&state).unwrap())
+        .replace_checkpoint(
+            snapshot.version().clone(),
+            serde_json::to_vec(&state).unwrap(),
+        )
+        .await
         .unwrap();
     let reader = ArtifactReader::new(&store);
     assert!(reader.keys().await.is_err());

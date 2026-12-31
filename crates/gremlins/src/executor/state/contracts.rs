@@ -1,10 +1,10 @@
 //! Storage contracts shared by executor state backends.
 
 mod writers;
-pub(in crate::executor::ownership::state) use writers::check_writer;
 #[cfg(test)]
 pub(in crate::executor::ownership::state) use writers::live_test_lease;
 pub(in crate::executor) use writers::storage_work_scope;
+pub(in crate::executor::ownership::state) use writers::{check_writer, submit_blocking};
 pub(in crate::executor::ownership::state) use writers::{BlockingWriters, WriterLease};
 
 use std::collections::HashSet;
@@ -323,9 +323,12 @@ pub trait StateStore: Send + Sync + Debug {
     /// Wait for registered backing jobs, including queued writes whose calling
     /// futures were dropped or tasks aborted. Every backend registers before
     /// spawning; clones and stream writers share the backing's jobs.
-    /// Dropping the calling future cancels a mutation not yet admitted, not an
-    /// already admitted publication. Jobs release everything they hold before
-    /// drain can complete.
+    /// A mutation registers with the backing's writers before it has any effect.
+    /// Admission is the cancellation check after acquiring any required exclusion
+    /// and before the first write. A mutation dropped before admission has no effect.
+    /// An admitted mutation finishes, or returns its storage error, even if its
+    /// caller's future is dropped, and this drain waits for it. Jobs release
+    /// everything they hold before drain can complete. Dropping a read abandons it.
     /// Wrappers must forward to the same backing; this is not a permanent close.
     async fn drain_writers(&self);
 
@@ -350,10 +353,11 @@ pub trait StateStore: Send + Sync + Debug {
     /// Never creates a missing checkpoint or merges fields. A successful replacement
     /// is durable; an error after replacement may leave the complete new value visible.
     /// Callers must use the version from their read, not from proposed bytes.
-    fn replace_checkpoint(
+    /// Obeys the registration, admission and drain rule in [`StateStore::drain_writers`].
+    async fn replace_checkpoint(
         &self,
-        expected: &CheckpointVersion,
-        replacement: &[u8],
+        expected: CheckpointVersion,
+        replacement: Vec<u8>,
     ) -> Result<CheckpointWrite, StateError>;
 
     /// Compare the version before touching the reserved stream.
@@ -364,16 +368,18 @@ pub trait StateStore: Send + Sync + Debug {
     /// Generic blob/stream reads expose raw bytes, including uncommitted suffixes;
     /// callers using checkpoint-bounded reads restrict visibility to their supplied boundary.
     /// Generic mutation of the history stream must be rejected.
-    fn replace_checkpoint_with_append(
+    /// Obeys the registration, admission and drain rule in [`StateStore::drain_writers`].
+    async fn replace_checkpoint_with_append(
         &self,
-        expected: &CheckpointVersion,
-        replacement: &[u8],
-        append: &CheckpointAppend,
+        expected: CheckpointVersion,
+        replacement: Vec<u8>,
+        append: CheckpointAppend,
     ) -> Result<CheckpointWrite, StateError>;
 
     /// Create the checkpoint if this backing has none; `Conflict` if one exists.
     /// The bytes must encode a JSON object. Success is durable.
-    fn create_checkpoint(&self, bytes: &[u8]) -> Result<CheckpointWrite, StateError>;
+    /// Obeys the registration, admission and drain rule in [`StateStore::drain_writers`].
+    async fn create_checkpoint(&self, bytes: Vec<u8>) -> Result<CheckpointWrite, StateError>;
 
     /// Read a whole blob without mutating the store.
     /// A missing blob is an `Io` error of kind `NotFound`.
@@ -397,7 +403,8 @@ pub trait StateStore: Send + Sync + Debug {
     /// retry signal. A durability error after publication can leave it visible with
     /// durability uncertain; no rollback or absence is promised.
     /// No isolation from concurrent deletion or replacement is promised.
-    fn publish_blob_if_absent(&self, name: &str, bytes: &[u8]) -> Result<bool, StateError>;
+    /// Obeys the registration, admission and drain rule in [`StateStore::drain_writers`].
+    async fn publish_blob_if_absent(&self, name: &str, bytes: Vec<u8>) -> Result<bool, StateError>;
 
     /// Validate the name and delete a blob; a missing blob is already deleted.
     /// On a persistent backing, success means durable removal or confirmed absence.
@@ -406,7 +413,8 @@ pub trait StateStore: Send + Sync + Debug {
     /// with durability uncertain; no rollback or continued presence is promised.
     /// Concurrent writers are not isolated;
     /// success does not prevent later recreation.
-    fn delete_blob(&self, name: &str) -> Result<(), StateError>;
+    /// Obeys the registration, admission and drain rule in [`StateStore::drain_writers`].
+    async fn delete_blob(&self, name: &str) -> Result<(), StateError>;
 
     // --- writes ---
 

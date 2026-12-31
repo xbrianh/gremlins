@@ -143,12 +143,13 @@ pub(crate) fn temporary_store() -> impl StateStore + Clone + 'static {
 
 /// A persisted first attempt for `id`, selected by ID like a real run's.
 #[cfg(any(test, feature = "store-test-support"))]
-pub(in crate::executor) fn persistent_fixture(
+pub(in crate::executor) async fn persistent_fixture(
     id: &str,
     initial: &Map<String, Value>,
 ) -> Box<dyn StateStore + Send + Sync> {
     Namespace::capture()
         .create(&format!("{id}-0001"), initial)
+        .await
         .unwrap()
 }
 
@@ -192,27 +193,35 @@ mod tests {
     async fn blob_mutation_scenario(store: &dyn StateStore) {
         let winner = b"complete\0\xff\n";
         for name in ["../escape", "/absolute", "bad\0name", "nested/../escape"] {
-            assert!(store.publish_blob_if_absent(name, b"bad").is_err());
-            assert!(store.delete_blob(name).is_err());
+            assert!(store
+                .publish_blob_if_absent(name, b"bad".to_vec())
+                .await
+                .is_err());
+            assert!(store.delete_blob(name).await.is_err());
             assert!(matches!(
                 store.read_blob(name).await,
                 Err(StateError::Other(_))
             ));
         }
-        store.delete_blob("missing/parent/data").unwrap();
-        assert!(store.publish_blob_if_absent("nested/data", winner).unwrap());
+        store.delete_blob("missing/parent/data").await.unwrap();
+        assert!(store
+            .publish_blob_if_absent("nested/data", winner.to_vec())
+            .await
+            .unwrap());
         assert!(!store
-            .publish_blob_if_absent("nested/data", b"loser")
+            .publish_blob_if_absent("nested/data", b"loser".to_vec())
+            .await
             .unwrap());
         assert_eq!(store.read_blob("nested/data").await.unwrap(), winner);
-        store.delete_blob("nested/data").unwrap();
-        store.delete_blob("nested/data").unwrap();
+        store.delete_blob("nested/data").await.unwrap();
+        store.delete_blob("nested/data").await.unwrap();
         assert!(
             matches!(store.read_blob("nested/data").await, Err(StateError::Io(error))
             if error.kind() == std::io::ErrorKind::NotFound)
         );
         assert!(store
-            .publish_blob_if_absent("nested/data", b"replacement")
+            .publish_blob_if_absent("nested/data", b"replacement".to_vec())
+            .await
             .unwrap());
         assert_eq!(
             store.read_blob("nested/data").await.unwrap(),
@@ -245,24 +254,26 @@ mod tests {
         files
     }
 
-    #[test]
-    fn blob_publication_filesystem_failures() {
+    #[tokio::test]
+    async fn blob_publication_filesystem_failures() {
         let dir = tempfile::tempdir().unwrap();
         let store = FileSystemStateStore::from_path(dir.path().to_path_buf());
         std::fs::create_dir(dir.path().join("nested")).unwrap();
         std::fs::write(dir.path().join("nested/data"), b"seed").unwrap();
         assert!(store
-            .publish_blob_if_absent("nested/data/child", b"bad")
+            .publish_blob_if_absent("nested/data/child", b"bad".to_vec())
+            .await
             .is_err());
         assert!(store
-            .publish_blob_if_absent("nested/missing/", b"bad")
+            .publish_blob_if_absent("nested/missing/", b"bad".to_vec())
+            .await
             .is_err());
         assert_eq!(
             std::fs::read(dir.path().join("nested/data")).unwrap(),
             b"seed"
         );
         assert_eq!(blob_files(dir.path()), vec![PathBuf::from("nested/data")]);
-        assert!(store.delete_blob("nested").is_err());
+        assert!(store.delete_blob("nested").await.is_err());
     }
 
     async fn checkpoint_replace_scenario(store: &dyn StateStore, sibling: &dyn StateStore) {
@@ -276,14 +287,18 @@ mod tests {
         let bytes = serde_json::to_vec(&candidate).expect("encode initial checkpoint");
         assert_eq!(
             store
-                .replace_checkpoint(snapshot.version(), &bytes)
+                .replace_checkpoint(snapshot.version().clone(), bytes.clone())
+                .await
                 .expect("seed replacement scenario"),
             CheckpointWrite::Applied
         );
         let first = store.read_checkpoint().await.unwrap();
         let stale = store.read_checkpoint().await.unwrap();
         assert_eq!(first.bytes(), stale.bytes());
-        assert!(store.replace_checkpoint(first.version(), b"[]").is_err());
+        assert!(store
+            .replace_checkpoint(first.version().clone(), b"[]".to_vec())
+            .await
+            .is_err());
         assert_eq!(
             store.read_checkpoint().await.unwrap().bytes(),
             first.bytes()
@@ -292,12 +307,16 @@ mod tests {
         changed.get_mut("nested").unwrap()["left"] = Value::from(3);
         let bytes = serde_json::to_vec(&changed).unwrap();
         assert_eq!(
-            sibling.replace_checkpoint(first.version(), &bytes).unwrap(),
+            sibling
+                .replace_checkpoint(first.version().clone(), bytes.clone())
+                .await
+                .unwrap(),
             CheckpointWrite::Applied
         );
         assert_eq!(
             store
-                .replace_checkpoint(stale.version(), stale.bytes())
+                .replace_checkpoint(stale.version().clone(), (stale.bytes()).to_vec())
+                .await
                 .unwrap(),
             CheckpointWrite::Conflict
         );
@@ -308,7 +327,11 @@ mod tests {
         merged.get_mut("nested").unwrap()["third"] = Value::from(4);
         assert_eq!(
             store
-                .replace_checkpoint(fresh.version(), &serde_json::to_vec(&merged).unwrap())
+                .replace_checkpoint(
+                    fresh.version().clone(),
+                    serde_json::to_vec(&merged).unwrap()
+                )
+                .await
                 .unwrap(),
             CheckpointWrite::Applied
         );
@@ -328,13 +351,15 @@ mod tests {
         let current = store.read_checkpoint().await.unwrap();
         assert_eq!(
             store
-                .replace_checkpoint(current.version(), stale.bytes())
+                .replace_checkpoint(current.version().clone(), (stale.bytes()).to_vec())
+                .await
                 .unwrap(),
             CheckpointWrite::Applied
         );
         assert_eq!(
             store
-                .replace_checkpoint(stale.version(), stale.bytes())
+                .replace_checkpoint(stale.version().clone(), (stale.bytes()).to_vec())
+                .await
                 .unwrap(),
             CheckpointWrite::Applied
         );
@@ -362,9 +387,12 @@ mod tests {
             let store = FileSystemStateStore::from_path(dir.path().to_path_buf());
             let old = store.read_checkpoint().await.unwrap();
             let replacement = b"{\"new\":true}";
-            let result = with_replace_fault(fault, || {
-                store.replace_checkpoint(old.version(), replacement)
-            });
+            let result = with_replace_fault(dir.path(), fault, async {
+                store
+                    .replace_checkpoint(old.version().clone(), replacement.to_vec())
+                    .await
+            })
+            .await;
             assert!(result.is_err(), "{fault:?}");
             let expected: &[u8] = if published { replacement } else { old.bytes() };
             let reopened = FileSystemStateStore::from_path(dir.path().to_path_buf());
@@ -376,7 +404,8 @@ mod tests {
             let visible = store.read_checkpoint().await.unwrap();
             assert_eq!(
                 store
-                    .replace_checkpoint(visible.version(), replacement)
+                    .replace_checkpoint(visible.version().clone(), replacement.to_vec())
+                    .await
                     .unwrap(),
                 CheckpointWrite::Applied
             );

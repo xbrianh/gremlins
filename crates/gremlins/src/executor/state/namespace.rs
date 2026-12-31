@@ -133,32 +133,51 @@ impl Namespace {
 
     /// Create a literal key, permitting a checkpointless directory.
     /// An existing checkpoint is never overwritten.
-    pub(in crate::executor::ownership) fn create(
+    pub(in crate::executor::ownership) async fn create(
         &self,
         id: &str,
         initial: &Map<String, Value>,
     ) -> Result<Store, CreateError> {
-        super::validate_namespace_key(id)?;
-        let path = self.root.join(id);
-        Ok(Box::new(FileSystemStateStore::persisted(path, initial)?))
+        let namespace = self.clone();
+        let id = id.to_owned();
+        let initial = initial.clone();
+        tokio::task::spawn_blocking(move || {
+            super::validate_namespace_key(&id)?;
+            let path = namespace.root.join(id);
+            Ok(Box::new(FileSystemStateStore::persisted(path, &initial)?) as Store)
+        })
+        .await
+        .map_err(|error| StateError::Other(error.to_string()))?
     }
 
     /// A private backing removed when its last retained owner is dropped.
-    pub(in crate::executor::ownership) fn create_ephemeral(
+    pub(in crate::executor::ownership) async fn create_ephemeral(
         &self,
         id: &str,
         initial: &Map<String, Value>,
     ) -> Result<Store, StateError> {
-        super::validate_namespace_key(id)?;
-        Ok(Box::new(FileSystemStateStore::ephemeral(initial)?))
+        let id = id.to_owned();
+        let initial = initial.clone();
+        tokio::task::spawn_blocking(move || {
+            super::validate_namespace_key(&id)?;
+            Ok(Box::new(FileSystemStateStore::ephemeral(&initial)?) as Store)
+        })
+        .await
+        .map_err(|error| StateError::Other(error.to_string()))?
     }
 
     /// Remove exactly one literal key.
-    pub(in crate::executor::ownership) fn delete(&self, key: &str) -> Result<(), StateError> {
-        super::validate_namespace_key(key)?;
-        std::fs::remove_dir_all(self.root.join(key))?;
-        crate::core::durable::sync(&std::fs::File::open(&self.root)?)?;
-        Ok(())
+    pub(in crate::executor::ownership) async fn delete(&self, key: &str) -> Result<(), StateError> {
+        let namespace = self.clone();
+        let key = key.to_owned();
+        super::contracts::submit_blocking(move || {
+            super::validate_namespace_key(&key)?;
+            std::fs::remove_dir_all(namespace.root.join(key))?;
+            crate::core::durable::sync(&std::fs::File::open(&namespace.root)?)?;
+            Ok(())
+        })
+        .await
+        .map_err(|error| StateError::Other(error.to_string()))?
     }
 }
 
@@ -197,16 +216,20 @@ mod tests {
         let initial = serde_json::json!({"id": "different", "attempt": 900});
         let store = namespace
             .create("a-0001", initial.as_object().unwrap())
+            .await
             .unwrap();
         let bytes = store.read_checkpoint().await.unwrap().bytes().to_vec();
         let later = namespace.root.join("a-0010");
         std::fs::create_dir(&later).unwrap();
         let later_store = FileSystemStateStore::selected(later);
         assert_eq!(
-            later_store.create_checkpoint(b"{\"attempt\":10}").unwrap(),
+            later_store
+                .create_checkpoint(b"{\"attempt\":10}".to_vec())
+                .await
+                .unwrap(),
             CheckpointWrite::Applied
         );
-        namespace.create("a-prefix", &Map::new()).unwrap();
+        namespace.create("a-prefix", &Map::new()).await.unwrap();
         let staging = namespace.root.join(".fork-to-stage-hidden");
         std::fs::create_dir(&staging).unwrap();
         std::fs::write(staging.join("state.json"), b"{}").unwrap();
@@ -219,7 +242,7 @@ mod tests {
             ["a-0001", "a-0010", "a-prefix"]
         );
         assert!(matches!(
-            namespace.create("a-0001", &Map::new()),
+            namespace.create("a-0001", &Map::new()).await,
             Err(CreateError::Conflict)
         ));
         assert_eq!(std::fs::read(first.join("state.json")).unwrap(), bytes);
@@ -234,7 +257,7 @@ mod tests {
                 .bytes(),
             bytes
         );
-        namespace.delete("a-0010").unwrap();
+        namespace.delete("a-0010").await.unwrap();
         assert_eq!(namespace.list("").await.unwrap(), ["a-0001", "a-prefix"]);
         assert_eq!(
             namespace

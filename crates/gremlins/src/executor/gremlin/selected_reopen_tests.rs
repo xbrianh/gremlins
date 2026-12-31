@@ -30,8 +30,11 @@ fn failed_self_copy_preserves_source_through_state_store() {
             let initial = [("id".into(), Value::String(id.into()))]
                 .into_iter()
                 .collect();
-            let store: Box<dyn StateStore + Send + Sync> = state::persistent_fixture(id, &initial);
-            super::snapshot::save(store.as_ref(), b"original definition").unwrap();
+            let store: Box<dyn StateStore + Send + Sync> =
+                state::persistent_fixture(id, &initial).await;
+            super::snapshot::save(store.as_ref(), b"original definition")
+                .await
+                .unwrap();
             let uri = Uri::new("artifact".into(), "kept".into());
             super::publish_bytes(store.as_ref(), &uri, b"preserved")
                 .await
@@ -48,13 +51,15 @@ fn failed_self_copy_preserves_source_through_state_store() {
             let bytes = serde_json::to_vec(&candidate).expect("encode terminal checkpoint");
             assert_eq!(
                 store
-                    .replace_checkpoint(snapshot.version(), &bytes)
+                    .replace_checkpoint(snapshot.version().clone(), bytes.to_vec())
+                    .await
                     .expect("seed terminal checkpoint"),
                 CheckpointWrite::Applied
             );
             assert!(store
                 .as_ref()
-                .publish_blob_if_absent(crate::executor::gremlin::FINISHED, b"")
+                .publish_blob_if_absent(crate::executor::gremlin::FINISHED, b"".to_vec())
+                .await
                 .unwrap());
             let before = materialize_history(store.as_ref()).await.unwrap();
             let blobs = blob_image(store.as_ref()).await;
@@ -109,6 +114,7 @@ fn successor_success_cases() {
             initial.insert("status".into(), Value::String("stopped".into()));
             let store = state::Namespace::capture()
                 .create(&format!("{id}-0001"), &initial)
+                .await
                 .unwrap();
 
             let snapshot = store.read_checkpoint().await.expect("read fork checkpoint");
@@ -122,7 +128,8 @@ fn successor_success_cases() {
             let bytes = serde_json::to_vec(&candidate).expect("encode fork checkpoint");
             assert_eq!(
                 store
-                    .replace_checkpoint(snapshot.version(), &bytes)
+                    .replace_checkpoint(snapshot.version().clone(), bytes.to_vec())
+                    .await
                     .expect("seed fork checkpoint"),
                 CheckpointWrite::Applied
             );

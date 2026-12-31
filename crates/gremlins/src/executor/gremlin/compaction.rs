@@ -293,7 +293,8 @@ mod tests {
 
         let (_sandbox, mut gremlin) = crate::executor::test_harness::GremlinBuilder::new([])
             .random_id()
-            .build();
+            .build()
+            .await;
         let messages = [Message::user("question"), Message::assistant("answer")];
         let _ = gremlin.arrange_short_chat(&messages).await;
         let first = gremlin.saved_chat_conversation(1).await;
@@ -316,7 +317,8 @@ mod tests {
         let (_sandbox, mut gremlin) = crate::executor::test_harness::GremlinBuilder::new([])
             .land(None)
             .random_id()
-            .build();
+            .build()
+            .await;
         let evidence =
             crate::executor::accounting_test_support::PinnedAccounting::open(gremlin.id().as_str())
                 .await;

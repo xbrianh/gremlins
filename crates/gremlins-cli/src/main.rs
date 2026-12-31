@@ -2495,7 +2495,7 @@ mod tests {
     #[tokio::test]
     async fn ls_shows_root_stage_with_compact_usage() {
         let _sandbox = LandSandbox::new();
-        gremlins::store_test_support::persist_compact_usage_listing();
+        gremlins::store_test_support::persist_compact_usage_listing().await;
         let listing = list_runs()
             .await
             .unwrap()

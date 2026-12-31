@@ -35,9 +35,10 @@ async fn cursor_stage_changes_persist_timestamps() {
     snapshot.insert("stage_updated_at".into(), json!("previous"));
     assert_eq!(
         main.replace_checkpoint(
-            predecessor.version(),
-            &serde_json::to_vec(&snapshot).unwrap()
+            predecessor.version().clone(),
+            serde_json::to_vec(&snapshot).unwrap()
         )
+        .await
         .unwrap(),
         crate::executor::state::contracts::CheckpointWrite::Applied
     );
@@ -53,9 +54,10 @@ async fn cursor_stage_changes_persist_timestamps() {
     snapshot.insert("stage_updated_at".into(), json!("unchanged"));
     assert_eq!(
         main.replace_checkpoint(
-            predecessor.version(),
-            &serde_json::to_vec(&snapshot).unwrap()
+            predecessor.version().clone(),
+            serde_json::to_vec(&snapshot).unwrap()
         )
+        .await
         .unwrap(),
         crate::executor::state::contracts::CheckpointWrite::Applied
     );
@@ -77,9 +79,10 @@ async fn cursor_stage_changes_persist_timestamps() {
     snapshot.insert("stage_updated_at".into(), json!("completed"));
     assert_eq!(
         main.replace_checkpoint(
-            predecessor.version(),
-            &serde_json::to_vec(&snapshot).unwrap()
+            predecessor.version().clone(),
+            serde_json::to_vec(&snapshot).unwrap()
         )
+        .await
         .unwrap(),
         crate::executor::state::contracts::CheckpointWrite::Applied
     );
@@ -98,8 +101,12 @@ async fn history_retains_completed_nested_iteration_and_repeat_enters() {
     let mut state = Map::new();
     state.insert("progress_history".into(), json!([prior.clone()]));
     assert_eq!(
-        main.replace_checkpoint(predecessor.version(), &serde_json::to_vec(&state).unwrap())
-            .unwrap(),
+        main.replace_checkpoint(
+            predecessor.version().clone(),
+            serde_json::to_vec(&state).unwrap()
+        )
+        .await
+        .unwrap(),
         crate::executor::state::contracts::CheckpointWrite::Applied
     );
     let root = json!({"name":"outer","type":"sequence","iteration":3,

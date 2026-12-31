@@ -2,7 +2,10 @@
 use super::durable;
 
 impl dyn super::contracts::StateStore + Send + Sync {
-    pub(in crate::executor) fn assert_output_outside_backing(&self, output: &std::path::Path) {
+    pub(in crate::executor) async fn assert_output_outside_backing(
+        &self,
+        output: &std::path::Path,
+    ) {
         let parent = output
             .parent()
             .expect("output has a parent")
@@ -13,7 +16,8 @@ impl dyn super::contracts::StateStore + Send + Sync {
             crate::core::entropy::secure_token_hex(16).expect("generate isolation probe name")
         );
         assert!(
-            self.publish_blob_if_absent(&probe, b"probe")
+            self.publish_blob_if_absent(&probe, b"probe".to_vec())
+                .await
                 .expect("publish isolation probe"),
             "isolation probe name collision"
         );
@@ -26,7 +30,9 @@ impl dyn super::contracts::StateStore + Send + Sync {
                     Err(error) => Err(error),
                 },
             );
-        self.delete_blob(&probe).expect("delete isolation probe");
+        self.delete_blob(&probe)
+            .await
+            .expect("delete isolation probe");
         assert!(
             isolated.expect("observe isolation probe at output ancestors"),
             "output destination is inside the backing"

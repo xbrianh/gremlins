@@ -73,7 +73,12 @@ impl Gremlin {
         self.flush_accounting().await.unwrap();
     }
 
-    pub(in crate::executor) fn initialize_parallel_accounting_snapshot(&self, snapshot: &Value) {
-        super::snapshot::save(self.state.as_ref(), &serde_json::to_vec(snapshot).unwrap()).unwrap();
+    pub(in crate::executor) async fn initialize_parallel_accounting_snapshot(
+        &self,
+        snapshot: &Value,
+    ) {
+        super::snapshot::save(self.state.as_ref(), &serde_json::to_vec(snapshot).unwrap())
+            .await
+            .unwrap();
     }
 }

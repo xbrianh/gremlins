@@ -389,7 +389,8 @@ async fn chat_finish_closes_log_and_removes_exact_policy() {
         &id,
         &super::model("openai/true"),
         &sandbox.join("project"),
-    );
+    )
+    .await;
     gremlin.arrange_saved_warn().await;
     events::set_run_log_level(&parent, RunLogLevel::Debug);
     let gremlin = registry

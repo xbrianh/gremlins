@@ -231,7 +231,7 @@ pub fn seed_chat_prefetch_degraded_by_bad_entry() {
 }
 
 /// Persist the compact-usage listing observation without completion evidence.
-pub fn persist_compact_usage_listing() {
+pub async fn persist_compact_usage_listing() {
     let initial = json!({
         "id": "gr-ls-usage", "status": "done",
         "cursor": {
@@ -247,7 +247,7 @@ pub fn persist_compact_usage_listing() {
             "cache_creation_input_tokens": 0, "turns": 4
         }
     });
-    crate::executor::state::persist_compact_usage_listing(initial.as_object().unwrap());
+    crate::executor::state::persist_compact_usage_listing(initial.as_object().unwrap()).await;
 }
 
 /// Persist a fixture in the configured sandbox, with a dead process for orphan tests.

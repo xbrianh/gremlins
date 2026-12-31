@@ -439,6 +439,7 @@ mod tests {
             &HashMap::new(),
             std::sync::Arc::new(crate::config::Config::default()),
         )
+        .await
         .unwrap();
         let id = gremlin.id().to_owned();
         let lock = registry.lock_inactive(&id).await.unwrap();

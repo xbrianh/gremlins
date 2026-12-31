@@ -497,7 +497,8 @@ impl WorkspaceTeardown {
         if let Err(error) = self
             .store
             .as_ref()
-            .publish_blob_if_absent(crate::executor::gremlin::CLOSED, &[])
+            .publish_blob_if_absent(crate::executor::gremlin::CLOSED, Vec::new())
+            .await
         {
             log::warn!("clean: could not touch closed marker: {error}");
         }
@@ -769,7 +770,7 @@ mod shell_tests {
             .cmd("touch \"$GREMLINS_PROJECT_ROOT/command-started\"")
             .build()
             .unwrap();
-        let (sandbox, gremlin) = GremlinBuilder::new([stage]).random_id().build();
+        let (sandbox, gremlin) = GremlinBuilder::new([stage]).random_id().build().await;
         let id = gremlin.id().to_string();
         let name = super::labeled_log("exec", "logged");
         let _obstruction = crate::executor::gremlin::obstruct(&id, StoredObject::Blob(&name)).await;
@@ -791,7 +792,8 @@ mod shell_tests {
                 ("plan".into(), "published plan\n".into()),
                 ("home".into(), "not the shell home".into()),
             ]))
-            .build();
+            .build()
+            .await;
         worker
             .bind_argument("plan", "artifact://child_plan")
             .await
@@ -844,7 +846,7 @@ mod shell_tests {
     async fn assert_output_drained(rc: i32) {
         use crate::events::{subscribe_run, EventKind};
 
-        let (_sandbox, worker) = GremlinBuilder::new([]).random_id().build();
+        let (_sandbox, worker) = GremlinBuilder::new([]).random_id().build().await;
         let pin = Attempt::select(worker.id().as_str()).await;
         let id = worker.id().to_string();
         let (_subscription, mut rx) = subscribe_run(&id);
@@ -923,7 +925,7 @@ mod shell_tests {
 
     #[tokio::test]
     async fn test_run_shell_resolves_env_vars_in_command_line() {
-        let (_sandbox, worker) = GremlinBuilder::new([]).random_id().build();
+        let (_sandbox, worker) = GremlinBuilder::new([]).random_id().build().await;
         let pin = Attempt::select(worker.id().as_str()).await;
 
         let mut substitution_env = HashMap::new();
@@ -947,7 +949,7 @@ mod shell_tests {
 
     #[tokio::test]
     async fn test_run_shell_repeated_invocations_append() {
-        let (_sandbox, worker) = GremlinBuilder::new([]).random_id().build();
+        let (_sandbox, worker) = GremlinBuilder::new([]).random_id().build().await;
         let pin = Attempt::select(worker.id().as_str()).await;
 
         let prepared1 = make_prepared("repeat", vec!["echo RUN_ONE"]);
@@ -977,7 +979,7 @@ mod shell_tests {
 
     #[tokio::test]
     async fn test_run_shell_sanitizes_dangerous_stage_name() {
-        let (_sandbox, worker) = GremlinBuilder::new([]).random_id().build();
+        let (_sandbox, worker) = GremlinBuilder::new([]).random_id().build().await;
         let pin = Attempt::select(worker.id().as_str()).await;
 
         let prepared = make_prepared("../../../etc/passwd", vec!["echo ok"]);

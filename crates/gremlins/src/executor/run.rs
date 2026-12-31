@@ -832,7 +832,7 @@ mod tests {
         let accounting =
             crate::executor::accounting_test_support::PinnedAccounting::open(gremlin.id().as_str())
                 .await;
-        accounting.corrupt_journal();
+        accounting.corrupt_journal().await;
 
         assert!(gremlin.run(None).await.into_outcome().is_err());
         accounting.assert_startup_failure_cleanup().await;
@@ -947,6 +947,7 @@ mod tests {
             })
             .worktree()
             .build()
+            .await
     }
 
     async fn sequence_fixture(
@@ -958,7 +959,11 @@ mod tests {
     }
 
     async fn stage_fixture(stages: impl IntoIterator<Item = StageSpec>) -> Fixture {
-        GremlinBuilder::new(stages).land(None).random_id().build()
+        GremlinBuilder::new(stages)
+            .land(None)
+            .random_id()
+            .build()
+            .await
     }
 
     fn assert_stage_failed<T: std::fmt::Debug>(result: Result<T, RunError>, expected: &str) {
@@ -1572,7 +1577,7 @@ mod tests {
                 .unwrap(),
         ));
         gremlin.definition_path = Some(path);
-        gremlin.initialize_run_definition();
+        gremlin.initialize_run_definition().await;
         (sandbox, gremlin)
     }
 
@@ -1755,7 +1760,7 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
         let lock = registry.lock_inactive(&id).await.unwrap();
         let mut resumed = Gremlin::open(&id).await.unwrap();
         resumed.runtime_config.registry = Some(registry.clone());
-        resumed.admit_relaunch().unwrap();
+        resumed.admit_relaunch().await.unwrap();
         let result = resumed.run(None).await;
         drop(lock);
         assert_eq!(result.outcome().as_ref().unwrap(), &0);
@@ -1863,7 +1868,7 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
         ])
         .await;
         gremlin.with_model(&model("unknown-run-default/model"));
-        gremlin.initialize_run_definition();
+        gremlin.initialize_run_definition().await;
         gremlin.set_fixture_definition(Box::new(StaticDefinition::stub()));
 
         let id = gremlin.id().clone();
@@ -2074,7 +2079,7 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
         let pin = Attempt::select(&id).await;
         let registry = gremlin.runtime_config.registry.clone().unwrap();
         gremlin.arrange_parallel_retry_project_root().await;
-        gremlin.initialize_run_definition();
+        gremlin.initialize_run_definition().await;
 
         let (_sub, mut event_rx) = crate::events::subscribe_all();
 
@@ -2116,7 +2121,7 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
         let retry_lock = registry.lock_inactive(&id).await.unwrap();
         let mut resumed = Gremlin::open(&id).await.unwrap();
         resumed.runtime_config.registry = Some(registry.clone());
-        resumed.admit_relaunch().unwrap();
+        resumed.admit_relaunch().await.unwrap();
         resumed.arrange_parallel_retry_running().await;
 
         // Resume the same structural occurrence: only "bad" runs again.
@@ -2155,7 +2160,7 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
         let mut resumed = Gremlin::open(&id).await.unwrap();
         resumed.runtime_config.registry = Some(registry.clone());
         resumed.arrange_parallel_retry_fresh_attempt().await;
-        resumed.admit_relaunch().unwrap();
+        resumed.admit_relaunch().await.unwrap();
         let result = resumed.run(None).await.into_outcome();
         drop(fresh_attempt_lock);
         assert_stage_failed(result, "bad");

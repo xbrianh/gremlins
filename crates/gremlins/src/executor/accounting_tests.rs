@@ -65,15 +65,17 @@ async fn usage_ledger_reads_checkpoint_and_log_tail_without_writes() {
             let tail = record(root, "three", "tail", 100);
             let tail_line = log_line(&tail);
             bytes.extend(&tail_line[..tail_line.len() - 1]);
-            fixture.overwrite_log(&bytes);
+            fixture.overwrite_log(&bytes).await;
             // The distinct pre-offset record is absent from the checkpoint: replaying from zero
             // would incorrectly add 1000 tokens, even with request deduplication.
             let mut checkpoint = fixture.journal_checkpoint().await;
             assert_eq!(checkpoint["records"].as_array().unwrap().len(), 1);
             assert_eq!(checkpoint["records"][0]["usage"]["request_id"], "first");
             checkpoint["log_offset"] = json!(log_line(&skipped).len() + log_line(&first).len());
-            fixture.overwrite_journal_checkpoint(checkpoint.to_string().as_bytes());
-            fixture.overwrite_rows(b"invalid projection");
+            fixture
+                .overwrite_journal_checkpoint(checkpoint.to_string().as_bytes())
+                .await;
+            fixture.overwrite_rows(b"invalid projection").await;
             fixture.arrange_invalid_usage_summary().await;
             let before = fixture.tree_snapshot().await;
             let ledger = view.usage_ledger().await.unwrap();
@@ -82,7 +84,9 @@ async fn usage_ledger_reads_checkpoint_and_log_tail_without_writes() {
             assert_eq!(total.prompt_tokens, Some(18));
             assert_eq!(total.turns, Some(2));
             assert_eq!(fixture.tree_snapshot().await, before);
-            fixture.overwrite_log(&[bytes, b"\n".to_vec()].concat());
+            fixture
+                .overwrite_log(&[bytes, b"\n".to_vec()].concat())
+                .await;
             assert_eq!(view.usage_ledger().await.unwrap().revision(), 3);
             assert_eq!(ledger.revision(), 2, "snapshot is immutable");
         },
@@ -208,7 +212,7 @@ async fn usage_ledger_real_store_inspect_failures_child_and_torn_tail() {
         let mut bytes = fixture.log_bytes();
         let tail = log_line(&record(root, "tail", "torn-request", 100));
         bytes.extend_from_slice(&tail[..tail.len() - 1]);
-        fixture.overwrite_log(&bytes);
+        fixture.overwrite_log(&bytes).await;
         let before_tail_read = fixture.tree_snapshot().await;
         let torn = view.usage_ledger().await.unwrap();
         assert_eq!(torn.revision(), duplicate_revision);
@@ -260,7 +264,7 @@ async fn usage_ledger_checkpoint_only_and_log_only_agree() {
         assert_eq!(expected.cached_input_tokens, Some(1));
         assert_eq!(expected.cache_creation_input_tokens, Some(4));
         let log = fixture.log_bytes();
-        fixture.remove_log();
+        fixture.remove_log().await;
         assert_eq!(
             view.usage_ledger()
                 .await
@@ -268,8 +272,8 @@ async fn usage_ledger_checkpoint_only_and_log_only_agree() {
                 .totals(std::slice::from_ref(&prefix)),
             expected
         );
-        fixture.overwrite_log(&log);
-        fixture.remove_journal_checkpoint();
+        fixture.overwrite_log(&log).await;
+        fixture.remove_journal_checkpoint().await;
         assert_eq!(
             view.usage_ledger().await.unwrap().totals(&[prefix]),
             expected
@@ -308,10 +312,10 @@ async fn usage_ledger_rejects_conflicts_malformed_records_and_corrupt_checkpoint
                 .unwrap() as usize;
             let mut log = vec![b' '; offset];
             match case {
-                "checkpoint" => fixture.overwrite_journal_checkpoint(b"broken"),
+                "checkpoint" => fixture.overwrite_journal_checkpoint(b"broken").await,
                 "malformed" => {
                     log.extend(b"{\"event\":{\"type\":\"model_call_usage\"}}\n");
-                    fixture.overwrite_log(&log);
+                    fixture.overwrite_log(&log).await;
                 }
                 _ => {
                     let second = record(
@@ -325,7 +329,7 @@ async fn usage_ledger_rejects_conflicts_malformed_records_and_corrupt_checkpoint
                         if case == "conflict" { 8 } else { u64::MAX },
                     );
                     log.extend(log_line(&second));
-                    fixture.overwrite_log(&log);
+                    fixture.overwrite_log(&log).await;
                 }
             }
             let before = fixture.tree_snapshot().await;
@@ -457,11 +461,12 @@ async fn recovery_ignores_torn_log_tail_without_truncation() {
         .to_string()
         .as_bytes(),
     )
+    .await
     .unwrap();
     let pending = record("partial", "execution", "pending", 9);
     let mut partial = log_line(&pending);
     partial.pop();
-    dir.overwrite_log(&partial).unwrap();
+    dir.overwrite_log(&partial).await.unwrap();
     store.recover_usage().unwrap();
     assert_eq!(dir.log().unwrap(), partial);
     store.account_event(&pending).unwrap();
@@ -482,7 +487,7 @@ async fn malformed_usage_log_record_does_not_rewrite_projections() {
     let mut malformed = record("malformed", "execution", "invalid", 9);
     malformed.usage.request_id.clear();
     log.extend_from_slice(&log_line(&malformed));
-    dir.overwrite_log(&log).unwrap();
+    dir.overwrite_log(&log).await.unwrap();
     assert!(store.recover_usage().is_err());
     assert_eq!(dir.projections().await, before);
     assert_eq!(dir.log().unwrap(), log);
@@ -508,11 +513,11 @@ async fn recovery_preserves_usage_after_loss_of_a_flushed_display_tail() {
     }
     .await;
     // Model a crash losing only the unsynced display tail.
-    dir.overwrite_log(&prefix).unwrap();
+    dir.overwrite_log(&prefix).await.unwrap();
     let second = record("offset", "execution", "next", 9);
     let mut log = prefix;
     log.extend_from_slice(&log_line(&second));
-    dir.overwrite_log(&log).unwrap();
+    dir.overwrite_log(&log).await.unwrap();
     drop(store);
     for _ in 0..2 {
         let reopened = dir.reopen().await;
@@ -537,11 +542,11 @@ async fn crash_window_recovery_preserves_log_bytes_and_descendant_corr_path() {
     let mut pending = record("parent.group.1.child", "execution", "pending", 9);
     pending.corr_id = pending.corr_id.with_stage("inspect.plan");
     let log = log_line(&pending);
-    dir.append_log(&log);
+    dir.append_log(&log).await;
     let checkpoint = dir.journal().await.unwrap();
     for _ in 0..2 {
         // Simulate a crash after projections but before advancing the checkpoint.
-        dir.overwrite_journal(&checkpoint).unwrap();
+        dir.overwrite_journal(&checkpoint).await.unwrap();
         let reopened = dir.reopen().await;
         reopened.recover_usage().unwrap();
         assert_eq!(totals(&dir).await, json!({"prompt_tokens": 9, "turns": 1}));
@@ -672,6 +677,7 @@ async fn interrupted_projection_duplicate_then_next_request_fresh_and_legacy() {
         .to_string()
         .as_bytes(),
     )
+    .await
     .unwrap();
     // Replay the duplicate directly, with neither projection committed.
     store.account_event(&first).unwrap();
@@ -878,7 +884,7 @@ async fn accounting_append_recovers_before_new_usage_at_flush() {
 #[tokio::test]
 async fn corrupt_journal_failure_is_visible_at_barrier() {
     let (dir, store) = seed(json!({"cmd": "unchanged"})).await;
-    dir.overwrite_journal(b"not-json").unwrap();
+    dir.overwrite_journal(b"not-json").await.unwrap();
     let collector = AccountingCollector::start(
         "accounting-corrupt-start",
         store.clone(),
@@ -1055,12 +1061,12 @@ async fn usage_revision_recovers_log_ahead_and_lost_projections_without_advancin
         store.account_event(&first).unwrap();
         store.recover_usage().unwrap();
         let second = record("revision-recovery", "execution", "second", 3);
-        dir.append_log(&log_line(&second));
+        dir.append_log(&log_line(&second)).await;
         drop(store);
 
         // Neither summary nor stage projection survived, but the checkpoint and log did.
         dir.overwrite_summary(b"{}").await;
-        dir.remove_rows();
+        dir.remove_rows().await;
         // Interrupt publication after its optional checkpoint, before rows and state.
         let blocked = dir.block_rows();
         let reopened = dir.reopen().await;

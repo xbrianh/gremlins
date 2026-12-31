@@ -9,23 +9,25 @@ use serde_json::{Map, Value};
 const SEED: &str =
     r#"{"id": "gr-test", "cursor": {"name": "implement", "type": "agent", "done": false}}"#;
 
-fn assert_checkpoint_replaced(
+async fn assert_checkpoint_replaced(
     store: &dyn StateStore,
     version: &crate::executor::state::contracts::CheckpointVersion,
     value: &Map<String, Value>,
 ) {
     assert_eq!(
         store
-            .replace_checkpoint(version, &serde_json::to_vec(value).unwrap())
+            .replace_checkpoint(version.clone(), serde_json::to_vec(value).unwrap())
+            .await
             .unwrap(),
         CheckpointWrite::Applied
     );
 }
 
-fn seed_test() {
+async fn seed_test() {
     let initial = serde_json::from_str(SEED).unwrap();
     state::Namespace::capture()
         .create("gr-test-0001", &initial)
+        .await
         .unwrap();
 }
 
@@ -33,17 +35,20 @@ async fn a1_exists(store: &dyn StateStore) -> bool {
     store.read_blob(&stage_errors::name("a1")).await.is_ok()
 }
 
-fn replace_diagnostic(store: &dyn StateStore, suffix: &str, bytes: &[u8]) {
+async fn replace_diagnostic(store: &dyn StateStore, suffix: &str, bytes: &[u8]) {
     let name = stage_errors::name(suffix);
-    store.delete_blob(&name).unwrap();
-    assert!(store.publish_blob_if_absent(&name, bytes).unwrap());
+    store.delete_blob(&name).await.unwrap();
+    assert!(store
+        .publish_blob_if_absent(&name, bytes.to_vec())
+        .await
+        .unwrap());
 }
 
 #[tokio::test]
 async fn record_stage_error_requires_attempt() {
     {
         let _sandbox = Sandbox::new();
-        seed_test();
+        seed_test().await;
         let store = discovery::required("gr-test").await.unwrap();
         let before = store.list_blobs("").await.unwrap();
         stage_errors::record(store.as_ref(), "other", "no attempt yet")
@@ -60,7 +65,8 @@ async fn record_stage_error_requires_attempt() {
         let bytes = serde_json::to_vec(&candidate).expect("encode fixture checkpoint");
         assert_eq!(
             store
-                .replace_checkpoint(snapshot.version(), &bytes)
+                .replace_checkpoint(snapshot.version().clone(), bytes.to_vec())
+                .await
                 .expect("seed fixture checkpoint"),
             CheckpointWrite::Applied
         );
@@ -100,7 +106,8 @@ async fn stage_error_selection_and_strict_read_contracts() {
             store.as_ref(),
             &predecessor,
             &Map::from_iter([("attempt".into(), Value::from(attempt))]),
-        );
+        )
+        .await;
     };
     select("A").await;
     stage_errors::record(store.as_ref(), "other", "A detail")
@@ -128,8 +135,8 @@ async fn stage_error_selection_and_strict_read_contracts() {
             .unwrap()["detail"],
         "A detail"
     );
-    stage_errors::clear(store.as_ref(), "A").unwrap();
-    stage_errors::clear(store.as_ref(), "A").unwrap();
+    stage_errors::clear(store.as_ref(), "A").await.unwrap();
+    stage_errors::clear(store.as_ref(), "A").await.unwrap();
     assert!(stage_errors::read(store.as_ref(), "A")
         .await
         .unwrap()
@@ -139,7 +146,7 @@ async fn stage_error_selection_and_strict_read_contracts() {
         .unwrap()
         .is_some());
     for corrupt in ["not json", "[]", "null", "42"] {
-        replace_diagnostic(store.as_ref(), "B", corrupt.as_bytes());
+        replace_diagnostic(store.as_ref(), "B", corrupt.as_bytes()).await;
         assert!(stage_errors::read(store.as_ref(), "B").await.is_err());
         assert!(stage_errors::current(store.as_ref()).await.is_err());
     }
@@ -147,9 +154,13 @@ async fn stage_error_selection_and_strict_read_contracts() {
         .await
         .is_err());
     store
-        .publish_blob_if_absent(&stage_errors::name("old"), br#"{"detail":"historical"}"#)
+        .publish_blob_if_absent(
+            &stage_errors::name("old"),
+            br#"{"detail":"historical"}"#.to_vec(),
+        )
+        .await
         .unwrap();
-    state::delete_checkpoint(store.as_ref()).unwrap();
+    state::delete_checkpoint(store.as_ref()).await.unwrap();
     assert_eq!(
         stage_errors::read(store.as_ref(), "old")
             .await
@@ -182,7 +193,7 @@ async fn bail_record_storage_failure_fails_the_run() {
         .prompt("review the work")
         .build()
         .unwrap();
-    let (_sandbox, gremlin) = GremlinBuilder::new([stage]).build();
+    let (_sandbox, gremlin) = GremlinBuilder::new([stage]).build().await;
     let store = Arc::clone(&gremlin.state);
     let key = discovery::fixture_attempt_key(gremlin.id().as_str()).await;
     let started = Arc::new(tokio::sync::Notify::new());

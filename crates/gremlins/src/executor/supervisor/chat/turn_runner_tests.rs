@@ -22,6 +22,7 @@ async fn soft_interrupt_before_stage_emits_interrupted_terminal() {
         &Default::default(),
         std::sync::Arc::new(crate::config::Config::default()),
     )
+    .await
     .unwrap();
     let id = gremlin.id().to_string();
     let checkpoint = gremlin.turn_checkpoint();
@@ -125,6 +126,7 @@ async fn check_background_notice_delivery(soft_interrupt: bool) {
         &Default::default(),
         std::sync::Arc::new(crate::config::Config::default()),
     )
+    .await
     .unwrap();
     let commands: JobTable = gremlin.command_context(None).jobs.unwrap();
     let runtime = AgentLoopRuntime {
@@ -342,6 +344,7 @@ async fn background_notices_follow_wake_delivery() {
         &Default::default(),
         std::sync::Arc::new(crate::config::Config::default()),
     )
+    .await
     .unwrap();
     let commands: JobTable = gremlin.command_context(None).jobs.unwrap();
     let runtime = AgentLoopRuntime {
@@ -1362,6 +1365,7 @@ async fn cancelled_turn_discard_failure_emits_failed_terminal() {
         &Default::default(),
         Arc::new(crate::config::Config::default()),
     )
+    .await
     .unwrap();
     gremlin
         .set_pending_with_hooks("Partial turn", &model, "", None, None, Vec::new())
@@ -1501,6 +1505,7 @@ async fn accounting_failure_after_done_keeps_completed_turn() {
         &Default::default(),
         Arc::new(crate::config::Config::default()),
     )
+    .await
     .unwrap();
     gremlin
         .set_pending_with_hooks("Keep this conversation", &model, "", None, None, Vec::new())

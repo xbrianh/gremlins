@@ -50,7 +50,7 @@ impl Gremlin {
         .await?;
         // Only a confirmed reuse authorizes clearing that exact attempt's bail.
         if let Some(reused) = selected {
-            stage_errors::clear(self.state.as_ref(), &reused)?;
+            stage_errors::clear(self.state.as_ref(), &reused).await?;
         }
         Ok(())
     }
@@ -101,7 +101,7 @@ mod tests {
 
     #[tokio::test]
     async fn reusing_a_stage_attempt_clears_only_its_bail() {
-        let (_sandbox, worker) = GremlinBuilder::new([]).build();
+        let (_sandbox, worker) = GremlinBuilder::new([]).build().await;
         let store = worker.state.as_ref();
         worker.prepare_stage_attempt("build").await.unwrap();
         let build = saved(&worker).await["attempt"].as_str().unwrap().to_owned();
@@ -160,7 +160,7 @@ mod tests {
 
     #[tokio::test]
     async fn launch_options_merge_into_existing_metadata() {
-        let (_sandbox, worker) = GremlinBuilder::new([]).build();
+        let (_sandbox, worker) = GremlinBuilder::new([]).build().await;
         worker
             .edit_fixture_checkpoint(
                 &[(

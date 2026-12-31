@@ -36,6 +36,7 @@ impl Fixture {
             &Default::default(),
             std::sync::Arc::new(crate::config::Config::default()),
         )
+        .await
         .unwrap();
         let run_id = gremlin.id().to_string();
         if kind == "pipeline" {

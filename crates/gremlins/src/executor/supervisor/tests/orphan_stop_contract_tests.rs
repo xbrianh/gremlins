@@ -13,7 +13,7 @@ fn control_stop_updates_only_the_selected_orphan_checkpoint() {
                 "stage": "worker-progress", "cost": 99,
                 "progress": {"completed": ["prepare"], "current": "work"}
             });
-            let store = state::persistent_fixture(id, initial.as_object().unwrap());
+            let store = state::persistent_fixture(id, initial.as_object().unwrap()).await;
             let (shutdown, _) = tokio::sync::watch::channel(false);
             let registry = Arc::new(RunRegistry::new(shutdown));
             let request = json!({"id": id});

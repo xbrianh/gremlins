@@ -341,9 +341,13 @@ impl Gremlin {
         if let Some(existing) = existing {
             if let Some(definition) = &definition {
                 super::snapshot::recreate(forked_store.as_ref(), definition)
+                    .await
                     .map_err(RunError::from)?;
             }
-            match forked_store.replace_checkpoint(existing.version(), &bytes) {
+            match forked_store
+                .replace_checkpoint(existing.version().clone(), bytes.to_vec())
+                .await
+            {
                 Ok(CheckpointWrite::Applied) => {}
                 Ok(CheckpointWrite::Conflict) => {
                     return Err(failed(&"checkpoint changed during fork").into());
@@ -351,7 +355,7 @@ impl Gremlin {
                 Err(error) => return Err(failed(&error).into()),
             }
         } else {
-            match forked_store.create_checkpoint(&bytes) {
+            match forked_store.create_checkpoint(bytes.to_vec()).await {
                 Ok(CheckpointWrite::Conflict) => {
                     return Err(failed(&"checkpoint changed during fork").into());
                 }
@@ -364,7 +368,9 @@ impl Gremlin {
                 Ok(CheckpointWrite::Applied) => {}
             }
             if let Some(definition) = &definition {
-                if let Err(error) = super::snapshot::recreate(forked_store.as_ref(), definition) {
+                if let Err(error) =
+                    super::snapshot::recreate(forked_store.as_ref(), definition).await
+                {
                     return Err(ForkStateError {
                         error: error.into(),
                         backing: Some(child),

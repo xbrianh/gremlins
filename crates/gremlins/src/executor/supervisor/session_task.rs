@@ -1667,6 +1667,7 @@ mod retirement_tests {
             &HashMap::new(),
             std::sync::Arc::new(crate::config::Config::default()),
         )
+        .await
         .unwrap();
         let id = gremlin.id().to_string();
         let gremlin = registry

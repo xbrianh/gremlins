@@ -499,7 +499,8 @@ impl Gremlin {
         let bytes = serde_json::to_vec(&candidate).expect("encode fixture checkpoint");
         assert_eq!(
             store
-                .replace_checkpoint(checkpoint.version(), &bytes)
+                .replace_checkpoint(checkpoint.version().clone(), bytes.to_vec())
+                .await
                 .expect("replace fixture checkpoint"),
             CheckpointWrite::Applied
         );
@@ -1071,7 +1072,8 @@ impl Gremlin {
         .await
         .map_err(|error| terminal_error("terminal state patch", error))?;
         let published = store
-            .publish_blob_if_absent(FINISHED, b"")
+            .publish_blob_if_absent(FINISHED, b"".to_vec())
+            .await
             .map_err(|error| terminal_error("terminal marker publication", error))?;
         if !published {
             return Err(StateError::Other(
@@ -1398,10 +1400,11 @@ impl Gremlin {
     }
 
     /// Admit relaunch on this retained backing.
-    pub(in crate::executor) fn admit_relaunch(&mut self) -> Result<(), RunError> {
+    pub(in crate::executor) async fn admit_relaunch(&mut self) -> Result<(), RunError> {
         self.state
             .as_ref()
             .delete_blob(FINISHED)
+            .await
             .map_err(RunError::State)
     }
 
@@ -1821,7 +1824,7 @@ mod tests {
         use crate::events::{CorrId, EventKind};
 
         for registered in [true, false] {
-            let (_sandbox, mut gremlin) = GremlinBuilder::new([]).random_id().build();
+            let (_sandbox, mut gremlin) = GremlinBuilder::new([]).random_id().build().await;
             let id = gremlin.id().clone();
             gremlin.install_registered_run_log();
             let _fault = obstruct(
@@ -1873,7 +1876,11 @@ mod tests {
             .stage(exec("tick", "true"))
             .build()
             .unwrap();
-        let (_sandbox, mut gremlin) = GremlinBuilder::new([stage]).land(None).random_id().build();
+        let (_sandbox, mut gremlin) = GremlinBuilder::new([stage])
+            .land(None)
+            .random_id()
+            .build()
+            .await;
         let cancel = CancelToken::new();
         gremlin.cancel_token = Some(cancel.clone());
         let mut events = Subscription::for_run(&gremlin);
@@ -1901,7 +1908,7 @@ mod tests {
         use std::io::{Read, Seek, SeekFrom};
 
         let sandbox = Sandbox::new();
-        let mut gremlin = super::test_harness::log_reader(&sandbox);
+        let mut gremlin = super::test_harness::log_reader(&sandbox).await;
         let view = GremlinView::from("gr-log-reader").await.unwrap();
         assert_eq!(view.id().as_str(), "gr-log-reader");
         assert!(view.open_log().await.unwrap().is_none());
@@ -1932,7 +1939,7 @@ mod tests {
             .unwrap();
         assert!(view.is_finished().await.unwrap());
         assert_eq!(view.exit_code().await.unwrap(), Some(17));
-        gremlin.admit_relaunch().unwrap();
+        gremlin.admit_relaunch().await.unwrap();
         assert!(
             !view.is_finished().await.unwrap(),
             "finished checks must not be cached"
@@ -1944,7 +1951,7 @@ mod tests {
         let _sandbox = Sandbox::new();
         let id = "gr-finished-probe";
         let checkpoint = serde_json::json!({"id": id, "status": "running"});
-        let _store = state::persistent_fixture(id, checkpoint.as_object().unwrap());
+        let _store = state::persistent_fixture(id, checkpoint.as_object().unwrap()).await;
         let view = GremlinView::from(id).await.unwrap();
         let _obstruction = obstruct(id, state::StoredObject::BlobPresence(FINISHED)).await;
 
@@ -1961,9 +1968,11 @@ mod tests {
             if operation == "conversation" {
                 checkpoint["kind"] = serde_json::json!("chat");
             }
-            let store = state::persistent_fixture(id, checkpoint.as_object().unwrap());
+            let store = state::persistent_fixture(id, checkpoint.as_object().unwrap()).await;
             if operation == "runtime" {
-                snapshot::save(store.as_ref(), HERMETIC_DEFINITION.as_bytes()).unwrap();
+                snapshot::save(store.as_ref(), HERMETIC_DEFINITION.as_bytes())
+                    .await
+                    .unwrap();
             }
             let mut reopened = Gremlin::open(id).await.unwrap();
             if operation == "runtime" {
@@ -2586,9 +2595,10 @@ mod tests {
         assert_eq!(
             store
                 .replace_checkpoint(
-                    checkpoint.version(),
-                    &serde_json::to_vec(&candidate).unwrap()
+                    checkpoint.version().clone(),
+                    serde_json::to_vec(&candidate).unwrap()
                 )
+                .await
                 .unwrap(),
             CheckpointWrite::Applied,
         );
@@ -2697,6 +2707,7 @@ mod tests {
             let initial = serde_json::json!({"id": id});
             let state = state::Namespace::capture()
                 .create(&format!("{id}-0001"), initial.as_object().unwrap())
+                .await
                 .unwrap();
             let workdir = sandbox.path().join(workspace.unwrap_or("unused"));
             if workspace.is_some() {
@@ -2767,9 +2778,9 @@ mod tests {
     }
 
     impl ResumeFixture {
-        fn new(id: &str) -> Self {
+        async fn new(id: &str) -> Self {
             let sandbox = Sandbox::new();
-            let state = super::test_harness::ResumeFixture::new(&sandbox, id);
+            let state = super::test_harness::ResumeFixture::new(&sandbox, id).await;
             let project_root = sandbox.join("project");
             let workdir = sandbox.join("workspace");
             for path in [project_root.clone(), workdir.clone()] {
@@ -2822,7 +2833,7 @@ mod tests {
         ];
 
         for (name, id, expected_error) in cases {
-            let fx = ResumeFixture::new(id);
+            let fx = ResumeFixture::new(id).await;
             let ResumeFixture {
                 state,
                 workdir,
@@ -2842,9 +2853,12 @@ mod tests {
                 bootstrap_path = bootstrap_ran.display(),
             );
             match expected_error {
-                None => state.write_definition(definition_json.as_bytes()).unwrap(),
+                None => state
+                    .write_definition(definition_json.as_bytes())
+                    .await
+                    .unwrap(),
                 Some("failed to read definition snapshot") => {}
-                Some(_) => state.write_definition(b"\xff\xfe").unwrap(),
+                Some(_) => state.write_definition(b"\xff\xfe").await.unwrap(),
             }
 
             let recorded_source = if expected_error.is_none() {

@@ -48,7 +48,8 @@ impl Gremlin {
         let bytes = serde_json::to_vec(&candidate).expect("encode agent fixture checkpoint");
         assert_eq!(
             store
-                .replace_checkpoint(snapshot.version(), &bytes)
+                .replace_checkpoint(snapshot.version().clone(), bytes.to_vec())
+                .await
                 .expect("replace agent fixture checkpoint"),
             CheckpointWrite::Applied
         );

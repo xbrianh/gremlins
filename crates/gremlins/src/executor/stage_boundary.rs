@@ -236,7 +236,7 @@ mod tests {
         let run = format!("boundary-context-{}", crate::core::entropy::token_hex(16));
         let (_subscription, mut events) = crate::events::subscribe_run(&run);
         set_run_log_level(&run, RunLogLevel::Off);
-        let (_sandbox, worker) = GremlinBuilder::new([]).id(&run).build();
+        let (_sandbox, worker) = GremlinBuilder::new([]).id(&run).build().await;
         let context = EventContext {
             model: Some("model://openai/selected?temperature=0.2,reasoning_effort=high".into()),
             task_kind: None,
@@ -273,7 +273,8 @@ mod tests {
         for stage in [agent_stage(), ExecutorStage::Done] {
             let (_sandbox, worker) = GremlinBuilder::new([])
                 .id(&format!("boundary-{}", crate::core::entropy::token_hex(16)))
-                .build();
+                .build()
+                .await;
             let invocation = StageInvocation::new_with_model(
                 &worker,
                 "worker",
@@ -341,7 +342,8 @@ mod tests {
 
         let (_sandbox, worker) = GremlinBuilder::new([])
             .id(&format!("guards-{}", crate::core::entropy::token_hex(16)))
-            .build();
+            .build()
+            .await;
         worker.arrange_guard_pipeline_cursor().await;
         let mut guards = Vec::new();
         for _ in 0..8 {

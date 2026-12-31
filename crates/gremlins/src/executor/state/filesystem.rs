@@ -16,6 +16,31 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+#[cfg(test)]
+struct AdmissionPause {
+    root: PathBuf,
+    admitted: tokio::sync::oneshot::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+
+#[cfg(test)]
+static ADMISSION_PAUSES: std::sync::Mutex<Vec<AdmissionPause>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn pause_admitted_mutation(root: &Path) {
+    let pause = {
+        let mut pauses = ADMISSION_PAUSES.lock().unwrap();
+        pauses
+            .iter()
+            .position(|pause| pause.root == root)
+            .map(|index| pauses.remove(index))
+    };
+    if let Some(pause) = pause {
+        let _ = pause.admitted.send(());
+        let _ = pause.release.recv();
+    }
+}
+
 fn cleanup_replacement_temps(
     root: &Path,
     replacements: &[CheckpointReplacement],
@@ -52,6 +77,25 @@ fn cleanup_destination_temps(destination: &Path) -> Result<(), StateError> {
         }
     }
     Ok(())
+}
+
+fn delete_blob_file(root: &StateRoot, name: &str) -> Result<(), StateError> {
+    validate_blob_write_name(name)?;
+    let path = root.path().join(name);
+    let parent = path
+        .parent()
+        .ok_or_else(|| StateError::Other("blob has no parent".into()))?;
+    let absent = match std::fs::remove_file(&path) {
+        Ok(()) => false,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Err(error) => return Err(error.into()),
+    };
+    let directory = match std::fs::File::open(parent) {
+        Ok(directory) => directory,
+        Err(error) if absent && error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    Ok(crate::core::durable::sync(&directory)?)
 }
 
 fn prepare_blob_parent(root: &Path, path: &Path) -> Result<(), StateError> {
@@ -147,6 +191,10 @@ impl StateRoot {
         }
     }
 
+    fn checkpoint_path(&self) -> PathBuf {
+        self.path().join(super::blob_names::CHECKPOINT)
+    }
+
     fn is_temp(&self) -> bool {
         matches!(self, StateRoot::Temp(_))
     }
@@ -173,15 +221,7 @@ pub(crate) struct FileSystemStateStore {
 
 impl FileSystemStateStore {
     pub(super) fn state_file(&self) -> PathBuf {
-        self.root.path().join("state.json")
-    }
-
-    /// Apply a prepared append while the caller holds this backing's checkpoint writer lock.
-    pub(super) fn append_checkpoint_locked(
-        &self,
-        append: &CheckpointAppend,
-    ) -> Result<(), StateError> {
-        super::durable::durable_append(&self.root.path().join(HISTORY_STREAM), append)
+        self.root.checkpoint_path()
     }
 
     /// Prepare a persisted backing, publishing its checkpoint last.
@@ -268,16 +308,25 @@ impl FileSystemStateStore {
 
 #[async_trait::async_trait]
 impl StateStore for FileSystemStateStore {
-    fn create_checkpoint(&self, bytes: &[u8]) -> Result<CheckpointWrite, StateError> {
-        let _: Map<String, Value> = serde_json::from_slice(bytes)?;
-        let path = self.state_file();
-        let _lock = acquire_lock(&path)?;
-        if path.try_exists()? {
-            return Ok(CheckpointWrite::Conflict);
-        }
-        durable_replace(&path, bytes)?;
-        Ok(CheckpointWrite::Applied)
+    async fn create_checkpoint(&self, bytes: Vec<u8>) -> Result<CheckpointWrite, StateError> {
+        let root = self.root.clone();
+        self.writers
+            .run(move |lease| {
+                let _: Map<String, Value> = serde_json::from_slice(&bytes)?;
+                let path = root.checkpoint_path();
+                let _lock = acquire_lock(&path)?;
+                check_writer(lease)?;
+                #[cfg(test)]
+                pause_admitted_mutation(root.path());
+                if path.try_exists()? {
+                    return Ok(CheckpointWrite::Conflict);
+                }
+                durable_replace(&path, &bytes)?;
+                Ok(CheckpointWrite::Applied)
+            })
+            .await
     }
+
     async fn append_stream(&self, name: &str) -> Result<Box<dyn StreamWriter>, StateError> {
         validate_blob_write_name(name)?;
         let root = self.root.path().to_owned();
@@ -335,35 +384,51 @@ impl StateStore for FileSystemStateStore {
         .map_err(|error| StateError::Other(error.to_string()))?
     }
 
-    fn replace_checkpoint(
+    async fn replace_checkpoint(
         &self,
-        expected: &CheckpointVersion,
-        replacement: &[u8],
+        expected: CheckpointVersion,
+        replacement: Vec<u8>,
     ) -> Result<CheckpointWrite, StateError> {
-        let path = self.state_file();
-        let _lock = acquire_lock(&path)?;
-        if !checkpoint_matches(&path, expected, replacement)? {
-            return Ok(CheckpointWrite::Conflict);
-        }
-        durable_replace(&path, replacement)?;
-        Ok(CheckpointWrite::Applied)
+        let root = self.root.clone();
+        self.writers
+            .run(move |lease| {
+                let path = root.checkpoint_path();
+                let _lock = acquire_lock(&path)?;
+                check_writer(lease)?;
+                #[cfg(test)]
+                pause_admitted_mutation(root.path());
+                if !checkpoint_matches(&path, &expected, &replacement)? {
+                    return Ok(CheckpointWrite::Conflict);
+                }
+                durable_replace(&path, &replacement)?;
+                Ok(CheckpointWrite::Applied)
+            })
+            .await
     }
 
-    fn replace_checkpoint_with_append(
+    async fn replace_checkpoint_with_append(
         &self,
-        expected: &CheckpointVersion,
-        replacement: &[u8],
-        append: &CheckpointAppend,
+        expected: CheckpointVersion,
+        replacement: Vec<u8>,
+        append: CheckpointAppend,
     ) -> Result<CheckpointWrite, StateError> {
-        append.checked_end()?;
-        let path = self.state_file();
-        let _lock = acquire_lock(&path)?;
-        if !checkpoint_matches(&path, expected, replacement)? {
-            return Ok(CheckpointWrite::Conflict);
-        }
-        self.append_checkpoint_locked(append)?;
-        durable_replace(&path, replacement)?;
-        Ok(CheckpointWrite::Applied)
+        let root = self.root.clone();
+        self.writers
+            .run(move |lease| {
+                append.checked_end()?;
+                let path = root.checkpoint_path();
+                let _lock = acquire_lock(&path)?;
+                check_writer(lease)?;
+                #[cfg(test)]
+                pause_admitted_mutation(root.path());
+                if !checkpoint_matches(&path, &expected, &replacement)? {
+                    return Ok(CheckpointWrite::Conflict);
+                }
+                super::durable::durable_append(&root.path().join(HISTORY_STREAM), &append)?;
+                durable_replace(&path, &replacement)?;
+                Ok(CheckpointWrite::Applied)
+            })
+            .await
     }
 
     async fn read_blob(&self, name: &str) -> Result<Vec<u8>, StateError> {
@@ -402,71 +467,76 @@ impl StateStore for FileSystemStateStore {
         .map_err(|error| StateError::Other(error.to_string()))?
     }
 
-    fn publish_blob_if_absent(&self, name: &str, bytes: &[u8]) -> Result<bool, StateError> {
-        use std::io::Write;
-        validate_blob_write_name(name)?;
-        #[cfg(test)]
-        super::terminal_fixture::observe_publication(self.root.path(), name);
-        let path = self.root.path().join(name);
-        let parent = path
-            .parent()
-            .ok_or_else(|| StateError::Other("blob has no parent".into()))?;
-        std::fs::create_dir_all(parent)?;
-        let relative_parent = parent
-            .strip_prefix(self.root.path())
-            .map_err(|_| StateError::Other("blob parent is outside backing root".into()))?;
-        let mut containing = PathBuf::new();
-        // Include existing links: another creator may not have synced them yet.
-        for component in relative_parent.components() {
-            sync_blob_directory(self.root.path(), &containing)?;
-            containing.push(component);
-        }
-        let (mut file, cleanup, tmp) = loop {
-            let tmp = parent.join(format!(
-                ".blob_..{}.tmp",
-                crate::core::entropy::token_hex(16)
-            ));
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp)
-            {
-                Ok(file) => break (file, RemoveOnDrop(tmp.clone()), tmp),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(error) => return Err(error.into()),
-            }
-        };
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        match std::fs::hard_link(&tmp, &path) {
-            Ok(()) => {
-                drop(cleanup);
-                sync_blob_directory(self.root.path(), relative_parent)?;
-                Ok(true)
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
-            Err(error) => Err(error.into()),
-        }
+    async fn publish_blob_if_absent(&self, name: &str, bytes: Vec<u8>) -> Result<bool, StateError> {
+        let root = self.root.clone();
+        let name = name.to_owned();
+        self.writers
+            .run(move |lease| {
+                use std::io::Write;
+                validate_blob_write_name(&name)?;
+                check_writer(lease)?;
+                #[cfg(test)]
+                pause_admitted_mutation(root.path());
+                #[cfg(test)]
+                super::terminal_fixture::observe_publication(root.path(), &name);
+                let path = root.path().join(&name);
+                let parent = path
+                    .parent()
+                    .ok_or_else(|| StateError::Other("blob has no parent".into()))?;
+                std::fs::create_dir_all(parent)?;
+                let relative_parent = parent
+                    .strip_prefix(root.path())
+                    .map_err(|_| StateError::Other("blob parent is outside backing root".into()))?;
+                let mut containing = PathBuf::new();
+                // Include existing links: another creator may not have synced them yet.
+                for component in relative_parent.components() {
+                    sync_blob_directory(root.path(), &containing)?;
+                    containing.push(component);
+                }
+                let (mut file, cleanup, tmp) = loop {
+                    let tmp = parent.join(format!(
+                        ".blob_..{}.tmp",
+                        crate::core::entropy::token_hex(16)
+                    ));
+                    match std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&tmp)
+                    {
+                        Ok(file) => break (file, RemoveOnDrop(tmp.clone()), tmp),
+                        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                        Err(error) => return Err(error.into()),
+                    }
+                };
+                file.write_all(&bytes)?;
+                file.sync_all()?;
+                drop(file);
+                match std::fs::hard_link(&tmp, &path) {
+                    Ok(()) => {
+                        drop(cleanup);
+                        sync_blob_directory(root.path(), relative_parent)?;
+                        Ok(true)
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+                    Err(error) => Err(error.into()),
+                }
+            })
+            .await
     }
 
-    fn delete_blob(&self, name: &str) -> Result<(), StateError> {
-        validate_blob_write_name(name)?;
-        let path = self.root.path().join(name);
-        let parent = path
-            .parent()
-            .ok_or_else(|| StateError::Other("blob has no parent".into()))?;
-        let absent = match std::fs::remove_file(&path) {
-            Ok(()) => false,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
-            Err(error) => return Err(error.into()),
+    async fn delete_blob(&self, name: &str) -> Result<(), StateError> {
+        let root = self.root.clone();
+        let name = name.to_owned();
+        let job = move |lease: &WriterLease| {
+            validate_blob_write_name(&name)?;
+            check_writer(lease)?;
+            #[cfg(test)]
+            pause_admitted_mutation(root.path());
+            delete_blob_file(&root, &name)
         };
-        let directory = match std::fs::File::open(parent) {
-            Ok(directory) => directory,
-            Err(error) if absent && error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(error.into()),
-        };
-        Ok(crate::core::durable::sync(&directory)?)
+        #[cfg(test)]
+        let job = super::blob_names::with_damage_context(job);
+        self.writers.run(job).await
     }
 
     async fn replace_checkpoint_with_replacements(
@@ -555,7 +625,7 @@ impl StateStore for FileSystemStateStore {
                     writers: source.writers.clone(),
                     root,
                 };
-                child.delete_blob(&remove_blob)?;
+                delete_blob_file(&child.root, &remove_blob)?;
                 let parent_ad = source.artifact_dir();
                 let child_ad = child.artifact_dir();
                 std::fs::create_dir_all(&child_ad)?;
@@ -879,6 +949,82 @@ mod replacement_durability_tests {
             assert!(!dir.path().join(name).exists());
         }
         assert_eq!(std::fs::read(orphan).unwrap(), b"retain");
+    }
+
+    #[tokio::test]
+    async fn admitted_mutations_finish_after_cancellation_and_drain() {
+        for mutation in ["replace", "append", "create", "publish", "delete"] {
+            let store = FileSystemStateStore::temporary();
+            let snapshot = store.read_checkpoint().await.unwrap();
+            if mutation == "create" {
+                std::fs::remove_file(store.state_file()).unwrap();
+            }
+            if mutation == "delete" {
+                store
+                    .publish_blob_if_absent("blob", b"old".to_vec())
+                    .await
+                    .unwrap();
+            }
+            let (admitted, admission) = tokio::sync::oneshot::channel();
+            let (release, released) = std::sync::mpsc::channel();
+            ADMISSION_PAUSES.lock().unwrap().push(AdmissionPause {
+                root: store.root.path().to_owned(),
+                admitted,
+                release: released,
+            });
+            let mut write = Box::pin(async {
+                match mutation {
+                    "replace" => {
+                        store
+                            .replace_checkpoint(snapshot.version().clone(), NEW.to_vec())
+                            .await
+                            .unwrap();
+                    }
+                    "append" => {
+                        store
+                            .replace_checkpoint_with_append(
+                                snapshot.version().clone(),
+                                NEW.to_vec(),
+                                CheckpointAppend::new(0, b"history\n".to_vec()),
+                            )
+                            .await
+                            .unwrap();
+                    }
+                    "create" => {
+                        store.create_checkpoint(NEW.to_vec()).await.unwrap();
+                    }
+                    "publish" => {
+                        store
+                            .publish_blob_if_absent("blob", b"new".to_vec())
+                            .await
+                            .unwrap();
+                    }
+                    "delete" => {
+                        store.delete_blob("blob").await.unwrap();
+                    }
+                    _ => unreachable!(),
+                }
+            });
+            assert!(futures::poll!(write.as_mut()).is_pending(), "{mutation}");
+            admission.await.unwrap();
+            drop(write);
+            let mut drain = Box::pin(store.drain_writers());
+            let pending = futures::poll!(drain.as_mut()).is_pending();
+            release.send(()).unwrap();
+            assert!(pending, "drain did not wait for admitted {mutation}");
+            drain.await;
+            match mutation {
+                "replace" | "create" | "append" => {
+                    assert_eq!(store.read_checkpoint().await.unwrap().bytes(), NEW);
+                    if mutation == "append" {
+                        assert_eq!(store.read_blob(HISTORY_STREAM).await.unwrap(), b"history\n");
+                    }
+                }
+                "publish" => assert_eq!(store.read_blob("blob").await.unwrap(), b"new"),
+                "delete" => assert!(!store.exists("blob").await.unwrap()),
+                _ => unreachable!(),
+            }
+        }
     }
 
     #[tokio::test]

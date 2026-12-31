@@ -31,8 +31,14 @@ impl std::error::Error for DefinitionSnapshotError {
 }
 
 /// Write the run's snapshot; a run that already has one is an error.
-pub(in crate::executor) fn save(store: &dyn StateStore, bytes: &[u8]) -> Result<(), StateError> {
-    if store.publish_blob_if_absent(DEFINITION, bytes)? {
+pub(in crate::executor) async fn save(
+    store: &dyn StateStore,
+    bytes: &[u8],
+) -> Result<(), StateError> {
+    if store
+        .publish_blob_if_absent(DEFINITION, bytes.to_vec())
+        .await?
+    {
         Ok(())
     } else {
         Err(StateError::Other(
@@ -46,12 +52,12 @@ pub(crate) async fn read(store: &dyn StateStore) -> Result<Vec<u8>, StateError> 
 }
 
 /// Replace the snapshot of a child that a retried fork creates again.
-pub(in crate::executor) fn recreate(
+pub(in crate::executor) async fn recreate(
     store: &dyn StateStore,
     bytes: &[u8],
 ) -> Result<(), StateError> {
-    store.delete_blob(DEFINITION)?;
-    save(store, bytes)
+    store.delete_blob(DEFINITION).await?;
+    save(store, bytes).await
 }
 
 impl super::Gremlin {

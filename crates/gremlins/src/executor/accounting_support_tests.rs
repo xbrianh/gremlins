@@ -142,7 +142,8 @@ impl PinnedAccounting {
                     .expect("read accounting checkpoint before interruption");
                 assert_eq!(
                     self.store
-                        .replace_checkpoint(current.version(), &original)
+                        .replace_checkpoint(current.version().clone(), original.clone())
+                        .await
                         .expect("restore original accounting checkpoint bytes"),
                     CheckpointWrite::Applied,
                     "accounting checkpoint restoration must apply"
@@ -151,7 +152,7 @@ impl PinnedAccounting {
                     self.store.as_ref().read_blob(USAGE_ROWS).await.is_ok(),
                     "accounting rows must exist before interruption"
                 );
-                self.store.as_ref().delete_blob(USAGE_ROWS).unwrap();
+                self.store.as_ref().delete_blob(USAGE_ROWS).await.unwrap();
             })
         }
     }
@@ -188,11 +189,16 @@ impl PinnedAccounting {
         poll_projection(case, self.store.as_ref(), count, turns).await;
     }
 
-    pub(in crate::executor) fn corrupt_journal(&self) {
-        self.store.as_ref().delete_blob(USAGE_CHECKPOINT).unwrap();
+    pub(in crate::executor) async fn corrupt_journal(&self) {
         self.store
             .as_ref()
-            .publish_blob_if_absent(USAGE_CHECKPOINT, b"invalid journal")
+            .delete_blob(USAGE_CHECKPOINT)
+            .await
+            .unwrap();
+        self.store
+            .as_ref()
+            .publish_blob_if_absent(USAGE_CHECKPOINT, b"invalid journal".to_vec())
+            .await
             .unwrap();
     }
 
@@ -345,7 +351,11 @@ impl LedgerFixture {
         initial["id"] = json!(self.id);
         assert_eq!(
             self.writer
-                .replace_checkpoint(checkpoint.version(), &serde_json::to_vec(&initial).unwrap())
+                .replace_checkpoint(
+                    checkpoint.version().clone(),
+                    serde_json::to_vec(&initial).unwrap()
+                )
+                .await
                 .unwrap(),
             CheckpointWrite::Applied
         );
@@ -374,16 +384,17 @@ impl LedgerFixture {
         log_bytes(self.writer.as_ref()).unwrap()
     }
 
-    pub(in crate::executor) fn overwrite_log(&self, bytes: &[u8]) {
-        self.writer.as_ref().delete_blob(RUN_LOG).unwrap();
+    pub(in crate::executor) async fn overwrite_log(&self, bytes: &[u8]) {
+        self.writer.as_ref().delete_blob(RUN_LOG).await.unwrap();
         self.writer
             .as_ref()
-            .publish_blob_if_absent(RUN_LOG, bytes)
+            .publish_blob_if_absent(RUN_LOG, bytes.to_vec())
+            .await
             .unwrap();
     }
 
-    pub(in crate::executor) fn remove_log(&self) {
-        self.writer.as_ref().delete_blob(RUN_LOG).unwrap();
+    pub(in crate::executor) async fn remove_log(&self) {
+        self.writer.as_ref().delete_blob(RUN_LOG).await.unwrap();
     }
 
     pub(in crate::executor) async fn journal_checkpoint(&self) -> Value {
@@ -398,23 +409,33 @@ impl LedgerFixture {
         .unwrap()
     }
 
-    pub(in crate::executor) fn overwrite_journal_checkpoint(&self, bytes: &[u8]) {
-        self.writer.as_ref().delete_blob(USAGE_CHECKPOINT).unwrap();
+    pub(in crate::executor) async fn overwrite_journal_checkpoint(&self, bytes: &[u8]) {
         self.writer
             .as_ref()
-            .publish_blob_if_absent(USAGE_CHECKPOINT, bytes)
+            .delete_blob(USAGE_CHECKPOINT)
+            .await
+            .unwrap();
+        self.writer
+            .as_ref()
+            .publish_blob_if_absent(USAGE_CHECKPOINT, bytes.to_vec())
+            .await
             .unwrap();
     }
 
-    pub(in crate::executor) fn remove_journal_checkpoint(&self) {
-        self.writer.as_ref().delete_blob(USAGE_CHECKPOINT).unwrap();
-    }
-
-    pub(in crate::executor) fn overwrite_rows(&self, bytes: &[u8]) {
-        self.writer.as_ref().delete_blob(USAGE_ROWS).unwrap();
+    pub(in crate::executor) async fn remove_journal_checkpoint(&self) {
         self.writer
             .as_ref()
-            .publish_blob_if_absent(USAGE_ROWS, bytes)
+            .delete_blob(USAGE_CHECKPOINT)
+            .await
+            .unwrap();
+    }
+
+    pub(in crate::executor) async fn overwrite_rows(&self, bytes: &[u8]) {
+        self.writer.as_ref().delete_blob(USAGE_ROWS).await.unwrap();
+        self.writer
+            .as_ref()
+            .publish_blob_if_absent(USAGE_ROWS, bytes.to_vec())
+            .await
             .unwrap();
     }
 }
@@ -423,7 +444,7 @@ pub(in crate::executor) async fn with_ledger_seed<F: std::future::Future<Output 
     initial: Value,
     body: impl FnOnce(LedgerFixture) -> F,
 ) {
-    let (_sandbox, gremlin) = GremlinBuilder::new([]).random_id().build();
+    let (_sandbox, gremlin) = GremlinBuilder::new([]).random_id().build().await;
     let id = gremlin.id().to_string();
     let pin = crate::executor::gremlin::Attempt::select(&id).await;
     let (writer, selected_pin) = checked_writer(&id).await;
@@ -453,7 +474,8 @@ async fn seed_in_sandbox(
 ) -> (SeededLedger, Arc<dyn StateStore + Send + Sync>) {
     let id = format!("gr-test-{}", uuid::Uuid::new_v4().simple());
     let store: Arc<dyn StateStore + Send + Sync> = Arc::from(
-        crate::executor::state::persistent_fixture(&id, json!({"id": id}).as_object().unwrap()),
+        crate::executor::state::persistent_fixture(&id, json!({"id": id}).as_object().unwrap())
+            .await,
     );
     let key = crate::executor::gremlin::discovery::fixture_attempt_key(&id).await;
     let ledger = SeededLedger {
@@ -487,7 +509,10 @@ impl SeededLedger {
 
     pub(crate) async fn overwrite_summary(&self, bytes: &[u8]) {
         let current = self.store.read_checkpoint().await.unwrap();
-        let write = self.store.replace_checkpoint(current.version(), bytes);
+        let write = self
+            .store
+            .replace_checkpoint(current.version().clone(), bytes.to_vec())
+            .await;
         assert!(matches!(write, Ok(CheckpointWrite::Applied)));
     }
 
@@ -511,35 +536,37 @@ impl SeededLedger {
         self.store().read_blob(USAGE_ROWS).await
     }
 
-    pub(crate) fn overwrite_log(
+    pub(crate) async fn overwrite_log(
         &self,
         bytes: &[u8],
     ) -> Result<(), crate::executor::state::contracts::StateError> {
-        self.store().delete_blob(RUN_LOG)?;
+        self.store().delete_blob(RUN_LOG).await?;
         self.store()
-            .publish_blob_if_absent(RUN_LOG, bytes)
+            .publish_blob_if_absent(RUN_LOG, bytes.to_vec())
+            .await
             .map(drop)
     }
 
     /// Bytes a writer appended and synced before the process died.
-    pub(crate) fn append_log(&self, bytes: &[u8]) {
+    pub(crate) async fn append_log(&self, bytes: &[u8]) {
         let mut log = self.log().unwrap_or_default();
         log.extend_from_slice(bytes);
-        self.overwrite_log(&log).unwrap();
+        self.overwrite_log(&log).await.unwrap();
     }
 
-    pub(crate) fn overwrite_journal(
+    pub(crate) async fn overwrite_journal(
         &self,
         bytes: &[u8],
     ) -> Result<(), crate::executor::state::contracts::StateError> {
-        self.store().delete_blob(USAGE_CHECKPOINT)?;
+        self.store().delete_blob(USAGE_CHECKPOINT).await?;
         self.store()
-            .publish_blob_if_absent(USAGE_CHECKPOINT, bytes)
+            .publish_blob_if_absent(USAGE_CHECKPOINT, bytes.to_vec())
+            .await
             .map(drop)
     }
 
-    pub(crate) fn remove_rows(&self) {
-        self.store().delete_blob(USAGE_ROWS).unwrap();
+    pub(crate) async fn remove_rows(&self) {
+        self.store().delete_blob(USAGE_ROWS).await.unwrap();
     }
 
     #[must_use]

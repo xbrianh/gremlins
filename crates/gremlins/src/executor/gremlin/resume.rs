@@ -135,9 +135,11 @@ pub(super) async fn publish_resume(
     let bytes = serde_json::to_vec(&destination).map_err(|e| e.to_string())?;
     store
         .delete_blob(crate::executor::gremlin::FINISHED)
+        .await
         .map_err(|error| error.to_string())?;
     match store
-        .replace_checkpoint(snapshot.version(), &bytes)
+        .replace_checkpoint(snapshot.version().clone(), bytes.to_vec())
+        .await
         .map_err(|error| error.to_string())?
     {
         state::contracts::CheckpointWrite::Applied => Ok(()),
@@ -526,14 +528,18 @@ mod snapshot_tests {
     async fn snapshot_bail_lookup_distinguishes_missing_corrupt_and_unreadable() {
         let _sandbox = crate::test_support::Sandbox::new();
         let id = format!("gr-test-{}", uuid::Uuid::new_v4().simple());
-        let store = state::persistent_fixture(&id, &serde_json::Map::new());
+        let store = state::persistent_fixture(&id, &serde_json::Map::new()).await;
         let snapshot = serde_json::json!({"id": id, "attempt": 1})
             .as_object()
             .unwrap()
             .clone();
         let empty = store.read_checkpoint().await.unwrap();
         store
-            .replace_checkpoint(empty.version(), &serde_json::to_vec(&snapshot).unwrap())
+            .replace_checkpoint(
+                empty.version().clone(),
+                serde_json::to_vec(&snapshot).unwrap(),
+            )
+            .await
             .unwrap();
         assert!(
             !snapshot_attempt_and_bail(store.as_ref(), &snapshot)
@@ -560,7 +566,11 @@ mod snapshot_tests {
             .clone();
         let empty = store.read_checkpoint().await.unwrap();
         store
-            .replace_checkpoint(empty.version(), &serde_json::to_vec(&snapshot).unwrap())
+            .replace_checkpoint(
+                empty.version().clone(),
+                serde_json::to_vec(&snapshot).unwrap(),
+            )
+            .await
             .unwrap();
         assert!(
             !snapshot_attempt_and_bail(&store, &snapshot)
@@ -590,7 +600,11 @@ mod snapshot_tests {
         .clone();
         let empty = store.read_checkpoint().await.unwrap();
         store
-            .replace_checkpoint(empty.version(), &serde_json::to_vec(&original).unwrap())
+            .replace_checkpoint(
+                empty.version().clone(),
+                serde_json::to_vec(&original).unwrap(),
+            )
+            .await
             .unwrap();
         let expected = history::materialize(store.as_ref()).await.unwrap();
         assert_eq!(expected["status"], "stopped");
@@ -613,9 +627,10 @@ mod snapshot_tests {
         assert_eq!(
             store
                 .replace_checkpoint(
-                    predecessor.version(),
-                    &serde_json::to_vec(&changed).unwrap()
+                    predecessor.version().clone(),
+                    serde_json::to_vec(&changed).unwrap()
                 )
+                .await
                 .unwrap(),
             crate::executor::state::contracts::CheckpointWrite::Applied
         );

@@ -140,6 +140,7 @@ async fn chat_background_tasks_outlive_done_and_soft_interrupt_until_run_stop() 
         &Default::default(),
         Arc::new(crate::config::Config::default()),
     )
+    .await
     .unwrap();
     let scratchpad_probe = gremlin.ensure_scratchpad().unwrap().join("worker-note");
     let jobs = gremlin.command_context(None).jobs.unwrap();

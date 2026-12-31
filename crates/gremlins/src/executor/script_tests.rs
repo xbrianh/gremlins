@@ -136,7 +136,7 @@ async fn saved_scripts_failed_run_plain_resume_and_stage_fork_use_edited_blob() 
     let (registry, _shutdown) = registry();
     let lock = registry.lock_inactive(&id).await.unwrap();
     let original = Attempt::select(&id).await;
-    original.edit_saved_script_helper();
+    original.edit_saved_script_helper().await;
     drop(lock);
     scripts(&fixture, "project-edited");
     fs::write(fixture.repo_path().join("release"), "").unwrap();

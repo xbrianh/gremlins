@@ -60,6 +60,7 @@ impl Gremlin {
         });
         let state = state::Namespace::capture()
             .create(&format!("{id}-0001"), initial.as_object().unwrap())
+            .await
             .unwrap();
         let pin = Attempt::select(id).await;
         pin.assert_worker_backing(state.as_ref()).await;
@@ -72,7 +73,9 @@ impl Gremlin {
                 marker.display()
             )]}
         });
-        super::snapshot::save(state.as_ref(), &serde_json::to_vec(&definition).unwrap()).unwrap();
+        super::snapshot::save(state.as_ref(), &serde_json::to_vec(&definition).unwrap())
+            .await
+            .unwrap();
         pin
     }
 }

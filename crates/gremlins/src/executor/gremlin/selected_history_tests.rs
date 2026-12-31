@@ -15,12 +15,17 @@ async fn install_history_bytes(
     let current = store.read_checkpoint().await.unwrap();
     let append = CheckpointAppend::new(offset, bytes.to_vec());
     store
-        .replace_checkpoint_with_append(current.version(), checkpoint, &append)
+        .replace_checkpoint_with_append(
+            current.version().clone(),
+            checkpoint.to_vec(),
+            append.clone(),
+        )
+        .await
         .unwrap();
 }
 
 async fn initialize_readable_history(store: &dyn StateStore) -> Map<String, Value> {
-    snapshot::save(store, b"committed").unwrap();
+    snapshot::save(store, b"committed").await.unwrap();
     let predecessor = store.read_checkpoint().await.unwrap();
     let expected = read_planning_state(store).await.unwrap();
     let mut unreadable = expected.clone();
@@ -28,9 +33,10 @@ async fn initialize_readable_history(store: &dyn StateStore) -> Map<String, Valu
     assert_eq!(
         store
             .replace_checkpoint(
-                predecessor.version(),
-                &serde_json::to_vec(&unreadable).unwrap()
+                predecessor.version().clone(),
+                serde_json::to_vec(&unreadable).unwrap()
             )
+            .await
             .unwrap(),
         CheckpointWrite::Applied
     );
@@ -55,7 +61,11 @@ async fn initialize_readable_history(store: &dyn StateStore) -> Map<String, Valu
     );
     assert_eq!(
         store
-            .replace_checkpoint(before.version(), &serde_json::to_vec(&expected).unwrap())
+            .replace_checkpoint(
+                before.version().clone(),
+                serde_json::to_vec(&expected).unwrap()
+            )
+            .await
             .unwrap(),
         CheckpointWrite::Applied
     );
@@ -163,6 +173,7 @@ fn committed_history_publication_rejects_stale_observations() {
                     &format!("{id}-0001"),
                     filesystem_initial.as_object().unwrap(),
                 )
+                .await
                 .unwrap();
             let clean = initialize_readable_history(filesystem.as_ref()).await;
             let fixture = CommittedHistory::setup(filesystem.as_ref(), clean).await;

@@ -30,10 +30,16 @@ pub(super) async fn edit_checkpoint<T, E: From<StateError>>(
             Change::Append(value, append) => (value, Some(append)),
         };
         let bytes = serde_json::to_vec(&tree).map_err(StateError::from)?;
-        let written = match &append {
-            None => store.replace_checkpoint(snapshot.version(), &bytes)?,
+        let written = match append {
+            None => {
+                store
+                    .replace_checkpoint(snapshot.version().clone(), bytes)
+                    .await?
+            }
             Some(append) => {
-                store.replace_checkpoint_with_append(snapshot.version(), &bytes, append)?
+                store
+                    .replace_checkpoint_with_append(snapshot.version().clone(), bytes, append)
+                    .await?
             }
         };
         if written == CheckpointWrite::Applied {
@@ -49,7 +55,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_conflict_reapplies_the_edit_to_the_current_checkpoint() {
-        let (_sandbox, worker) = GremlinBuilder::new([]).build();
+        let (_sandbox, worker) = GremlinBuilder::new([]).build().await;
         let store = worker.state.as_ref();
         let snapshot = store.read_checkpoint().await.unwrap();
         let mut calls = 0;
@@ -59,7 +65,20 @@ mod tests {
                 let mut sibling = snapshot.decode_object()?;
                 sibling.insert("sibling".into(), true.into());
                 let bytes = serde_json::to_vec(&sibling)?;
-                store.replace_checkpoint(snapshot.version(), &bytes)?;
+                std::thread::scope(|scope| {
+                    scope
+                        .spawn(|| {
+                            tokio::runtime::Builder::new_current_thread()
+                                .enable_all()
+                                .build()
+                                .unwrap()
+                                .block_on(
+                                    store.replace_checkpoint(snapshot.version().clone(), bytes),
+                                )
+                        })
+                        .join()
+                        .unwrap()
+                })?;
             }
             tree.insert("edited".into(), calls.into());
             Ok::<_, StateError>(Change::Write(()))

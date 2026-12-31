@@ -90,7 +90,10 @@ async fn interrupted_pipeline_resume(save: bool, scoped: bool, stale: bool) {
         .prompt("Review the same cobalt lighthouse input")
         .build()
         .unwrap();
-    let (_sandbox, mut gremlin) = GremlinBuilder::new([stage.clone()]).model(&spec).build();
+    let (_sandbox, mut gremlin) = GremlinBuilder::new([stage.clone()])
+        .model(&spec)
+        .build()
+        .await;
     let node = StaticDefinition::stub().convert_stage(stage.clone());
     gremlin
         .arrange_agent_attempt_cursor("review-old", "1~outer~2~inner~3", stage_path)

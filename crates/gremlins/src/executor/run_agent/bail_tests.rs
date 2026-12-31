@@ -137,7 +137,8 @@ async fn assert_bail_boundary(fail_accounting: bool, chat: bool) {
         .unwrap();
     let (_sandbox, mut gremlin) = GremlinBuilder::new([stage])
         .model("openai/run-agent-old-default")
-        .build();
+        .build()
+        .await;
     if chat {
         gremlin.arrange_agent_chat().await;
     }
@@ -257,7 +258,7 @@ async fn pipeline_final_answer_bail_records_class_and_detail() {
             .prompt("Review the result and finish.")
             .build()
             .unwrap();
-        let (_sandbox, mut gremlin) = GremlinBuilder::new([stage]).model(spec).build();
+        let (_sandbox, mut gremlin) = GremlinBuilder::new([stage]).model(spec).build().await;
         gremlin.cancel_token = Some(crate::clients::CancelToken::new());
         let id = gremlin.id().to_string();
         let script = ScriptedModel::from_turns(

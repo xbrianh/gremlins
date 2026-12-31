@@ -658,6 +658,7 @@ mod tests {
             &Default::default(),
             std::sync::Arc::new(crate::config::Config::default()),
         )
+        .await
         .unwrap();
         let handle = spawn_chat_gremlin(gremlin, lock, registry.clone(), session.clone())
             .await
@@ -706,6 +707,7 @@ mod tests {
             &Default::default(),
             std::sync::Arc::new(crate::config::Config::default()),
         )
+        .await
         .unwrap();
         let first = spawn_chat_gremlin(gremlin, lock, registry.clone(), session.clone())
             .await
@@ -807,6 +809,7 @@ mod tests {
             &Default::default(),
             std::sync::Arc::new(crate::config::Config::default()),
         )
+        .await
         .unwrap();
         let first = spawn_chat_gremlin(gremlin, lock, registry.clone(), session.clone())
             .await
@@ -856,6 +859,7 @@ mod tests {
             &Default::default(),
             std::sync::Arc::new(crate::config::Config::default()),
         )
+        .await
         .unwrap();
         let registration = gremlin
             .register_invocation("stale-execution", "chat-0001", "agent")

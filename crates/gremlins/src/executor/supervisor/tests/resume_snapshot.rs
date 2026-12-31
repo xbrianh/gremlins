@@ -32,8 +32,9 @@ async fn seed(sandbox: &Sandbox) -> ResumeFixture {
     let definition =
         StaticDefinition::from_source_file(&source, None, &crate::config::Config::default())
             .unwrap();
-    let dir = ResumeFixture::new(sandbox, ID);
+    let dir = ResumeFixture::new(sandbox, ID).await;
     dir.write_definition(&serde_json::to_vec(&definition.to_expanded_json()).unwrap())
+        .await
         .unwrap();
     dir.write_checkpoint(
         json!({
@@ -55,7 +56,7 @@ async fn seed(sandbox: &Sandbox) -> ResumeFixture {
     )
     .await
     .unwrap();
-    dir.write_finished(b"original").unwrap();
+    dir.write_finished(b"original").await.unwrap();
     dir
 }
 
@@ -141,6 +142,7 @@ async fn stage_resume_validates_the_snapshot() {
     let mut snapshot = definition(&dir).await;
     snapshot.as_object_mut().unwrap().remove("default_model");
     dir.write_definition(&serde_json::to_vec(&snapshot).unwrap())
+        .await
         .unwrap();
     let before = AttemptBytes::read(&dir).await;
     let attempts = dir.attempts().await;
@@ -156,7 +158,7 @@ async fn resume_corrupt_bail_record_does_not_publish_or_dispatch() {
     let (_sandbox, dir) = seeded_attempt().await;
     let before: Value = serde_json::from_slice(&dir.read_checkpoint().await).unwrap();
     let attempt = before["attempt"].as_str().unwrap();
-    dir.write_diagnostic(attempt, b"corrupt").unwrap();
+    dir.write_diagnostic(attempt, b"corrupt").await.unwrap();
     let (registry, _shutdown) = test_registry().await;
     let response = rejected_response(&registry, &json!({"id": ID})).await;
     assert!(response.to_string().contains("failed to read bail record"));

@@ -30,7 +30,10 @@ async fn blob_listing() {
             "bin/.blob_pending.tmp",
             "bin/nested/.blob_pending.tmp",
         ] {
-            store.publish_blob_if_absent(name, b"blob").unwrap();
+            store
+                .publish_blob_if_absent(name, b"blob".to_vec())
+                .await
+                .unwrap();
         }
         assert_eq!(store.blob_uri_display("bin/a"), descriptions[2]);
         assert_eq!(store.blob_uri_display("bin/nested/a"), descriptions[3]);
@@ -87,9 +90,15 @@ async fn filesystem_blob_listing_skips_in_flight_publications() {
         "bin/nested/.blob_..0123456789abcdef.tmp",
     ] {
         std::fs::write(dir.path().join(name), b"partial").unwrap();
-        assert!(store.publish_blob_if_absent(name, b"blob").is_err());
+        assert!(store
+            .publish_blob_if_absent(name, b"blob".to_vec())
+            .await
+            .is_err());
     }
-    store.publish_blob_if_absent("bin/ready", b"blob").unwrap();
+    store
+        .publish_blob_if_absent("bin/ready", b"blob".to_vec())
+        .await
+        .unwrap();
     assert_eq!(store.list_blobs("").await.unwrap(), ["bin/ready"]);
     assert_eq!(store.list_blobs("bin/").await.unwrap(), ["bin/ready"]);
     assert!(store.list_blobs("bin/nested/").await.unwrap().is_empty());

@@ -8,7 +8,7 @@ use crate::executor::test_harness::GremlinBuilder;
 #[tokio::test]
 async fn record_run_error_publishes_one_error_log() {
     let id = format!("run-error-{}", crate::core::entropy::token_hex(8));
-    let (_sandbox, gremlin) = GremlinBuilder::new([]).id(&id).build();
+    let (_sandbox, gremlin) = GremlinBuilder::new([]).id(&id).build().await;
     let corr = CorrId::new().with_run(&id);
     let (_sub, mut rx) = init_bus()
         .subscribe(SubscriberRegistration::lossless(corr.clone()))

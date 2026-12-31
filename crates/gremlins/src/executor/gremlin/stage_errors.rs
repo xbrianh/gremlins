@@ -86,12 +86,17 @@ pub(in crate::executor) async fn record(
     };
     let payload =
         serde_json::json!({"class": class, "detail": detail, "ts": crate::core::clock::now_iso()});
-    store.publish_blob_if_absent(&name(&suffix), payload.to_string().as_bytes())?;
+    store
+        .publish_blob_if_absent(&name(&suffix), payload.to_string().as_bytes().to_vec())
+        .await?;
     Ok(())
 }
 
-pub(in crate::executor) fn clear(store: &dyn StateStore, suffix: &str) -> Result<(), StateError> {
-    store.delete_blob(&name(suffix))
+pub(in crate::executor) async fn clear(
+    store: &dyn StateStore,
+    suffix: &str,
+) -> Result<(), StateError> {
+    store.delete_blob(&name(suffix)).await
 }
 
 pub(in crate::executor) fn name(suffix: &str) -> String {

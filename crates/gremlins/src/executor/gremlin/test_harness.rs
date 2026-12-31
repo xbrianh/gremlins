@@ -68,7 +68,7 @@ impl GremlinBuilder {
         stub() => stub = true;
         id(id: &str) => id = id.into();
     }
-    pub(crate) fn build(self) -> (Sandbox, Gremlin) {
+    pub(crate) async fn build(self) -> (Sandbox, Gremlin) {
         let sandbox = Sandbox::new();
         let initial = serde_json::json!({
             "id": self.id, "attempt": "test-0001", "stage": "starting", "model": self.model
@@ -77,6 +77,7 @@ impl GremlinBuilder {
         let key = super::discovery::first_key(&self.id);
         let state = namespace
             .create(&key, initial.as_object().unwrap())
+            .await
             .unwrap();
         let workdir = self.worktree.then(|| {
             let path = sandbox.path().join("worktree");
@@ -120,10 +121,11 @@ impl GremlinBuilder {
             self.id
         );
         let store: Arc<dyn StateStore + Send + Sync> =
-            Arc::from(state::persistent_fixture(&self.id, &serde_json::Map::new()));
+            Arc::from(state::persistent_fixture(&self.id, &serde_json::Map::new()).await);
         let empty = store.read_checkpoint().await.unwrap();
         store
-            .replace_checkpoint(empty.version(), initial.as_bytes())
+            .replace_checkpoint(empty.version().clone(), initial.as_bytes().to_vec())
+            .await
             .unwrap();
         let (selected, location) = super::discovery::required_location(&self.id).await.unwrap();
         let evidence = BoundaryEvidence {
@@ -245,12 +247,13 @@ impl GremlinBuilder {
     }
 }
 
-pub(super) fn log_reader(_sandbox: &Sandbox) -> Gremlin {
+pub(super) async fn log_reader(_sandbox: &Sandbox) -> Gremlin {
     let initial = serde_json::json!({"id": "gr-log-reader"});
     let namespace = state::Namespace::capture();
     let key = super::discovery::first_key("gr-log-reader");
     let state = namespace
         .create(&key, initial.as_object().unwrap())
+        .await
         .unwrap();
     GremlinBuilder::new([]).stub().id("gr-log-reader").assemble(
         state,
@@ -270,7 +273,11 @@ pub(in crate::executor) async fn prepare_large_limits(sandbox: &Sandbox) -> Larg
     let store = state::temporary_store();
     let empty = store.read_checkpoint().await.unwrap();
     store
-        .replace_checkpoint(empty.version(), &serde_json::to_vec(&initial).unwrap())
+        .replace_checkpoint(
+            empty.version().clone(),
+            serde_json::to_vec(&initial).unwrap(),
+        )
+        .await
         .unwrap();
     LargeLimits {
         sandbox,
@@ -331,18 +338,26 @@ pub(in crate::executor) struct ResumeFixture {
 }
 
 impl ResumeFixture {
-    pub(in crate::executor) fn new(_owner: &Sandbox, id: &str) -> Self {
+    pub(in crate::executor) async fn new(_owner: &Sandbox, id: &str) -> Self {
         Self {
             id: id.into(),
-            store: state::persistent_fixture(id, &serde_json::Map::new()),
+            store: state::persistent_fixture(id, &serde_json::Map::new()).await,
         }
     }
 
-    pub(in crate::executor) fn write_definition(&self, bytes: &[u8]) -> Result<(), StateError> {
+    pub(in crate::executor) async fn write_definition(
+        &self,
+        bytes: &[u8],
+    ) -> Result<(), StateError> {
         self.store
-            .delete_blob(crate::executor::gremlin::snapshot::DEFINITION)?;
+            .delete_blob(crate::executor::gremlin::snapshot::DEFINITION)
+            .await?;
         self.store
-            .publish_blob_if_absent(crate::executor::gremlin::snapshot::DEFINITION, bytes)
+            .publish_blob_if_absent(
+                crate::executor::gremlin::snapshot::DEFINITION,
+                bytes.to_vec(),
+            )
+            .await
             .map(drop)
     }
 
@@ -374,19 +389,25 @@ impl ResumeFixture {
         bytes: &[u8],
     ) -> Result<(), StateError> {
         let current = self.store.read_checkpoint().await?;
-        match self.store.replace_checkpoint(current.version(), bytes)? {
+        match self
+            .store
+            .replace_checkpoint(current.version().clone(), bytes.to_vec())
+            .await?
+        {
             CheckpointWrite::Applied => Ok(()),
             CheckpointWrite::Conflict => Err(StateError::Other("checkpoint conflict".into())),
         }
     }
 
-    pub(in crate::executor) fn write_finished(&self, bytes: &[u8]) -> Result<(), StateError> {
+    pub(in crate::executor) async fn write_finished(&self, bytes: &[u8]) -> Result<(), StateError> {
         self.store
             .as_ref()
-            .delete_blob(crate::executor::gremlin::FINISHED)?;
+            .delete_blob(crate::executor::gremlin::FINISHED)
+            .await?;
         self.store
             .as_ref()
-            .publish_blob_if_absent(crate::executor::gremlin::FINISHED, bytes)
+            .publish_blob_if_absent(crate::executor::gremlin::FINISHED, bytes.to_vec())
+            .await
             .map(drop)
     }
 
@@ -397,14 +418,17 @@ impl ResumeFixture {
             .await
     }
 
-    pub(in crate::executor) fn write_diagnostic(
+    pub(in crate::executor) async fn write_diagnostic(
         &self,
         suffix: &str,
         bytes: &[u8],
     ) -> Result<(), StateError> {
         let name = super::stage_errors::name(suffix);
-        self.store.delete_blob(&name)?;
-        self.store.publish_blob_if_absent(&name, bytes).map(drop)
+        self.store.delete_blob(&name).await?;
+        self.store
+            .publish_blob_if_absent(&name, bytes.to_vec())
+            .await
+            .map(drop)
     }
 
     /// The run's attempts, oldest first.

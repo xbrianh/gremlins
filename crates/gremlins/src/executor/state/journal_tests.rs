@@ -33,10 +33,13 @@ async fn reserved_entries_reject_generic_mutation() {
         "state.json",
     ] {
         assert!(
-            store.publish_blob_if_absent(name, b"bypass").is_err(),
+            store
+                .publish_blob_if_absent(name, b"bypass".to_vec())
+                .await
+                .is_err(),
             "{name}"
         );
-        assert!(store.delete_blob(name).is_err(), "{name}");
+        assert!(store.delete_blob(name).await.is_err(), "{name}");
         assert!(store.append_stream(name).await.is_err(), "{name}");
     }
     assert!(!store.exists(HISTORY_STREAM).await.unwrap());
@@ -51,7 +54,12 @@ async fn append_lands_only_with_its_checkpoint() {
     let winner = append(b"", b"winner\n");
     assert_eq!(
         store
-            .replace_checkpoint_with_append(first.version(), br#"{"n":1}"#, &winner)
+            .replace_checkpoint_with_append(
+                first.version().clone(),
+                br#"{"n":1}"#.to_vec(),
+                winner.clone()
+            )
+            .await
             .unwrap(),
         CheckpointWrite::Applied
     );
@@ -59,10 +67,11 @@ async fn append_lands_only_with_its_checkpoint() {
     assert_eq!(
         sibling
             .replace_checkpoint_with_append(
-                stale.version(),
-                br#"{"n":0}"#,
-                &append(b"", b"loser\n")
+                stale.version().clone(),
+                br#"{"n":0}"#.to_vec(),
+                append(b"", b"loser\n").clone()
             )
+            .await
             .unwrap(),
         CheckpointWrite::Conflict
     );
@@ -76,7 +85,12 @@ async fn append_lands_only_with_its_checkpoint() {
     let next = append(b"winner\n", b"next\n");
     assert_eq!(
         sibling
-            .replace_checkpoint_with_append(fresh.version(), br#"{"n":2}"#, &next)
+            .replace_checkpoint_with_append(
+                fresh.version().clone(),
+                br#"{"n":2}"#.to_vec(),
+                next.clone()
+            )
+            .await
             .unwrap(),
         CheckpointWrite::Applied
     );
@@ -95,7 +109,12 @@ async fn append_lands_only_with_its_checkpoint() {
     let before = store.read_checkpoint().await.unwrap();
     let beyond = CheckpointAppend::new(13, b"loser\n".to_vec());
     assert!(store
-        .replace_checkpoint_with_append(before.version(), br#"{"n":3}"#, &beyond)
+        .replace_checkpoint_with_append(
+            before.version().clone(),
+            br#"{"n":3}"#.to_vec(),
+            beyond.clone()
+        )
+        .await
         .is_err());
     assert_eq!(
         store.read_checkpoint().await.unwrap().bytes(),
@@ -117,15 +136,27 @@ async fn failed_append_leaves_a_replaceable_uncommitted_suffix() {
         let first = append(b"", b"first\n");
         assert_eq!(
             store
-                .replace_checkpoint_with_append(initial.version(), br#"{"n":1}"#, &first)
+                .replace_checkpoint_with_append(
+                    initial.version().clone(),
+                    br#"{"n":1}"#.to_vec(),
+                    first.clone()
+                )
+                .await
                 .unwrap(),
             CheckpointWrite::Applied
         );
         let old = store.read_checkpoint().await.unwrap();
         let failed = append(b"first\n", b"failed-successor\n");
-        assert!(with_replace_fault(fault, || {
-            store.replace_checkpoint_with_append(old.version(), br#"{"n":2}"#, &failed)
+        assert!(with_replace_fault(directory.path(), fault, async {
+            store
+                .replace_checkpoint_with_append(
+                    old.version().clone(),
+                    br#"{"n":2}"#.to_vec(),
+                    failed.clone(),
+                )
+                .await
         })
+        .await
         .is_err());
         drop(store);
         let store = FileSystemStateStore::from_path(directory.path().to_owned());
@@ -147,7 +178,12 @@ async fn failed_append_leaves_a_replaceable_uncommitted_suffix() {
             let retry = append(b"first\n", b"retry\n");
             assert_eq!(
                 store
-                    .replace_checkpoint_with_append(old.version(), br#"{"n":3}"#, &retry)
+                    .replace_checkpoint_with_append(
+                        old.version().clone(),
+                        br#"{"n":3}"#.to_vec(),
+                        retry.clone()
+                    )
+                    .await
                     .unwrap(),
                 CheckpointWrite::Applied
             );
@@ -156,7 +192,12 @@ async fn failed_append_leaves_a_replaceable_uncommitted_suffix() {
         let before = journal(&store).await;
         assert_eq!(
             store
-                .replace_checkpoint_with_append(old.version(), br#"{"n":2}"#, &failed)
+                .replace_checkpoint_with_append(
+                    old.version().clone(),
+                    br#"{"n":2}"#.to_vec(),
+                    failed.clone()
+                )
+                .await
                 .unwrap(),
             CheckpointWrite::Conflict
         );

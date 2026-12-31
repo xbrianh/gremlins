@@ -1295,6 +1295,7 @@ mod lifecycle_event_tests {
                 &HashMap::new(),
                 std::sync::Arc::new(crate::config::Config::default()),
             )
+            .await
             .unwrap();
             let id = gremlin.id().to_string();
             let corr_id = CorrId::new().with_run(&id);
@@ -1420,6 +1421,7 @@ mod accounting_barrier_tests {
             &HashMap::new(),
             std::sync::Arc::new(crate::config::Config::default()),
         )
+        .await
         .unwrap();
         let id = gremlin.id().to_string();
         let cancel = CancelToken::new();
@@ -1506,7 +1508,7 @@ mod accounting_barrier_tests {
         use std::time::Duration;
         use tokio::io::AsyncWriteExt;
 
-        let (sandbox_a, worker_a) = GremlinBuilder::new([]).random_id().build();
+        let (sandbox_a, worker_a) = GremlinBuilder::new([]).random_id().build().await;
         let id = worker_a.id().to_string();
         let (shutdown, _) = watch::channel(false);
         let registry = Arc::new(RunRegistry::new(shutdown));
@@ -1526,7 +1528,8 @@ mod accounting_barrier_tests {
             format!("bash -c 'exec 3<>/dev/tcp/127.0.0.1/{port} && IFS= read -r -t 30 line <&3'");
         let (_sandbox_b, worker_b) = GremlinBuilder::new([exec("barrier", &command)])
             .id(&id)
-            .build();
+            .build()
+            .await;
         let lock = registry.lock_inactive(&id).await.unwrap();
         let (launched_b, _) = registry.launch_child(Arc::new(lock), worker_b).await;
         let mut readiness = tokio::time::timeout(Duration::from_secs(10), listener.accept()).await;
@@ -1571,6 +1574,7 @@ mod accounting_barrier_tests {
                 &HashMap::new(),
                 Arc::new(crate::config::Config::default()),
             )
+            .await
             .unwrap();
             worker
                 .save_model_label("openai/known-stop-model".into())

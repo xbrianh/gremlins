@@ -34,7 +34,8 @@ impl Gremlin {
         let bytes = serde_json::to_vec(&candidate).unwrap();
         assert_eq!(
             store
-                .replace_checkpoint(snapshot.version(), &bytes)
+                .replace_checkpoint(snapshot.version().clone(), bytes.to_vec())
+                .await
                 .unwrap(),
             CheckpointWrite::Applied
         );

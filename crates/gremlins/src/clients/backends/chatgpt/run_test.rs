@@ -359,7 +359,7 @@ impl HttpMiddleware for WriteAfterReminder {
                 assert!(
                     path.is_absolute() && path.ends_with(uri.trim_start_matches("artifact://"))
                 );
-                checkout.assert_output_outside_backing(path);
+                checkout.assert_output_outside_backing(path).await;
                 assert!(!path.exists(), "presence check created {path:?}");
                 assert_eq!(
                     reminder.contains(path.to_str().unwrap()) || reminder.contains(uri),

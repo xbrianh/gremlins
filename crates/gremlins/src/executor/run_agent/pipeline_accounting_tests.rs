@@ -83,7 +83,7 @@ async fn two_native_stages_persist_additive_totals_while_second_is_running() {
         })
         .build()
         .unwrap();
-    let (_sandbox, gremlin) = GremlinBuilder::new([sequence]).model(spec).build();
+    let (_sandbox, gremlin) = GremlinBuilder::new([sequence]).model(spec).build().await;
     let started = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
     let committed = Arc::new(Notify::new());

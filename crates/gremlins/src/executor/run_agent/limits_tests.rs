@@ -60,7 +60,7 @@ async fn execute(gremlin: &mut Gremlin, spec: &str) {
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn concurrent_gremlins_keep_snapshotted_tool_output_caps_after_config_reload() {
-    let (sandbox, mut small) = GremlinBuilder::new([]).random_id().build();
+    let (sandbox, mut small) = GremlinBuilder::new([]).random_id().build().await;
     let settings_path = sandbox.join("config/settings.yaml");
     std::fs::create_dir_all(settings_path.parent().unwrap()).unwrap();
     let reload = |cap| {

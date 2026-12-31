@@ -44,7 +44,7 @@ async fn nested_seeds_skip_prefixes_and_done_branches_but_rerun_fresh_siblings()
         .unwrap();
     let branch = SequenceBuilder::new("branch").stage(inner).build().unwrap();
     let program = ParallelBuilder::new("outer").stage(branch).build().unwrap();
-    let (_sandbox, mut parent) = GremlinBuilder::new([program]).build();
+    let (_sandbox, mut parent) = GremlinBuilder::new([program]).build().await;
     let stage = parent.next_stage().await.unwrap();
     let mut frame = cursor_frame(&stage);
     frame["branches"] = json!({"branch":{"name":"branch", "type":"branch", "done":false,
@@ -66,7 +66,7 @@ async fn nested_seeds_skip_prefixes_and_done_branches_but_rerun_fresh_siblings()
 
 #[tokio::test]
 async fn nonhistorical_rewind_retains_only_selected_binary_artifact() {
-    let (_sandbox, parent) = GremlinBuilder::new([exec("target", "true")]).build();
+    let (_sandbox, parent) = GremlinBuilder::new([exec("target", "true")]).build().await;
     let child_id = format!("{}.new", parent.id());
     let registry = parent.runtime_config.registry.as_ref().unwrap();
     let lock = registry.lock_inactive(&child_id).await.unwrap();
@@ -119,7 +119,7 @@ async fn nonhistorical_rewind_retains_only_selected_binary_artifact() {
 
 #[tokio::test]
 async fn retains_only_selected_source_artifacts_without_mutating_source() {
-    let (_sandbox, parent) = GremlinBuilder::new([exec("target", "true")]).build();
+    let (_sandbox, parent) = GremlinBuilder::new([exec("target", "true")]).build().await;
     let registry = parent.runtime_config.registry.as_ref().unwrap();
     let source_id = format!("{}.old", parent.id());
     let source_lock = registry.lock_inactive(&source_id).await.unwrap();
@@ -212,7 +212,7 @@ async fn cancelled_preparation_excludes_child_until_physical_copy_finishes() {
             .stage(exec(branch_name, "exit 93"))
             .build()
             .unwrap();
-        let (_sandbox, mut parent) = GremlinBuilder::new([program]).random_id().build();
+        let (_sandbox, mut parent) = GremlinBuilder::new([program]).random_id().build().await;
         parent.arrange_nonhistorical_binary_rewind().await;
         let stage = parent.next_stage().await.unwrap();
         let ExecutorStage::Parallel { children, .. } = &stage else {

@@ -86,7 +86,7 @@ impl GremlinDefinition for WritingDefinition {
             }
             tokio::task::yield_now().await;
         }
-        self.pin.publish_final();
+        self.pin.publish_final().await;
         Ok(ExecutorStage::Done)
     }
 }
@@ -103,6 +103,7 @@ async fn race(stop: bool) {
         &Default::default(),
         Arc::new(crate::config::Config::default()),
     )
+    .await
     .unwrap();
     let mut gremlin = gremlin;
     let id = gremlin.id().to_string();
@@ -211,6 +212,7 @@ async fn stop_joins_background_command_before_drain_and_finished_marker() {
             &Default::default(),
             Arc::new(crate::config::Config::default()),
         )
+        .await
         .unwrap();
         let mut gremlin = gremlin;
         let id = gremlin.id().to_string();

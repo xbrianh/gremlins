@@ -72,11 +72,14 @@ pub(in crate::executor) async fn publish_outputs(
         let outputs = chosen.into_iter().map(|(key, _)| key).collect();
         let append = plan_completion(&mut state, cursor_path, outputs)?;
         check_cancelled(&cancellation)?;
-        if store.replace_checkpoint_with_append(
-            snapshot.version(),
-            &serde_json::to_vec(&state)?,
-            &append,
-        )? == CheckpointWrite::Applied
+        if store
+            .replace_checkpoint_with_append(
+                snapshot.version().clone(),
+                serde_json::to_vec(&state)?,
+                append,
+            )
+            .await?
+            == CheckpointWrite::Applied
         {
             return Ok(());
         }
@@ -628,11 +631,13 @@ pub(in crate::executor) async fn commit_entry(
     let mut state = snapshot.decode_object()?;
     let append = plan_entry(&mut state, path, frame)?;
     assert!(matches!(
-        store.replace_checkpoint_with_append(
-            snapshot.version(),
-            &serde_json::to_vec(&state)?,
-            &append,
-        )?,
+        store
+            .replace_checkpoint_with_append(
+                snapshot.version().clone(),
+                serde_json::to_vec(&state)?,
+                append
+            )
+            .await?,
         CheckpointWrite::Applied
     ));
     Ok(())
@@ -647,11 +652,13 @@ pub(in crate::executor) async fn commit_completion(
     let mut state = snapshot.decode_object()?;
     let append = plan_completion(&mut state, path, Vec::new())?;
     assert!(matches!(
-        store.replace_checkpoint_with_append(
-            snapshot.version(),
-            &serde_json::to_vec(&state)?,
-            &append,
-        )?,
+        store
+            .replace_checkpoint_with_append(
+                snapshot.version().clone(),
+                serde_json::to_vec(&state)?,
+                append
+            )
+            .await?,
         CheckpointWrite::Applied
     ));
     Ok(())
@@ -688,7 +695,11 @@ mod tests {
         }
         assert_eq!(
             store
-                .replace_checkpoint(snapshot.version(), &serde_json::to_vec(&tree).unwrap())
+                .replace_checkpoint(
+                    snapshot.version().clone(),
+                    serde_json::to_vec(&tree).unwrap()
+                )
+                .await
                 .unwrap(),
             CheckpointWrite::Applied
         );
@@ -698,7 +709,7 @@ mod tests {
     async fn branch_initialization_preserves_recorded_progress() {
         use serde_json::json;
 
-        let (_sandbox, gremlin) = GremlinBuilder::new([]).build();
+        let (_sandbox, gremlin) = GremlinBuilder::new([]).build().await;
         let store = gremlin.state.as_ref();
         // Branch names are literal keys, not cursor syntax.
         let path = vec!["branches".into(), "child".into()];
@@ -764,7 +775,7 @@ mod tests {
     async fn structural_ordinal_is_reused_and_frame_fields_are_preserved() {
         use serde_json::json;
 
-        let (_sandbox, gremlin) = GremlinBuilder::new([]).build();
+        let (_sandbox, gremlin) = GremlinBuilder::new([]).build().await;
         let state = gremlin.state.as_ref();
         let frame = json!({
             "type": "parallel", "name": "group", "ordinal": 7,
@@ -811,7 +822,7 @@ mod tests {
     async fn missing_or_malformed_frame_is_rejected_without_mutation() {
         use serde_json::json;
 
-        let (_sandbox, gremlin) = GremlinBuilder::new([]).build();
+        let (_sandbox, gremlin) = GremlinBuilder::new([]).build().await;
         let state = gremlin.state.as_ref();
         for snapshot in [
             json!({}),
@@ -840,7 +851,7 @@ mod tests {
     async fn new_occurrence_allocates_from_group_maximum_not_accounting_scope() {
         use serde_json::json;
 
-        let (_sandbox, gremlin) = GremlinBuilder::new([]).build();
+        let (_sandbox, gremlin) = GremlinBuilder::new([]).build().await;
         let state = gremlin.state.as_ref();
         seed_cursor_snapshot(
             &gremlin,

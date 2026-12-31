@@ -102,7 +102,7 @@ impl Fixture {
         names.map(|name| Subscription::new(prefix.clone().with_stage(name)))
     }
     async fn new(stage: StageSpec, chat: bool) -> Self {
-        let (sandbox, mut g) = GremlinBuilder::new([stage]).random_id().build();
+        let (sandbox, mut g) = GremlinBuilder::new([stage]).random_id().build().await;
         let node = Arc::new(g.next_stage().await.unwrap());
         let handle = if chat {
             let (sessions, handle) = Sessions::new();
@@ -487,7 +487,7 @@ async fn nested_leaf_transition_keeps_display_payload_but_uses_leaf_invocation_r
 #[tokio::test]
 async fn sequence_paths_match_boundary_payloads_and_isolate_prefix_subscriptions() {
     let stages = ["inspect", "other"].map(|name| sequence(name, [exec("plan", "true")]));
-    let (_sandbox, mut g) = GremlinBuilder::new(stages).random_id().build();
+    let (_sandbox, mut g) = GremlinBuilder::new(stages).random_id().build().await;
     let mut bus = Subscription::for_run(&g);
     let mut inspect = Subscription::new(
         CorrId::new()

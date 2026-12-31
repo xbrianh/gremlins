@@ -107,7 +107,7 @@ fn group(children: impl IntoIterator<Item = StageSpec>) -> StageSpec {
 }
 
 async fn fixture(stage: StageSpec) -> (crate::test_support::Sandbox, Gremlin, ExecutorStage) {
-    let (sandbox, mut gremlin) = GremlinBuilder::new([stage]).random_id().build();
+    let (sandbox, mut gremlin) = GremlinBuilder::new([stage]).random_id().build().await;
     let stage = gremlin.next_stage().await.unwrap();
     gremlin
         .enter_cursor(&[], crate::executor::gremlin::cursor_frame(&stage))
@@ -265,7 +265,9 @@ async fn relaunched_parent_mid_group_preserves_usage_without_replaying_charges()
     gremlin.runtime_config.registry = Some(registry.clone());
     let accounting = PinnedAccounting::open(gremlin.id().as_str()).await;
     let id = gremlin.id().to_string();
-    gremlin.initialize_parallel_accounting_snapshot(&snapshot);
+    gremlin
+        .initialize_parallel_accounting_snapshot(&snapshot)
+        .await;
     let interrupted = async {
         gate.reached.notified().await;
         accounting

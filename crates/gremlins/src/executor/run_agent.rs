@@ -889,8 +889,12 @@ mod tests {
             } else {
                 "openai/unselected-default"
             };
-            let mut fixture =
-                RunFixture::new(GremlinBuilder::new([stage]).model(default_spec).build());
+            let mut fixture = RunFixture::new(
+                GremlinBuilder::new([stage])
+                    .model(default_spec)
+                    .build()
+                    .await,
+            );
             let backend = usage_backend(UsageMode::Reported, Outcome::Success);
             install_backend(&spec, backend);
             let mut node = fixture.gremlin.next_stage().await.unwrap();
@@ -957,7 +961,8 @@ mod tests {
                 )
                 .build()
                 .unwrap();
-            let mut fixture = RunFixture::new(GremlinBuilder::new([stage]).model(&base).build());
+            let mut fixture =
+                RunFixture::new(GremlinBuilder::new([stage]).model(&base).build().await);
             install_backend(
                 &expected_spec,
                 usage_backend(UsageMode::Reported, Outcome::Success),
@@ -1001,7 +1006,7 @@ mod tests {
             .option("model", json!("{variant}"))
             .build()
             .unwrap();
-        let mut fixture = RunFixture::new(GremlinBuilder::new([stage]).model(base).build());
+        let mut fixture = RunFixture::new(GremlinBuilder::new([stage]).model(base).build().await);
         let backend = usage_backend(UsageMode::Capture, Outcome::Success);
         install_backend(effective, backend.clone());
         let mut node = fixture.gremlin.next_stage().await.unwrap();
@@ -1054,7 +1059,7 @@ mod tests {
     async fn announced_client_survives_selection_changes_before_dispatch() {
         let spec = "openai/announced-client?temperature=0.2";
         let stage = AgentBuilder::new("announced").prompt("hi").build().unwrap();
-        let mut fixture = RunFixture::new(GremlinBuilder::new([stage]).model(spec).build());
+        let mut fixture = RunFixture::new(GremlinBuilder::new([stage]).model(spec).build().await);
         install_backend(spec, usage_backend(UsageMode::Reported, Outcome::Success));
         let node = fixture.gremlin.next_stage().await.unwrap();
         let client = fixture.gremlin.resolve_agent_client(&node).await;
@@ -1233,7 +1238,7 @@ mod tests {
             fixture.gremlin.id().as_str(),
         )
         .await;
-        accounting.corrupt_journal();
+        accounting.corrupt_journal().await;
         let error = fixture.run(1).await.unwrap_err();
         assert!(matches!(error, RunError::StageFailed { stage, .. } if stage == "chat-0001"));
         assert!(backend.captured.lock().unwrap().is_none());
@@ -1269,7 +1274,7 @@ mod tests {
     }
 
     async fn chat_gremlin() -> (Sandbox, Gremlin) {
-        chat_gremlin_builder().build()
+        chat_gremlin_builder().build().await
     }
 
     fn chat_gremlin_builder() -> GremlinBuilder {
@@ -1355,7 +1360,8 @@ mod tests {
         let mut fixture = RunFixture::new(
             GremlinBuilder::new([stage])
                 .model("openai/run-agent-old-default")
-                .build(),
+                .build()
+                .await,
         );
         let gremlin = &mut fixture.gremlin;
         let backend = usage_backend(UsageMode::Capture, Outcome::Success);

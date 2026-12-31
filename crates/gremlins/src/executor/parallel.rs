@@ -346,7 +346,7 @@ impl<'a> ParallelGroup<'a> {
         child.runtime_config.registry = Some(registry.clone());
         child.scripts = gremlin.scripts.clone();
         child.init_runtime(None).await?;
-        child.admit_relaunch()?;
+        child.admit_relaunch().await?;
         Ok(PreparedChild::Launch(Box::new(child)))
     }
     async fn fork_child(
@@ -612,7 +612,7 @@ mod tests {
     async fn fixture(
         stages: Vec<StageSpec>,
     ) -> (crate::test_support::Sandbox, Gremlin, ExecutorStage) {
-        let (sandbox, mut gremlin) = GremlinBuilder::new(stages).build();
+        let (sandbox, mut gremlin) = GremlinBuilder::new(stages).build().await;
         let stage = gremlin.next_stage().await.unwrap();
         gremlin
             .enter_cursor(&[], crate::executor::gremlin::cursor_frame(&stage))
@@ -1230,7 +1230,7 @@ mod tests {
             .stage(branch)
             .build()
             .unwrap();
-        let (_sandbox, gremlin) = GremlinBuilder::new([fanout]).id(&parent).build();
+        let (_sandbox, gremlin) = GremlinBuilder::new([fanout]).id(&parent).build().await;
         let registry = gremlin.runtime_config.registry.clone().unwrap();
         let (observer, mut rx) = init_bus()
             .subscribe(SubscriberRegistration::lossless(

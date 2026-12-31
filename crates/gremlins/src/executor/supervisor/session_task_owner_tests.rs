@@ -138,6 +138,7 @@ async fn real_driver_race(panic: bool) {
         &HashMap::new(),
         Arc::new(crate::config::Config::default()),
     )
+    .await
     .unwrap();
     let view = GremlinView::from(&id).await.unwrap();
     let (_subscriber, mut events) = subscribe_run(&id);
@@ -284,6 +285,7 @@ async fn teardown_releases_resources_waits_for_turn_and_reaps_owned_run() {
             &HashMap::new(),
             std::sync::Arc::new(crate::config::Config::default()),
         )
+        .await
         .unwrap();
         let pin = Attempt::select(&id).await;
         gremlin.assert_attempt(&pin).await;
@@ -429,7 +431,7 @@ async fn nested_stage_input_requires_exact_path() {
         .stage(agent)
         .build()
         .unwrap();
-    let (_sandbox, gremlin) = GremlinBuilder::new([nested]).random_id().build();
+    let (_sandbox, gremlin) = GremlinBuilder::new([nested]).random_id().build().await;
     let mut bus = Subscription::for_run(&gremlin);
     let dir = tempfile::tempdir().unwrap();
     let (shutdown, _) = watch::channel(false);
@@ -519,6 +521,7 @@ async fn chat_model_prefers_seeded_parked_model_then_live_fallback() {
         &HashMap::new(),
         std::sync::Arc::new(crate::config::Config::default()),
     )
+    .await
     .unwrap();
     live.save_model_label("openai/live".into()).await.unwrap();
     let live = registry
@@ -533,6 +536,7 @@ async fn chat_model_prefers_seeded_parked_model_then_live_fallback() {
         &HashMap::new(),
         std::sync::Arc::new(crate::config::Config::default()),
     )
+    .await
     .unwrap();
     parked
         .save_model_label("openai/parked".into())
@@ -604,6 +608,7 @@ async fn replacement_cancels_waits_and_retires_without_closing_session() {
         &HashMap::new(),
         std::sync::Arc::new(crate::config::Config::default()),
     )
+    .await
     .unwrap();
     let handle = crate::executor::supervisor::chat::spawn_chat_gremlin(
         gremlin,
@@ -757,6 +762,7 @@ impl AdmissionFixture {
             &HashMap::new(),
             Arc::new(crate::config::Config::default()),
         )
+        .await
         .unwrap();
         let (handle, prompts) = Self::channel(id);
         assert!(session

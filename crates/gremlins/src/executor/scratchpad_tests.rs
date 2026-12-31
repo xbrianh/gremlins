@@ -77,9 +77,9 @@ async fn scratchpad_tools_and_cleanup_for_pipeline_and_chat() {
     for chat in [false, true] {
         let builder = GremlinBuilder::new([]).random_id();
         let (sandbox, mut run) = if chat {
-            builder.build()
+            builder.build().await
         } else {
-            builder.worktree().build()
+            builder.worktree().build().await
         };
         run.project_root = sandbox.join("project");
         fs::create_dir_all(&run.project_root).unwrap();
@@ -138,7 +138,7 @@ async fn scratchpad_clearing_between_pipeline_stages() {
             true,
         ),
     ] {
-        let (sandbox, mut run) = GremlinBuilder::new([]).random_id().build();
+        let (sandbox, mut run) = GremlinBuilder::new([]).random_id().build().await;
         run.project_root = sandbox.join("project");
         fs::create_dir_all(&run.project_root).unwrap();
         fs::create_dir_all(sandbox.join("config")).unwrap();

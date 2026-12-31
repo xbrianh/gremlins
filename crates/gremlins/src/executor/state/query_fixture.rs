@@ -8,8 +8,8 @@ use super::contracts::StateStore;
 use std::path::PathBuf;
 
 #[cfg(feature = "store-test-support")]
-pub(crate) fn persist_compact_usage_listing(initial: &Map<String, Value>) {
-    persistent_fixture("gr-ls-usage", initial);
+pub(crate) async fn persist_compact_usage_listing(initial: &Map<String, Value>) {
+    persistent_fixture("gr-ls-usage", initial).await;
 }
 
 #[cfg(test)]
@@ -19,11 +19,11 @@ pub(in crate::executor) struct QueryDiskEvidence {
 }
 
 #[cfg(test)]
-pub(in crate::executor) fn status_query_fixture(
+pub(in crate::executor) async fn status_query_fixture(
     id: &str,
     initial: &Map<String, Value>,
 ) -> (Box<dyn StateStore>, QueryDiskEvidence) {
-    let store = persistent_fixture(id, initial);
+    let store = persistent_fixture(id, initial).await;
     let evidence = QueryDiskEvidence {
         directory: super::durable::attempt_dir_path(id, 1),
         second_leaf: super::durable::attempt_dir_name(id, 2),

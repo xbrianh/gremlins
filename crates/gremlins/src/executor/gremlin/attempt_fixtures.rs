@@ -126,17 +126,22 @@ impl Attempt {
         let bytes = serde_json::to_vec(record).expect("encode attempt checkpoint");
         assert_eq!(
             self.store
-                .replace_checkpoint(snapshot.version(), &bytes)
+                .replace_checkpoint(snapshot.version().clone(), bytes.to_vec())
+                .await
                 .expect("replace attempt checkpoint"),
             CheckpointWrite::Applied
         );
     }
 
-    fn replace_blob(&self, name: &str, bytes: &[u8]) {
-        self.store.delete_blob(name).expect("delete attempt blob");
+    async fn replace_blob(&self, name: &str, bytes: &[u8]) {
+        self.store
+            .delete_blob(name)
+            .await
+            .expect("delete attempt blob");
         assert!(self
             .store
-            .publish_blob_if_absent(name, bytes)
+            .publish_blob_if_absent(name, bytes.to_vec())
+            .await
             .expect("publish attempt blob"));
     }
 
@@ -174,9 +179,13 @@ impl Attempt {
             crate::core::entropy::secure_token_hex(8).unwrap()
         );
         let payload = b"claimed attempt backing\n";
-        assert!(self.store.publish_blob_if_absent(&probe, payload).unwrap());
+        assert!(self
+            .store
+            .publish_blob_if_absent(&probe, payload.to_vec())
+            .await
+            .unwrap());
         let read = worker.read_blob(&probe).await;
-        self.store.delete_blob(&probe).unwrap();
+        self.store.delete_blob(&probe).await.unwrap();
         assert_eq!(read.expect("read worker backing probe"), payload);
     }
 
@@ -225,8 +234,8 @@ impl Attempt {
         BlobImage(vec![(String::new(), snapshot.bytes().to_vec())])
     }
 
-    pub(in crate::executor) fn write_conversation(&self, bytes: &[u8]) {
-        self.replace_blob(CONVERSATION, bytes);
+    pub(in crate::executor) async fn write_conversation(&self, bytes: &[u8]) {
+        self.replace_blob(CONVERSATION, bytes).await;
     }
 
     pub(in crate::executor) async fn assert_chat_bytes(&self, log: &[u8], conversation: &[u8]) {
@@ -244,14 +253,16 @@ impl Attempt {
         );
     }
 
-    pub(in crate::executor) fn edit_saved_script_helper(&self) {
-        self.replace_blob("bin/lib/common.sh", b"VALUE='saved-edited'\n");
+    pub(in crate::executor) async fn edit_saved_script_helper(&self) {
+        self.replace_blob("bin/lib/common.sh", b"VALUE='saved-edited'\n")
+            .await;
     }
 
-    pub(in crate::executor) fn publish_final(&self) {
+    pub(in crate::executor) async fn publish_final(&self) {
         assert!(self
             .store
-            .publish_blob_if_absent("final", b"complete")
+            .publish_blob_if_absent("final", b"complete".to_vec())
+            .await
             .expect("publish final blob"));
     }
 

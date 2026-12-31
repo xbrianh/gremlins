@@ -116,7 +116,10 @@ async fn contract(store: &dyn StateStore) {
     let before = store.read_checkpoint().await.unwrap();
     let spaced = b" { \"only\" : \"checkpoint\" } \n";
     assert_eq!(
-        store.replace_checkpoint(before.version(), spaced).unwrap(),
+        store
+            .replace_checkpoint(before.version().clone(), spaced.to_vec())
+            .await
+            .unwrap(),
         CheckpointWrite::Applied
     );
     let after = store.read_checkpoint().await.unwrap();
@@ -180,24 +183,24 @@ async fn missing_checkpoint_is_not_an_empty_object() {
     }
 }
 
-#[test]
-fn concurrent_blob_publication_has_one_winner_and_no_leftovers() {
+#[tokio::test]
+async fn concurrent_blob_publication_has_one_winner_and_no_leftovers() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("state.json"), b"{}").unwrap();
-    let winners: usize = (0..16)
-        .map(|index| {
-            let root = dir.path().to_owned();
-            std::thread::spawn(move || {
-                let store = FileSystemStateStore::from_path(root);
-                store
-                    .publish_blob_if_absent("bail_a1.json", format!("writer-{index}").as_bytes())
-                    .unwrap()
-            })
-        })
-        .collect::<Vec<_>>()
-        .into_iter()
-        .map(|writer| usize::from(writer.join().unwrap()))
-        .sum();
+    let mut writers = Vec::new();
+    for index in 0..16 {
+        let store = FileSystemStateStore::from_path(dir.path().to_owned());
+        writers.push(tokio::spawn(async move {
+            store
+                .publish_blob_if_absent("bail_a1.json", format!("writer-{index}").into_bytes())
+                .await
+                .unwrap()
+        }));
+    }
+    let mut winners = 0;
+    for writer in writers {
+        winners += usize::from(writer.await.unwrap());
+    }
     assert_eq!(winners, 1);
     let names: Vec<_> = std::fs::read_dir(dir.path())
         .unwrap()

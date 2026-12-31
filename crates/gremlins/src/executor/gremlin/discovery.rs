@@ -229,7 +229,7 @@ pub(super) async fn remove_exact(
         if proposed.is_some_and(|proposed| proposed != &checkpoint) {
             return Ok(());
         }
-        namespace.delete(key).map_err(|e| e.to_string())
+        namespace.delete(key).await.map_err(|e| e.to_string())
     }
     .await;
     if let Err(error) = result {
