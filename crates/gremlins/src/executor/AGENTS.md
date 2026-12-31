@@ -215,14 +215,16 @@ already has a finished marker.
 Private `gremlin/worker_mutations.rs` owns metadata edits:
 `save_launch_options` (escaped command and optional log level),
 `save_model_label` (the final resolved label), and `prepare_stage_attempt`. All
-go through `edit_checkpoint`.
+go through `edit_checkpoint` and propagate storage errors to fail the run.
 
 Each top-level stage turn asks Gremlin once to prepare its attempt. A saved
 attempt is reused verbatim only if it is `<stage>-<eight hex characters>`,
 optionally followed by one or more `-resume-<four hex characters>` suffixes.
 Otherwise Gremlin allocates `<stage>-<eight hex characters>`. Only after a
 successful replacement does reuse clear that attempt's bail record. Attempt
-setup failures warn and never fail the stage.
+setup and bail-clear failures fail the run before the stage is dispatched.
+Runtime installation persists the resolved model label before committing the
+in-memory runtime; a failed write leaves initialization retryable.
 
 ### Stage-error records
 

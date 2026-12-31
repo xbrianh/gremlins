@@ -1400,7 +1400,7 @@ mod accounting_barrier_tests {
         assert!(!stopping.is_finished());
         assert_eq!(state.borrow().status, "running");
         let updated_model = "openai/late-stop-model";
-        gremlin.save_model_label(updated_model.into());
+        gremlin.save_model_label(updated_model.into()).unwrap();
         drop(last_done_tx); // panic/abort releases the barrier by sender destruction.
         let stopped = tokio::time::timeout(std::time::Duration::from_secs(2), stopping)
             .await
@@ -1487,7 +1487,9 @@ mod accounting_barrier_tests {
                 Arc::new(crate::config::Config::default()),
             )
             .unwrap();
-            worker.save_model_label("openai/known-stop-model".into());
+            worker
+                .save_model_label("openai/known-stop-model".into())
+                .unwrap();
             let _worker = registry
                 .register_chat_for_test(worker, CancelToken::new())
                 .await;

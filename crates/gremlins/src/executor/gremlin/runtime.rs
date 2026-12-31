@@ -128,8 +128,8 @@ impl Gremlin {
             .resolve_runtime_inputs(definition.as_ref(), register_inputs, scripts.path())
             .await?;
 
+        self.install_runtime(definition, loop_iter, resume_cursor, env)?;
         self.scripts = Some(scripts);
-        self.install_runtime(definition, loop_iter, resume_cursor, env);
         Ok(())
     }
 

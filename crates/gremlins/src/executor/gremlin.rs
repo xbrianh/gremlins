@@ -652,10 +652,13 @@ impl ChatTurnCleanup {
         }
     }
 
-    pub(in crate::executor) async fn discard_artifact(&self) {
+    pub(in crate::executor) async fn discard_artifact(
+        &self,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         if let Some(turn) = self.turn {
-            clear_chat_turn_artifact(self.store.as_ref(), turn).await;
+            clear_chat_turn_artifact(self.store.as_ref(), turn).await?;
         }
+        Ok(())
     }
 }
 
@@ -815,10 +818,14 @@ impl TerminalOwner {
 }
 
 impl Gremlin {
-    pub(in crate::executor) async fn invalidate_chat_turn(&self, stage_name: &str) {
+    pub(in crate::executor) async fn invalidate_chat_turn(
+        &self,
+        stage_name: &str,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         if let Some(turn) = chat_turn_from_stage_name(stage_name) {
-            clear_chat_turn_artifact(self.state.as_ref(), turn).await;
+            clear_chat_turn_artifact(self.state.as_ref(), turn).await?;
         }
+        Ok(())
     }
 
     pub(in crate::executor) fn bind_chat_turn_cleanup(&self, stage_name: &str) -> ChatTurnCleanup {

@@ -64,12 +64,14 @@ impl Gremlin {
         loop_iter: String,
         resume_cursor: Option<Value>,
         env: HashMap<String, String>,
-    ) {
-        // Nothing below this line can fail, so this is the commit point.
+    ) -> Result<(), RunError> {
         let default_model = definition
             .default_model()
             .map(ToString::to_string)
             .unwrap_or_default();
+        self.save_model_label(default_model)?;
+
+        // Commit the in-memory runtime only after its model label is durable.
         self.definition = definition;
         self.loop_iter = loop_iter;
         self.resume_cursor = resume_cursor;
@@ -90,7 +92,6 @@ impl Gremlin {
         // that the workspace is real.
         self.env = env;
 
-        // The resolved label is only knowable once the definition is loaded.
-        self.save_model_label(default_model);
+        Ok(())
     }
 }

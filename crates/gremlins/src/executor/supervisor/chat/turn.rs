@@ -373,7 +373,7 @@ async fn run_turn(
         clear_scratchpad,
     );
     // Checkpoint before set_pending consumes a prior interruption notice.
-    // Restore it if cancellation wins before stage execution, including after
+    // Restore it on pre-stage storage failure or cancellation, including after
     // next_stage has advanced the conversation artifact slot.
     let definition_checkpoint = gremlin.turn_checkpoint();
     if !wake {
@@ -463,7 +463,13 @@ async fn run_turn(
         return;
     }
     // Keep the state.json `model` field in sync.
-    gremlin.save_model_label(chat_model.to_string());
+    if let Err(error) = gremlin.save_model_label(chat_model.to_string()) {
+        gremlin.restore_turn_checkpoint(definition_checkpoint);
+        runner
+            .abort(gremlin, &format!("save model label failed: {error}"))
+            .await;
+        return;
+    }
     // ── Drive the event loop ───────────────────────────────────────────
 
     if persistent.is_cancelled() || runner.turn_cancel.is_cancelled() {
@@ -513,7 +519,18 @@ async fn run_turn(
         })
         .await;
 
-    gremlin.invalidate_chat_turn(stage.name()).await;
+    if let Err(error) = gremlin
+        .invalidate_chat_turn(stage.name())
+        .await
+        .map_err(|error| error.to_string())
+    {
+        drop(invocation);
+        gremlin.restore_turn_checkpoint(definition_checkpoint);
+        runner
+            .abort(gremlin, &format!("clear chat turn failed: {error}"))
+            .await;
+        return;
+    }
 
     // Surface unresolved skill names as a non-fatal warning.
     if !unresolved_skills.is_empty() {

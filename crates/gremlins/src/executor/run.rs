@@ -512,7 +512,7 @@ impl Gremlin {
             },
         );
 
-        self.prepare_stage_attempt(stage.name());
+        self.prepare_stage_attempt(stage.name())?;
 
         let result = run_stage(stage, self).await;
 
@@ -1785,6 +1785,18 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
     }
 
     // --- the run loop ---
+
+    #[tokio::test]
+    async fn blocked_attempt_checkpoint_fails_before_stage_execution() {
+        let (sandbox, mut gremlin) = stage_fixture([exec("blocked", "touch stage-called.marker")]);
+        gremlin.init_runtime(None).await.unwrap();
+        let _blocked = crate::executor::gremlin::block_checkpoint_writes(gremlin.id().as_str());
+
+        let error = gremlin.execute_run(None).await.unwrap_err();
+
+        assert!(matches!(error, RunError::State(_)), "{error:?}");
+        assert!(!sandbox.path().join("stage-called.marker").exists());
+    }
 
     #[tokio::test]
     async fn run_walks_every_stage_and_writes_terminal_state() {
