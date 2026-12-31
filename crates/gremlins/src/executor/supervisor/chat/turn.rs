@@ -747,9 +747,15 @@ mod tests {
         session.teardown(true).await;
         assert!(second.cancel.is_cancelled());
         assert!(!registry.contains_run(&second.id).await);
-        let mut bytes = Vec::new();
-        std::io::Read::read_to_end(&mut view.open_log().await.unwrap().unwrap(), &mut bytes)
-            .unwrap();
+        let bytes = view
+            .open_log()
+            .await
+            .unwrap()
+            .unwrap()
+            .chunk(0..u64::MAX)
+            .await
+            .unwrap()
+            .bytes;
         let records: Vec<crate::log_record::LogRecord> = bytes
             .split(|byte| *byte == b'\n')
             .filter(|line| !line.is_empty())

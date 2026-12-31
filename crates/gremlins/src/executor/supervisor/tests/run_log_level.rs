@@ -9,7 +9,7 @@ use crate::executor::{
 };
 use crate::test_support::Sandbox;
 use serde_json::json;
-use std::{fs, io::Read, path::PathBuf, time::Duration};
+use std::{fs, path::PathBuf, time::Duration};
 
 struct Gate {
     release_file: PathBuf,
@@ -119,13 +119,17 @@ fn probe(id: &str, info: bool, debug: bool) -> Vec<String> {
 
 async fn persisted(id: &str, expected: &[String]) {
     let view = GremlinView::from(id).await.unwrap();
-    let mut text = String::new();
-    view.open_log()
-        .await
-        .unwrap()
-        .unwrap()
-        .read_to_string(&mut text)
-        .unwrap();
+    let text = String::from_utf8(
+        view.open_log()
+            .await
+            .unwrap()
+            .unwrap()
+            .chunk(0..u64::MAX)
+            .await
+            .unwrap()
+            .bytes,
+    )
+    .unwrap();
     let seen: Vec<_> = text
         .lines()
         .filter_map(

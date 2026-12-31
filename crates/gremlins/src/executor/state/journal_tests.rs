@@ -99,10 +99,17 @@ async fn append_lands_only_with_its_checkpoint() {
         br#"{"n":2}"#
     );
     assert_eq!(
-        sibling.read_stream(HISTORY_STREAM, 0..7).unwrap().bytes,
+        sibling
+            .read_stream(HISTORY_STREAM, 0..7)
+            .await
+            .unwrap()
+            .bytes,
         b"winner\n"
     );
-    let stream = store.read_stream(HISTORY_STREAM, 0..u64::MAX).unwrap();
+    let stream = store
+        .read_stream(HISTORY_STREAM, 0..u64::MAX)
+        .await
+        .unwrap();
     assert_eq!(stream.bytes, b"winner\nnext\n");
     assert_eq!(stream.len, 12);
 

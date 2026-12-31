@@ -286,6 +286,7 @@ async fn writer_records_nonusage_events_with_dispatch_metadata_and_dot_descendan
         store
             .as_ref()
             .read_stream(RUN_LOG, 0..u64::MAX)
+            .await
             .unwrap()
             .bytes,
     )
@@ -392,6 +393,7 @@ async fn independent_writers_persist_self_and_dot_descendants_once_without_relay
             store
                 .as_ref()
                 .read_stream(RUN_LOG, 0..u64::MAX)
+                .await
                 .unwrap()
                 .bytes,
         )

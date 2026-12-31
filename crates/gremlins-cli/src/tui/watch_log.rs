@@ -1223,22 +1223,29 @@ mod tests {
     struct PausedScan {
         source: std::io::Cursor<Vec<u8>>,
         reads: Arc<std::sync::atomic::AtomicUsize>,
-        started: std::sync::mpsc::Sender<u64>,
-        release: std::sync::mpsc::Receiver<()>,
+        started: tokio::sync::mpsc::UnboundedSender<u64>,
+        release: tokio::sync::mpsc::UnboundedReceiver<()>,
     }
 
-    impl std::io::Read for PausedScan {
-        fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
-            self.reads.fetch_add(1, Ordering::SeqCst);
-            self.started.send(self.source.position()).unwrap();
-            self.release.recv_timeout(Duration::from_secs(10)).unwrap();
-            std::io::Read::read(&mut self.source, bytes)
-        }
-    }
-
-    impl std::io::Seek for PausedScan {
-        fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
-            std::io::Seek::seek(&mut self.source, pos)
+    impl crate::daemon_client::RangeSource for PausedScan {
+        async fn chunk(
+            &mut self,
+            range: std::ops::Range<u64>,
+        ) -> std::io::Result<gremlins::executor::state::contracts::StreamChunk> {
+            let data = self.source.get_ref();
+            let len = data.len() as u64;
+            if !range.is_empty() {
+                self.reads.fetch_add(1, Ordering::SeqCst);
+                self.started.send(range.start).unwrap();
+                tokio::time::timeout(Duration::from_secs(10), self.release.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+            Ok(gremlins::executor::state::contracts::StreamChunk {
+                bytes: data[range.start.min(len) as usize..range.end.min(len) as usize].to_vec(),
+                len,
+            })
         }
     }
 
@@ -1257,8 +1264,8 @@ mod tests {
                         watch.sender = Some(tx.clone());
                         let token = watch.cancelled.clone();
                         let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-                        let (started, reading) = std::sync::mpsc::channel();
-                        let (release, wait) = std::sync::mpsc::channel();
+                        let (started, mut reading) = tokio::sync::mpsc::unbounded_channel();
+                        let (release, wait) = tokio::sync::mpsc::unbounded_channel();
                         let history = format!(
                             "{}\n{}\n",
                             record("R", "inspect", "older-prefix"),
@@ -1272,32 +1279,31 @@ mod tests {
                             release: wait,
                         };
                         watch.launch(async move {
-                            tokio::task::spawn_blocking(move || {
-                                let result =
-                                    crate::daemon_client::LineFollower::watch_tail_for_test(
-                                        source,
-                                        || token.load(Ordering::Relaxed),
-                                        |records| {
-                                            assert!(records
-                                                .iter()
-                                                .all(|line| !line.contains("older-prefix")));
-                                            false
-                                        },
-                                    );
-                                match result {
-                                    Err(error) => {
-                                        assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
-                                        Err(error.to_string())
-                                    }
-                                    Ok(_) => panic!("cancelled scan reached the older prefix"),
+                            let result = crate::daemon_client::LineFollower::watch_tail_for_test(
+                                source,
+                                || token.load(Ordering::Relaxed),
+                                |records| {
+                                    assert!(records
+                                        .iter()
+                                        .all(|line| !line.contains("older-prefix")));
+                                    false
+                                },
+                            )
+                            .await;
+                            match result {
+                                Err(error) => {
+                                    assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
+                                    Err(error.to_string())
                                 }
-                            })
-                            .await
-                            .unwrap()
+                                Ok(_) => panic!("cancelled scan reached the older prefix"),
+                            }
                         });
                         tokio::task::yield_now().await;
                         assert_eq!(
-                            reading.recv_timeout(Duration::from_secs(10)).unwrap(),
+                            tokio::time::timeout(Duration::from_secs(10), reading.recv())
+                                .await
+                                .unwrap()
+                                .unwrap(),
                             end - 8192
                         );
                         assert!(watch.pending && watch.is_active());
@@ -1356,14 +1362,11 @@ mod tests {
                 watch.sender = Some(tx.clone());
                 watch.selection = Some(selection(RowKey::Root));
                 let token = watch.cancelled.clone();
-                let (release, wait) = std::sync::mpsc::channel();
+                let (release, wait) = tokio::sync::mpsc::unbounded_channel();
                 watch.launch(async move {
-                    tokio::task::spawn_blocking(move || {
-                        wait.recv().unwrap();
-                        Err("cancelled worker result".into())
-                    })
-                    .await
-                    .unwrap()
+                    let mut wait = wait;
+                    wait.recv().await.unwrap();
+                    Err("cancelled worker result".into())
                 });
                 assert!(watch.pending && watch.is_active());
                 // No tick may launch a duplicate while the worker owns the job.
@@ -1393,14 +1396,11 @@ mod tests {
                 assert!(rx.try_recv().is_err());
 
                 let token = watch.cancelled.clone();
-                let (release, wait) = std::sync::mpsc::channel();
+                let (release, wait) = tokio::sync::mpsc::unbounded_channel();
                 watch.launch(async move {
-                    tokio::task::spawn_blocking(move || {
-                        wait.recv().unwrap();
-                        Err("dropped worker result".into())
-                    })
-                    .await
-                    .unwrap()
+                    let mut wait = wait;
+                    wait.recv().await.unwrap();
+                    Err("dropped worker result".into())
                 });
                 drop(watch);
                 assert!(token.load(Ordering::Relaxed));

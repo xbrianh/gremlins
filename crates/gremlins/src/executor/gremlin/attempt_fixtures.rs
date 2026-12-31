@@ -243,6 +243,7 @@ impl Attempt {
             self.store
                 .as_ref()
                 .read_stream(crate::executor::run_log::RUN_LOG, 0..u64::MAX)
+                .await
                 .unwrap()
                 .bytes,
             log

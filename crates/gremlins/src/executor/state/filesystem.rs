@@ -347,13 +347,17 @@ impl StateStore for FileSystemStateStore {
         Ok(Box::new(writer))
     }
 
-    fn read_stream(
+    async fn read_stream(
         &self,
         name: &str,
         range: std::ops::Range<u64>,
     ) -> Result<StreamChunk, StateError> {
         validate_blob_name(name)?;
-        super::streams::read(self.root.path().join(name), range)
+        let root = self.root.clone();
+        let name = name.to_owned();
+        tokio::task::spawn_blocking(move || super::streams::read(root.path().join(name), range))
+            .await
+            .map_err(|error| StateError::Other(error.to_string()))?
     }
 
     async fn drain_writers(&self) {

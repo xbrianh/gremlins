@@ -116,13 +116,14 @@ async fn stream_writes_publish_a_part() {
         writer.write(&expected).await.unwrap();
         assert!(store
             .read_stream(name, 0..u64::MAX)
+            .await
             .unwrap()
             .bytes
             .is_empty());
 
         writer.write(b"bc").await.unwrap();
         expected.extend_from_slice(b"bc");
-        let chunk = store.read_stream(name, 0..u64::MAX).unwrap();
+        let chunk = store.read_stream(name, 0..u64::MAX).await.unwrap();
         assert_eq!(chunk.bytes, expected);
         assert_eq!(chunk.len, expected.len() as u64);
         writer.close().await.unwrap();
@@ -138,19 +139,24 @@ async fn stream_contract() {
         let name = "command_logs/output.log";
         let mut writer = store.append_stream(name).await.unwrap();
         writer.write(b"first line\n").await.unwrap();
-        assert!(store.read_stream(name, 0..100).unwrap().bytes.is_empty());
+        assert!(store
+            .read_stream(name, 0..100)
+            .await
+            .unwrap()
+            .bytes
+            .is_empty());
         writer.flush().await.unwrap();
-        let chunk = store.read_stream(name, 0..100).unwrap();
+        let chunk = store.read_stream(name, 0..100).await.unwrap();
         assert_eq!(chunk.bytes, b"first line\n");
         assert_eq!(chunk.len, 11);
-        let chunk = store.read_stream(name, 2..7).unwrap();
+        let chunk = store.read_stream(name, 2..7).await.unwrap();
         assert_eq!(chunk.bytes, b"rst l");
         assert_eq!(chunk.len, 11);
-        let chunk = store.read_stream(name, 100..200).unwrap();
+        let chunk = store.read_stream(name, 100..200).await.unwrap();
         assert!(chunk.bytes.is_empty());
         assert_eq!(chunk.len, 11);
         for range in [7..7, std::ops::Range { start: 7, end: 2 }] {
-            let chunk = store.read_stream(name, range).unwrap();
+            let chunk = store.read_stream(name, range).await.unwrap();
             assert!(chunk.bytes.is_empty());
             assert_eq!(chunk.len, 11);
         }
@@ -158,7 +164,7 @@ async fn stream_contract() {
         writer.write(b"second\n").await.unwrap();
         writer.sync().await.unwrap();
         assert_eq!(
-            store.read_stream(name, 0..100).unwrap().bytes,
+            store.read_stream(name, 0..100).await.unwrap().bytes,
             b"first line\nsecond\n"
         );
         writer.sync().await.unwrap();
@@ -173,7 +179,7 @@ async fn stream_contract() {
         let mut writer = store.append_stream(name).await.unwrap();
         writer.write(b"last\n").await.unwrap();
         writer.close().await.unwrap();
-        let chunk = store.read_stream(name, 0..100).unwrap();
+        let chunk = store.read_stream(name, 0..100).await.unwrap();
         assert_eq!(chunk.bytes, b"first line\nsecond\nthird\nlast\n");
         assert_eq!(chunk.len, chunk.bytes.len() as u64);
     }

@@ -542,6 +542,7 @@ async fn bash_overcap_output_is_persisted_and_readable_across_runtimes() {
             .as_ref()
             .unwrap()
             .read(&id, 0..u64::MAX)
+            .await
             .unwrap()
             .bytes,
         body.as_bytes()

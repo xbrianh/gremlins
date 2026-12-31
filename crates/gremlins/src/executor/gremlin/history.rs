@@ -43,7 +43,7 @@ pub(in crate::executor) async fn read_planning_pair(
     let mut state = snapshot.decode_object()?;
     let bytes = match replay_boundary(&state)? {
         Some(0) => Vec::new(),
-        Some(end) => store.read_stream(HISTORY_STREAM, 0..end)?.bytes,
+        Some(end) => store.read_stream(HISTORY_STREAM, 0..end).await?.bytes,
         None => Vec::new(),
     };
     materialize_bytes(&mut state, &bytes)?;
@@ -64,13 +64,14 @@ pub(in crate::executor) async fn materialize(
     if state.is_empty() {
         return Ok(state);
     }
-    let bytes = replay_boundary(&state).and_then(|boundary| match boundary {
-        Some(0) => Ok(Vec::new()),
-        Some(end) => store
+    let bytes = match replay_boundary(&state) {
+        Ok(Some(0) | None) => Ok(Vec::new()),
+        Ok(Some(end)) => store
             .read_stream(HISTORY_STREAM, 0..end)
+            .await
             .map(|chunk| chunk.bytes),
-        None => Ok(Vec::new()),
-    });
+        Err(error) => Err(error),
+    };
     if bytes
         .and_then(|bytes| materialize_bytes(&mut state, &bytes))
         .is_err()

@@ -338,7 +338,7 @@ mod tests {
         let rows = evidence.rows().await;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["stage"], "compact");
-        let records = evidence.records();
+        let records = evidence.records().await;
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].corr_id.stage(), Some("compact"));
         // Not sticky: later flushes stay healthy.

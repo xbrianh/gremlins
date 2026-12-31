@@ -209,7 +209,7 @@ async fn usage_ledger_real_store_inspect_failures_child_and_torn_tail() {
         assert_eq!(duplicate.revision(), duplicate_revision);
         assert_eq!(duplicate.totals(std::slice::from_ref(&run)), total);
 
-        let mut bytes = fixture.log_bytes();
+        let mut bytes = fixture.log_bytes().await;
         let tail = log_line(&record(root, "tail", "torn-request", 100));
         bytes.extend_from_slice(&tail[..tail.len() - 1]);
         fixture.overwrite_log(&bytes).await;
@@ -218,7 +218,7 @@ async fn usage_ledger_real_store_inspect_failures_child_and_torn_tail() {
         assert_eq!(torn.revision(), duplicate_revision);
         assert_eq!(torn.totals(std::slice::from_ref(&run)), total);
         assert_eq!(fixture.tree_snapshot().await, before_tail_read);
-        assert_eq!(fixture.log_bytes(), bytes);
+        assert_eq!(fixture.log_bytes().await, bytes);
 
         // A separate writer commits after this view was opened. The same view must
         // read the new journal revision and totals, without mutating old snapshots.
@@ -263,7 +263,7 @@ async fn usage_ledger_checkpoint_only_and_log_only_agree() {
         assert_eq!(expected.reasoning_tokens, Some(2));
         assert_eq!(expected.cached_input_tokens, Some(1));
         assert_eq!(expected.cache_creation_input_tokens, Some(4));
-        let log = fixture.log_bytes();
+        let log = fixture.log_bytes().await;
         fixture.remove_log().await;
         assert_eq!(
             view.usage_ledger()
@@ -412,7 +412,7 @@ async fn descendant_capture_is_live_isolated_and_resume_stable() {
     assert_eq!(nested_row["stage"], "pipeline.agent");
     assert_eq!(nested_row["stage_run_id"], "grandchild-execution");
     assert_eq!(checkpoint_records(&dir).await, 2);
-    let logged: Vec<Value> = String::from_utf8(dir.log().unwrap())
+    let logged: Vec<Value> = String::from_utf8(dir.log().await.unwrap())
         .unwrap()
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
@@ -426,7 +426,7 @@ async fn descendant_capture_is_live_isolated_and_resume_stable() {
         assert!(entry["seq"].as_u64().is_some());
     }
     drop(collector);
-    let log = dir.log().unwrap();
+    let log = dir.log().await.unwrap();
     let resumed = AccountingCollector::start(
         run,
         dir.reopen().await.clone(),
@@ -448,7 +448,7 @@ async fn descendant_capture_is_live_isolated_and_resume_stable() {
     assert_eq!(totals(&dir).await["prompt_tokens"], 30);
     assert_eq!(checkpoint_records(&dir).await, 2);
     assert_eq!(rows(&dir).await, projected);
-    assert_eq!(dir.log().unwrap(), log);
+    assert_eq!(dir.log().await.unwrap(), log);
 }
 
 #[tokio::test]
@@ -468,9 +468,9 @@ async fn recovery_ignores_torn_log_tail_without_truncation() {
     partial.pop();
     dir.overwrite_log(&partial).await.unwrap();
     store.recover_usage().unwrap();
-    assert_eq!(dir.log().unwrap(), partial);
+    assert_eq!(dir.log().await.unwrap(), partial);
     store.account_event(&pending).unwrap();
-    assert!(dir.log().unwrap().starts_with(&partial));
+    assert!(dir.log().await.unwrap().starts_with(&partial));
     store.recover_usage().unwrap();
     assert_eq!(totals(&dir).await, json!({"prompt_tokens": 9, "turns": 1}));
     assert_eq!(rows(&dir).await[0]["prompt_tokens"], 9);
@@ -483,14 +483,14 @@ async fn malformed_usage_log_record_does_not_rewrite_projections() {
         .account_event(&record("malformed", "execution", "first", 3))
         .unwrap();
     let before = dir.projections().await;
-    let mut log = dir.log().unwrap();
+    let mut log = dir.log().await.unwrap();
     let mut malformed = record("malformed", "execution", "invalid", 9);
     malformed.usage.request_id.clear();
     log.extend_from_slice(&log_line(&malformed));
     dir.overwrite_log(&log).await.unwrap();
     assert!(store.recover_usage().is_err());
     assert_eq!(dir.projections().await, before);
-    assert_eq!(dir.log().unwrap(), log);
+    assert_eq!(dir.log().await.unwrap(), log);
 }
 
 #[tokio::test]
@@ -498,7 +498,7 @@ async fn recovery_preserves_usage_after_loss_of_a_flushed_display_tail() {
     let (dir, store) = seed(json!({})).await;
     let first = record("offset", "execution", "first", 3);
     store.account_event(&first).unwrap();
-    let prefix = dir.log().unwrap();
+    let prefix = dir.log().await.unwrap();
     async {
         let mut stream = store.as_ref().append_stream(RUN_LOG).await.unwrap();
         // This display-only tail is visible, but has not crossed a sync barrier.
@@ -556,7 +556,7 @@ async fn crash_window_recovery_preserves_log_bytes_and_descendant_corr_path() {
         assert_eq!(projected[0]["run_id"], "parent.group.1.child");
         assert_eq!(projected[0]["prompt_tokens"], 9);
         assert_eq!(checkpoint_records(&dir).await, 1);
-        assert_eq!(dir.log().unwrap(), log);
+        assert_eq!(dir.log().await.unwrap(), log);
         let before = dir.ledger().await;
         reopened.account_event(&pending).unwrap();
         reopened.recover_usage().unwrap();
@@ -764,7 +764,7 @@ async fn committed_notification_follows_durable_projection_and_not_recovery() {
     assert_committed_snapshot(committed.kind(), &dir).await;
     assert_eq!(committed.corr_id(), &CorrId::new().with_run(run));
     assert!(committed.seq() > source.seq());
-    let log = String::from_utf8(dir.log().unwrap()).unwrap();
+    let log = String::from_utf8(dir.log().await.unwrap()).unwrap();
     let persisted = crate::log_record::LogRecord::decode(log.trim_end()).unwrap();
     assert_eq!(persisted.corr_id, *source.corr_id());
     assert_eq!(persisted.seq, source.seq());
@@ -807,6 +807,7 @@ async fn accounting_projection_recovers_at_flush() {
     assert!(collector.flush().await.is_err());
     let requests: Vec<_> = dir
         .log()
+        .await
         .unwrap()
         .split_inclusive(|byte| *byte == b'\n')
         .filter_map(|line| crate::log_record::decode_usage_line(line).unwrap())
@@ -960,6 +961,7 @@ async fn interleaved_executions_keep_paths_and_preserve_cmd_state() {
         store
             .as_ref()
             .read_stream(RUN_LOG, 0..u64::MAX)
+            .await
             .unwrap()
             .bytes,
     )
@@ -1070,7 +1072,7 @@ async fn usage_revision_recovers_log_ahead_and_lost_projections_without_advancin
         // Interrupt publication after its optional checkpoint, before rows and state.
         let blocked = dir.block_rows();
         let reopened = dir.reopen().await;
-        let log_before = dir.log().unwrap();
+        let log_before = dir.log().await.unwrap();
         let checkpoint_before = dir.journal().await.unwrap();
         async {
             assert!(NativeJournal::load(reopened.clone())
@@ -1082,7 +1084,7 @@ async fn usage_revision_recovers_log_ahead_and_lost_projections_without_advancin
         }
         .await;
         assert_eq!(read_summary(dir.store()).await, json!({}));
-        assert_eq!(dir.log().unwrap(), log_before);
+        assert_eq!(dir.log().await.unwrap(), log_before);
         if checkpoint {
             let published = serde_json::from_slice::<Value>(&dir.journal().await.unwrap()).unwrap();
             assert_eq!(published["records"], json!([first.clone(), second.clone()]));
@@ -1094,7 +1096,7 @@ async fn usage_revision_recovers_log_ahead_and_lost_projections_without_advancin
 
         drop(blocked);
         reopened.recover_usage().unwrap();
-        assert_eq!(dir.log().unwrap(), log_before);
+        assert_eq!(dir.log().await.unwrap(), log_before);
         let recovered = store_snapshot(&dir).await;
         assert_eq!(recovered.revision, 2);
         assert_eq!(recovered.prompt_tokens, Some(12));

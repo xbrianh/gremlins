@@ -86,15 +86,10 @@ impl<S> GremlinView<S> {
         &self.id
     }
 
-    /// Open the live, seekable run log, or return `None` before its first write.
+    /// Open the live run log, or return `None` before its first write.
     /// A removed run returns a run-state error instead.
     pub async fn open_log(&self) -> Result<Option<StreamReader>, StateError> {
-        let store = self.store.clone();
-        let probe = tokio::task::spawn_blocking(move || {
-            StreamReader::new(store, crate::executor::run_log::RUN_LOG)
-        })
-        .await
-        .map_err(|error| StateError::Other(format!("run log probe failed: {error}")))?;
+        let probe = StreamReader::open(self.store.clone(), crate::executor::run_log::RUN_LOG).await;
         match probe {
             Err(StateError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
                 if state::checkpoint_entry_present(self.store.as_ref()).await? {

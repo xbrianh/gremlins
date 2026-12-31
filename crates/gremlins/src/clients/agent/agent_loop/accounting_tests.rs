@@ -78,7 +78,8 @@ async fn headless_parallel_and_nested_tasks_persist_each_request_once() {
     let (_events_guard, mut events) = crate::events::subscribe_run(&run);
     let (result, parent_probe) = delegated_run(workdir.path(), &run).await;
     collector.flush().await.unwrap();
-    let records = assert_request_records(store.as_ref(), "nested tasks", 6, 110_100, "execution");
+    let records =
+        assert_request_records(store.as_ref(), "nested tasks", 6, 110_100, "execution").await;
     assert!(records
         .iter()
         .all(|r| r.usage.completed && r.usage.reported));
@@ -253,6 +254,7 @@ async fn cancellation_preserves_usage(case: &str, task_outstanding: bool, before
     );
     assert!(
         records(store.as_ref())
+            .await
             .iter()
             .any(|r| !r.usage.agent_id.is_empty() && r.usage.usage.prompt_tokens == Some(30)),
         "{case}: child usage must be persisted"
@@ -269,7 +271,7 @@ async fn cancellation_preserves_usage(case: &str, task_outstanding: bool, before
     );
     wait_for_projection(case, store.as_ref(), 3, 2).await;
     assert_live_totals(case, store.as_ref()).await;
-    let records = assert_request_records(store.as_ref(), case, 3, 50_030, "cancel-execution");
+    let records = assert_request_records(store.as_ref(), case, 3, 50_030, "cancel-execution").await;
     let incomplete: Vec<_> = records
         .iter()
         .filter(|r| !r.usage.completed)
@@ -301,14 +303,14 @@ fn accounting_context(cwd: Option<std::path::PathBuf>, run: &str, execution: &st
     ctx
 }
 
-fn assert_request_records(
+async fn assert_request_records(
     store: &dyn StateStore,
     case: &str,
     count: usize,
     tokens: u64,
     execution: &str,
 ) -> Vec<crate::executor::accounting::UsageRecord> {
-    let records = records(store);
+    let records = records(store).await;
     assert_eq!(records.len(), count, "{case}: persisted request count");
     let request_ids: HashSet<_> = records.iter().map(|r| &r.usage.request_id).collect();
     assert_eq!(request_ids.len(), count, "{case}: unique request count");

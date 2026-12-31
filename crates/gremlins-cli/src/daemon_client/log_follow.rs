@@ -316,12 +316,8 @@ impl LogFollow {
             .open_log()
             .await
             .map_err(|error| error.to_string())?;
-        tokio::task::spawn_blocking(move || {
-            let lines = follow.open(blob)?;
-            Ok((follow, lines))
-        })
-        .await
-        .map_err(|error| error.to_string())?
+        let lines = follow.open(blob).await?;
+        Ok((follow, lines))
     }
 
     /// Watch searches backward until it has enough formatted output rows.
@@ -354,12 +350,8 @@ impl LogFollow {
             .open_log()
             .await
             .map_err(|error| error.to_string())?;
-        tokio::task::spawn_blocking(move || {
-            let lines = follow.open(blob)?;
-            Ok((follow, lines))
-        })
-        .await
-        .map_err(|error| error.to_string())?
+        let lines = follow.open(blob).await?;
+        Ok((follow, lines))
     }
 
     fn emit(&self, raw_line: &str, sink: impl FnMut(String)) {
@@ -379,15 +371,15 @@ impl LogFollow {
             .map_err(|error| error.to_string())
     }
 
-    fn open(&mut self, blob: Option<StreamReader>) -> Result<Vec<String>, String> {
+    async fn open(&mut self, blob: Option<StreamReader>) -> Result<Vec<String>, String> {
         match blob {
-            Some(blob) if self.watch.is_some() => self.open_watch(blob),
-            Some(blob) => self.open_tail(blob),
+            Some(blob) if self.watch.is_some() => self.open_watch(blob).await,
+            Some(blob) => self.open_tail(blob).await,
             None => Ok(Vec::new()),
         }
     }
 
-    fn open_watch(&mut self, blob: StreamReader) -> Result<Vec<String>, String> {
+    async fn open_watch(&mut self, blob: StreamReader) -> Result<Vec<String>, String> {
         let height = self.tail.unwrap_or_default();
         let enough = self.watch.expect("Watch callback");
         let mut history = WatchHistory::new(height);
@@ -413,13 +405,14 @@ impl LogFollow {
                 changed && probe.ready(&history) && enough(&history.lines(), height)
             },
         )
+        .await
         .map_err(|error| error.to_string())?;
         let lines = history.lines();
         self.follower = Some(follower);
         Ok(lines)
     }
 
-    fn open_tail(&mut self, blob: StreamReader) -> Result<Vec<String>, String> {
+    async fn open_tail(&mut self, blob: StreamReader) -> Result<Vec<String>, String> {
         // Rendered tails cannot use raw-record counts: one record can
         // produce many lines or none. Scan once, retaining only the tail.
         let tail = self.tail;
@@ -436,12 +429,13 @@ impl LogFollow {
                 lines.push_back(line);
             });
         })
+        .await
         .map_err(|error| error.to_string())?;
         self.follower = Some(follower);
         Ok(lines.into_iter().collect())
     }
 
-    fn open_new(&mut self, blob: Option<StreamReader>) -> Result<Vec<String>, String> {
+    async fn open_new(&mut self, blob: Option<StreamReader>) -> Result<Vec<String>, String> {
         let Some(blob) = blob else {
             return Ok(Vec::new());
         };
@@ -449,12 +443,13 @@ impl LogFollow {
         let cancelled = self.watch.as_ref().map(|_| self.cancelled.as_ref());
         let follower = Self::initialize_reader(blob, cancelled, |raw| {
             self.emit(&raw, |line| lines.push(line))
-        })?;
+        })
+        .await?;
         self.follower = Some(follower);
         Ok(lines)
     }
 
-    fn initialize_reader(
+    async fn initialize_reader(
         blob: StreamReader,
         cancelled: Option<&AtomicBool>,
         mut visit: impl FnMut(String),
@@ -466,10 +461,15 @@ impl LogFollow {
                 || cancelled.load(Ordering::Relaxed),
                 visit,
             )
+            .await
             .map_err(|error| error.to_string())
         } else {
             let mut follower = LineFollower::new(blob);
-            for raw in follower.read_new().map_err(|error| error.to_string())? {
+            for raw in follower
+                .read_new()
+                .await
+                .map_err(|error| error.to_string())?
+            {
                 visit(raw);
             }
             Ok(follower)
@@ -483,9 +483,7 @@ impl LogFollow {
 
     async fn retry_watch_with(
         mut self,
-        open: impl FnOnce(&mut Self, Option<StreamReader>) -> Result<Vec<String>, String>
-            + Send
-            + 'static,
+        open: impl AsyncFnOnce(&mut Self, Option<StreamReader>) -> Result<Vec<String>, String>,
     ) -> Result<(Self, Vec<String>), String> {
         let done = self
             .gremlin
@@ -497,15 +495,11 @@ impl LogFollow {
             .open_log()
             .await
             .map_err(|error| error.to_string())?;
-        tokio::task::spawn_blocking(move || {
-            let lines = open(&mut self, blob)?;
-            if !self.has_reader() && done {
-                self.ended = true;
-            }
-            Ok((self, lines))
-        })
-        .await
-        .map_err(|error| error.to_string())?
+        let lines = open(&mut self, blob).await?;
+        if !self.has_reader() && done {
+            self.ended = true;
+        }
+        Ok((self, lines))
     }
 
     pub fn is_ended(&self) -> bool {
@@ -531,22 +525,15 @@ impl LogFollow {
             None
         };
         let cancelled = self.watch.as_ref().map(|_| self.cancelled.clone());
-        let (next, raw) = tokio::task::spawn_blocking(move || {
-            let mut lines = Vec::new();
-            if let Some(reader) = &mut follower {
-                lines = reader.read_new().map_err(|error| error.to_string())?;
-            } else if let Some(blob) = blob {
-                follower = Some(Self::initialize_reader(
-                    blob,
-                    cancelled.as_deref(),
-                    |line| lines.push(line),
-                )?);
-            }
-            Ok::<_, String>((follower, lines))
-        })
-        .await
-        .map_err(|error| error.to_string())??;
-        self.follower = next;
+        let mut raw = Vec::new();
+        if let Some(reader) = &mut follower {
+            raw = reader.read_new().await.map_err(|error| error.to_string())?;
+        } else if let Some(blob) = blob {
+            follower = Some(
+                Self::initialize_reader(blob, cancelled.as_deref(), |line| raw.push(line)).await?,
+            );
+        }
+        self.follower = follower;
         let mut lines = Vec::new();
         for raw in raw {
             self.emit(&raw, |line| lines.push(line));
@@ -1334,8 +1321,8 @@ mod tests {
             let record = correlated_log("P", "a", "final output");
             let final_record = record.clone();
             let (follow, lines) = follow
-                .retry_watch_with(move |follow, blob| {
-                    let opened = follow.open_new(blob);
+                .retry_watch_with(async move |follow, blob| {
+                    let opened = follow.open_new(blob).await;
                     fixture.write(format!("{final_record}\n").as_bytes());
                     fixture.finish();
                     opened

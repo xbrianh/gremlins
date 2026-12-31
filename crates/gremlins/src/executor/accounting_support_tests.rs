@@ -14,15 +14,16 @@ use serde_json::{json, Value};
 use std::rc::Rc;
 use std::sync::Arc;
 
-fn log_bytes(
+async fn log_bytes(
     store: &dyn StateStore,
 ) -> Result<Vec<u8>, crate::executor::state::contracts::StateError> {
-    Ok(store.read_stream(RUN_LOG, 0..u64::MAX)?.bytes)
+    Ok(store.read_stream(RUN_LOG, 0..u64::MAX).await?.bytes)
 }
 
-pub(crate) fn records(store: &dyn StateStore) -> Vec<UsageRecord> {
+pub(crate) async fn records(store: &dyn StateStore) -> Vec<UsageRecord> {
     parse_records(
         &log_bytes(store)
+            .await
             .ok()
             .and_then(|bytes| String::from_utf8(bytes).ok())
             .unwrap_or_default(),
@@ -77,7 +78,7 @@ pub(in crate::executor) async fn finished_accounting(id: &str) -> (Vec<UsageReco
     let (store, _) = checked_writer(id).await;
     let writer = store.as_ref().append_stream(RUN_LOG).await.unwrap();
     writer.close().await.unwrap();
-    let log = String::from_utf8(log_bytes(store.as_ref()).unwrap()).unwrap();
+    let log = String::from_utf8(log_bytes(store.as_ref()).await.unwrap()).unwrap();
     let rows = String::from_utf8(store.as_ref().read_blob(USAGE_ROWS).await.unwrap()).unwrap();
     (parse_records(&log), parse_usage_rows(&rows))
 }
@@ -109,9 +110,13 @@ impl PinnedAccounting {
         )
     }
 
-    fn log_text(&self) -> String {
-        String::from_utf8(log_bytes(self.store.as_ref()).expect("read accounting log"))
-            .expect("UTF-8 accounting log")
+    async fn log_text(&self) -> String {
+        String::from_utf8(
+            log_bytes(self.store.as_ref())
+                .await
+                .expect("read accounting log"),
+        )
+        .expect("UTF-8 accounting log")
     }
 
     pub(in crate::executor) async fn prompt_tokens(&self) -> Value {
@@ -157,8 +162,8 @@ impl PinnedAccounting {
         }
     }
 
-    pub(in crate::executor) fn records(&self) -> Vec<UsageRecord> {
-        parse_records(&self.log_text())
+    pub(in crate::executor) async fn records(&self) -> Vec<UsageRecord> {
+        parse_records(&self.log_text().await)
     }
 
     pub(in crate::executor) async fn rows(&self) -> Vec<Value> {
@@ -173,8 +178,9 @@ impl PinnedAccounting {
         parse_usage_rows(&text)
     }
 
-    pub(in crate::executor) fn log_records(&self) -> Vec<crate::log_record::LogRecord> {
+    pub(in crate::executor) async fn log_records(&self) -> Vec<crate::log_record::LogRecord> {
         self.log_text()
+            .await
             .lines()
             .map(|line| crate::log_record::LogRecord::decode(line).expect("decode full log record"))
             .collect()
@@ -247,6 +253,7 @@ async fn poll_projection(case: &str, store: &dyn StateStore, count: usize, turns
                 .and_then(|snapshot| snapshot.decode_object().ok())
                 .map(Value::Object);
             let log = log_bytes(store)
+                .await
                 .ok()
                 .and_then(|bytes| String::from_utf8(bytes).ok());
             let records = log.as_deref().map(parse_records);
@@ -297,8 +304,8 @@ pub(crate) fn assert_totals(case: &str, totals: &Value, expected: [u64; 4]) {
     }
 }
 
-pub(crate) fn log_text(store: &dyn StateStore) -> String {
-    String::from_utf8(log_bytes(store).expect("read complete persisted log"))
+pub(crate) async fn log_text(store: &dyn StateStore) -> String {
+    String::from_utf8(log_bytes(store).await.expect("read complete persisted log"))
         .expect("UTF-8 persisted log")
 }
 
@@ -380,8 +387,8 @@ impl LedgerFixture {
         self.writer.recover_usage().unwrap();
     }
 
-    pub(in crate::executor) fn log_bytes(&self) -> Vec<u8> {
-        log_bytes(self.writer.as_ref()).unwrap()
+    pub(in crate::executor) async fn log_bytes(&self) -> Vec<u8> {
+        log_bytes(self.writer.as_ref()).await.unwrap()
     }
 
     pub(in crate::executor) async fn overwrite_log(&self, bytes: &[u8]) {
@@ -520,8 +527,10 @@ impl SeededLedger {
         self.store.read_checkpoint().await.unwrap().bytes().to_vec()
     }
 
-    pub(crate) fn log(&self) -> Result<Vec<u8>, crate::executor::state::contracts::StateError> {
-        log_bytes(self.store())
+    pub(crate) async fn log(
+        &self,
+    ) -> Result<Vec<u8>, crate::executor::state::contracts::StateError> {
+        log_bytes(self.store()).await
     }
 
     pub(crate) async fn journal(
@@ -549,7 +558,7 @@ impl SeededLedger {
 
     /// Bytes a writer appended and synced before the process died.
     pub(crate) async fn append_log(&self, bytes: &[u8]) {
-        let mut log = self.log().unwrap_or_default();
+        let mut log = self.log().await.unwrap_or_default();
         log.extend_from_slice(bytes);
         self.overwrite_log(&log).await.unwrap();
     }
@@ -594,7 +603,7 @@ impl SeededLedger {
             Some(self.summary_bytes().await),
             self.journal().await.ok(),
             self.rows_bytes().await.ok(),
-            self.log().ok(),
+            self.log().await.ok(),
         ]
     }
 }

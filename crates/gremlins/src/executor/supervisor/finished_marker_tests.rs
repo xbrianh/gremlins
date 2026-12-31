@@ -1,5 +1,4 @@
 use std::{
-    io::Read,
     path::Path,
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -141,13 +140,17 @@ async fn race(stop: bool) {
         let _ = seen_tx.send(());
         let count = accepted.load(Ordering::SeqCst);
         assert!(count >= 10);
-        let mut log = String::new();
-        view.open_log()
-            .await
-            .unwrap()
-            .unwrap()
-            .read_to_string(&mut log)
-            .unwrap();
+        let log = String::from_utf8(
+            view.open_log()
+                .await
+                .unwrap()
+                .unwrap()
+                .chunk(0..u64::MAX)
+                .await
+                .unwrap()
+                .bytes,
+        )
+        .unwrap();
         let lines: Vec<_> = log
             .lines()
             .map(|line| crate::log_record::LogRecord::decode(line).unwrap())
@@ -275,7 +278,7 @@ async fn stop_joins_background_command_before_drain_and_finished_marker() {
             .lines()
             .next()
             .unwrap();
-        let output = streams.read(stream_id, 0..u64::MAX).unwrap().bytes;
+        let output = streams.read(stream_id, 0..u64::MAX).await.unwrap().bytes;
         let pid = String::from_utf8(output.clone())
             .unwrap()
             .trim()
@@ -366,7 +369,10 @@ async fn stop_joins_background_command_before_drain_and_finished_marker() {
         observation.assert_command_reaped();
         assert_eq!(observation.successful_command_closes(), 1);
         assert!(observation.drains() > 0);
-        assert_eq!(streams.read(stream_id, 0..u64::MAX).unwrap().bytes, output);
+        assert_eq!(
+            streams.read(stream_id, 0..u64::MAX).await.unwrap().bytes,
+            output
+        );
         assert!(commands.notices().0.contains("background finished: killed"));
     })
     .await

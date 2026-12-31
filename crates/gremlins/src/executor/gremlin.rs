@@ -1905,8 +1905,6 @@ mod tests {
 
     #[tokio::test]
     async fn open_log_and_finished_read_the_store() {
-        use std::io::{Read, Seek, SeekFrom};
-
         let sandbox = Sandbox::new();
         let mut gremlin = super::test_harness::log_reader(&sandbox).await;
         let view = GremlinView::from("gr-log-reader").await.unwrap();
@@ -1920,17 +1918,15 @@ mod tests {
             .unwrap();
         writer.write(b"first\nsecond\n").await.unwrap();
         writer.flush().await.unwrap();
-        let mut reader = view.open_log().await.unwrap().unwrap();
-        let mut text = String::new();
-        reader.read_to_string(&mut text).unwrap();
-        assert_eq!(text, "first\nsecond\n");
-        assert_eq!(reader.seek(SeekFrom::End(0)).unwrap(), 13);
+        let reader = view.open_log().await.unwrap().unwrap();
+        let chunk = reader.chunk(0..u64::MAX).await.unwrap();
+        assert_eq!(String::from_utf8(chunk.bytes).unwrap(), "first\nsecond\n");
+        assert_eq!(chunk.len, 13);
         writer.write(b"third\n").await.unwrap();
         writer.close().await.unwrap();
-        text.clear();
-        reader.read_to_string(&mut text).unwrap();
-        assert_eq!(text, "third\n");
-        assert_eq!(reader.seek(SeekFrom::End(0)).unwrap(), 19);
+        let chunk = reader.chunk(13..u64::MAX).await.unwrap();
+        assert_eq!(String::from_utf8(chunk.bytes).unwrap(), "third\n");
+        assert_eq!(chunk.len, 19);
 
         assert!(!view.is_finished().await.unwrap());
         assert_eq!(view.exit_code().await.unwrap(), None);

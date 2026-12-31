@@ -1183,13 +1183,9 @@ mod tests {
     // --- Descendant log routing ---
 
     async fn persisted_log_text(id: &str) -> String {
-        use std::io::Read;
-
         let view = GremlinView::from(id).await.unwrap();
-        let mut log = view.open_log().await.unwrap().unwrap();
-        let mut content = String::new();
-        log.read_to_string(&mut content).unwrap();
-        content
+        let log = view.open_log().await.unwrap().unwrap();
+        String::from_utf8(log.chunk(0..u64::MAX).await.unwrap().bytes).unwrap()
     }
 
     #[tokio::test]

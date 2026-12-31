@@ -169,7 +169,7 @@ async fn missing_checkpoint_is_not_an_empty_object() {
             matches!(store.read_checkpoint().await, Err(StateError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound)
         );
         assert!(store.read_blob("state.json").await.is_err());
-        assert!(store.read_stream("state.json", 0..u64::MAX).is_err());
+        assert!(store.read_stream("state.json", 0..u64::MAX).await.is_err());
         assert!(store
             .replace_checkpoint_with_replacements(
                 empty.version().clone(),

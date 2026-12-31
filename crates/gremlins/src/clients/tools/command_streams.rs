@@ -1,4 +1,4 @@
-use std::io::{self, BufRead, Read};
+use std::io;
 use std::ops::Range;
 
 use crate::executor::state::contracts::{StateError, StreamChunk, StreamWriter};
@@ -27,8 +27,12 @@ impl CommandStreams {
         Ok((id.simple().to_string(), writer))
     }
 
-    pub(crate) fn read(&self, id: &str, range: Range<u64>) -> Result<StreamChunk, StateError> {
-        self.streams.read(&stream_id(id)?, range)
+    pub(crate) async fn read(
+        &self,
+        id: &str,
+        range: Range<u64>,
+    ) -> Result<StreamChunk, StateError> {
+        self.streams.read(&stream_id(id)?, range).await
     }
 }
 
@@ -59,11 +63,12 @@ pub(crate) struct CommandSnapshot {
 const SNAPSHOT_CHUNK: u64 = 64 * 1024;
 
 impl CommandSnapshot {
-    pub(crate) fn open(streams: Option<&CommandStreams>, id: &str) -> Result<Self, String> {
+    pub(crate) async fn open(streams: Option<&CommandStreams>, id: &str) -> Result<Self, String> {
         let streams =
             streams.ok_or_else(|| format!("Error: command stream '{id}' is unavailable"))?;
         let chunk = streams
             .read(id, 0..SNAPSHOT_CHUNK)
+            .await
             .map_err(|e| format!("Error: command stream '{id}': {e}"))?;
         Ok(Self {
             streams: streams.clone(),
@@ -74,20 +79,8 @@ impl CommandSnapshot {
             position: 0,
         })
     }
-}
 
-impl Read for CommandSnapshot {
-    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
-        let bytes = self.fill_buf()?;
-        let count = bytes.len().min(output.len());
-        output[..count].copy_from_slice(&bytes[..count]);
-        self.consume(count);
-        Ok(count)
-    }
-}
-
-impl BufRead for CommandSnapshot {
-    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+    pub(crate) async fn fill_buf(&mut self) -> io::Result<&[u8]> {
         if self.position == self.bytes.len() && self.next < self.end {
             let chunk = self
                 .streams
@@ -95,6 +88,7 @@ impl BufRead for CommandSnapshot {
                     &self.id,
                     self.next..self.next.saturating_add(SNAPSHOT_CHUNK).min(self.end),
                 )
+                .await
                 .map_err(|e| io::Error::other(format!("command stream '{}': {e}", self.id)))?;
             self.bytes = chunk.bytes;
             self.position = 0;
@@ -107,7 +101,7 @@ impl BufRead for CommandSnapshot {
         Ok(&self.bytes[self.position..])
     }
 
-    fn consume(&mut self, amount: usize) {
+    pub(crate) fn consume(&mut self, amount: usize) {
         self.position = self.bytes.len().min(self.position.saturating_add(amount));
     }
 }

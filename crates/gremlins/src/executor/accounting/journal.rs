@@ -135,21 +135,17 @@ impl NativeJournal {
         for record in records {
             journal.index_record(&record)?;
         }
-        tokio::task::spawn_blocking(move || {
-            journal.fold_log_sync(store.as_ref(), None)?;
-            Ok(journal)
-        })
-        .await
-        .map_err(join_error)?
+        journal.fold_log(store.as_ref(), None).await?;
+        Ok(journal)
     }
 
-    fn fold_log_sync(
+    async fn fold_log(
         &mut self,
         store: &dyn StateStore,
         durable_request: Option<&str>,
     ) -> Result<(), AccountingError> {
         let offset = self.scan_offset;
-        let chunk = match store.read_stream(RUN_LOG, offset..u64::MAX) {
+        let chunk = match store.read_stream(RUN_LOG, offset..u64::MAX).await {
             Ok(chunk) => chunk,
             Err(StateError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(())
@@ -194,24 +190,13 @@ impl NativeJournal {
             corr_id: event.corr_id().clone(),
             usage: usage.clone(),
         };
-        let event = event.clone();
-        let mut journal = std::mem::take(self);
-        let (journal, result) = tokio::task::spawn_blocking(move || {
-            let result = (|| {
-                journal.fold_log_sync(store.as_ref(), None)?;
-                let line = if journal.validate_candidate(&record)?.is_some() {
-                    Some(crate::log_record::encode_usage_line(&event)?.into_bytes())
-                } else {
-                    None
-                };
-                Ok((record, line))
-            })();
-            (journal, result)
-        })
-        .await
-        .map_err(join_error)?;
-        *self = journal;
-        result
+        self.fold_log(store.as_ref(), None).await?;
+        let line = if self.validate_candidate(&record)?.is_some() {
+            Some(crate::log_record::encode_usage_line(event)?.into_bytes())
+        } else {
+            None
+        };
+        Ok((record, line))
     }
 
     pub(crate) async fn project(
@@ -232,20 +217,12 @@ impl NativeJournal {
         checkpoint: bool,
         durable_request: Option<&str>,
     ) -> Result<RunUsage, ProjectionError> {
-        let durable_request = durable_request.map(str::to_owned);
-        let folding_store = store.clone();
-        let mut journal = std::mem::take(self);
-        let (journal, result) = tokio::task::spawn_blocking(move || {
-            let result = (|| {
-                journal.fold_log_sync(folding_store.as_ref(), durable_request.as_deref())?;
-                journal.project_sync(checkpoint)
-            })();
-            (journal, result)
-        })
-        .await
-        .map_err(|error| ProjectionError::Fold(join_error(error)))?;
-        *self = journal;
-        let prepared = result.map_err(ProjectionError::Fold)?;
+        self.fold_log(store.as_ref(), durable_request)
+            .await
+            .map_err(ProjectionError::Fold)?;
+        let prepared = self
+            .project_sync(checkpoint)
+            .map_err(ProjectionError::Fold)?;
         let usage = Self::publish(&store, prepared)
             .await
             .map_err(ProjectionError::Publish)?;
@@ -311,10 +288,6 @@ impl NativeJournal {
             revision,
         })
     }
-}
-
-fn join_error(error: tokio::task::JoinError) -> AccountingError {
-    AccountingError::Other(error.to_string())
 }
 
 pub(crate) async fn recover(store: Store) -> Result<RunUsage, AccountingError> {

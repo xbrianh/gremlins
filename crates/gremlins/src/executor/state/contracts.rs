@@ -193,56 +193,24 @@ pub enum SuccessorWrite {
 // Stream readers and writers
 // ---------------------------------------------------------------------------
 
-/// An uncached, seekable reader of a named stream's visible bytes.
+/// An uncached range reader of a named stream's visible bytes.
 pub struct StreamReader {
     store: Arc<dyn StateStore>,
     name: String,
-    position: u64,
 }
 
 impl StreamReader {
-    pub fn new(store: Arc<dyn StateStore>, name: impl Into<String>) -> Result<Self, StateError> {
+    pub async fn open(
+        store: Arc<dyn StateStore>,
+        name: impl Into<String>,
+    ) -> Result<Self, StateError> {
         let name = name.into();
-        store.read_stream(&name, 0..0)?;
-        Ok(Self {
-            store,
-            name,
-            position: 0,
-        })
+        store.read_stream(&name, 0..0).await?;
+        Ok(Self { store, name })
     }
 
-    fn chunk(&self, range: Range<u64>) -> std::io::Result<StreamChunk> {
-        self.store
-            .read_stream(&self.name, range)
-            .map_err(|error| match error {
-                StateError::Io(error) => error,
-                error => std::io::Error::other(error),
-            })
-    }
-}
-
-impl std::io::Read for StreamReader {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let end = self.position.saturating_add(buf.len() as u64);
-        let chunk = self.chunk(self.position..end)?;
-        let len = chunk.bytes.len();
-        buf[..len].copy_from_slice(&chunk.bytes);
-        self.position += len as u64;
-        Ok(len)
-    }
-}
-
-impl std::io::Seek for StreamReader {
-    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
-        use std::io::{Error, ErrorKind, SeekFrom};
-        let position = match pos {
-            SeekFrom::Start(position) => Some(position),
-            SeekFrom::Current(offset) => self.position.checked_add_signed(offset),
-            SeekFrom::End(offset) => self.chunk(0..0)?.len.checked_add_signed(offset),
-        };
-        self.position =
-            position.ok_or_else(|| Error::new(ErrorKind::InvalidInput, "invalid stream seek"))?;
-        Ok(self.position)
+    pub async fn chunk(&self, range: Range<u64>) -> Result<StreamChunk, StateError> {
+        self.store.read_stream(&self.name, range).await
     }
 }
 
@@ -336,10 +304,10 @@ pub trait StateStore: Send + Sync + Debug {
     /// Opening a stream with a live writer is an error.
     async fn append_stream(&self, name: &str) -> Result<Box<dyn StreamWriter>, StateError>;
 
-    /// Block to read the bytes currently visible in a half-open range and the
+    /// Read the bytes currently visible in a half-open range and the
     /// full visible stream length. Missing streams return an Io error of kind
     /// NotFound. Ranges past EOF and empty ranges return empty bytes.
-    fn read_stream(&self, name: &str, range: Range<u64>) -> Result<StreamChunk, StateError>;
+    async fn read_stream(&self, name: &str, range: Range<u64>) -> Result<StreamChunk, StateError>;
 
     // --- versioned object checkpoint ---
 

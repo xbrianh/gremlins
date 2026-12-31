@@ -1,8 +1,39 @@
-use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
+use std::{future::Future, io, ops::Range};
+
+use gremlins::{
+    executor::state::contracts::{StateError, StreamChunk},
+    StreamReader,
+};
+
+pub(crate) trait RangeSource {
+    fn chunk(&mut self, range: Range<u64>) -> impl Future<Output = io::Result<StreamChunk>> + Send;
+}
+
+impl RangeSource for StreamReader {
+    async fn chunk(&mut self, range: Range<u64>) -> io::Result<StreamChunk> {
+        StreamReader::chunk(self, range)
+            .await
+            .map_err(|error| match error {
+                StateError::Io(error) => error,
+                error => io::Error::other(error),
+            })
+    }
+}
+
+async fn read_chunk<R: RangeSource>(source: &mut R, range: Range<u64>) -> io::Result<StreamChunk> {
+    loop {
+        match source.chunk(range.clone()).await {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            result => return result,
+        }
+    }
+}
 
 /// An owned byte reader that retains incomplete lines between reads.
-pub struct LineFollower<R: Read + Seek> {
-    reader: BufReader<R>,
+pub struct LineFollower<R: RangeSource> {
+    source: R,
+    buffer: Vec<u8>,
+    buffered: usize,
     pos: u64,
     partial: Vec<u8>,
     record_budget: Option<usize>,
@@ -12,27 +43,31 @@ pub struct LineFollower<R: Read + Seek> {
 struct BackwardBlocks<'a, R> {
     source: &'a mut R,
     start: u64,
-    block: [u8; 8192],
+    block: Vec<u8>,
 }
 
-impl<'a, R: Read + Seek> BackwardBlocks<'a, R> {
+impl<'a, R: RangeSource> BackwardBlocks<'a, R> {
     fn new(source: &'a mut R, end: u64) -> Self {
         Self {
             source,
             start: end,
-            block: [0; 8192],
+            block: Vec::new(),
         }
     }
 
-    fn next(&mut self) -> io::Result<Option<(&[u8], bool)>> {
+    async fn next(&mut self) -> io::Result<Option<(&[u8], bool)>> {
         if self.start == 0 {
             return Ok(None);
         }
-        let len = self.start.min(self.block.len() as u64) as usize;
+        let len = self.start.min(8192) as usize;
         self.start -= len as u64;
         // Do not prefetch beyond the captured EOF.
-        self.source.seek(SeekFrom::Start(self.start))?;
-        self.source.read_exact(&mut self.block[..len])?;
+        self.block = read_chunk(self.source, self.start..self.start + len as u64)
+            .await?
+            .bytes;
+        if self.block.len() != len {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
         Ok(Some((&self.block[..len], self.start == 0)))
     }
 }
@@ -107,11 +142,13 @@ fn retain_byte(partial: &mut Vec<u8>, discarding: &mut bool, budget: usize, byte
     }
 }
 
-impl<R: Read + Seek> LineFollower<R> {
+impl<R: RangeSource> LineFollower<R> {
     /// Start at the beginning.
     pub fn new(blob: R) -> Self {
         Self {
-            reader: BufReader::new(blob),
+            source: blob,
+            buffer: Vec::new(),
+            buffered: 0,
             pos: 0,
             partial: Vec::new(),
             record_budget: None,
@@ -123,23 +160,23 @@ impl<R: Read + Seek> LineFollower<R> {
     /// receives one block's completed records, newest first, without accumulation.
     /// An initial empty callback may decline history; the trailing fragment is
     /// still resolved (or discarded at the record limit) for subsequent reads.
-    pub(super) fn watch_tail(
+    pub(super) async fn watch_tail(
         mut blob: R,
         record_budget: usize,
         mut cancelled: impl FnMut() -> bool,
         mut enough: impl FnMut(&[String]) -> bool,
     ) -> io::Result<Self> {
-        let end = blob.seek(SeekFrom::End(0))?;
+        let end = blob.chunk(0..0).await?.len;
         let mut follower = Self::new(blob);
         follower.pos = end;
         follower.record_budget = Some(record_budget);
-        let mut blocks = BackwardBlocks::new(follower.reader.get_mut(), end);
+        let mut blocks = BackwardBlocks::new(&mut follower.source, end);
         let mut records = BackwardRecords::new(record_budget);
         if cancelled() {
             return Err(io::ErrorKind::Interrupted.into());
         }
         let mut stop = enough(&[]);
-        while let Some((block, beginning)) = blocks.next()? {
+        while let Some((block, beginning)) = blocks.next().await? {
             let lines = records.consume(block, beginning, stop);
             if stop && records.trailing_resolved() {
                 break;
@@ -158,7 +195,7 @@ impl<R: Read + Seek> LineFollower<R> {
     }
 
     /// Scan late Watch output forward through one captured EOF.
-    pub(super) fn watch_scan(
+    pub(super) async fn watch_scan(
         blob: R,
         record_budget: usize,
         cancelled: impl FnMut() -> bool,
@@ -166,43 +203,57 @@ impl<R: Read + Seek> LineFollower<R> {
     ) -> io::Result<Self> {
         let mut follower = Self::new(blob);
         follower.record_budget = Some(record_budget);
-        let end = follower.reader.seek(SeekFrom::End(0))?;
-        follower.reader.seek(SeekFrom::Start(0))?;
-        follower.read_bounded_into(end, cancelled, &mut visit)?;
+        let end = follower.end_position().await?;
+        follower
+            .read_bounded_into(end, cancelled, &mut visit)
+            .await?;
         Ok(follower)
     }
 
     #[cfg(test)]
-    pub(crate) fn watch_tail_for_test(
+    pub(crate) async fn watch_tail_for_test(
         blob: R,
         cancelled: impl FnMut() -> bool,
         enough: impl FnMut(&[String]) -> bool,
     ) -> io::Result<Self> {
-        Self::watch_tail(blob, 1024 * 1024, cancelled, enough)
+        Self::watch_tail(blob, 1024 * 1024, cancelled, enough).await
     }
 
     /// Scan complete lines through the current EOF without collecting the log.
     /// Keep a trailing fragment and defer concurrent appends to the next read.
-    pub fn scan(blob: R, mut visit: impl FnMut(String)) -> io::Result<Self> {
+    pub async fn scan(blob: R, mut visit: impl FnMut(String)) -> io::Result<Self> {
         let mut follower = Self::new(blob);
-        let end = follower.reader.seek(SeekFrom::End(0))?;
-        follower.read_bytes_into(end, &mut visit)?;
+        let end = follower.end_position().await?;
+        follower.read_bytes_into(end, &mut visit).await?;
         Ok(follower)
     }
 
     /// Return the next complete raw line and its starting byte offset.
     /// Incomplete bytes, including those read before an error, stay owned here.
-    pub(super) fn next_line(&mut self) -> io::Result<Option<(u64, Vec<u8>)>> {
-        if self.reader.buffer().is_empty() {
-            self.reader.seek(SeekFrom::Start(self.pos))?;
-        }
+    pub(super) async fn next_line(&mut self) -> io::Result<Option<(u64, Vec<u8>)>> {
         let start = self.pos - self.partial.len() as u64;
-        let before = self.partial.len();
-        let result = self.reader.read_until(b'\n', &mut self.partial);
-        // read_until can append bytes before returning an error. Account for
-        // them before propagating it so the next attempt resumes exactly once.
-        self.pos += (self.partial.len() - before) as u64;
-        result?;
+        loop {
+            if self.buffered == self.buffer.len() {
+                self.buffer = read_chunk(&mut self.source, self.pos..self.pos.saturating_add(8192))
+                    .await?
+                    .bytes;
+                self.buffered = 0;
+                if self.buffer.is_empty() {
+                    break;
+                }
+            }
+            let available = &self.buffer[self.buffered..];
+            let count = available
+                .iter()
+                .position(|&byte| byte == b'\n')
+                .map_or(available.len(), |offset| offset + 1);
+            self.partial.extend_from_slice(&available[..count]);
+            self.buffered += count;
+            self.pos += count as u64;
+            if self.partial.last() == Some(&b'\n') {
+                break;
+            }
+        }
         if self.partial.last() != Some(&b'\n') {
             return Ok(None);
         }
@@ -211,56 +262,74 @@ impl<R: Read + Seek> LineFollower<R> {
     }
 
     /// Read appended bytes, returning complete lines only.
-    pub fn read_new(&mut self) -> io::Result<Vec<String>> {
-        self.read_bytes(u64::MAX)
+    pub async fn read_new(&mut self) -> io::Result<Vec<String>> {
+        self.read_bytes(u64::MAX).await
     }
 
-    pub(super) fn end_position(&mut self) -> io::Result<u64> {
-        self.reader.seek(SeekFrom::End(0))
+    pub(super) async fn end_position(&mut self) -> io::Result<u64> {
+        Ok(self.source.chunk(0..0).await?.len)
     }
 
     /// Read at most `limit` bytes, stopping at a previously captured boundary.
-    pub(super) fn read_chunk(&mut self, limit: u64, end: u64) -> io::Result<(Vec<String>, bool)> {
-        let lines = self.read_bytes(limit.min(end.saturating_sub(self.pos)))?;
+    pub(super) async fn read_chunk(
+        &mut self,
+        limit: u64,
+        end: u64,
+    ) -> io::Result<(Vec<String>, bool)> {
+        let lines = self
+            .read_bytes(limit.min(end.saturating_sub(self.pos)))
+            .await?;
         Ok((lines, self.pos >= end))
     }
 
-    fn read_bytes(&mut self, limit: u64) -> io::Result<Vec<String>> {
+    async fn read_bytes(&mut self, limit: u64) -> io::Result<Vec<String>> {
         let mut lines = Vec::new();
-        self.read_bytes_into(limit, &mut |line| lines.push(line))?;
+        self.read_bytes_into(limit, &mut |line| lines.push(line))
+            .await?;
         Ok(lines)
     }
 
-    fn read_bytes_into(&mut self, limit: u64, visit: &mut impl FnMut(String)) -> io::Result<()> {
-        self.reader.seek(SeekFrom::Start(self.pos))?;
+    async fn read_bytes_into(
+        &mut self,
+        limit: u64,
+        visit: &mut impl FnMut(String),
+    ) -> io::Result<()> {
+        self.buffer.clear();
+        self.buffered = 0;
         if self.record_budget.is_some() {
-            return self.read_bounded_into(limit, || false, visit);
+            return self.read_bounded_into(limit, || false, visit).await;
         }
-        let mut reader = self.reader.by_ref().take(limit);
-        loop {
-            let before = self.partial.len();
-            let result = reader.read_until(b'\n', &mut self.partial);
-            self.pos += (self.partial.len() - before) as u64;
-            let count = result?;
-            if count == 0 {
+        let mut remaining = limit;
+        while remaining > 0 {
+            let bytes = read_chunk(
+                &mut self.source,
+                self.pos..self.pos.saturating_add(remaining.min(8192)),
+            )
+            .await?
+            .bytes;
+            if bytes.is_empty() {
                 break;
             }
-            if self.partial.last() == Some(&b'\n') {
-                self.partial.pop();
-                visit(String::from_utf8_lossy(&self.partial).into_owned());
-                self.partial.clear();
+            self.pos += bytes.len() as u64;
+            remaining -= bytes.len() as u64;
+            for byte in bytes {
+                if byte == b'\n' {
+                    visit(String::from_utf8_lossy(&self.partial).into_owned());
+                    self.partial.clear();
+                } else {
+                    self.partial.push(byte);
+                }
             }
         }
         Ok(())
     }
 
-    fn read_bounded_into(
+    async fn read_bounded_into(
         &mut self,
         mut limit: u64,
         mut cancelled: impl FnMut() -> bool,
         visit: &mut impl FnMut(String),
     ) -> io::Result<()> {
-        let mut block = [0; 8192];
         loop {
             if cancelled() {
                 return Err(io::ErrorKind::Interrupted.into());
@@ -268,8 +337,13 @@ impl<R: Read + Seek> LineFollower<R> {
             if limit == 0 {
                 break;
             }
-            let len = limit.min(block.len() as u64) as usize;
-            let count = self.reader.get_mut().read(&mut block[..len])?;
+            let len = limit.min(8192);
+            let block = self
+                .source
+                .chunk(self.pos..self.pos.saturating_add(len))
+                .await?
+                .bytes;
+            let count = block.len();
             if count == 0 {
                 break;
             }
@@ -306,7 +380,7 @@ mod tests {
     use super::*;
     use std::{
         fs::{File, OpenOptions},
-        io::Write,
+        io::{Read, Seek, SeekFrom, Write},
     };
 
     fn fixture() -> (tempfile::TempDir, File, File) {
@@ -330,29 +404,47 @@ mod tests {
 
     struct CountingSource {
         inner: io::Cursor<Vec<u8>>,
-        counts: std::rc::Rc<std::cell::RefCell<Counts>>,
+        counts: std::sync::Arc<std::sync::Mutex<Counts>>,
         append: Option<Vec<u8>>,
     }
 
-    impl Read for CountingSource {
-        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            self.counts
-                .borrow_mut()
-                .reads
-                .push((self.inner.position(), buf.len()));
-            if let Some(bytes) = self.append.take() {
-                self.inner.get_mut().extend(bytes);
-            }
-            self.inner.read(buf)
+    impl RangeSource for File {
+        async fn chunk(&mut self, range: Range<u64>) -> io::Result<StreamChunk> {
+            let len = self.metadata()?.len();
+            self.seek(SeekFrom::Start(range.start))?;
+            let mut bytes = vec![
+                0;
+                range
+                    .end
+                    .saturating_sub(range.start)
+                    .min(len.saturating_sub(range.start)) as usize
+            ];
+            self.read_exact(&mut bytes)?;
+            Ok(StreamChunk { bytes, len })
         }
     }
 
-    impl Seek for CountingSource {
-        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
-            if matches!(pos, SeekFrom::End(_)) {
-                self.counts.borrow_mut().ends += 1;
+    impl RangeSource for CountingSource {
+        async fn chunk(&mut self, range: Range<u64>) -> io::Result<StreamChunk> {
+            if range == (0..0) {
+                self.counts.lock().unwrap().ends += 1;
+            } else {
+                self.counts
+                    .lock()
+                    .unwrap()
+                    .reads
+                    .push((range.start, (range.end - range.start) as usize));
+                if let Some(bytes) = self.append.take() {
+                    self.inner.get_mut().extend(bytes);
+                }
             }
-            self.inner.seek(pos)
+            let len = self.inner.get_ref().len() as u64;
+            let start = range.start.min(len) as usize;
+            let end = range.end.min(len) as usize;
+            Ok(StreamChunk {
+                bytes: self.inner.get_ref()[start..end].to_vec(),
+                len,
+            })
         }
     }
 
@@ -364,8 +456,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn watch_tail_stops_after_one_block() {
+    #[tokio::test]
+    async fn watch_tail_stops_after_one_block() {
         let source = counting(b"row\n".repeat(20_000));
         let counts = source.counts.clone();
         let mut calls = 0;
@@ -379,15 +471,16 @@ mod tests {
                 !lines.is_empty()
             },
         )
+        .await
         .unwrap();
         assert_eq!(calls, 2);
         assert_eq!(follower.position(), 80_000);
-        assert_eq!(counts.borrow().ends, 1);
-        assert_eq!(counts.borrow().reads, [(80_000 - 8192, 8192)]);
+        assert_eq!(counts.lock().unwrap().ends, 1);
+        assert_eq!(counts.lock().unwrap().reads, [(80_000 - 8192, 8192)]);
     }
 
-    #[test]
-    fn watch_tail_skips_oversized_records_and_visits_once_newest_first() {
+    #[tokio::test]
+    async fn watch_tail_skips_oversized_records_and_visits_once_newest_first() {
         let expected: Vec<_> = (0..6000)
             .map(|n| format!("{n}:{}", "x".repeat(19)))
             .collect();
@@ -404,20 +497,21 @@ mod tests {
                 false
             },
         )
+        .await
         .unwrap();
         let mut wanted = vec!["new".to_owned()];
         wanted.extend(expected.into_iter().rev());
         assert_eq!(visited, wanted);
         assert!(follower.partial.is_empty());
-        let counts = counts.borrow();
+        let counts = counts.lock().unwrap();
         assert_eq!(counts.ends, 1);
         assert!(counts.reads.len() > 4);
         assert_eq!(counts.reads.last().unwrap().0, 0);
         assert!(counts.reads.iter().all(|(_, len)| *len <= 8192));
     }
 
-    #[test]
-    fn watch_tail_cancels_between_blocks_without_matching_records() {
+    #[tokio::test]
+    async fn watch_tail_cancels_between_blocks_without_matching_records() {
         let source = counting(format!("old\n{}\n", "x".repeat(40_000)).into_bytes());
         let counts = source.counts.clone();
         let mut checks = 0;
@@ -434,20 +528,21 @@ mod tests {
                 assert!(lines.is_empty());
                 false
             },
-        );
+        )
+        .await;
         assert_eq!(result.err().unwrap().kind(), io::ErrorKind::Interrupted);
-        assert_eq!(counts.borrow().reads.len(), 2);
+        assert_eq!(counts.lock().unwrap().reads.len(), 2);
         assert_eq!(calls, 3);
 
         let source = counting(vec![]);
         let counts = source.counts.clone();
-        let result = LineFollower::watch_tail(source, 16, || true, |_| panic!("cancelled"));
+        let result = LineFollower::watch_tail(source, 16, || true, |_| panic!("cancelled")).await;
         assert_eq!(result.err().unwrap().kind(), io::ErrorKind::Interrupted);
-        assert!(counts.borrow().reads.is_empty());
+        assert!(counts.lock().unwrap().reads.is_empty());
     }
 
-    #[test]
-    fn watch_tail_zero_history_resolves_partial_and_defers_append_once() {
+    #[tokio::test]
+    async fn watch_tail_zero_history_resolves_partial_and_defers_append_once() {
         for (length, budget) in [(4, 16), (20_000, 25_000), (30_000, 10_000), (1, 0), (0, 0)] {
             let initial = format!("old\n{}", "x".repeat(length)).into_bytes();
             let mut source = counting(initial.clone());
@@ -462,6 +557,7 @@ mod tests {
                     true
                 },
             )
+            .await
             .unwrap();
             assert_eq!(follower.position(), initial.len() as u64);
             assert_eq!(
@@ -470,7 +566,7 @@ mod tests {
             );
             assert_eq!(follower.discarding, length > budget);
             {
-                let counts = counts.borrow();
+                let counts = counts.lock().unwrap();
                 assert_eq!(counts.ends, 1);
                 assert!(counts
                     .reads
@@ -484,13 +580,13 @@ mod tests {
             if budget >= 4 {
                 expected.push("next".into());
             }
-            assert_eq!(follower.read_new().unwrap(), expected);
-            assert_eq!(follower.read_new().unwrap(), Vec::<String>::new());
+            assert_eq!(follower.read_new().await.unwrap(), expected);
+            assert_eq!(follower.read_new().await.unwrap(), Vec::<String>::new());
         }
     }
 
-    #[test]
-    fn watch_tail_handles_empty_source_and_partial_without_delimiter() {
+    #[tokio::test]
+    async fn watch_tail_handles_empty_source_and_partial_without_delimiter() {
         for bytes in [vec![], b"abcd".to_vec(), b"abcde".to_vec()] {
             let source = counting(bytes.clone());
             let counts = source.counts.clone();
@@ -507,9 +603,10 @@ mod tests {
                     true
                 },
             )
+            .await
             .unwrap();
             assert_eq!(checks, 1);
-            assert_eq!(counts.borrow().ends, 1);
+            assert_eq!(counts.lock().unwrap().ends, 1);
             assert_eq!(follower.discarding, bytes.len() > 4);
             assert_eq!(
                 follower.partial,
@@ -518,8 +615,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn watch_tail_defers_concurrent_append_with_history() {
+    #[tokio::test]
+    async fn watch_tail_defers_concurrent_append_with_history() {
         let mut source = counting(b"one\nfrag".to_vec());
         source.append = Some(b"ment\nnext\n".to_vec());
         let counts = source.counts.clone();
@@ -533,57 +630,60 @@ mod tests {
                 false
             },
         )
+        .await
         .unwrap();
         assert_eq!(visited, ["one"]);
-        assert_eq!(counts.borrow().ends, 1);
-        assert_eq!(counts.borrow().reads, [(0, 8)]);
+        assert_eq!(counts.lock().unwrap().ends, 1);
+        assert_eq!(counts.lock().unwrap().reads, [(0, 8)]);
         assert_eq!(
-            follower.read_new().unwrap(),
+            follower.read_new().await.unwrap(),
             vec!["fragment".to_string(), "next".to_string()]
         );
-        assert_eq!(follower.read_new().unwrap(), Vec::<String>::new());
+        assert_eq!(follower.read_new().await.unwrap(), Vec::<String>::new());
     }
 
-    #[test]
-    fn scan_visits_lines_and_retains_fragment_for_follow() {
+    #[tokio::test]
+    async fn scan_visits_lines_and_retains_fragment_for_follow() {
         let (_dir, mut writer, reader) = fixture();
         writer.write_all(b"one\ntwo\nfrag").unwrap();
         let mut lines = Vec::new();
-        let mut follower = LineFollower::scan(reader, |line| lines.push(line)).unwrap();
+        let mut follower = LineFollower::scan(reader, |line| lines.push(line))
+            .await
+            .unwrap();
         assert_eq!(lines, ["one", "two"]);
         assert_eq!(follower.position(), 12);
         writer.write_all(b"ment\nthree\n").unwrap();
         assert_eq!(
-            follower.read_new().unwrap(),
+            follower.read_new().await.unwrap(),
             vec!["fragment".to_string(), "three".to_string()]
         );
     }
 
-    #[test]
-    fn read_resumes_once_after_mid_line_error() {
+    #[tokio::test]
+    async fn read_resumes_once_after_mid_line_error() {
         struct FailingSource {
             inner: io::Cursor<Vec<u8>>,
             failed: bool,
         }
 
-        impl Read for FailingSource {
-            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-                if self.inner.position() == 3 && !self.failed {
+        impl RangeSource for FailingSource {
+            async fn chunk(&mut self, range: Range<u64>) -> io::Result<StreamChunk> {
+                if range.start == 3 && !self.failed {
                     self.failed = true;
                     return Err(io::Error::other("read failed mid-line"));
                 }
-                let len = if self.failed {
-                    buf.len()
+                let len = self.inner.get_ref().len() as u64;
+                let end = if self.failed {
+                    range.end
                 } else {
-                    3.min(buf.len())
-                };
-                self.inner.read(&mut buf[..len])
-            }
-        }
-
-        impl Seek for FailingSource {
-            fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
-                self.inner.seek(position)
+                    range.end.min(range.start + 3)
+                }
+                .min(len);
+                let start = range.start.min(len);
+                Ok(StreamChunk {
+                    bytes: self.inner.get_ref()[start as usize..end as usize].to_vec(),
+                    len,
+                })
             }
         }
 
@@ -591,30 +691,33 @@ mod tests {
             inner: io::Cursor::new(b"abcdef\n".to_vec()),
             failed: false,
         });
-        assert!(follower.read_new().is_err());
-        assert_eq!(follower.read_new().unwrap(), ["abcdef"]);
-        assert!(follower.read_new().unwrap().is_empty());
+        assert!(follower.read_new().await.is_err());
+        assert_eq!(follower.read_new().await.unwrap(), ["abcdef"]);
+        assert!(follower.read_new().await.unwrap().is_empty());
     }
 
-    #[test]
-    fn partial_line() {
+    #[tokio::test]
+    async fn partial_line() {
         let (_dir, mut writer, reader) = fixture();
         let mut follower = LineFollower::new(reader);
         writer.write_all(b"abc").unwrap();
-        assert_eq!(follower.read_new().unwrap(), Vec::<String>::new());
+        assert_eq!(follower.read_new().await.unwrap(), Vec::<String>::new());
         writer.write_all(b"def\n").unwrap();
-        assert_eq!(follower.read_new().unwrap(), vec!["abcdef".to_string()]);
+        assert_eq!(
+            follower.read_new().await.unwrap(),
+            vec!["abcdef".to_string()]
+        );
     }
 
-    #[test]
-    fn long_burst_exactly_once_in_order() {
+    #[tokio::test]
+    async fn long_burst_exactly_once_in_order() {
         let (_dir, mut writer, reader) = fixture();
         let mut follower = LineFollower::new(reader);
         let expected: Vec<_> = (0..100_000).map(|n| n.to_string()).collect();
         writer
             .write_all(format!("{}\n", expected.join("\n")).as_bytes())
             .unwrap();
-        assert_eq!(follower.read_new().unwrap(), expected);
-        assert_eq!(follower.read_new().unwrap(), Vec::<String>::new());
+        assert_eq!(follower.read_new().await.unwrap(), expected);
+        assert_eq!(follower.read_new().await.unwrap(), Vec::<String>::new());
     }
 }

@@ -31,6 +31,7 @@ pub(super) struct Reader {
 impl Drop for Reader {
     fn drop(&mut self) {
         self.cancelled.store(true, Ordering::Relaxed);
+        self._worker.abort();
     }
 }
 
@@ -53,14 +54,15 @@ impl Reader {
             .await
             .map_err(|error| error.to_string())?;
         let gremlin = blob.is_none().then_some(gremlin);
-        let worker = tokio::task::spawn_blocking(move || {
+        let worker = tokio::spawn(async move {
             Worker {
                 corr,
                 follower: blob.map(LineFollower::new),
                 cut: None,
                 cancelled: stop,
             }
-            .run(n, ready, receiver);
+            .run(n, ready, receiver)
+            .await;
         });
         // Construct before awaiting so cancellation of open also stops the scan.
         let mut reader = Reader {
@@ -114,41 +116,42 @@ struct Worker {
 }
 
 impl Worker {
-    fn run(
+    async fn run(
         mut self,
         n: usize,
         ready: oneshot::Sender<Snapshot>,
         mut requests: mpsc::Receiver<(oneshot::Sender<Batch>, Option<StreamReader>)>,
     ) {
-        let snapshot = self.snapshot(n);
+        let snapshot = self.snapshot(n).await;
         let failed = snapshot.is_err();
         if ready.send(snapshot).is_err() || failed {
             return;
         }
-        while let Some((reply, blob)) = requests.blocking_recv() {
+        while let Some((reply, blob)) = requests.recv().await {
             if self.follower.is_none() {
                 self.follower = blob.map(LineFollower::new);
             }
             if self.cancelled.load(Ordering::Relaxed) {
                 return;
             }
-            let _ = reply.send(self.read());
+            let _ = reply.send(self.read().await);
         }
     }
 
-    fn snapshot(&mut self, n: usize) -> Snapshot {
+    async fn snapshot(&mut self, n: usize) -> Snapshot {
         let mut keys = HashSet::new();
         let mut tail = VecDeque::new();
         let Some(follower) = self.follower.as_mut() else {
             return Ok((Vec::new(), keys));
         };
-        let end = follower.end_position().map_err(|e| e.to_string())?;
+        let end = follower.end_position().await.map_err(|e| e.to_string())?;
         loop {
             if self.cancelled.load(Ordering::Relaxed) {
                 return Err("log reader cancelled".to_owned());
             }
             let (lines, eof) = follower
                 .read_chunk(CHUNK_BYTES, end)
+                .await
                 .map_err(|e| e.to_string())?;
             for record in matching(lines, &self.corr) {
                 keys.insert(key(&record));
@@ -165,17 +168,18 @@ impl Worker {
         }
     }
 
-    fn read(&mut self) -> Batch {
+    async fn read(&mut self) -> Batch {
         let Some(follower) = self.follower.as_mut() else {
             return Ok((Vec::new(), true));
         };
         // Keep one finite disk cut across chunks, even while writers append.
         let end = match self.cut {
             Some(end) => end,
-            None => follower.end_position().map_err(|e| e.to_string())?,
+            None => follower.end_position().await.map_err(|e| e.to_string())?,
         };
         let (lines, eof) = follower
             .read_chunk(CHUNK_BYTES, end)
+            .await
             .map_err(|e| e.to_string())?;
         self.cut = (!eof).then_some(end);
         Ok((matching(lines, &self.corr).collect(), eof))

@@ -131,7 +131,7 @@ async fn assert_projection(
     expected: &[(&str, String)],
 ) {
     let paths: Vec<_> = expected.iter().map(|(path, _)| *path).collect();
-    let journal = accounting.records();
+    let journal = accounting.records().await;
     assert_eq!(
         journal.len(),
         paths.len(),
@@ -216,6 +216,7 @@ async fn metered_native_child_with_parent_log_writer_preserves_usage_once() {
     .await;
     let usage: Vec<_> = accounting
         .log_records()
+        .await
         .into_iter()
         .filter(|record| matches!(record.event, EventKind::ModelCallUsage { .. }))
         .collect();
@@ -279,7 +280,7 @@ async fn relaunched_parent_mid_group_preserves_usage_without_replaying_charges()
         () = interrupted => {}
     }
     assert_projection(&accounting, 10, &[("a", format!("{id}.group.1.a"))]).await;
-    let original = accounting.records()[0].clone();
+    let original = accounting.records().await[0].clone();
     let child_id = format!("{id}.group.1.a");
     if let Some(
         supervisor::run_registry::StoppedRun::Published { model }
@@ -316,7 +317,7 @@ async fn relaunched_parent_mid_group_preserves_usage_without_replaying_charges()
         ],
     )
     .await;
-    let journal = accounting.records();
+    let journal = accounting.records().await;
     assert_eq!(journal[0].usage.request_id, original.usage.request_id);
     assert_ne!(journal[0].usage.request_id, journal[1].usage.request_id);
     run(&stage, &mut resumed).await.unwrap();

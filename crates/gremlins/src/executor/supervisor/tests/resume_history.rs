@@ -10,17 +10,20 @@ use crate::test_support::Sandbox;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Read;
 
 async fn log_text(id: &str) -> String {
     let view = GremlinView::from(id).await.unwrap();
-    let mut text = String::new();
-    view.open_log()
-        .await
-        .unwrap()
-        .unwrap()
-        .read_to_string(&mut text)
-        .unwrap();
+    let text = String::from_utf8(
+        view.open_log()
+            .await
+            .unwrap()
+            .unwrap()
+            .chunk(0..u64::MAX)
+            .await
+            .unwrap()
+            .bytes,
+    )
+    .unwrap();
     text
 }
 

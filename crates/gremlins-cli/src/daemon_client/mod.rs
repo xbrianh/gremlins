@@ -3,6 +3,7 @@ pub(crate) use launch_wait::launch_wait;
 mod line_follower;
 mod log_follow;
 pub use line_follower::LineFollower;
+pub(crate) use line_follower::RangeSource;
 pub use log_follow::{End, Format, LogFollow, Tick};
 pub(crate) mod chat;
 mod native_input;

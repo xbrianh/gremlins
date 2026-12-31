@@ -132,18 +132,17 @@ enum ScanScope {
 }
 
 /// Stream lifecycle candidates, batching all observed executions once.
-fn scan_watch_records(
+async fn scan_watch_records(
     run: &str,
-    blob: Option<impl std::io::Read + std::io::Seek>,
+    blob: Option<impl crate::daemon_client::RangeSource>,
     tree: &mut super::stage_tree::StageTree,
     scope: ScanScope,
 ) -> Result<(), String> {
     let Some(blob) = blob else {
         return Ok(());
     };
-    let mut result = Ok(());
-    tree.batch_executions(|tree| {
-        result = crate::daemon_client::LineFollower::scan(blob, |line| {
+    tree.batch_executions_async(async |tree| {
+        crate::daemon_client::LineFollower::scan(blob, |line| {
             let Ok(record) = gremlins::log_record::LogRecord::decode(&line) else {
                 return;
             };
@@ -170,10 +169,11 @@ fn scan_watch_records(
             }
             tree.observe_record(&record);
         })
+        .await
         .map(|_| ())
-        .map_err(|error| error.to_string());
-    });
-    result
+        .map_err(|error| error.to_string())
+    })
+    .await
 }
 
 /// Replay lifecycle records from the whole persisted log by streaming,
@@ -188,20 +188,11 @@ async fn watch_history(
     tree.load(definition);
     tree.set_tries(tries.as_ref());
     let run = view.id().to_string();
-    tokio::task::spawn_blocking(move || {
-        let _ = scan_watch_records(&run, blob, &mut tree, ScanScope::History);
-        WatchHistory {
-            tries,
-            statuses: tree.statuses(),
-        }
-    })
-    .await
-    .unwrap_or_else(|error| {
-        if error.is_panic() {
-            std::panic::resume_unwind(error.into_panic());
-        }
-        panic!("watch history scan failed: {error}")
-    })
+    let _ = scan_watch_records(&run, blob, &mut tree, ScanScope::History).await;
+    WatchHistory {
+        tries,
+        statuses: tree.statuses(),
+    }
 }
 
 /// Reconnect scans only the followed run's stage boundaries, never chat or Task history.
@@ -220,17 +211,8 @@ pub(super) fn fetch_watch_boundaries(
                 .await
                 .map_err(|error| error.to_string())?;
             let blob = view.open_log().await.map_err(|error| error.to_string())?;
-            tokio::task::spawn_blocking(move || {
-                scan_watch_records(&run, blob, &mut tree, ScanScope::Reconnect)?;
-                Ok(tree.boundary_history())
-            })
-            .await
-            .map_err(|error| {
-                if error.is_panic() {
-                    std::panic::resume_unwind(error.into_panic());
-                }
-                error.to_string()
-            })?
+            scan_watch_records(&run, blob, &mut tree, ScanScope::Reconnect).await?;
+            Ok(tree.boundary_history())
         })
         .await
         .and_then(|result| result);

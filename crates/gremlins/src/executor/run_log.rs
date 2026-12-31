@@ -88,15 +88,11 @@ impl RunLog {
 
 async fn open(store: &Arc<dyn StateStore>) -> Result<(Box<dyn StreamWriter>, bool), StateError> {
     let writer = store.as_ref().append_stream(RUN_LOG).await?;
-    let store = store.clone();
-    let tail = tokio::task::spawn_blocking(move || {
-        let len = store.as_ref().read_stream(RUN_LOG, 0..0)?.len;
-        store
-            .as_ref()
-            .read_stream(RUN_LOG, len.saturating_sub(1)..len)
-    })
-    .await
-    .map_err(|e| StateError::Other(e.to_string()))??;
+    let len = store.as_ref().read_stream(RUN_LOG, 0..0).await?.len;
+    let tail = store
+        .as_ref()
+        .read_stream(RUN_LOG, len.saturating_sub(1)..len)
+        .await?;
     Ok((writer, !tail.bytes.is_empty() && tail.bytes != b"\n"))
 }
 
@@ -106,10 +102,11 @@ struct DisplayBatch {
 }
 
 async fn visible_len(store: &Arc<dyn StateStore>) -> Result<u64, StateError> {
-    let store = store.clone();
-    tokio::task::spawn_blocking(move || store.as_ref().read_stream(RUN_LOG, 0..0).map(|c| c.len))
+    store
+        .as_ref()
+        .read_stream(RUN_LOG, 0..0)
         .await
-        .map_err(|e| StateError::Other(e.to_string()))?
+        .map(|c| c.len)
 }
 
 async fn write_display(
@@ -383,6 +380,7 @@ mod tests {
                 let bytes = store
                     .as_ref()
                     .read_stream(RUN_LOG, 0..u64::MAX)
+                    .await
                     .unwrap()
                     .bytes;
                 assert_eq!(
@@ -407,6 +405,7 @@ mod tests {
         let bytes = store
             .as_ref()
             .read_stream(RUN_LOG, 0..u64::MAX)
+            .await
             .unwrap()
             .bytes;
         assert_eq!(bytes.last(), Some(&b'\n'));
@@ -455,7 +454,11 @@ mod tests {
             ))
             .unwrap();
         let log = RunLog::start(store.clone(), "batch".into(), Some(subscription));
-        assert!(store.as_ref().read_stream(RUN_LOG, 0..u64::MAX).is_err());
+        assert!(store
+            .as_ref()
+            .read_stream(RUN_LOG, 0..u64::MAX)
+            .await
+            .is_err());
         let seed = encode_usage_line(&usage(0, 7)).unwrap().into_bytes();
         log.durable_append(seed.clone()).await.unwrap();
         let event =
@@ -484,6 +487,7 @@ mod tests {
         let bytes = store
             .as_ref()
             .read_stream(RUN_LOG, 0..u64::MAX)
+            .await
             .unwrap()
             .bytes;
         assert_eq!(bytes, [seed.as_slice(), event_line.as_bytes()].concat());
@@ -510,6 +514,7 @@ mod tests {
         let bytes = store
             .as_ref()
             .read_stream(RUN_LOG, 0..u64::MAX)
+            .await
             .unwrap()
             .bytes;
         assert_eq!(bytes, [tail, b"!\n".to_vec(), line].concat());

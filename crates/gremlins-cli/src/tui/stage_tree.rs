@@ -973,6 +973,20 @@ impl StageTree {
     pub(crate) fn batch_executions(&mut self, apply: impl FnOnce(&mut Self)) {
         let was_deferred = std::mem::replace(&mut self.defer_execution_rows, true);
         apply(self);
+        self.finish_execution_batch(was_deferred);
+    }
+
+    pub(crate) async fn batch_executions_async<T>(
+        &mut self,
+        apply: impl AsyncFnOnce(&mut Self) -> T,
+    ) -> T {
+        let was_deferred = std::mem::replace(&mut self.defer_execution_rows, true);
+        let result = apply(self).await;
+        self.finish_execution_batch(was_deferred);
+        result
+    }
+
+    fn finish_execution_batch(&mut self, was_deferred: bool) {
         if !was_deferred {
             self.close_finished_tasks();
         }
