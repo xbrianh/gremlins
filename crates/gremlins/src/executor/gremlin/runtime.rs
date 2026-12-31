@@ -10,7 +10,7 @@ impl Gremlin {
         resume_from: Option<&str>,
     ) -> Result<(), RunError> {
         self.ensure_run_log();
-        self.clear_stale_active_invocations();
+        self.clear_stale_active_invocations().await;
         crate::executor::accounting::journal::recover(self.state.clone()).await?;
         self.init_runtime(resume_from).await?;
         if resume_from.is_some() {
@@ -19,7 +19,7 @@ impl Gremlin {
                 .as_ref()
                 .ok_or_else(|| RunError::Message("missing planned start cursor".into()))?
                 .clone();
-            self.enter_cursor(&[], cursor)?;
+            self.enter_cursor(&[], cursor).await?;
         } else if let Some(cursor) = &self.resume_cursor {
             let name = cursor["name"]
                 .as_str()
@@ -60,7 +60,9 @@ impl Gremlin {
         if self.workdir.is_none() || resume_from.is_some() || self.resume_cursor.is_some() {
             return Ok(());
         }
-        let is_fork = !super::recorded_parent_id(self.state.as_ref())?.is_empty();
+        let is_fork = !super::recorded_parent_id(self.state.as_ref())
+            .await?
+            .is_empty();
         let bootstrap = self.bootstrap();
         let has_bootstrap = !bootstrap.cmds.is_empty()
             || (!is_fork
@@ -90,9 +92,9 @@ impl Gremlin {
     /// finding a half-built runtime it believes is finished.
     pub async fn init_runtime(&mut self, resume_from: Option<&str>) -> Result<(), RunError> {
         let state = if resume_from.is_some() {
-            super::history::read_planning_state(self.state.as_ref())?
+            super::history::read_planning_state(self.state.as_ref()).await?
         } else {
-            super::strict_checkpoint(self.state.as_ref())?
+            super::strict_checkpoint(self.state.as_ref()).await?
         };
         let (loop_iter, mut resume_cursor) = self.read_runtime_position(&state, resume_from)?;
         let register_inputs = resume_cursor.is_none();
@@ -112,7 +114,7 @@ impl Gremlin {
             return Ok(());
         }
 
-        let mut definition = self.load_runtime_definition(resume_cursor.as_ref())?;
+        let mut definition = self.load_runtime_definition(resume_cursor.as_ref()).await?;
         if let Some(path) = resume_from {
             let cursor = Self::plan_start_cursor(definition.stages(), &state, path).await?;
             definition
@@ -123,12 +125,13 @@ impl Gremlin {
                 .map_err(RunError::Message)?;
             resume_cursor = Some(cursor);
         }
-        let scripts = self.materialize_scripts()?;
+        let scripts = self.materialize_scripts().await?;
         let env = self
             .resolve_runtime_inputs(definition.as_ref(), register_inputs, scripts.path())
             .await?;
 
-        self.install_runtime(definition, loop_iter, resume_cursor, env)?;
+        self.install_runtime(definition, loop_iter, resume_cursor, env)
+            .await?;
         self.scripts = Some(scripts);
         Ok(())
     }

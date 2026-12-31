@@ -261,8 +261,11 @@ with the suffix from its planning snapshot.
 order. `gremlin/invocations.rs` owns the `active_invocations` checkpoint entries:
 registration, retirement and stale reset, all through `edit_checkpoint`.
 Registration never overwrites an occupied execution ID; retirement removes only
-its exact entry. Drop retires synchronously before publishing inactive,
-including on abort and unwind. Failures warn and never fail the stage.
+its exact entry. Drop synchronously enqueues retirement and its inactive-event
+callback; cleanup retires the entry before publishing inactive, including on abort
+and unwind. Direct-run cancellation starts a cleanup driver on the captured
+runtime after suspended stage guards enqueue; registered completion awaits its
+own cleanup barrier. Failures warn and never fail the stage.
 `clear_stale_active_invocations` runs before accounting recovery and fresh chat
 registration.
 

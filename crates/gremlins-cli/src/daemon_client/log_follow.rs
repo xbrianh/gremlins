@@ -292,14 +292,14 @@ impl HistoryProbe {
 }
 
 impl LogFollow {
-    pub fn start(
+    pub async fn start(
         id: &str,
         tail: Option<usize>,
         format: Format,
         filter: Option<&str>,
     ) -> Result<(Self, Vec<String>), String> {
         let filter = LogFilter::parse(id, filter)?;
-        let gremlin = Self::open_run(id)?;
+        let gremlin = Self::open_run(id).await?;
         let mut follow = Self {
             gremlin,
             follower: None,
@@ -311,14 +311,19 @@ impl LogFollow {
             watch: None,
             cancelled: Arc::default(),
         };
-        let lines = follow.open()?;
+        let blob = follow
+            .gremlin
+            .open_log()
+            .await
+            .map_err(|error| error.to_string())?;
+        let lines = follow.open(blob).await?;
         Ok((follow, lines))
     }
 
     /// Watch searches backward until it has enough formatted output rows.
     /// `enough` receives cached admitted JSON records in chronological order,
     /// on row/boundary progress, or geometric byte growth without row progress.
-    pub fn start_watch_cancellable(
+    pub async fn start_watch_cancellable(
         id: &str,
         height: usize,
         filter: Option<CorrId>,
@@ -328,7 +333,7 @@ impl LogFollow {
         cancelled: Arc<AtomicBool>,
     ) -> Result<(Self, Vec<String>), String> {
         let filter = LogFilter::typed(id, filter, exact_run)?;
-        let gremlin = Self::open_run(id)?;
+        let gremlin = Self::open_run(id).await?;
         let mut follow = Self {
             gremlin,
             follower: None,
@@ -340,7 +345,12 @@ impl LogFollow {
             watch: Some(enough),
             cancelled,
         };
-        let lines = follow.open()?;
+        let blob = follow
+            .gremlin
+            .open_log()
+            .await
+            .map_err(|error| error.to_string())?;
+        let lines = follow.open(blob).await?;
         Ok((follow, lines))
     }
 
@@ -355,20 +365,21 @@ impl LogFollow {
         );
     }
 
-    fn open_run(id: &str) -> Result<GremlinView, String> {
-        GremlinView::from(id).map_err(|error| error.to_string())
+    async fn open_run(id: &str) -> Result<GremlinView, String> {
+        GremlinView::from(id)
+            .await
+            .map_err(|error| error.to_string())
     }
 
-    fn open(&mut self) -> Result<Vec<String>, String> {
-        match self.gremlin.open_log() {
-            Ok(Some(blob)) if self.watch.is_some() => self.open_watch(blob),
-            Ok(Some(blob)) => self.open_tail(blob),
-            Ok(None) => Ok(Vec::new()),
-            Err(error) => Err(error.to_string()),
+    async fn open(&mut self, blob: Option<StreamReader>) -> Result<Vec<String>, String> {
+        match blob {
+            Some(blob) if self.watch.is_some() => self.open_watch(blob).await,
+            Some(blob) => self.open_tail(blob).await,
+            None => Ok(Vec::new()),
         }
     }
 
-    fn open_watch(&mut self, blob: StreamReader) -> Result<Vec<String>, String> {
+    async fn open_watch(&mut self, blob: StreamReader) -> Result<Vec<String>, String> {
         let height = self.tail.unwrap_or_default();
         let enough = self.watch.expect("Watch callback");
         let mut history = WatchHistory::new(height);
@@ -394,13 +405,14 @@ impl LogFollow {
                 changed && probe.ready(&history) && enough(&history.lines(), height)
             },
         )
+        .await
         .map_err(|error| error.to_string())?;
         let lines = history.lines();
         self.follower = Some(follower);
         Ok(lines)
     }
 
-    fn open_tail(&mut self, blob: StreamReader) -> Result<Vec<String>, String> {
+    async fn open_tail(&mut self, blob: StreamReader) -> Result<Vec<String>, String> {
         // Rendered tails cannot use raw-record counts: one record can
         // produce many lines or none. Scan once, retaining only the tail.
         let tail = self.tail;
@@ -417,49 +429,73 @@ impl LogFollow {
                 lines.push_back(line);
             });
         })
+        .await
         .map_err(|error| error.to_string())?;
         self.follower = Some(follower);
         Ok(lines.into_iter().collect())
     }
 
-    fn open_new(&mut self) -> Result<Vec<String>, String> {
-        let Some(blob) = self.gremlin.open_log().map_err(|error| error.to_string())? else {
+    async fn open_new(&mut self, blob: Option<StreamReader>) -> Result<Vec<String>, String> {
+        let Some(blob) = blob else {
             return Ok(Vec::new());
         };
         let mut lines = Vec::new();
-        let follower = if self.watch.is_some() {
-            LineFollower::watch_scan(
-                blob,
-                WATCH_RECORD_BUDGET,
-                || self.cancelled.load(Ordering::Relaxed),
-                |raw| self.emit(&raw, |line| lines.push(line)),
-            )
-            .map_err(|error| error.to_string())?
-        } else {
-            let mut follower = LineFollower::new(blob);
-            for raw in follower.read_new().map_err(|error| error.to_string())? {
-                self.emit(&raw, |line| lines.push(line));
-            }
-            follower
-        };
+        let cancelled = self.watch.as_ref().map(|_| self.cancelled.as_ref());
+        let follower = Self::initialize_reader(blob, cancelled, |raw| {
+            self.emit(&raw, |line| lines.push(line))
+        })
+        .await?;
         self.follower = Some(follower);
         Ok(lines)
     }
 
-    /// Called only on Watch's blocking worker when its log was initially absent.
-    pub fn retry_watch(self) -> Result<(Self, Vec<String>), String> {
-        self.retry_watch_with(Self::open_new)
+    async fn initialize_reader(
+        blob: StreamReader,
+        cancelled: Option<&AtomicBool>,
+        mut visit: impl FnMut(String),
+    ) -> Result<LineFollower<StreamReader>, String> {
+        if let Some(cancelled) = cancelled {
+            LineFollower::watch_scan(
+                blob,
+                WATCH_RECORD_BUDGET,
+                || cancelled.load(Ordering::Relaxed),
+                visit,
+            )
+            .await
+            .map_err(|error| error.to_string())
+        } else {
+            let mut follower = LineFollower::new(blob);
+            for raw in follower
+                .read_new()
+                .await
+                .map_err(|error| error.to_string())?
+            {
+                visit(raw);
+            }
+            Ok(follower)
+        }
     }
 
-    fn retry_watch_with(
+    /// Retry a Watch reader whose log was initially absent.
+    pub async fn retry_watch(self) -> Result<(Self, Vec<String>), String> {
+        self.retry_watch_with(Self::open_new).await
+    }
+
+    async fn retry_watch_with(
         mut self,
-        open: impl FnOnce(&mut Self) -> Result<Vec<String>, String>,
+        open: impl AsyncFnOnce(&mut Self, Option<StreamReader>) -> Result<Vec<String>, String>,
     ) -> Result<(Self, Vec<String>), String> {
         let done = self
             .gremlin
             .is_finished()
+            .await
             .map_err(|error| error.to_string())?;
-        let lines = open(&mut self)?;
+        let blob = self
+            .gremlin
+            .open_log()
+            .await
+            .map_err(|error| error.to_string())?;
+        let lines = open(&mut self, blob).await?;
         if !self.has_reader() && done {
             self.ended = true;
         }
@@ -478,11 +514,38 @@ impl LogFollow {
         self.gremlin.id().as_str()
     }
 
-    pub fn tick(&mut self) -> Tick {
+    async fn read_new(&mut self) -> Result<Vec<String>, String> {
+        let mut follower = self.follower.take();
+        let blob = if follower.is_none() {
+            self.gremlin
+                .open_log()
+                .await
+                .map_err(|error| error.to_string())?
+        } else {
+            None
+        };
+        let cancelled = self.watch.as_ref().map(|_| self.cancelled.clone());
+        let mut raw = Vec::new();
+        if let Some(reader) = &mut follower {
+            raw = reader.read_new().await.map_err(|error| error.to_string())?;
+        } else if let Some(blob) = blob {
+            follower = Some(
+                Self::initialize_reader(blob, cancelled.as_deref(), |line| raw.push(line)).await?,
+            );
+        }
+        self.follower = follower;
+        let mut lines = Vec::new();
+        for raw in raw {
+            self.emit(&raw, |line| lines.push(line));
+        }
+        Ok(lines)
+    }
+
+    pub async fn tick(&mut self) -> Tick {
         if self.ended {
             return Tick::default();
         }
-        let done = match self.gremlin.is_finished() {
+        let done = match self.gremlin.is_finished().await {
             Ok(done) => done,
             Err(error) => {
                 self.ended = true;
@@ -492,20 +555,7 @@ impl LogFollow {
                 };
             }
         };
-        let result = if let Some(follower) = &mut self.follower {
-            follower
-                .read_new()
-                .map(|lines| {
-                    let mut rendered = Vec::new();
-                    for line in lines {
-                        self.emit(&line, |line| rendered.push(line));
-                    }
-                    rendered
-                })
-                .map_err(|error| error.to_string())
-        } else {
-            self.open_new()
-        };
+        let result = self.read_new().await;
         let lines = match result {
             Ok(lines) => lines,
             Err(error) => {
@@ -518,7 +568,7 @@ impl LogFollow {
         };
         let end = if done {
             self.ended = true;
-            Some(match self.gremlin.exit_code() {
+            Some(match self.gremlin.exit_code().await {
                 Ok(code) => End::Finished(code),
                 Err(error) => End::Error(error.to_string()),
             })
@@ -812,65 +862,87 @@ mod tests {
             .remove(0)
     }
 
-    #[test]
-    fn multiline_stream_invalid_and_rendered_tail() {
-        in_sandbox("multiline_stream_invalid_and_rendered_tail", || {
+    #[tokio::test]
+    async fn multiline_stream_invalid_and_rendered_tail() {
+        in_sandbox("multiline_stream_invalid_and_rendered_tail", || async {
             let fixture = seed_replay_log("gr-render-test");
             let multiline = log("one\ntwo");
             let stream = record(EventKind::StreamChunk {
                 text: "hidden".into(),
             });
             fixture.write(format!("{multiline}\n{stream}\ninvalid\n").as_bytes());
-            let (_, all) = LogFollow::start("gr-render-test", None, Format::Text, None).unwrap();
+            let (_, all) = LogFollow::start("gr-render-test", None, Format::Text, None)
+                .await
+                .unwrap();
             assert_eq!(all, vec![text("one"), text("two")]);
             let (mut follow, initial) =
-                LogFollow::start("gr-render-test", Some(1), Format::Text, None).unwrap();
+                LogFollow::start("gr-render-test", Some(1), Format::Text, None)
+                    .await
+                    .unwrap();
             assert_eq!(initial, vec![text("two")]);
-            let (_, json) = LogFollow::start("gr-render-test", None, Format::Json, None).unwrap();
+            let (_, json) = LogFollow::start("gr-render-test", None, Format::Json, None)
+                .await
+                .unwrap();
             assert_eq!(json, vec![multiline, stream.clone()]);
             let (mut json_follow, json_tail) =
-                LogFollow::start("gr-render-test", Some(1), Format::Json, None).unwrap();
+                LogFollow::start("gr-render-test", Some(1), Format::Json, None)
+                    .await
+                    .unwrap();
             assert_eq!(json_tail, vec![stream]);
             let (mut zero_text, empty) =
-                LogFollow::start("gr-render-test", Some(0), Format::Text, None).unwrap();
+                LogFollow::start("gr-render-test", Some(0), Format::Text, None)
+                    .await
+                    .unwrap();
             assert!(empty.is_empty());
             let (mut zero_json, empty) =
-                LogFollow::start("gr-render-test", Some(0), Format::Json, None).unwrap();
+                LogFollow::start("gr-render-test", Some(0), Format::Json, None)
+                    .await
+                    .unwrap();
             assert!(empty.is_empty());
             let mut writer = fixture.append_existing();
             let next = log("three\nfour");
             writeln!(writer, "{next}").unwrap();
-            assert_eq!(zero_json.tick().lines, vec![next]);
-            assert_eq!(zero_text.tick().lines, vec![text("three"), text("four")]);
-            assert_eq!(follow.tick().lines, vec![text("three"), text("four")]);
-            let appended = json_follow.tick().lines;
+            assert_eq!(zero_json.tick().await.lines, vec![next]);
+            assert_eq!(
+                zero_text.tick().await.lines,
+                vec![text("three"), text("four")]
+            );
+            assert_eq!(follow.tick().await.lines, vec![text("three"), text("four")]);
+            let appended = json_follow.tick().await.lines;
             assert_eq!(appended.len(), 1);
             assert!(LogRecord::decode(&appended[0]).is_ok());
-        });
+        })
+        .await;
     }
 
-    #[test]
-    fn large_multiline_record_keeps_only_rendered_tail() {
-        in_sandbox("large_multiline_record_keeps_only_rendered_tail", || {
-            let fixture = seed_replay_log("gr-large-tail");
-            let body = (0..10_000)
-                .map(|index| index.to_string())
-                .collect::<Vec<_>>()
-                .join("\n");
-            let hidden = record(EventKind::StreamChunk {
-                text: "hidden".into(),
-            });
-            fixture.write(format!("{}\n{hidden}\ninvalid\n", log(&body)).as_bytes());
-            let (mut follow, initial) =
-                LogFollow::start("gr-large-tail", Some(2), Format::Text, None).unwrap();
-            assert_eq!(initial, vec![text("9998"), text("9999")]);
-            assert!(follow.tick().lines.is_empty());
-        });
+    #[tokio::test]
+    async fn large_multiline_record_keeps_only_rendered_tail() {
+        in_sandbox(
+            "large_multiline_record_keeps_only_rendered_tail",
+            || async {
+                let fixture = seed_replay_log("gr-large-tail");
+                let body = (0..10_000)
+                    .map(|index| index.to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let hidden = record(EventKind::StreamChunk {
+                    text: "hidden".into(),
+                });
+                fixture.write(format!("{}\n{hidden}\ninvalid\n", log(&body)).as_bytes());
+                let (mut follow, initial) =
+                    LogFollow::start("gr-large-tail", Some(2), Format::Text, None)
+                        .await
+                        .unwrap();
+                assert_eq!(initial, vec![text("9998"), text("9999")]);
+                assert!(follow.tick().await.lines.is_empty());
+            },
+        )
+        .await;
     }
 
     // The library's env/sandbox helpers are cfg(test)-private, so isolate its
     // process-global state-root cache in a child test process.
-    fn in_sandbox(name: &str, test: impl FnOnce()) {
+    async fn in_sandbox<F: std::future::Future<Output = ()>>(name: &str, test: impl FnOnce() -> F) {
         const CHILD: &str = "GREMLINS_LOG_FOLLOW_TEST_CHILD";
         if std::env::var_os(CHILD).is_none() {
             let sandbox = tempfile::tempdir().unwrap();
@@ -893,20 +965,23 @@ mod tests {
             );
             return;
         }
-        test();
+        test().await;
         fs::write(std::env::var_os(CHILD).unwrap(), b"completed").unwrap();
     }
 
-    #[test]
-    fn follows_absent_log_through_appends_and_finished_exit_code() {
+    #[tokio::test]
+    async fn follows_absent_log_through_appends_and_finished_exit_code() {
         in_sandbox(
             "follows_absent_log_through_appends_and_finished_exit_code",
             follows_run,
-        );
+        )
+        .await;
     }
 
-    fn follows_run() {
-        assert!(LogFollow::start("gr-missing", None, Format::Text, None).is_err());
+    async fn follows_run() {
+        assert!(LogFollow::start("gr-missing", None, Format::Text, None)
+            .await
+            .is_err());
         let root = std::path::PathBuf::from(std::env::var_os("GREMLINS_SANDBOX_ROOT").unwrap());
         fs::create_dir_all(root.join("config")).unwrap();
         fs::write(root.join("config/settings.yaml"), "model: openai/gpt-4\n").unwrap();
@@ -923,14 +998,17 @@ mod tests {
             &GremlinConfig::default(),
             std::sync::Arc::new(gremlins::config::Config::default()),
         )
+        .await
         .unwrap();
         let id = gremlin.id().to_string();
         let fixture = capture_run_replay_log(&gremlin);
-        let (mut follow, initial) = LogFollow::start(&id, Some(1), Format::Text, None).unwrap();
+        let (mut follow, initial) = LogFollow::start(&id, Some(1), Format::Text, None)
+            .await
+            .unwrap();
         assert!(initial.is_empty());
         assert_eq!(follow.id(), id);
         assert_eq!(
-            follow.tick(),
+            follow.tick().await,
             Tick::default(),
             "missing log retries without errors"
         );
@@ -938,22 +1016,21 @@ mod tests {
         let first = format!("{}\n", log("one\ntwo"));
         write!(writer, "{first}").unwrap();
         assert_eq!(
-            follow.tick(),
+            follow.tick().await,
             Tick {
                 lines: vec![text("one"), text("two")],
                 end: None
             }
         );
-        assert_eq!(follow.tick(), Tick::default());
+        assert_eq!(follow.tick().await, Tick::default());
         let last = log("last");
         writeln!(writer, "{last}").unwrap();
         drop(writer);
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let result = runtime.block_on(gremlin.run(None)).into_outcome();
+        let result = gremlin.run(None).await.into_outcome();
         assert!(result.is_err());
-        let view = GremlinView::from(&id).unwrap();
+        let view = GremlinView::from(&id).await.unwrap();
         assert!(
-            view.is_finished().unwrap(),
+            view.is_finished().await.unwrap(),
             "run did not finish: {result:?}"
         );
         // Exec failures finish the run with code 1 and may append diagnostics.
@@ -961,7 +1038,7 @@ mod tests {
         let remaining = log.strip_prefix(&first).unwrap();
         assert!(remaining.starts_with(&last));
         assert_eq!(
-            follow.tick(),
+            follow.tick().await,
             Tick {
                 lines: render(
                     remaining.lines().map(str::to_owned).collect(),
@@ -972,8 +1049,14 @@ mod tests {
                 end: Some(End::Finished(Some(1)))
             }
         );
-        assert_eq!(follow.tick(), Tick::default(), "completed follow must stop");
-        let (mut finished, initial) = LogFollow::start(&id, None, Format::Text, None).unwrap();
+        assert_eq!(
+            follow.tick().await,
+            Tick::default(),
+            "completed follow must stop"
+        );
+        let (mut finished, initial) = LogFollow::start(&id, None, Format::Text, None)
+            .await
+            .unwrap();
         assert_eq!(
             initial,
             render(
@@ -984,13 +1067,13 @@ mod tests {
             )
         );
         assert_eq!(
-            finished.tick(),
+            finished.tick().await,
             Tick {
                 lines: vec![],
                 end: Some(End::Finished(Some(1)))
             }
         );
-        assert_eq!(finished.tick(), Tick::default());
+        assert_eq!(finished.tick().await, Tick::default());
     }
 
     #[test]
@@ -1073,9 +1156,9 @@ mod tests {
         lines
     }
 
-    #[test]
-    fn correlation_filters_initial_tail_and_ticks() {
-        in_sandbox("correlation_filters_initial_tail_and_ticks", || {
+    #[tokio::test]
+    async fn correlation_filters_initial_tail_and_ticks() {
+        in_sandbox("correlation_filters_initial_tail_and_ticks", || async {
             let fixture = seed_replay_log("P");
             let records = [
                 correlated_log("P", "a", "parent a"),
@@ -1091,22 +1174,29 @@ mod tests {
                     format,
                     "P",
                 );
-                let (mut all, initial) = LogFollow::start("P", None, format, Some("s:a")).unwrap();
+                let (mut all, initial) = LogFollow::start("P", None, format, Some("s:a"))
+                    .await
+                    .unwrap();
                 assert_eq!(initial, expected, "stage subtree filter: {format:?}");
-                let (mut tail, initial) =
-                    LogFollow::start("P", Some(1), format, Some("s:a")).unwrap();
+                let (mut tail, initial) = LogFollow::start("P", Some(1), format, Some("s:a"))
+                    .await
+                    .unwrap();
                 assert_eq!(initial, vec![expected.last().unwrap().clone()]);
-                let (_, child) = LogFollow::start("P", None, format, Some("r:P.g.1.C")).unwrap();
+                let (_, child) = LogFollow::start("P", None, format, Some("r:P.g.1.C"))
+                    .await
+                    .unwrap();
                 assert_eq!(child, rendered_records(&records[3..], format, "P"));
 
                 let invalid = "not-a-correlation-filter";
                 let error = LogFollow::start("P", None, format, Some(invalid))
+                    .await
                     .err()
                     .expect("invalid filter must fail");
                 assert!(error.contains("invalid correlation filter"), "{error}");
                 assert!(error.contains(invalid), "{error}");
                 for outside in ["r:Q", "r:Pother"] {
                     let error = LogFollow::start("P", None, format, Some(outside))
+                        .await
                         .err()
                         .expect("outside run must fail");
                     assert!(error.contains(outside), "{error}");
@@ -1115,27 +1205,28 @@ mod tests {
 
                 let mut writer = fixture.append_existing();
                 writeln!(writer, "{}", correlated_log("P", "another", "ignored")).unwrap();
-                assert_eq!(all.tick(), Tick::default());
-                assert_eq!(tail.tick(), Tick::default());
+                assert_eq!(all.tick().await, Tick::default());
+                assert_eq!(tail.tick().await, Tick::default());
                 let appended = correlated_log("P.g.1.C", "a", "new first\nnew last");
                 writeln!(writer, "{appended}").unwrap();
                 let expected = rendered_records(&[appended], format, "P");
                 for follow in [&mut all, &mut tail] {
                     assert_eq!(
-                        follow.tick(),
+                        follow.tick().await,
                         Tick {
                             lines: expected.clone(),
                             end: None
                         }
                     );
-                    assert_eq!(follow.tick(), Tick::default());
+                    assert_eq!(follow.tick().await, Tick::default());
                 }
             }
-        });
+        })
+        .await;
     }
 
-    #[test]
-    fn watch_admits_once_and_probes_source_blocks() {
+    #[tokio::test]
+    async fn watch_admits_once_and_probes_source_blocks() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static ADMISSIONS: AtomicUsize = AtomicUsize::new(0);
         static REPLAYED: AtomicUsize = AtomicUsize::new(0);
@@ -1149,7 +1240,7 @@ mod tests {
             REPLAYED.fetch_add(records.len(), Ordering::SeqCst);
             false
         }
-        in_sandbox("watch_admits_once_and_probes_source_blocks", || {
+        in_sandbox("watch_admits_once_and_probes_source_blocks", || async {
             ADMISSIONS.store(0, Ordering::SeqCst);
             REPLAYED.store(0, Ordering::SeqCst);
             PROBES.store(0, Ordering::SeqCst);
@@ -1167,26 +1258,28 @@ mod tests {
                 enough,
                 Arc::default(),
             )
+            .await
             .unwrap();
             assert_eq!(initial, rendered_records(&records, Format::Json, "P"));
             assert_eq!(ADMISSIONS.load(Ordering::SeqCst), records.len());
             let probes = PROBES.load(Ordering::SeqCst);
             assert!(probes > 0 && probes < 32);
             assert!(REPLAYED.load(Ordering::SeqCst) <= records.len() * probes);
-            assert_eq!(follow.tick(), Tick::default());
+            assert_eq!(follow.tick().await, Tick::default());
             assert_eq!(ADMISSIONS.load(Ordering::SeqCst), records.len());
-        });
+        })
+        .await;
     }
 
-    #[test]
-    fn watch_blank_exec_history_probes_geometrically() {
+    #[tokio::test]
+    async fn watch_blank_exec_history_probes_geometrically() {
         use std::sync::atomic::AtomicUsize;
         static REPLAYED: AtomicUsize = AtomicUsize::new(0);
         fn enough(records: &[String], _: usize) -> bool {
             REPLAYED.fetch_add(records.len(), Ordering::SeqCst);
             false
         }
-        in_sandbox("watch_blank_exec_history_probes_geometrically", || {
+        in_sandbox("watch_blank_exec_history_probes_geometrically", || async {
             let fixture = seed_replay_log("P");
             let record = serde_json::json!({
                 "ts": 1, "seq": 1, "corr_id": "r:P:s:a:x:one",
@@ -1203,16 +1296,16 @@ mod tests {
                 admit_all,
                 enough,
                 Arc::default(),
-            )
+            ).await
             .unwrap();
             assert_eq!(initial.len(), count);
             assert!(REPLAYED.load(Ordering::SeqCst) < count * 4);
-        });
+        }).await;
     }
 
-    #[test]
-    fn watch_retry_completion_race_reads_final_output() {
-        in_sandbox("watch_retry_completion_race_reads_final_output", || {
+    #[tokio::test]
+    async fn watch_retry_completion_race_reads_final_output() {
+        in_sandbox("watch_retry_completion_race_reads_final_output", || async {
             let fixture = seed_replay_log("P");
             let (follow, _) = LogFollow::start_watch_cancellable(
                 "P",
@@ -1223,31 +1316,35 @@ mod tests {
                 |_, _| false,
                 Arc::default(),
             )
+            .await
             .unwrap();
             let record = correlated_log("P", "a", "final output");
+            let final_record = record.clone();
             let (follow, lines) = follow
-                .retry_watch_with(|follow| {
-                    let opened = follow.open_new();
-                    fixture.write(format!("{record}\n").as_bytes());
+                .retry_watch_with(async move |follow, blob| {
+                    let opened = follow.open_new(blob).await;
+                    fixture.write(format!("{final_record}\n").as_bytes());
                     fixture.finish();
                     opened
                 })
+                .await
                 .unwrap();
             assert!(lines.is_empty());
             assert!(!follow.has_reader());
             assert!(!follow.is_ended());
-            let (mut follow, lines) = follow.retry_watch().unwrap();
+            let (mut follow, lines) = follow.retry_watch().await.unwrap();
             assert_eq!(lines, vec![record]);
             assert!(follow.has_reader());
-            let tick = follow.tick();
+            let tick = follow.tick().await;
             assert!(tick.lines.is_empty());
             assert!(matches!(tick.end, Some(End::Finished(_))));
-        });
+        })
+        .await;
     }
 
-    #[test]
-    fn watch_zero_height_retains_long_partial() {
-        in_sandbox("watch_zero_height_retains_long_partial", || {
+    #[tokio::test]
+    async fn watch_zero_height_retains_long_partial() {
+        in_sandbox("watch_zero_height_retains_long_partial", || async {
             let fixture = seed_replay_log("P");
             let record = correlated_log("P", "a", &"x".repeat(20_000));
             fixture.write(record.as_bytes());
@@ -1260,41 +1357,49 @@ mod tests {
                 |_, _| true,
                 Arc::default(),
             )
+            .await
             .unwrap();
             assert!(initial.is_empty());
             let mut writer = fixture.append_existing();
             writeln!(writer).unwrap();
             assert_eq!(
-                follow.tick().lines,
+                follow.tick().await.lines,
                 rendered_records(&[record], Format::Json, "P")
             );
-            assert_eq!(follow.tick(), Tick::default());
-        });
+            assert_eq!(follow.tick().await, Tick::default());
+        })
+        .await;
     }
 
-    #[test]
-    fn deletion_before_first_record_ends_follow_once() {
-        in_sandbox("deletion_before_first_record_ends_follow_once", || {
+    #[tokio::test]
+    async fn deletion_before_first_record_ends_follow_once() {
+        in_sandbox("deletion_before_first_record_ends_follow_once", || async {
             let (_fixture, cleanup) = seed_deleted_replay();
-            let (mut follow, _) = LogFollow::start("gr-deleted", None, Format::Text, None).unwrap();
-            assert_eq!(follow.tick(), Tick::default());
+            let (mut follow, _) = LogFollow::start("gr-deleted", None, Format::Text, None)
+                .await
+                .unwrap();
+            assert_eq!(follow.tick().await, Tick::default());
             cleanup.remove();
-            assert!(matches!(follow.tick().end, Some(End::Error(_))));
-            assert_eq!(follow.tick(), Tick::default());
-        });
+            assert!(matches!(follow.tick().await.end, Some(End::Error(_))));
+            assert_eq!(follow.tick().await, Tick::default());
+        })
+        .await;
     }
 
-    #[test]
-    fn read_error_ends_follow_once() {
-        in_sandbox("read_error_ends_follow_once", || {
+    #[tokio::test]
+    async fn read_error_ends_follow_once() {
+        in_sandbox("read_error_ends_follow_once", || async {
             let fixture = seed_replay_log("gr-follow-error");
             let (mut failed, _) =
-                LogFollow::start("gr-follow-error", Some(200), Format::Text, None).unwrap();
+                LogFollow::start("gr-follow-error", Some(200), Format::Text, None)
+                    .await
+                    .unwrap();
             fixture.obstruct();
-            let errors = failed.tick();
+            let errors = failed.tick().await;
             assert!(errors.lines.is_empty());
             assert!(matches!(errors.end, Some(End::Error(_))));
-            assert_eq!(failed.tick(), Tick::default());
-        });
+            assert_eq!(failed.tick().await, Tick::default());
+        })
+        .await;
     }
 }

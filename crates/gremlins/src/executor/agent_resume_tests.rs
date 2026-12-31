@@ -90,9 +90,14 @@ async fn interrupted_pipeline_resume(save: bool, scoped: bool, stale: bool) {
         .prompt("Review the same cobalt lighthouse input")
         .build()
         .unwrap();
-    let (_sandbox, mut gremlin) = GremlinBuilder::new([stage.clone()]).model(&spec).build();
+    let (_sandbox, mut gremlin) = GremlinBuilder::new([stage.clone()])
+        .model(&spec)
+        .build()
+        .await;
     let node = StaticDefinition::stub().convert_stage(stage.clone());
-    gremlin.arrange_agent_attempt_cursor("review-old", "1~outer~2~inner~3", stage_path);
+    gremlin
+        .arrange_agent_attempt_cursor("review-old", "1~outer~2~inner~3", stage_path)
+        .await;
     if stale {
         gremlin
             .arrange_agent_conversation(
@@ -103,7 +108,8 @@ async fn interrupted_pipeline_resume(save: bool, scoped: bool, stale: bool) {
             .await;
     }
     gremlin.cancel_token = Some(crate::clients::cancel::CancelToken::new());
-    let invocation = StageInvocation::enter(gremlin.id().as_str(), "outer/inner/check", "agent");
+    let invocation =
+        StageInvocation::enter(gremlin.id().as_str(), "outer/inner/check", "agent").await;
     let result = run_agent(&node, &mut gremlin, &invocation).await;
     if save {
         assert!(matches!(result, Err(RunError::Cancelled)), "{result:?}");
@@ -114,7 +120,8 @@ async fn interrupted_pipeline_resume(save: bool, scoped: bool, stale: bool) {
     gremlin.retire_fixture().await;
     let mut reopened = GremlinBuilder::new([stage])
         .model(&spec)
-        .reconstruct(&gremlin, gremlin.project_root.clone());
+        .reconstruct(&gremlin, gremlin.project_root.clone())
+        .await;
     reopened.runtime_config = gremlin.runtime_config.clone();
     reopened.loop_iter = gremlin.loop_iter.clone();
     gremlin = reopened;
@@ -148,9 +155,11 @@ async fn interrupted_pipeline_resume(save: bool, scoped: bool, stale: bool) {
         ("1~outer~3~inner~3", "outer/inner/check"),
         ("1~outer~2~inner~3", "different/inner/check"),
     ] {
-        gremlin.arrange_agent_attempt_cursor("review-new", scope, if scoped { path } else { "" });
+        gremlin
+            .arrange_agent_attempt_cursor("review-new", scope, if scoped { path } else { "" })
+            .await;
         let invocation =
-            StageInvocation::enter(gremlin.id().as_str(), "outer/inner/check", "agent");
+            StageInvocation::enter(gremlin.id().as_str(), "outer/inner/check", "agent").await;
         let error = run_agent(&node, &mut gremlin, &invocation)
             .await
             .unwrap_err();

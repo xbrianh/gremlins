@@ -40,7 +40,7 @@ impl Gremlin {
         {
             return Ok(client.into());
         }
-        let framework_subs = self.framework_subs(&agent.name)?;
+        let framework_subs = self.framework_subs(&agent.name).await?;
         let loop_iter = self.loop_iter.clone();
         let (prepared, checkout) = self
             .prepare_agent_primitive(agent, &framework_subs, &loop_iter)

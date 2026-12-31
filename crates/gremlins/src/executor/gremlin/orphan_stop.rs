@@ -15,8 +15,8 @@ pub(in crate::executor) enum PersistedStop {
 }
 
 impl Gremlin {
-    pub(in crate::executor) fn stop_orphan(id: &str) -> PersistedStop {
-        let store = match super::discovery::optional(id) {
+    pub(in crate::executor) async fn stop_orphan(id: &str) -> PersistedStop {
+        let store = match super::discovery::optional(id).await {
             Ok(Some(store)) => store,
             Ok(None) => return PersistedStop::Unknown,
             Err(error) => return PersistedStop::UpdateFailed(error.to_string()),
@@ -34,6 +34,7 @@ impl Gremlin {
             checkpoint.insert("ended_at".into(), json!(crate::core::clock::now_stamp()));
             Ok::<_, StateError>(Change::Write(PersistedStop::MarkedStopped))
         })
+        .await
         .unwrap_or_else(|error| PersistedStop::UpdateFailed(error.to_string()))
     }
 }

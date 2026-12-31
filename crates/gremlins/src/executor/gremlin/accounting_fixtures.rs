@@ -5,9 +5,10 @@ use crate::executor::accounting::UsageRecord;
 use crate::executor::state::contracts::StateStore;
 use serde_json::Value;
 
-fn checkpoint_token_usage(store: &dyn StateStore) -> serde_json::Map<String, Value> {
+async fn checkpoint_token_usage(store: &dyn StateStore) -> serde_json::Map<String, Value> {
     let mut checkpoint = store
         .read_checkpoint()
+        .await
         .expect("read accounting checkpoint")
         .decode_object()
         .expect("decode accounting checkpoint");
@@ -18,12 +19,12 @@ fn checkpoint_token_usage(store: &dyn StateStore) -> serde_json::Map<String, Val
 }
 
 impl Gremlin {
-    pub(in crate::executor) fn assert_persisted_tokens(
+    pub(in crate::executor) async fn assert_persisted_tokens(
         &self,
         prompt_tokens: u64,
         completion_tokens: u64,
     ) {
-        let usage = checkpoint_token_usage(self.state.as_ref());
+        let usage = checkpoint_token_usage(self.state.as_ref()).await;
         let prompt = usage
             .get("prompt_tokens")
             .expect("accounting checkpoint must contain prompt tokens");
@@ -42,14 +43,19 @@ impl Gremlin {
         );
     }
 
-    pub(in crate::executor) fn bind_prompt_tokens_assertion(&self) -> impl FnOnce(u64) + 'static {
+    pub(in crate::executor) fn bind_prompt_tokens_assertion(
+        &self,
+    ) -> impl FnOnce(u64) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + 'static
+    {
         let store = self.state.clone();
         move |expected| {
-            let usage = checkpoint_token_usage(store.as_ref());
-            let actual = usage
-                .get("prompt_tokens")
-                .expect("accounting checkpoint must contain prompt tokens");
-            assert_eq!(actual, &Value::from(expected), "persisted prompt tokens");
+            Box::pin(async move {
+                let usage = checkpoint_token_usage(store.as_ref()).await;
+                let actual = usage
+                    .get("prompt_tokens")
+                    .expect("accounting checkpoint must contain prompt tokens");
+                assert_eq!(actual, &Value::from(expected), "persisted prompt tokens");
+            })
         }
     }
 
@@ -67,7 +73,12 @@ impl Gremlin {
         self.flush_accounting().await.unwrap();
     }
 
-    pub(in crate::executor) fn initialize_parallel_accounting_snapshot(&self, snapshot: &Value) {
-        super::snapshot::save(self.state.as_ref(), &serde_json::to_vec(snapshot).unwrap()).unwrap();
+    pub(in crate::executor) async fn initialize_parallel_accounting_snapshot(
+        &self,
+        snapshot: &Value,
+    ) {
+        super::snapshot::save(self.state.as_ref(), &serde_json::to_vec(snapshot).unwrap())
+            .await
+            .unwrap();
     }
 }

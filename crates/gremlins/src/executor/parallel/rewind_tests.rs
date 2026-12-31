@@ -44,7 +44,7 @@ async fn nested_seeds_skip_prefixes_and_done_branches_but_rerun_fresh_siblings()
         .unwrap();
     let branch = SequenceBuilder::new("branch").stage(inner).build().unwrap();
     let program = ParallelBuilder::new("outer").stage(branch).build().unwrap();
-    let (_sandbox, mut parent) = GremlinBuilder::new([program]).build();
+    let (_sandbox, mut parent) = GremlinBuilder::new([program]).build().await;
     let stage = parent.next_stage().await.unwrap();
     let mut frame = cursor_frame(&stage);
     frame["branches"] = json!({"branch":{"name":"branch", "type":"branch", "done":false,
@@ -60,13 +60,13 @@ async fn nested_seeds_skip_prefixes_and_done_branches_but_rerun_fresh_siblings()
                 }}}
         }
     }}}}});
-    parent.enter_cursor(&[], frame).unwrap();
+    parent.enter_cursor(&[], frame).await.unwrap();
     run_parallel(&stage, &mut parent, "", &[]).await.unwrap();
 }
 
 #[tokio::test]
 async fn nonhistorical_rewind_retains_only_selected_binary_artifact() {
-    let (_sandbox, parent) = GremlinBuilder::new([exec("target", "true")]).build();
+    let (_sandbox, parent) = GremlinBuilder::new([exec("target", "true")]).build().await;
     let child_id = format!("{}.new", parent.id());
     let registry = parent.runtime_config.registry.as_ref().unwrap();
     let lock = registry.lock_inactive(&child_id).await.unwrap();
@@ -94,7 +94,10 @@ async fn nonhistorical_rewind_retains_only_selected_binary_artifact() {
         },
     });
     let seed = RewindSeed::parse(Some(&frame), "target").unwrap().unwrap();
-    child.admit_fresh_child("outer/group", Some(&seed)).unwrap();
+    child
+        .admit_fresh_child("outer/group", Some(&seed))
+        .await
+        .unwrap();
     let child = child
         .prepare_rewind_child(seed)
         .await
@@ -103,7 +106,11 @@ async fn nonhistorical_rewind_retains_only_selected_binary_artifact() {
     child.assert_registered_inputs(&[keep]).await;
     child.assert_rewind_binary_checkout_retained().await;
     assert_eq!(
-        GremlinView::from(&child_id).unwrap().status_view().stage,
+        GremlinView::from(&child_id)
+            .await
+            .unwrap()
+            .status_view()
+            .stage,
         "target"
     );
     drop(child);
@@ -112,7 +119,7 @@ async fn nonhistorical_rewind_retains_only_selected_binary_artifact() {
 
 #[tokio::test]
 async fn retains_only_selected_source_artifacts_without_mutating_source() {
-    let (_sandbox, parent) = GremlinBuilder::new([exec("target", "true")]).build();
+    let (_sandbox, parent) = GremlinBuilder::new([exec("target", "true")]).build().await;
     let registry = parent.runtime_config.registry.as_ref().unwrap();
     let source_id = format!("{}.old", parent.id());
     let source_lock = registry.lock_inactive(&source_id).await.unwrap();
@@ -143,7 +150,7 @@ async fn retains_only_selected_source_artifacts_without_mutating_source() {
         )
         .await
         .unwrap();
-    let child_attempt = Attempt::select(&child_id);
+    let child_attempt = Attempt::select(&child_id).await;
     let mut definition = child.clone_definition();
     let stage = definition.next_stage().await.unwrap();
     let seeded_cursor = cursor_frame(&stage);
@@ -160,25 +167,32 @@ async fn retains_only_selected_source_artifacts_without_mutating_source() {
         },
     });
     let seed = RewindSeed::parse(Some(&frame), "target").unwrap().unwrap();
-    let (_, assert_admitted) = child.assert_rewind_admission_checkpoint();
-    child.admit_fresh_child("outer/group", Some(&seed)).unwrap();
-    assert_admitted(&child);
+    let (_, assert_admitted) = child.assert_rewind_admission_checkpoint().await;
+    child
+        .admit_fresh_child("outer/group", Some(&seed))
+        .await
+        .unwrap();
+    assert_admitted(&child).await;
     let child = child
         .prepare_rewind_child(seed)
         .await
         .unwrap_or_else(|(_, error)| panic!("{error}"));
-    assert_ne!(Attempt::select(&child_id), child_attempt);
+    assert_ne!(Attempt::select(&child_id).await, child_attempt);
     child.assert_registered_inputs(&[inline, keep]).await;
     child
         .assert_rewind_inline_successor_retained(&child_id)
         .await;
     child.assert_artifact_text(keep, "source").await;
     assert_eq!(
-        GremlinView::from(&child_id).unwrap().status_view().stage,
+        GremlinView::from(&child_id)
+            .await
+            .unwrap()
+            .status_view()
+            .stage,
         "target"
     );
     child.mutate_selected_rewind_child().await;
-    let selected = GremlinView::from(&child_id).unwrap();
+    let selected = GremlinView::from(&child_id).await.unwrap();
     assert_eq!(selected.content(keep, None).await.unwrap(), "changed");
     source.assert_artifact_text(keep, "source").await;
     drop(child);
@@ -198,13 +212,16 @@ async fn cancelled_preparation_excludes_child_until_physical_copy_finishes() {
             .stage(exec(branch_name, "exit 93"))
             .build()
             .unwrap();
-        let (_sandbox, mut parent) = GremlinBuilder::new([program]).random_id().build();
+        let (_sandbox, mut parent) = GremlinBuilder::new([program]).random_id().build().await;
         parent.arrange_nonhistorical_binary_rewind().await;
         let stage = parent.next_stage().await.unwrap();
         let ExecutorStage::Parallel { children, .. } = &stage else {
             unreachable!()
         };
-        parent.enter_cursor(&[], cursor_frame(&stage)).unwrap();
+        parent
+            .enter_cursor(&[], cursor_frame(&stage))
+            .await
+            .unwrap();
         let seed = if retained {
             let mut definition = children[0].clone_box();
             let target = definition.next_stage().await.unwrap();

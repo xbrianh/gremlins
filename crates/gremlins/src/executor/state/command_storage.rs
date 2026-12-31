@@ -20,8 +20,12 @@ impl ToolStreams {
         self.store.append_stream(&tool_stream_name(id)).await
     }
 
-    pub(crate) fn read(&self, id: &[u8; 16], range: Range<u64>) -> Result<StreamChunk, StateError> {
-        self.store.read_stream(&tool_stream_name(id), range)
+    pub(crate) async fn read(
+        &self,
+        id: &[u8; 16],
+        range: Range<u64>,
+    ) -> Result<StreamChunk, StateError> {
+        self.store.read_stream(&tool_stream_name(id), range).await
     }
 }
 
@@ -61,10 +65,11 @@ impl ProcessStreamFixture {
         self.store.append_stream("stream.log").await
     }
 
-    pub(crate) fn text(&self) -> String {
+    pub(crate) async fn text(&self) -> String {
         String::from_utf8(
             self.store
                 .read_stream("stream.log", 0..u64::MAX)
+                .await
                 .expect("read visible stream bytes")
                 .bytes,
         )

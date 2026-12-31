@@ -43,7 +43,7 @@ async fn arrivals_during_disk_read_preserve_raw_boundary_and_same_key_payloads()
     use gremlins::{executor::gremlin::GremlinView, log_record::LogRecord};
 
     let (run, cleanup) = gremlins::store_test_support::reserve_replay_arrival();
-    let gremlin = GremlinView::from(run.as_str()).unwrap();
+    let gremlin = GremlinView::from(run.as_str()).await.unwrap();
     let record = |seq| json!({"seq":seq,"ts":seq,"corr_id":format!("r:{run}"),"event":{"type":"log_line","level":"info","line":"disk"}});
     let history = vec![record(1), record(2)];
     let mut boundary = record(3);

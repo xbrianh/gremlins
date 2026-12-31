@@ -1,4 +1,4 @@
-use std::io::{BufRead, BufReader};
+use std::io;
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
@@ -6,10 +6,68 @@ use async_trait::async_trait;
 use crate::clients::tools::command_streams::{CommandSnapshot, CommandStreams};
 use crate::clients::tools::registry::{push_u64_arg, str_detail, ToolHandler};
 use crate::clients::tools::runtime::{AgentLoopRuntime, ToolOutcome, ToolResult};
-use crate::clients::tools::util::{blocking_result, parse_args, req_str, truncate_to_bytes};
+use crate::clients::tools::util::{parse_args, req_str, truncate_to_bytes};
 use crate::core::paths::{enforce, io_enforce, resolve};
 use crate::landscape::count_tokens;
 use crate::tool_catalog::TOOL_SPECS;
+
+enum OutputReader {
+    Command(CommandSnapshot),
+    File(Option<std::io::BufReader<std::fs::File>>),
+}
+
+impl OutputReader {
+    async fn file(
+        file_path: &str,
+        cwd: Option<&Path>,
+        roots: Option<&[PathBuf]>,
+    ) -> Result<Self, String> {
+        let file_path = file_path.to_owned();
+        let cwd = cwd.map(Path::to_path_buf);
+        let roots = roots.map(<[PathBuf]>::to_vec);
+        let file = tokio::task::spawn_blocking(move || {
+            let path = resolve(&file_path, cwd.as_deref());
+            if let Some(roots) = roots.as_deref() {
+                if let Some(err) = io_enforce(&path, roots) {
+                    return Err(err);
+                }
+            }
+            std::fs::File::open(path).map_err(|e| format!("Error: {e}"))
+        })
+        .await
+        .map_err(|e| format!("Error: {e}"))??;
+        Ok(Self::File(Some(std::io::BufReader::new(file))))
+    }
+
+    async fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        use std::io::BufRead;
+        match self {
+            Self::Command(reader) => reader.fill_buf().await,
+            Self::File(slot) => {
+                if slot.as_ref().expect("file reader").buffer().is_empty() {
+                    let mut reader = slot.take().expect("file reader");
+                    let (reader, result) = tokio::task::spawn_blocking(move || {
+                        let result = reader.fill_buf().map(|_| ());
+                        (reader, result)
+                    })
+                    .await
+                    .map_err(io::Error::other)?;
+                    *slot = Some(reader);
+                    result?;
+                }
+                Ok(slot.as_ref().expect("file reader").buffer())
+            }
+        }
+    }
+
+    fn consume(&mut self, amount: usize) {
+        use std::io::BufRead;
+        match self {
+            Self::Command(reader) => reader.consume(amount),
+            Self::File(reader) => reader.as_mut().expect("file reader").consume(amount),
+        }
+    }
+}
 
 pub(crate) struct ReadTool;
 
@@ -83,15 +141,13 @@ pub(crate) async fn read_invoke(ctx: &AgentLoopRuntime, args_json: &str) -> Resu
             .any(|spec| spec.name == "Grep" && ctx.policy.allows(spec)),
     };
     let args_json = args_json.to_string();
-    blocking_result(move || {
-        read_sync(
-            cwd.as_deref(),
-            roots.as_deref(),
-            streams.as_ref(),
-            &args_json,
-            budget,
-        )
-    })
+    read_source(
+        cwd.as_deref(),
+        roots.as_deref(),
+        streams.as_ref(),
+        &args_json,
+        budget,
+    )
     .await
     .map_err(|error| {
         if cap != 0 && error.len() as u64 > cap {
@@ -102,7 +158,7 @@ pub(crate) async fn read_invoke(ctx: &AgentLoopRuntime, args_json: &str) -> Resu
     })
 }
 
-fn read_sync(
+async fn read_source(
     cwd: Option<&Path>,
     roots: Option<&[PathBuf]>,
     streams: Option<&CommandStreams>,
@@ -111,18 +167,10 @@ fn read_sync(
 ) -> Result<String, String> {
     let args = parse_args(args_json)?;
     let file_path = req_str(&args, "file_path")?;
-    let mut reader: Box<dyn BufRead> = if let Some(id) = file_path.strip_prefix("bash://") {
-        Box::new(CommandSnapshot::open(streams, id)?)
+    let mut reader = if let Some(id) = file_path.strip_prefix("bash://") {
+        OutputReader::Command(CommandSnapshot::open(streams, id).await?)
     } else {
-        let path = resolve(file_path, cwd);
-        if let Some(roots) = roots {
-            if let Some(err) = io_enforce(&path, roots) {
-                return Err(err);
-            }
-        }
-        Box::new(BufReader::new(
-            std::fs::File::open(&path).map_err(|e| format!("Error: {e}"))?,
-        ))
+        OutputReader::file(file_path, cwd, roots).await?
     };
     let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
     let limit = args
@@ -132,7 +180,7 @@ fn read_sync(
     // Skip without retaining even a single oversized skipped line.
     let mut skipped = 0;
     while skipped < offset {
-        let bytes = reader.fill_buf().map_err(|e| format!("Error: {e}"))?;
+        let bytes = reader.fill_buf().await.map_err(|e| format!("Error: {e}"))?;
         if bytes.is_empty() {
             return Ok(String::new());
         }
@@ -147,17 +195,13 @@ fn read_sync(
     }
     let mut range = ReadRange::default();
     while limit.is_none_or(|limit| range.lines < limit) {
-        if !scan_line(
-            reader.as_mut(),
-            offset + range.lines + 1,
-            &mut range,
-            &budget,
-        )? {
+        if !scan_line(&mut reader, offset + range.lines + 1, &mut range, &budget).await? {
             break;
         }
     }
     let has_more = !reader
         .fill_buf()
+        .await
         .map_err(|e| format!("Error: {e}"))?
         .is_empty();
     range.finish(file_path, offset, &budget, has_more)
@@ -167,14 +211,15 @@ fn continuation_hint(offset: usize) -> String {
     format!("\n[Read with offset={offset} to continue...]")
 }
 
-fn scan_line(
-    reader: &mut dyn BufRead,
+async fn scan_line(
+    reader: &mut OutputReader,
     number: usize,
     range: &mut ReadRange,
     budget: &ReadBudget,
 ) -> Result<bool, String> {
     if reader
         .fill_buf()
+        .await
         .map_err(|e| format!("Error: {e}"))?
         .is_empty()
     {
@@ -184,7 +229,7 @@ fn scan_line(
     range.add(&format!("{number}|"), budget);
     let mut decoder = LossyDecoder::default();
     loop {
-        let available = reader.fill_buf().map_err(|e| format!("Error: {e}"))?;
+        let available = reader.fill_buf().await.map_err(|e| format!("Error: {e}"))?;
         if available.is_empty() {
             if decoder.len != 0 {
                 range.add("\u{fffd}", budget);
@@ -206,6 +251,7 @@ fn scan_line(
     }
     let has_more = !reader
         .fill_buf()
+        .await
         .map_err(|e| format!("Error: {e}"))?
         .is_empty();
     let hint_bytes = if has_more {
@@ -411,8 +457,6 @@ impl ReadRange {
 mod tests {
     use super::*;
 
-    use std::io::Read;
-
     use crate::executor::state::handler_tool_streams;
 
     #[tokio::test]
@@ -428,11 +472,12 @@ mod tests {
         writer.write(body.as_bytes()).await.unwrap();
         writer.flush().await.unwrap();
         for (offset, limit) in [(0, 1), (1, 2), (3, 20), (5, 1)] {
-            let read = |path: String| {
-                read_sync(
+            let streams = &streams;
+            let read = |path: String| async move {
+                read_source(
                     None,
                     None,
-                    Some(&streams),
+                    Some(streams),
                     &serde_json::json!({
                         "file_path": path, "offset": offset, "limit": limit,
                     })
@@ -444,17 +489,26 @@ mod tests {
                         grep: false,
                     },
                 )
+                .await
             };
             assert_eq!(
-                read(format!("bash://{id}")).unwrap(),
-                read(file.display().to_string()).unwrap()
+                read(format!("bash://{id}")).await.unwrap(),
+                read(file.display().to_string()).await.unwrap()
             );
         }
-        let mut snapshot = CommandSnapshot::open(Some(&streams), &id).unwrap();
+        let mut snapshot = CommandSnapshot::open(Some(&streams), &id).await.unwrap();
         writer.write(b"later append").await.unwrap();
         writer.close().await.unwrap();
         let mut visible = Vec::new();
-        snapshot.read_to_end(&mut visible).unwrap();
+        loop {
+            let bytes = snapshot.fill_buf().await.unwrap();
+            if bytes.is_empty() {
+                break;
+            }
+            visible.extend_from_slice(bytes);
+            let count = bytes.len();
+            snapshot.consume(count);
+        }
         assert_eq!(visible, body.as_bytes());
     }
 }

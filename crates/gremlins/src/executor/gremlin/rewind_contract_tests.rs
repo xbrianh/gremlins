@@ -14,7 +14,7 @@ async fn recorded_rewind_retains_published_child_artifact() {
         "rewind-registered-{}",
         crate::core::entropy::secure_token_hex(8).unwrap()
     );
-    let child = state::persistent_fixture(&id, &serde_json::Map::new());
+    let child = state::persistent_fixture(&id, &serde_json::Map::new()).await;
     let keep = "artifact://retained.bin";
     super::publish_bytes(
         child.as_ref(),
@@ -23,7 +23,7 @@ async fn recorded_rewind_retains_published_child_artifact() {
     )
     .await
     .unwrap();
-    let predecessor = child.read_checkpoint().unwrap();
+    let predecessor = child.read_checkpoint().await.unwrap();
     let prefix = json!({"name":"branch", "type":"sequence", "done":false,
         "iteration":1, "child_index":0,
         "child":{"name":"prefix", "type":"exec", "done":true}});
@@ -37,9 +37,12 @@ async fn recorded_rewind_retains_published_child_artifact() {
     assert_eq!(
         child
             .replace_checkpoint(
-                predecessor.version(),
-                &serde_json::to_vec(snapshot.as_object().unwrap()).unwrap()
+                predecessor.version().clone(),
+                serde_json::to_vec(snapshot.as_object().unwrap())
+                    .unwrap()
+                    .to_vec()
             )
+            .await
             .unwrap(),
         crate::executor::state::contracts::CheckpointWrite::Applied
     );

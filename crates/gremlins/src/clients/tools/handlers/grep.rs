@@ -124,18 +124,43 @@ fn append_file_matches(
     options: &GrepOptions,
     out: &mut GrepCollector,
 ) -> io::Result<()> {
-    let context = options.context_before > 0 || options.context_after > 0;
-    let mut before = VecDeque::new();
-    let mut last_emitted = 0usize;
-    let mut after_end = 0usize;
-    let mut line_no = 0usize;
+    let mut scan = FileMatches::new(path, options, out);
     let mut bytes = Vec::new();
     loop {
         bytes.clear();
-        if reader.read_until(b'\n', &mut bytes)? == 0 {
+        if reader.read_until(b'\n', &mut bytes)? == 0 || !scan.line(&mut bytes, pattern) {
             return Ok(());
         }
-        line_no += 1;
+    }
+}
+
+struct FileMatches<'a> {
+    path: &'a Path,
+    options: &'a GrepOptions,
+    out: &'a mut GrepCollector,
+    context: bool,
+    before: VecDeque<(usize, String)>,
+    last_emitted: usize,
+    after_end: usize,
+    line_no: usize,
+}
+
+impl<'a> FileMatches<'a> {
+    fn new(path: &'a Path, options: &'a GrepOptions, out: &'a mut GrepCollector) -> Self {
+        Self {
+            path,
+            options,
+            out,
+            context: options.context_before > 0 || options.context_after > 0,
+            before: VecDeque::new(),
+            last_emitted: 0,
+            after_end: 0,
+            line_no: 0,
+        }
+    }
+    fn line(&mut self, bytes: &mut Vec<u8>, pattern: &Regex) -> bool {
+        self.line_no += 1;
+        let line_no = self.line_no;
         // Match str::lines: remove LF and its optional preceding CR, but
         // retain a bare CR on an unterminated final line.
         if bytes.last() == Some(&b'\n') {
@@ -144,41 +169,48 @@ fn append_file_matches(
                 bytes.pop();
             }
         }
-        let line = String::from_utf8_lossy(&bytes);
+        let line = String::from_utf8_lossy(bytes);
         let matched = pattern.is_match(&line);
         if matched {
             // Only an additional match proves truncation. In particular it
             // must not leak into an admitted match's after-context.
-            if out.match_count >= options.max_matches {
-                out.truncated = true;
-                return Ok(());
+            if self.out.match_count >= self.options.max_matches {
+                self.out.truncated = true;
+                return false;
             }
-            out.match_count += 1;
-            if context {
-                let start = before.front().map_or(line_no, |(number, _)| *number);
-                if out.blocked && (last_emitted == 0 || start > last_emitted + 1) {
-                    out.matches.push("--".to_owned());
+            self.out.match_count += 1;
+            if self.context {
+                let start = self
+                    .before
+                    .front()
+                    .map_or(self.line_no, |(number, _)| *number);
+                if self.out.blocked && (self.last_emitted == 0 || start > self.last_emitted + 1) {
+                    self.out.matches.push("--".to_owned());
                 }
-                for (number, text) in before.drain(..) {
-                    out.matches
-                        .push(format!("{}-{number}-{text}", path.display()));
+                for (number, text) in self.before.drain(..) {
+                    self.out
+                        .matches
+                        .push(format!("{}-{number}-{text}", self.path.display()));
                 }
-                out.blocked = true;
+                self.out.blocked = true;
             }
-            out.matches
-                .push(format!("{}:{line_no}:{line}", path.display()));
-            last_emitted = line_no;
-            after_end = line_no.saturating_add(options.context_after);
-        } else if context && line_no <= after_end {
-            out.matches
-                .push(format!("{}-{line_no}-{line}", path.display()));
-            last_emitted = line_no;
-        } else if options.context_before > 0 {
-            if before.len() == options.context_before {
-                before.pop_front();
+            self.out
+                .matches
+                .push(format!("{}:{line_no}:{line}", self.path.display()));
+            self.last_emitted = self.line_no;
+            self.after_end = self.line_no.saturating_add(self.options.context_after);
+        } else if self.context && self.line_no <= self.after_end {
+            self.out
+                .matches
+                .push(format!("{}-{line_no}-{line}", self.path.display()));
+            self.last_emitted = self.line_no;
+        } else if self.options.context_before > 0 {
+            if self.before.len() == self.options.context_before {
+                self.before.pop_front();
             }
-            before.push_back((line_no, line.into_owned()));
+            self.before.push_back((self.line_no, line.into_owned()));
         }
+        true
     }
 }
 
@@ -271,18 +303,16 @@ pub(crate) async fn grep_invoke(ctx: &AgentLoopRuntime, args_json: &str) -> Resu
     let roots = ctx.sandbox.roots().map(|r| r.to_vec());
     let streams = ctx.command_context.command_streams.clone();
     let args_json = args_json.to_string();
-    blocking_result(move || {
-        grep_sync(
-            cwd.as_deref(),
-            roots.as_deref(),
-            streams.as_ref(),
-            &args_json,
-        )
-    })
+    grep_source(
+        cwd.as_deref(),
+        roots.as_deref(),
+        streams.as_ref(),
+        &args_json,
+    )
     .await
 }
 
-fn grep_sync(
+async fn grep_source(
     cwd: Option<&Path>,
     roots: Option<&[PathBuf]>,
     streams: Option<&CommandStreams>,
@@ -322,34 +352,65 @@ fn grep_sync(
         truncated: false,
     };
     if let Some(id) = search_path.strip_prefix("bash://") {
-        let reader = CommandSnapshot::open(streams, id)?;
-        append_file_matches(Path::new(search_path), reader, &pattern, &options, &mut out)
-            .map_err(|e| format!("Error: {e}"))?;
+        let mut reader = CommandSnapshot::open(streams, id).await?;
+        let mut scan = FileMatches::new(Path::new(search_path), &options, &mut out);
+        let mut bytes = Vec::new();
+        loop {
+            let available = reader.fill_buf().await.map_err(|e| format!("Error: {e}"))?;
+            if available.is_empty() {
+                if !bytes.is_empty() {
+                    scan.line(&mut bytes, &pattern);
+                }
+                break;
+            }
+            let count = available
+                .iter()
+                .position(|&b| b == b'\n')
+                .map_or(available.len(), |i| i + 1);
+            bytes.extend_from_slice(&available[..count]);
+            let complete = bytes.last() == Some(&b'\n');
+            reader.consume(count);
+            if complete {
+                if !scan.line(&mut bytes, &pattern) {
+                    break;
+                }
+                bytes.clear();
+            }
+        }
         return Ok(render_matches(out, &options));
     }
-    let base = resolve(search_path, cwd);
-    if !base.exists() {
-        return Err(format!("Error: path does not exist: {}", base.display()));
-    }
-    if base.is_file() {
-        let name = base.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if let Some(roots) = roots {
-            if let Some(err) = io_enforce(&base, roots) {
-                return Err(err);
-            }
+    let search_path = search_path.to_owned();
+    let cwd = cwd.map(Path::to_path_buf);
+    let roots = roots.map(<[PathBuf]>::to_vec);
+    let glob_filter = glob_filter.map(str::to_owned);
+    blocking_result(move || {
+        let base = resolve(&search_path, cwd.as_deref());
+        let roots = roots.as_deref();
+        let glob_filter = glob_filter.as_deref();
+        if !base.exists() {
+            return Err(format!("Error: path does not exist: {}", base.display()));
         }
-        if glob_filter.is_none_or(|g| fnmatch_name(name, g)) {
-            if is_binary_prefix(&base) {
-                return Ok("(no matches)".into());
+        if base.is_file() {
+            let name = base.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if let Some(roots) = roots {
+                if let Some(err) = io_enforce(&base, roots) {
+                    return Err(err);
+                }
             }
-            let file = std::fs::File::open(&base).map_err(|e| format!("Error: {e}"))?;
-            append_file_matches(&base, BufReader::new(file), &pattern, &options, &mut out)
-                .map_err(|e| format!("Error: {e}"))?;
+            if glob_filter.is_none_or(|g| fnmatch_name(name, g)) {
+                if is_binary_prefix(&base) {
+                    return Ok("(no matches)".into());
+                }
+                let file = std::fs::File::open(&base).map_err(|e| format!("Error: {e}"))?;
+                append_file_matches(&base, BufReader::new(file), &pattern, &options, &mut out)
+                    .map_err(|e| format!("Error: {e}"))?;
+            }
+        } else {
+            walk_grep(&base, roots, &pattern, glob_filter, &options, &mut out);
         }
-    } else {
-        walk_grep(&base, roots, &pattern, glob_filter, &options, &mut out);
-    }
-    Ok(render_matches(out, &options))
+        Ok(render_matches(out, &options))
+    })
+    .await
 }
 
 fn render_matches(out: GrepCollector, options: &GrepOptions) -> String {
@@ -382,22 +443,28 @@ mod tests {
         writer.close().await.unwrap();
         let uri = format!("bash://{id}");
         for max_matches in [1, 2, 3] {
-            let grep = |path: &str, glob: Option<&str>| {
-                grep_sync(
+            let streams = &streams;
+            let grep = |path: String, glob: Option<String>| async move {
+                grep_source(
                     None,
                     None,
-                    Some(&streams),
+                    Some(streams),
                     &serde_json::json!({
                         "path": path, "pattern": "hit|é", "context_before": 1,
                         "context_after": 1, "max_matches": max_matches, "glob": glob,
                     })
                     .to_string(),
                 )
+                .await
             };
             for glob in [None, Some("*.log")] {
                 assert_eq!(
-                    grep(&uri, glob).unwrap().replace(&uri, "log"),
-                    grep(file.to_str().unwrap(), None)
+                    grep(uri.clone(), glob.map(str::to_owned))
+                        .await
+                        .unwrap()
+                        .replace(&uri, "log"),
+                    grep(file.display().to_string(), None)
+                        .await
                         .unwrap()
                         .replace(file.to_str().unwrap(), "log")
                 );

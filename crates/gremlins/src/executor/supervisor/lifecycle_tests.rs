@@ -8,13 +8,13 @@ use crate::executor::test_harness::GremlinBuilder;
 #[tokio::test]
 async fn record_run_error_publishes_one_error_log() {
     let id = format!("run-error-{}", crate::core::entropy::token_hex(8));
-    let (_sandbox, gremlin) = GremlinBuilder::new([]).id(&id).build();
+    let (_sandbox, gremlin) = GremlinBuilder::new([]).id(&id).build().await;
     let corr = CorrId::new().with_run(&id);
     let (_sub, mut rx) = init_bus()
         .subscribe(SubscriberRegistration::lossless(corr.clone()))
         .unwrap();
 
-    gremlin.report_run_error("run failed").unwrap();
+    gremlin.report_run_error("run failed").await.unwrap();
 
     let event = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
         .await
@@ -286,6 +286,7 @@ async fn writer_records_nonusage_events_with_dispatch_metadata_and_dot_descendan
         store
             .as_ref()
             .read_stream(RUN_LOG, 0..u64::MAX)
+            .await
             .unwrap()
             .bytes,
     )
@@ -392,6 +393,7 @@ async fn independent_writers_persist_self_and_dot_descendants_once_without_relay
             store
                 .as_ref()
                 .read_stream(RUN_LOG, 0..u64::MAX)
+                .await
                 .unwrap()
                 .bytes,
         )

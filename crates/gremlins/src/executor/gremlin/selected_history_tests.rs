@@ -6,33 +6,44 @@ use crate::executor::state;
 use crate::executor::state::contracts::{CheckpointAppend, CheckpointWrite, StateStore};
 use serde_json::{Map, Value};
 
-fn install_history_bytes(store: &dyn StateStore, checkpoint: &[u8], offset: u64, bytes: &[u8]) {
-    let current = store.read_checkpoint().unwrap();
+async fn install_history_bytes(
+    store: &dyn StateStore,
+    checkpoint: &[u8],
+    offset: u64,
+    bytes: &[u8],
+) {
+    let current = store.read_checkpoint().await.unwrap();
     let append = CheckpointAppend::new(offset, bytes.to_vec());
     store
-        .replace_checkpoint_with_append(current.version(), checkpoint, &append)
+        .replace_checkpoint_with_append(
+            current.version().clone(),
+            checkpoint.to_vec(),
+            append.clone(),
+        )
+        .await
         .unwrap();
 }
 
 async fn initialize_readable_history(store: &dyn StateStore) -> Map<String, Value> {
-    snapshot::save(store, b"committed").unwrap();
-    let predecessor = store.read_checkpoint().unwrap();
-    let expected = read_planning_state(store).unwrap();
+    snapshot::save(store, b"committed").await.unwrap();
+    let predecessor = store.read_checkpoint().await.unwrap();
+    let expected = read_planning_state(store).await.unwrap();
     let mut unreadable = expected.clone();
     unreadable.insert("progress_history_bytes".into(), Value::from(10));
     assert_eq!(
         store
             .replace_checkpoint(
-                predecessor.version(),
-                &serde_json::to_vec(&unreadable).unwrap()
+                predecessor.version().clone(),
+                serde_json::to_vec(&unreadable).unwrap()
             )
+            .await
             .unwrap(),
         CheckpointWrite::Applied
     );
-    let before = store.read_checkpoint().unwrap();
-    let suppressed = materialize_history(store).unwrap();
+    let before = store.read_checkpoint().await.unwrap();
+    let suppressed = materialize_history(store).await.unwrap();
     assert!(!suppressed.contains_key("progress_history"));
-    let planning_error = read_planning_state(store).unwrap_err();
+    let planning_error = read_planning_state(store).await.unwrap_err();
     let destination = prepare_rewind_destination(&suppressed, &[]).unwrap();
     let error = publish_rewind(
         store,
@@ -44,10 +55,17 @@ async fn initialize_readable_history(store: &dyn StateStore) -> Map<String, Valu
     .await
     .unwrap_err();
     assert_eq!(error.to_string(), planning_error.to_string());
-    assert_eq!(store.read_checkpoint().unwrap().bytes(), before.bytes());
+    assert_eq!(
+        store.read_checkpoint().await.unwrap().bytes(),
+        before.bytes()
+    );
     assert_eq!(
         store
-            .replace_checkpoint(before.version(), &serde_json::to_vec(&expected).unwrap())
+            .replace_checkpoint(
+                before.version().clone(),
+                serde_json::to_vec(&expected).unwrap()
+            )
+            .await
             .unwrap(),
         CheckpointWrite::Applied
     );
@@ -82,9 +100,9 @@ impl CommittedHistory {
         assert_eq!(append.suffix().len(), changed_append.suffix().len());
         let raw = serde_json::to_vec(&recorded).unwrap();
         let end = append.checked_end().unwrap();
-        install_history_bytes(store, &raw, 0, append.suffix());
-        install_history_bytes(store, &raw, end, Self::IGNORED);
-        let expected = read_planning_state(store).unwrap();
+        install_history_bytes(store, &raw, 0, append.suffix()).await;
+        install_history_bytes(store, &raw, end, Self::IGNORED).await;
+        let expected = read_planning_state(store).await.unwrap();
         assert_eq!(expected["progress_history"], json!([entry]));
         assert!(!expected.contains_key("progress_history_bytes"));
         let destination = prepare_rewind_destination(&expected, &[]).unwrap();
@@ -113,12 +131,12 @@ impl CommittedHistory {
         .await
         .unwrap_err();
         assert!(error.to_string().contains("conflict"));
-        assert_eq!(store.read_checkpoint().unwrap().bytes(), self.raw);
+        assert_eq!(store.read_checkpoint().await.unwrap().bytes(), self.raw);
     }
 
     async fn restore_and_publish(&self, store: &dyn StateStore) {
-        install_history_bytes(store, &self.raw, 0, &self.original);
-        install_history_bytes(store, &self.raw, self.end, Self::IGNORED);
+        install_history_bytes(store, &self.raw, 0, &self.original).await;
+        install_history_bytes(store, &self.raw, self.end, Self::IGNORED).await;
         let successor = publish_rewind(
             store,
             "publication-stale-fork-0002",
@@ -128,14 +146,18 @@ impl CommittedHistory {
         )
         .await
         .unwrap();
-        assert_eq!(successor.read_checkpoint().unwrap().bytes(), self.padded);
-        assert_eq!(store.read_checkpoint().unwrap().bytes(), self.raw);
+        assert_eq!(
+            successor.read_checkpoint().await.unwrap().bytes(),
+            self.padded
+        );
+        assert_eq!(store.read_checkpoint().await.unwrap().bytes(), self.raw);
     }
 }
 
-fn selected_checkpoint(id: &str) -> Vec<u8> {
-    let selected = crate::executor::state::open_attempt(&discovery::fixture_attempt_key(id));
-    selected.read_checkpoint().unwrap().bytes().to_vec()
+async fn selected_checkpoint(id: &str) -> Vec<u8> {
+    let selected =
+        crate::executor::state::open_attempt(&discovery::fixture_attempt_key(id).await).await;
+    selected.read_checkpoint().await.unwrap().bytes().to_vec()
 }
 
 #[test]
@@ -151,14 +173,15 @@ fn committed_history_publication_rejects_stale_observations() {
                     &format!("{id}-0001"),
                     filesystem_initial.as_object().unwrap(),
                 )
+                .await
                 .unwrap();
             let clean = initialize_readable_history(filesystem.as_ref()).await;
             let fixture = CommittedHistory::setup(filesystem.as_ref(), clean).await;
-            install_history_bytes(filesystem.as_ref(), &fixture.raw, 0, &fixture.changed);
+            install_history_bytes(filesystem.as_ref(), &fixture.raw, 0, &fixture.changed).await;
             fixture.reject_stale_plan(filesystem.as_ref()).await;
-            assert_eq!(selected_checkpoint(id), fixture.raw);
+            assert_eq!(selected_checkpoint(id).await, fixture.raw);
             fixture.restore_and_publish(filesystem.as_ref()).await;
-            assert_eq!(selected_checkpoint(id), fixture.padded);
+            assert_eq!(selected_checkpoint(id).await, fixture.padded);
         });
     });
 }

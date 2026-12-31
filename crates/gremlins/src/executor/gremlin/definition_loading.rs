@@ -7,7 +7,7 @@ use crate::definition::{GremlinDefinition, StaticDefinition};
 use crate::executor::RunError;
 
 impl Gremlin {
-    pub(super) fn load_runtime_definition(
+    pub(super) async fn load_runtime_definition(
         &self,
         resume_cursor: Option<&Value>,
     ) -> Result<Box<dyn GremlinDefinition>, RunError> {
@@ -17,7 +17,7 @@ impl Gremlin {
                 .map_err(|error| RunError::Message(error.to_string()))?
         } else {
             // Parse the committed hermetic snapshot's already-expanded bytes.
-            let bytes = self.read_snapshot()?;
+            let bytes = self.read_snapshot().await?;
             StaticDefinition::from_expanded_bytes(&bytes)
                 .map_err(|error| RunError::Message(error.to_string()))?
         };
@@ -58,7 +58,7 @@ impl Gremlin {
         Ok(env)
     }
 
-    pub(super) fn install_runtime(
+    pub(super) async fn install_runtime(
         &mut self,
         definition: Box<dyn GremlinDefinition>,
         loop_iter: String,
@@ -69,7 +69,7 @@ impl Gremlin {
             .default_model()
             .map(ToString::to_string)
             .unwrap_or_default();
-        self.save_model_label(default_model)?;
+        self.save_model_label(default_model).await?;
 
         // Commit the in-memory runtime only after its model label is durable.
         self.definition = definition;

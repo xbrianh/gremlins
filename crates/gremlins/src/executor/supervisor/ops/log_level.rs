@@ -1,19 +1,21 @@
 //! Live run log-level control; daemon-level control stays in dispatch.
 
 use serde_json::Value;
+use std::sync::Arc;
 
 use crate::events::RunLogLevel;
 
 use super::super::run_registry::RunRegistry;
 use super::super::{error_response, ok_response, valid_id};
 
-pub(crate) async fn handle_log_level(request: &Value, registry: &RunRegistry) -> Value {
+pub(crate) async fn handle_log_level(request: &Value, registry: &Arc<RunRegistry>) -> Value {
     let id = match valid_id(request) {
         Ok(id) => id,
         Err(response) => return response,
     };
+    let request = request.clone();
     match registry
-        .apply_run_log_level(id, || parse_level(request))
+        .apply_run_log_level(id, move || parse_level(&request))
         .await
     {
         Err(message) => error_response(&message),
@@ -41,7 +43,7 @@ mod tests {
     #[tokio::test]
     async fn rejects_missing_and_invalid_ids() {
         let (shutdown, _rx) = watch::channel(false);
-        let registry = RunRegistry::new(shutdown);
+        let registry = Arc::new(RunRegistry::new(shutdown));
         for request in [
             json!({}),
             json!({"id": null}),
@@ -83,15 +85,16 @@ mod tests {
             &HashMap::new(),
             std::sync::Arc::new(crate::config::Config::default()),
         )
+        .await
         .unwrap();
         let id = gremlin.id().to_owned();
         let id = id.as_str();
-        let pin = Attempt::select(id);
-        gremlin.assert_attempt(&pin);
+        let pin = Attempt::select(id).await;
+        gremlin.assert_attempt(&pin).await;
         let gremlin = registry
             .register_chat_for_test(gremlin, CancelToken::new())
             .await;
-        gremlin.assert_attempt(&pin);
+        gremlin.assert_attempt(&pin).await;
         assert_eq!(
             handle_log_level(&json!({"id": id}), &registry).await,
             json!({"type": "ok", "id": id, "level": "info"})
@@ -101,26 +104,26 @@ mod tests {
                 handle_log_level(&json!({"id": id, "level": level}), &registry).await,
                 json!({"type": "ok", "id": id, "level": level, "previous": previous})
             );
-            pin.assert_recorded_log_level(level);
+            pin.assert_recorded_log_level(level).await;
             assert_eq!(run_log_level(id).to_string(), level);
             assert_eq!(crate::executor::daemon_log_level::current(), daemon_level);
         }
-        let assert_live_unchanged = pin.bind_rejected_log_level_assertion();
+        let assert_live_unchanged = pin.bind_rejected_log_level_assertion().await;
         for level in [json!(null), json!(false), json!("trace"), json!("INFO")] {
             assert_eq!(
                 handle_log_level(&json!({"id": id, "level": level}), &registry).await["type"],
                 "error"
             );
-            assert_live_unchanged();
+            assert_live_unchanged().await;
             assert_eq!(run_log_level(id), RunLogLevel::Warn);
         }
         registry.stop_run(id).await;
         assert_eq!(run_log_level(id), RunLogLevel::Info);
         assert_eq!(crate::executor::daemon_log_level::current(), daemon_level);
-        let assert_stopped_unchanged = pin.bind_rejected_log_level_assertion();
+        let assert_stopped_unchanged = pin.bind_rejected_log_level_assertion().await;
         for request in [json!({"id": id}), json!({"id": id, "level": "debug"})] {
             assert_eq!(handle_log_level(&request, &registry).await["type"], "error");
-            assert_stopped_unchanged();
+            assert_stopped_unchanged().await;
         }
         drop(gremlin);
     }

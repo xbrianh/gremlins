@@ -96,6 +96,7 @@ async fn task_terminal_facts_survive_info_suppression_once_with_result_correlati
             .expect("run log writer must drain and terminate")
             .expect("run log must close successfully");
         let records: Vec<_> = crate::executor::accounting_test_support::log_text(store.as_ref())
+            .await
             .lines()
             .map(|line| crate::log_record::LogRecord::decode(line).unwrap())
             .collect();

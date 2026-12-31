@@ -36,41 +36,42 @@ fn boundary(state: &Map<String, Value>) -> Result<Option<u64>, StateError> {
 }
 
 /// Keep the exact raw checkpoint together with its complete planning projection.
-pub(in crate::executor) fn read_planning_pair(
+pub(in crate::executor) async fn read_planning_pair(
     store: &dyn StateStore,
 ) -> Result<(CheckpointSnapshot, Map<String, Value>), StateError> {
-    let snapshot = store.read_checkpoint()?;
+    let snapshot = store.read_checkpoint().await?;
     let mut state = snapshot.decode_object()?;
     let bytes = match replay_boundary(&state)? {
         Some(0) => Vec::new(),
-        Some(end) => store.read_stream(HISTORY_STREAM, 0..end)?.bytes,
+        Some(end) => store.read_stream(HISTORY_STREAM, 0..end).await?.bytes,
         None => Vec::new(),
     };
     materialize_bytes(&mut state, &bytes)?;
     Ok((snapshot, state))
 }
 
-pub(in crate::executor) fn read_planning_state(
+pub(in crate::executor) async fn read_planning_state(
     store: &dyn StateStore,
 ) -> Result<Map<String, Value>, StateError> {
-    read_planning_pair(store).map(|(_, state)| state)
+    read_planning_pair(store).await.map(|(_, state)| state)
 }
 
 /// Propagate checkpoint failures while suppressing failed replay provenance.
-pub(in crate::executor) fn materialize(
+pub(in crate::executor) async fn materialize(
     store: &dyn StateStore,
 ) -> Result<Map<String, Value>, StateError> {
-    let mut state = super::strict_checkpoint(store)?;
+    let mut state = super::strict_checkpoint(store).await?;
     if state.is_empty() {
         return Ok(state);
     }
-    let bytes = replay_boundary(&state).and_then(|boundary| match boundary {
-        Some(0) => Ok(Vec::new()),
-        Some(end) => store
+    let bytes = match replay_boundary(&state) {
+        Ok(Some(0) | None) => Ok(Vec::new()),
+        Ok(Some(end)) => store
             .read_stream(HISTORY_STREAM, 0..end)
+            .await
             .map(|chunk| chunk.bytes),
-        None => Ok(Vec::new()),
-    });
+        Err(error) => Err(error),
+    };
     if bytes
         .and_then(|bytes| materialize_bytes(&mut state, &bytes))
         .is_err()

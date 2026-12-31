@@ -54,7 +54,7 @@ use super::{ok_response, CurrentTurn};
 /// of the requesting waiter.
 pub(in crate::executor::supervisor) async fn spawn_chat_gremlin(
     gremlin: Gremlin,
-    lock: IdLock,
+    lock: Arc<IdLock>,
     registry: Arc<RunRegistry>,
     session_task: SessionTaskHandle,
 ) -> Option<ChatGremlinHandle> {
@@ -463,7 +463,7 @@ async fn run_turn(
         return;
     }
     // Keep the state.json `model` field in sync.
-    if let Err(error) = gremlin.save_model_label(chat_model.to_string()) {
+    if let Err(error) = gremlin.save_model_label(chat_model.to_string()).await {
         gremlin.restore_turn_checkpoint(definition_checkpoint);
         runner
             .abort(gremlin, &format!("save model label failed: {error}"))
@@ -511,7 +511,8 @@ async fn run_turn(
         &stage,
         runner.turn.as_deref(),
         model,
-    );
+    )
+    .await;
     runner.bind_corr(invocation.corr_id());
     runner
         .write_event(EventKind::TurnStarted {
@@ -524,7 +525,7 @@ async fn run_turn(
         .await
         .map_err(|error| error.to_string())
     {
-        drop(invocation);
+        invocation.close().await;
         gremlin.restore_turn_checkpoint(definition_checkpoint);
         runner
             .abort(gremlin, &format!("clear chat turn failed: {error}"))
@@ -544,7 +545,7 @@ async fn run_turn(
     }
 
     if persistent.is_cancelled() || runner.turn_cancel.is_cancelled() {
-        drop(invocation);
+        invocation.close().await;
         runner
             .stop_before_stage(gremlin, definition_checkpoint)
             .await;
@@ -657,10 +658,16 @@ mod tests {
             &Default::default(),
             std::sync::Arc::new(crate::config::Config::default()),
         )
+        .await
         .unwrap();
-        let handle = spawn_chat_gremlin(gremlin, lock, registry.clone(), session.clone())
-            .await
-            .unwrap();
+        let handle = spawn_chat_gremlin(
+            gremlin,
+            std::sync::Arc::new(lock),
+            registry.clone(),
+            session.clone(),
+        )
+        .await
+        .unwrap();
         let (_client, server) = tokio::net::UnixStream::pair().unwrap();
         let (_, write) = server.into_split();
         let writer = SharedWriter::new(write);
@@ -705,10 +712,16 @@ mod tests {
             &Default::default(),
             std::sync::Arc::new(crate::config::Config::default()),
         )
+        .await
         .unwrap();
-        let first = spawn_chat_gremlin(gremlin, lock, registry.clone(), session.clone())
-            .await
-            .unwrap();
+        let first = spawn_chat_gremlin(
+            gremlin,
+            std::sync::Arc::new(lock),
+            registry.clone(),
+            session.clone(),
+        )
+        .await
+        .unwrap();
         let mut parked = session.take_gremlin(&first.id).await.unwrap();
         let assert_prompt_tokens = parked.bind_prompt_tokens_assertion();
         let view = registry
@@ -744,8 +757,15 @@ mod tests {
         session.teardown(true).await;
         assert!(second.cancel.is_cancelled());
         assert!(!registry.contains_run(&second.id).await);
-        let mut bytes = Vec::new();
-        std::io::Read::read_to_end(&mut view.open_log().unwrap().unwrap(), &mut bytes).unwrap();
+        let bytes = view
+            .open_log()
+            .await
+            .unwrap()
+            .unwrap()
+            .chunk(0..u64::MAX)
+            .await
+            .unwrap()
+            .bytes;
         let records: Vec<crate::log_record::LogRecord> = bytes
             .split(|byte| *byte == b'\n')
             .filter(|line| !line.is_empty())
@@ -770,7 +790,7 @@ mod tests {
                 .count(),
             1
         );
-        let ledger = view.usage_ledger().unwrap();
+        let ledger = view.usage_ledger().await.unwrap();
         assert_eq!(ledger.revision(), 2);
         assert_eq!(
             ledger
@@ -778,7 +798,7 @@ mod tests {
                 .prompt_tokens,
             Some(18)
         );
-        assert_prompt_tokens(18);
+        assert_prompt_tokens(18).await;
     }
 
     #[tokio::test]
@@ -805,10 +825,16 @@ mod tests {
             &Default::default(),
             std::sync::Arc::new(crate::config::Config::default()),
         )
+        .await
         .unwrap();
-        let first = spawn_chat_gremlin(gremlin, lock, registry.clone(), session.clone())
-            .await
-            .unwrap();
+        let first = spawn_chat_gremlin(
+            gremlin,
+            std::sync::Arc::new(lock),
+            registry.clone(),
+            session.clone(),
+        )
+        .await
+        .unwrap();
         registry.stop_run(&first.id).await.unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             while !first.is_finished() {
@@ -854,28 +880,37 @@ mod tests {
             &Default::default(),
             std::sync::Arc::new(crate::config::Config::default()),
         )
+        .await
         .unwrap();
         let registration = gremlin
             .register_invocation("stale-execution", "chat-0001", "agent")
+            .await
             .expect("register stale invocation");
         drop(registration);
-        gremlin.assert_active_invocations(
-            serde_json::json!({
-                "stale-execution": {
-                    "stage": "chat-0001",
-                    "stage_type": "agent",
-                }
-            })
-            .as_object()
-            .unwrap(),
-        );
+        gremlin
+            .assert_active_invocations(
+                serde_json::json!({
+                    "stale-execution": {
+                        "stage": "chat-0001",
+                        "stage_type": "agent",
+                    }
+                })
+                .as_object()
+                .unwrap(),
+            )
+            .await;
         let assert_invocations_absent = gremlin.bind_active_invocations_absence_assertion();
 
-        let handle = spawn_chat_gremlin(gremlin, lock, registry.clone(), session.clone())
-            .await
-            .unwrap();
+        let handle = spawn_chat_gremlin(
+            gremlin,
+            std::sync::Arc::new(lock),
+            registry.clone(),
+            session.clone(),
+        )
+        .await
+        .unwrap();
 
-        assert_invocations_absent();
+        assert_invocations_absent().await;
         assert!(registry.contains_run(&handle.id).await);
         assert!(session.get_current_turn().await.is_none());
         let parked = session.take_gremlin(&handle.id).await.unwrap();

@@ -1269,8 +1269,8 @@ mod tests {
         assert!(app.tooltip().is_none());
     }
 
-    #[test]
-    fn removal_retains_unrevisioned_measured_usage_and_unrelated_updates_preserve_it() {
+    #[tokio::test]
+    async fn removal_retains_unrevisioned_measured_usage_and_unrelated_updates_preserve_it() {
         let mut app = super::App::new("test-project".to_owned());
         app.set_chat_run_id("chat".into());
         app.active_runs.insert(
@@ -1295,7 +1295,7 @@ mod tests {
         assert_eq!(retained.cached_input_tokens, Some(0));
         assert_eq!(retained.cache_creation_input_tokens, Some(2));
         assert_eq!(retained.turns, Some(3));
-        let mut unrelated = listing();
+        let mut unrelated = listing().await;
         listing_view(&mut unrelated).definition = "renamed".into();
         app.upsert_run_from_listing(&unrelated);
         app.on_run_removed(unrelated.id());
@@ -1310,7 +1310,7 @@ mod tests {
         assert!(app.retained_chat_usage.is_none());
     }
 
-    fn listing() -> super::RunListing {
+    async fn listing() -> super::RunListing {
         use gremlins::definition::StaticDefinition;
         use gremlins::executor::gremlin::{Gremlin, GremlinConfig};
         let dir = tempfile::tempdir().unwrap();
@@ -1330,8 +1330,9 @@ mod tests {
             },
             std::sync::Arc::new(gremlins::config::Config::default()),
         )
+        .await
         .unwrap();
-        let mut view = gremlin.status_view().unwrap();
+        let mut view = gremlin.status_view().await.unwrap();
         view.id = "listed".into();
         view.status.clear();
         view.stage.clear();
@@ -1354,10 +1355,10 @@ mod tests {
         &mut status.view
     }
 
-    #[test]
-    fn project_name_matches_target() {
+    #[tokio::test]
+    async fn project_name_matches_target() {
         let mut app = App::new("gremlins".into());
-        let mut listing = listing();
+        let mut listing = listing().await;
         listing_view(&mut listing).project_root = "/work/liminal-ds".into();
         app.upsert_run_from_listing(&listing);
         app.on_run_started("live".into(), "demo".into(), "work".into());
@@ -1383,12 +1384,12 @@ mod tests {
         );
     }
 
-    #[test]
-    fn typed_listing_merges_usage_and_preserves_missing_fields() {
+    #[tokio::test]
+    async fn typed_listing_merges_usage_and_preserves_missing_fields() {
         use gremlins::executor::gremlin::RunUsage;
         let mut app = super::App::new("test-project".to_owned());
         app.project_name = "fallback".into();
-        let mut listing = listing();
+        let mut listing = listing().await;
         listing_view(&mut listing).status = "running".into();
         listing_view(&mut listing).stage = "work".into();
         listing_view(&mut listing).definition = "demo".into();
@@ -1432,11 +1433,11 @@ mod tests {
         assert_eq!(run.last_cached_input_tokens, Some(15));
     }
 
-    #[test]
-    fn listing_revision_guard_only_rejects_usage() {
+    #[tokio::test]
+    async fn listing_revision_guard_only_rejects_usage() {
         use gremlins::executor::gremlin::RunUsage;
         let mut app = App::new("test-project".to_owned());
-        let mut listing = listing();
+        let mut listing = listing().await;
         app.upsert_run_from_listing(&listing);
         app.active_runs
             .get_mut("listed")
@@ -1485,10 +1486,10 @@ mod tests {
         assert_eq!(app.active_runs["listed"].usage_revision, Some(3));
     }
 
-    #[test]
-    fn typed_listing_defaults_unknown_usage_and_learns_project_root() {
+    #[tokio::test]
+    async fn typed_listing_defaults_unknown_usage_and_learns_project_root() {
         let mut app = super::App::new("test-project".to_owned());
-        let mut listing = listing();
+        let mut listing = listing().await;
         app.upsert_run_from_listing(&listing);
         let run = &app.active_runs["listed"];
         assert_eq!(run.project_root, None);

@@ -404,7 +404,7 @@ mod tests {
     }
 
     async fn bootstrap_error(bootstrap: Bootstrap) -> RunError {
-        let (_sandbox, mut gremlin) = bootstrap_fixture(bootstrap, &[]);
+        let (_sandbox, mut gremlin) = bootstrap_fixture(bootstrap, &[]).await;
         run_definition_bootstrap(&mut gremlin, false)
             .await
             .unwrap_err()
@@ -424,7 +424,7 @@ mod tests {
         }
     }
 
-    fn bootstrap_fixture(
+    async fn bootstrap_fixture(
         bootstrap: Bootstrap,
         inputs: &[(&str, &str)],
     ) -> (crate::test_support::Sandbox, Gremlin) {
@@ -435,13 +435,14 @@ mod tests {
             .env(std::env::vars().collect())
             .worktree()
             .build()
+            .await
     }
 
     async fn bootstrapped(
         bootstrap: Bootstrap,
         inputs: &[(&str, &str)],
     ) -> (crate::test_support::Sandbox, Gremlin) {
-        let (sandbox, mut gremlin) = bootstrap_fixture(bootstrap, inputs);
+        let (sandbox, mut gremlin) = bootstrap_fixture(bootstrap, inputs).await;
         run_definition_bootstrap(&mut gremlin, false).await.unwrap();
         (sandbox, gremlin)
     }
@@ -496,7 +497,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_empty_bootstrap_does_nothing() {
-        let (_sandbox, mut gremlin) = bootstrap_fixture(Bootstrap::default(), &[]);
+        let (_sandbox, mut gremlin) = bootstrap_fixture(Bootstrap::default(), &[]).await;
         assert!(run_definition_bootstrap(&mut gremlin, false).await.is_ok());
     }
 }

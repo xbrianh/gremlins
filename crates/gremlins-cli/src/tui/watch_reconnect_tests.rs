@@ -622,7 +622,7 @@ impl Coordinator {
     }
 
     fn dispatch(&mut self) {
-        dispatch_watch_store_reads(&mut self.app, &self.follow, &self.store_tx);
+        dispatch_watch_store_reads(&mut self.app, &mut self.follow, &self.store_tx);
     }
 
     async fn usage_read(&mut self) -> store_queries::ResultEvent {

@@ -45,34 +45,48 @@ impl Gremlin {
         .unwrap();
     }
 
-    pub(in crate::executor) fn assert_rewind_admission_checkpoint(
+    pub(in crate::executor) async fn assert_rewind_admission_checkpoint(
         &self,
-    ) -> (impl FnOnce(&Self) + 'static, impl FnOnce(&Self) + 'static) {
-        let baseline = self.state.read_checkpoint().unwrap();
+    ) -> (
+        impl for<'a> FnOnce(
+            &'a Self,
+        )
+            -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>>,
+        impl for<'a> FnOnce(
+            &'a Self,
+        )
+            -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>>,
+    ) {
+        let baseline = self.state.read_checkpoint().await.unwrap();
         let unchanged = baseline.clone();
         (
             move |worker| {
-                assert_eq!(
-                    worker.state.read_checkpoint().unwrap().bytes(),
-                    unchanged.bytes()
-                );
+                Box::pin(async move {
+                    assert_eq!(
+                        worker.state.read_checkpoint().await.unwrap().bytes(),
+                        unchanged.bytes()
+                    );
+                })
             },
             move |worker| {
-                let mut expected = baseline.decode_object().unwrap();
-                expected.insert("parallel_admitted".into(), serde_json::json!(false));
-                expected.insert(
-                    "model_stage_prefix".into(),
-                    serde_json::json!("outer/group"),
-                );
-                assert_eq!(
-                    worker
-                        .state
-                        .read_checkpoint()
-                        .unwrap()
-                        .decode_object()
-                        .unwrap(),
-                    expected
-                );
+                Box::pin(async move {
+                    let mut expected = baseline.decode_object().unwrap();
+                    expected.insert("parallel_admitted".into(), serde_json::json!(false));
+                    expected.insert(
+                        "model_stage_prefix".into(),
+                        serde_json::json!("outer/group"),
+                    );
+                    assert_eq!(
+                        worker
+                            .state
+                            .read_checkpoint()
+                            .await
+                            .unwrap()
+                            .decode_object()
+                            .unwrap(),
+                        expected
+                    );
+                })
             },
         )
     }
@@ -95,7 +109,9 @@ impl Gremlin {
                 .unwrap(),
             [0x00, 0xff, 0x80, 0x41, 0x0a]
         );
-        let checkpoint = super::super::strict_checkpoint(self.state.as_ref()).unwrap();
+        let checkpoint = super::super::strict_checkpoint(self.state.as_ref())
+            .await
+            .unwrap();
         assert_eq!(super::super::scalar_string(checkpoint.get("id")), id);
     }
 

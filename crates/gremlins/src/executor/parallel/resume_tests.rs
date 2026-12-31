@@ -24,9 +24,9 @@ fn counted(root: &Path, name: &str) -> StageSpec {
     )
 }
 
-async fn until(mut predicate: impl FnMut() -> bool) {
+async fn until<F: std::future::Future<Output = bool>>(mut predicate: impl FnMut() -> F) {
     tokio::time::timeout(Duration::from_secs(20), async {
-        while !predicate() {
+        while !predicate().await {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
@@ -35,7 +35,7 @@ async fn until(mut predicate: impl FnMut() -> bool) {
 }
 
 async fn regression(nested: bool) {
-    let (sandbox, seed) = GremlinBuilder::new([]).random_id().build();
+    let (sandbox, seed) = GremlinBuilder::new([]).random_id().build().await;
     let root = sandbox.path();
     let review = ExecBuilder::new("review")
         .cmd(format!(
@@ -121,13 +121,18 @@ async fn regression(nested: bool) {
     let (launched, stop) = registry.launch_child(Arc::new(lock), parent).await;
     let done_id = child_id(&id, "fanout", 2, "done");
     let slow_id = child_id(&id, "fanout", 2, "slow");
-    until(|| {
+    until(|| async {
         assert_eq!(launched.current_status().status, "running");
         count(root, "leaf") == 2
-            && GremlinView::from(&done_id).is_ok_and(|view| view.is_finished().unwrap())
+            && match GremlinView::from(&done_id).await {
+                Ok(view) => view.is_finished().await.unwrap(),
+                Err(_) => false,
+            }
             && (!nested
-                || GremlinView::from(&child_id(&slow_id, "inner", 1, "inner_done"))
-                    .is_ok_and(|view| view.is_finished().unwrap()))
+                || match GremlinView::from(&child_id(&slow_id, "inner", 1, "inner_done")).await {
+                    Ok(view) => view.is_finished().await.unwrap(),
+                    Err(_) => false,
+                })
     })
     .await;
     stop.stop_and_reap().await;
@@ -152,13 +157,15 @@ async fn regression(nested: bool) {
 
     let slow_lock = registry.lock_inactive(&slow_id).await.unwrap();
     let lock = registry.lock_inactive(&id).await.unwrap();
-    let mut reopened = Gremlin::open(&slow_id).unwrap();
+    let mut reopened = Gremlin::open(&slow_id).await.unwrap();
     reopened.init_runtime(None).await.unwrap();
     assert_eq!(reopened.loop_iter, "1~rounds~2");
     drop(reopened);
     drop(slow_lock);
     if !nested {
-        assert!(GremlinView::from(&child_id(&id, "fanout", 2, "queued")).is_err());
+        assert!(GremlinView::from(&child_id(&id, "fanout", 2, "queued"))
+            .await
+            .is_err());
     }
     for (name, expected) in [
         ("before", 1),
@@ -175,24 +182,24 @@ async fn regression(nested: bool) {
     ] {
         assert_eq!(count(root, name), expected, "before resume: {name}");
     }
-    let mut resumed = Gremlin::open(&id).unwrap();
-    let artifact_key = |ordinal: u64, name: &str| {
+    let mut resumed = Gremlin::open(&id).await.unwrap();
+    let artifact_key = async |ordinal: u64, name: &str| {
         let branch = if name == "done" { "done" } else { "slow" };
         let mut branch_id = child_id(&id, "fanout", ordinal, branch);
         if nested && name == "leaf" {
             branch_id = child_id(&branch_id, "inner", 1, "leaf");
         }
-        let child = GremlinView::from(&branch_id).unwrap().status_view();
+        let child = GremlinView::from(&branch_id).await.unwrap().status_view();
         format!(
             "artifact://workspace{}/1~rounds~{ordinal}/{name}.txt",
             child.workdir.display()
         )
     };
-    let parent_view = GremlinView::from(&id).unwrap();
+    let parent_view = GremlinView::from(&id).await.unwrap();
     for (name, expected) in [("done", "stable-done"), ("leaf", "stable-leaf")] {
         assert_eq!(
             parent_view
-                .content(&artifact_key(1, name), None)
+                .content(&artifact_key(1, name).await, None)
                 .await
                 .unwrap(),
             expected
@@ -200,7 +207,7 @@ async fn regression(nested: bool) {
     }
     std::fs::write(root.join("release"), "go").unwrap();
     resumed.init_runtime(None).await.unwrap();
-    resumed.admit_relaunch().unwrap();
+    resumed.admit_relaunch().await.unwrap();
     resumed.cancel_token = Some(crate::clients::CancelToken::new());
     resumed.runtime_config.registry = Some(registry.clone());
     let (launched, _) = registry.launch_child(Arc::new(lock), resumed).await;
@@ -210,8 +217,8 @@ async fn regression(nested: bool) {
         .unwrap();
     assert_eq!(terminal.status, "done");
     assert!(finished.is_some(), "completed parent result");
-    assert!(parent_view.is_finished().unwrap());
-    assert_eq!(parent_view.exit_code().unwrap(), Some(0));
+    assert!(parent_view.is_finished().await.unwrap());
+    assert_eq!(parent_view.exit_code().await.unwrap(), Some(0));
     for (name, expected) in [
         ("before", 1),
         ("round_start", 2),
@@ -242,7 +249,7 @@ async fn regression(nested: bool) {
         for (name, expected) in [("done", "stable-done"), ("leaf", "stable-leaf")] {
             assert_eq!(
                 parent_view
-                    .content(&artifact_key(ordinal, name), None)
+                    .content(&artifact_key(ordinal, name).await, None)
                     .await
                     .unwrap(),
                 expected

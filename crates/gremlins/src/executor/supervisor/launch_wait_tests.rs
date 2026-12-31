@@ -29,6 +29,7 @@ async fn launch_wait_immediate_executor_result_is_retained() {
         },
         std::sync::Arc::new(crate::config::Config::default()),
     )
+    .await
     .unwrap();
     let (shutdown, _) = watch::channel(false);
     let registry = Arc::new(RunRegistry::new(shutdown));
@@ -36,7 +37,7 @@ async fn launch_wait_immediate_executor_result_is_retained() {
     let (tx, rx) = oneshot::channel();
     let id = registry
         .launch_locked(
-            lock,
+            std::sync::Arc::new(lock),
             gremlin,
             "starting".into(),
             None,

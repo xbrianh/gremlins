@@ -66,56 +66,62 @@ impl FileSystemStateStore {
         uri: &Uri,
         source: ArtifactSource,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let destination = self.artifact_path(uri)?;
-        let artifact_dir = self.artifact_dir();
-        let attempt_root = self.root.path().to_owned();
-        let uri = uri.to_string();
-        self.submit_artifact_write(move || {
-            let parent = destination.parent().expect("artifact has a parent");
-            std::fs::create_dir_all(parent)?;
-            let base = std::fs::canonicalize(artifact_dir)?;
-            let parent = std::fs::canonicalize(parent)?;
-            if !parent.starts_with(base) {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("path escapes artifact directory: {uri}"),
-                ));
-            }
-            match source {
-                ArtifactSource::Bytes(bytes) => std::fs::write(&destination, bytes)?,
-                ArtifactSource::File(source) => {
-                    #[cfg(test)]
-                    let observation = super::parallel_fixture::pause_retained_copy(&destination);
-                    std::fs::copy(source, &destination)?;
-                    #[cfg(test)]
-                    if let Some(observation) = observation {
-                        observation.completed(&destination)?;
-                    }
-                }
-            }
-            sync_payload(&destination, &attempt_root)
-        })
-        .await?;
+        let store = self.clone();
+        let uri = uri.clone();
+        let destination = self.artifact_path(&uri)?;
+        self.submit_artifact_write(move || store.write_payload_sync(&uri, destination, source))
+            .await?;
         Ok(())
     }
 
-    pub(super) async fn copy_retained_payload(
+    fn write_payload_sync(
+        &self,
+        uri: &Uri,
+        destination: PathBuf,
+        source: ArtifactSource,
+    ) -> std::io::Result<()> {
+        let parent = destination.parent().expect("artifact has a parent");
+        std::fs::create_dir_all(parent)?;
+        let base = std::fs::canonicalize(self.artifact_dir())?;
+        let parent = std::fs::canonicalize(parent)?;
+        if !parent.starts_with(base) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("path escapes artifact directory: {uri}"),
+            ));
+        }
+        match source {
+            ArtifactSource::Bytes(bytes) => std::fs::write(&destination, bytes)?,
+            ArtifactSource::File(source) => {
+                #[cfg(test)]
+                let observation = super::parallel_fixture::pause_retained_copy(&destination);
+                std::fs::copy(source, &destination)?;
+                #[cfg(test)]
+                if let Some(observation) = observation {
+                    observation.completed(&destination)?;
+                }
+            }
+        }
+        sync_payload(&destination, self.root.path())
+    }
+
+    pub(super) fn copy_retained_payload(
         &self,
         child: &FileSystemStateStore,
         key: &str,
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let uri = Uri::parse(key)?;
         let source = self.artifact_path(&uri)?;
-        match tokio::fs::metadata(&source).await {
+        match std::fs::metadata(&source) {
             Ok(_) => (),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Err(Box::new(MissingArtifact { key: key.into() }));
             }
             Err(error) => return Err(error.into()),
         }
-        child
-            .write_payload(&uri, ArtifactSource::File(source))
-            .await
+        let destination = child.artifact_path(&uri)?;
+        child.write_payload_sync(&uri, destination, ArtifactSource::File(source))?;
+        Ok(())
     }
 
     pub(super) async fn read_payload(

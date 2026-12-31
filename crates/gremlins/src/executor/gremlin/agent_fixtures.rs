@@ -19,10 +19,11 @@ enum AgentArrangement<'a> {
 }
 
 impl Gremlin {
-    fn arrange_agent(&self, arrangement: AgentArrangement<'_>) {
+    async fn arrange_agent(&self, arrangement: AgentArrangement<'_>) {
         let store = self.state.as_ref();
         let snapshot = store
             .read_checkpoint()
+            .await
             .expect("read agent fixture checkpoint");
         let mut candidate = snapshot
             .decode_object()
@@ -47,21 +48,23 @@ impl Gremlin {
         let bytes = serde_json::to_vec(&candidate).expect("encode agent fixture checkpoint");
         assert_eq!(
             store
-                .replace_checkpoint(snapshot.version(), &bytes)
+                .replace_checkpoint(snapshot.version().clone(), bytes.to_vec())
+                .await
                 .expect("replace agent fixture checkpoint"),
             CheckpointWrite::Applied
         );
     }
 
-    pub(in crate::executor) fn arrange_agent_chat(&self) {
-        self.arrange_agent(AgentArrangement::Chat);
+    pub(in crate::executor) async fn arrange_agent_chat(&self) {
+        self.arrange_agent(AgentArrangement::Chat).await;
     }
 
-    pub(in crate::executor) fn arrange_agent_chat_prompt_tokens(&self, tokens: u64) {
-        self.arrange_agent(AgentArrangement::ChatPromptTokens(tokens));
+    pub(in crate::executor) async fn arrange_agent_chat_prompt_tokens(&self, tokens: u64) {
+        self.arrange_agent(AgentArrangement::ChatPromptTokens(tokens))
+            .await;
     }
 
-    pub(in crate::executor) fn arrange_agent_attempt_cursor(
+    pub(in crate::executor) async fn arrange_agent_attempt_cursor(
         &mut self,
         attempt: &str,
         scope: &str,
@@ -79,7 +82,8 @@ impl Gremlin {
                 })
             })
         };
-        self.arrange_agent(AgentArrangement::AttemptCursor(attempt, cursor));
+        self.arrange_agent(AgentArrangement::AttemptCursor(attempt, cursor))
+            .await;
         self.loop_iter = scope.into();
     }
 
@@ -100,6 +104,7 @@ impl Gremlin {
             .state
             .as_ref()
             .read_checkpoint()
+            .await
             .expect("read agent fixture identity");
         let state = snapshot
             .decode_object()
@@ -135,10 +140,20 @@ impl Gremlin {
         expected_retained: Vec<crate::clients::conversation::RetainedContent>,
         summary: &str,
     ) -> impl std::future::Future<Output = ()> + 'static {
-        self.assert_agent_fixture_identity();
         let store = self.state.clone();
+        let id = self.id().to_string();
         let summary = summary.to_owned();
         async move {
+            let checkpoint = store
+                .read_checkpoint()
+                .await
+                .unwrap()
+                .decode_object()
+                .unwrap();
+            assert_eq!(
+                checkpoint.get("id").and_then(Value::as_str),
+                Some(id.as_str())
+            );
             use crate::executor::state::contracts::ArtifactRead;
             let saved = ArtifactRead::content(
                 &crate::executor::gremlin::ArtifactReader::new(store.as_ref()),
@@ -172,11 +187,12 @@ impl Gremlin {
         }
     }
 
-    fn assert_agent_fixture_identity(&self) {
+    async fn assert_agent_fixture_identity(&self) {
         let snapshot = self
             .state
             .as_ref()
             .read_checkpoint()
+            .await
             .expect("read agent fixture identity");
         let state = snapshot
             .decode_object()
@@ -193,7 +209,7 @@ impl Gremlin {
         messages: &[Message],
         context: Option<crate::clients::compaction::ResolvedRequestContext>,
     ) {
-        self.assert_agent_fixture_identity();
+        self.assert_agent_fixture_identity().await;
         crate::executor::chat_conversation::persist_chat_conversation_turn_with_context(
             self.state.as_ref(),
             turn,
@@ -210,7 +226,7 @@ impl Gremlin {
         messages: &[Message],
         context: Option<crate::clients::compaction::ResolvedRequestContext>,
     ) {
-        self.assert_agent_fixture_identity();
+        self.assert_agent_fixture_identity().await;
         crate::executor::chat_conversation::persist_compacted_conversation_with_context(
             self.state.as_ref(),
             messages,
@@ -226,7 +242,7 @@ impl Gremlin {
         expected_messages: &[Message],
         expected_context: Option<&crate::clients::compaction::ResolvedRequestContext>,
     ) {
-        self.assert_agent_fixture_identity();
+        self.assert_agent_fixture_identity().await;
         self.assert_chat_transcript_with_context(|messages, context, _| {
             assert_eq!(
                 serde_json::to_value(messages).unwrap(),
@@ -247,7 +263,7 @@ impl Gremlin {
         correction: &str,
         expected_count: usize,
     ) {
-        self.assert_agent_fixture_identity();
+        self.assert_agent_fixture_identity().await;
         self.assert_chat_transcript(|messages, _| {
             let transcript = serde_json::to_string(messages).unwrap();
             assert_eq!(transcript.matches(correction).count(), expected_count);

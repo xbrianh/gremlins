@@ -193,56 +193,24 @@ pub enum SuccessorWrite {
 // Stream readers and writers
 // ---------------------------------------------------------------------------
 
-/// An uncached, seekable reader of a named stream's visible bytes.
+/// An uncached range reader of a named stream's visible bytes.
 pub struct StreamReader {
     store: Arc<dyn StateStore>,
     name: String,
-    position: u64,
 }
 
 impl StreamReader {
-    pub fn new(store: Arc<dyn StateStore>, name: impl Into<String>) -> Result<Self, StateError> {
+    pub async fn open(
+        store: Arc<dyn StateStore>,
+        name: impl Into<String>,
+    ) -> Result<Self, StateError> {
         let name = name.into();
-        store.read_stream(&name, 0..0)?;
-        Ok(Self {
-            store,
-            name,
-            position: 0,
-        })
+        store.read_stream(&name, 0..0).await?;
+        Ok(Self { store, name })
     }
 
-    fn chunk(&self, range: Range<u64>) -> std::io::Result<StreamChunk> {
-        self.store
-            .read_stream(&self.name, range)
-            .map_err(|error| match error {
-                StateError::Io(error) => error,
-                error => std::io::Error::other(error),
-            })
-    }
-}
-
-impl std::io::Read for StreamReader {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let end = self.position.saturating_add(buf.len() as u64);
-        let chunk = self.chunk(self.position..end)?;
-        let len = chunk.bytes.len();
-        buf[..len].copy_from_slice(&chunk.bytes);
-        self.position += len as u64;
-        Ok(len)
-    }
-}
-
-impl std::io::Seek for StreamReader {
-    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
-        use std::io::{Error, ErrorKind, SeekFrom};
-        let position = match pos {
-            SeekFrom::Start(position) => Some(position),
-            SeekFrom::Current(offset) => self.position.checked_add_signed(offset),
-            SeekFrom::End(offset) => self.chunk(0..0)?.len.checked_add_signed(offset),
-        };
-        self.position =
-            position.ok_or_else(|| Error::new(ErrorKind::InvalidInput, "invalid stream seek"))?;
-        Ok(self.position)
+    pub async fn chunk(&self, range: Range<u64>) -> Result<StreamChunk, StateError> {
+        self.store.read_stream(&self.name, range).await
     }
 }
 
@@ -323,9 +291,12 @@ pub trait StateStore: Send + Sync + Debug {
     /// Wait for registered backing jobs, including queued writes whose calling
     /// futures were dropped or tasks aborted. Every backend registers before
     /// spawning; clones and stream writers share the backing's jobs.
-    /// Dropping the calling future cancels a mutation not yet admitted, not an
-    /// already admitted publication. Jobs release everything they hold before
-    /// drain can complete.
+    /// A mutation registers with the backing's writers before it has any effect.
+    /// Admission is the cancellation check after acquiring any required exclusion
+    /// and before the first write. A mutation dropped before admission has no effect.
+    /// An admitted mutation finishes, or returns its storage error, even if its
+    /// caller's future is dropped, and this drain waits for it. Jobs release
+    /// everything they hold before drain can complete. Dropping a read abandons it.
     /// Wrappers must forward to the same backing; this is not a permanent close.
     async fn drain_writers(&self);
 
@@ -333,27 +304,28 @@ pub trait StateStore: Send + Sync + Debug {
     /// Opening a stream with a live writer is an error.
     async fn append_stream(&self, name: &str) -> Result<Box<dyn StreamWriter>, StateError>;
 
-    /// Block to read the bytes currently visible in a half-open range and the
+    /// Read the bytes currently visible in a half-open range and the
     /// full visible stream length. Missing streams return an Io error of kind
     /// NotFound. Ranges past EOF and empty ranges return empty bytes.
-    fn read_stream(&self, name: &str, range: Range<u64>) -> Result<StreamChunk, StateError>;
+    async fn read_stream(&self, name: &str, range: Range<u64>) -> Result<StreamChunk, StateError>;
 
     // --- versioned object checkpoint ---
 
     /// Read owned, unprojected checkpoint bytes and their version in one observation.
     /// Reads this exact backing without reselection, journal replay or field interpretation.
     /// Missing or unreadable checkpoints are errors.
-    fn read_checkpoint(&self) -> Result<CheckpointSnapshot, StateError>;
+    async fn read_checkpoint(&self) -> Result<CheckpointSnapshot, StateError>;
 
     /// Validate and atomically replace the object checkpoint.
     /// A stale version returns Conflict without writing; errors are not conflicts.
     /// Never creates a missing checkpoint or merges fields. A successful replacement
     /// is durable; an error after replacement may leave the complete new value visible.
     /// Callers must use the version from their read, not from proposed bytes.
-    fn replace_checkpoint(
+    /// Obeys the registration, admission and drain rule in [`StateStore::drain_writers`].
+    async fn replace_checkpoint(
         &self,
-        expected: &CheckpointVersion,
-        replacement: &[u8],
+        expected: CheckpointVersion,
+        replacement: Vec<u8>,
     ) -> Result<CheckpointWrite, StateError>;
 
     /// Compare the version before touching the reserved stream.
@@ -364,29 +336,31 @@ pub trait StateStore: Send + Sync + Debug {
     /// Generic blob/stream reads expose raw bytes, including uncommitted suffixes;
     /// callers using checkpoint-bounded reads restrict visibility to their supplied boundary.
     /// Generic mutation of the history stream must be rejected.
-    fn replace_checkpoint_with_append(
+    /// Obeys the registration, admission and drain rule in [`StateStore::drain_writers`].
+    async fn replace_checkpoint_with_append(
         &self,
-        expected: &CheckpointVersion,
-        replacement: &[u8],
-        append: &CheckpointAppend,
+        expected: CheckpointVersion,
+        replacement: Vec<u8>,
+        append: CheckpointAppend,
     ) -> Result<CheckpointWrite, StateError>;
 
     /// Create the checkpoint if this backing has none; `Conflict` if one exists.
     /// The bytes must encode a JSON object. Success is durable.
-    fn create_checkpoint(&self, bytes: &[u8]) -> Result<CheckpointWrite, StateError>;
+    /// Obeys the registration, admission and drain rule in [`StateStore::drain_writers`].
+    async fn create_checkpoint(&self, bytes: Vec<u8>) -> Result<CheckpointWrite, StateError>;
 
-    /// Block and read a whole blob without mutating the store.
+    /// Read a whole blob without mutating the store.
     /// A missing blob is an `Io` error of kind `NotFound`.
-    fn read_blob(&self, name: &str) -> Result<Vec<u8>, StateError>;
+    async fn read_blob(&self, name: &str) -> Result<Vec<u8>, StateError>;
 
     /// List store-relative blob names starting with `prefix`, sorted lexicographically.
     /// Includes nested blobs but not unpublished entries, and returns an empty list
     /// when nothing matches. An empty prefix lists all blobs.
-    fn list_blobs(&self, prefix: &str) -> Result<Vec<String>, StateError>;
+    async fn list_blobs(&self, prefix: &str) -> Result<Vec<String>, StateError>;
 
     /// Check presence of a named entry without opening or reading it.
     /// `Ok(false)` confirms absence; lookup and name-validation errors remain errors.
-    fn exists(&self, name: &str) -> Result<bool, StateError>;
+    async fn exists(&self, name: &str) -> Result<bool, StateError>;
 
     /// Validate the name and atomically publish a complete blob without replacing a winner.
     /// On a persistent backing, `Ok(true)` means the complete bytes are durably
@@ -397,7 +371,8 @@ pub trait StateStore: Send + Sync + Debug {
     /// retry signal. A durability error after publication can leave it visible with
     /// durability uncertain; no rollback or absence is promised.
     /// No isolation from concurrent deletion or replacement is promised.
-    fn publish_blob_if_absent(&self, name: &str, bytes: &[u8]) -> Result<bool, StateError>;
+    /// Obeys the registration, admission and drain rule in [`StateStore::drain_writers`].
+    async fn publish_blob_if_absent(&self, name: &str, bytes: Vec<u8>) -> Result<bool, StateError>;
 
     /// Validate the name and delete a blob; a missing blob is already deleted.
     /// On a persistent backing, success means durable removal or confirmed absence.
@@ -406,7 +381,8 @@ pub trait StateStore: Send + Sync + Debug {
     /// with durability uncertain; no rollback or continued presence is promised.
     /// Concurrent writers are not isolated;
     /// success does not prevent later recreation.
-    fn delete_blob(&self, name: &str) -> Result<(), StateError>;
+    /// Obeys the registration, admission and drain rule in [`StateStore::drain_writers`].
+    async fn delete_blob(&self, name: &str) -> Result<(), StateError>;
 
     // --- writes ---
 

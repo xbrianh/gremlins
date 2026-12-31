@@ -5,9 +5,10 @@ pub(super) use super::namespace::location;
 use super::Namespace;
 
 /// Open exactly attempt `key`, whether or not it is selected.
-pub(in crate::executor) fn open_attempt(key: &str) -> Box<dyn StateStore + Send + Sync> {
+pub(in crate::executor) async fn open_attempt(key: &str) -> Box<dyn StateStore + Send + Sync> {
     Namespace::capture()
         .open(key)
+        .await
         .expect("open persisted attempt")
 }
 

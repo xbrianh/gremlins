@@ -42,10 +42,10 @@ struct Fixture {
     child: String,
 }
 
-fn with_sandbox(body: impl FnOnce()) {
+async fn with_sandbox<F: std::future::Future<Output = ()>>(body: impl FnOnce() -> F) {
     const CHILD: &str = "GREMLINS_WATCH_USAGE_HISTORY_CHILD";
     if let Some(completed) = std::env::var_os(CHILD) {
-        body();
+        body().await;
         std::fs::write(completed, b"completed").unwrap();
         return;
     }
@@ -69,7 +69,7 @@ fn with_sandbox(body: impl FnOnce()) {
 }
 
 impl Fixture {
-    fn new() -> Self {
+    async fn new() -> Self {
         Self::with_definition(
             r#"{"default_model": "openai/true", "stages": [
             {"name": "inspect", "type": "sequence", "body": [
@@ -78,9 +78,10 @@ impl Fixture {
                 {"name": "fork", "type": "parallel", "body": [
                     {"name": "worker", "type": "exec", "options": {"cmds": ["true"]}}]}]}]}"#,
         )
+        .await
     }
 
-    fn with_definition(source: &str) -> Self {
+    async fn with_definition(source: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("pipeline.json");
         std::fs::write(&path, source).unwrap();
@@ -94,9 +95,10 @@ impl Fixture {
             &GremlinConfig::default(),
             std::sync::Arc::new(gremlins::config::Config::default()),
         )
+        .await
         .unwrap();
         let id = gremlin.id().to_string();
-        let view = GremlinView::from(&id).unwrap();
+        let view = GremlinView::from(&id).await.unwrap();
         let child = format!("{id}.fork.1.worker");
         let mut tree = StageTree::new(id.clone());
         tree.load(&definition);
@@ -183,11 +185,12 @@ impl Fixture {
         store_test_support::append_watch_usage(&self.gremlin, line.as_bytes());
     }
 
-    fn read(&self) -> WatchUsage {
+    async fn read(&self) -> WatchUsage {
         store_queries::read_watch_usage(
             &self.view,
             self.app.watch_tree.as_ref().unwrap().row_scopes(),
         )
+        .await
         .unwrap()
     }
 
@@ -243,10 +246,10 @@ fn task_log(run: &str, id: &str, outcome: Option<TaskOutcome>) -> LogRecord {
     record
 }
 
-#[test]
-fn task_usage_is_inclusive_and_survives_completion() {
-    with_sandbox(|| {
-        let mut f = execution_fixture();
+#[tokio::test]
+async fn task_usage_is_inclusive_and_survives_completion() {
+    with_sandbox(|| async {
+        let mut f = execution_fixture().await;
         let id = f.gremlin.id().to_string();
         f.tree()
             .observe_record(&boundary(&id, "loop.work", "a", "agent", true));
@@ -255,7 +258,7 @@ fn task_usage_is_inclusive_and_survives_completion() {
             f.tree().observe_record(&record);
             f.commit_scoped(record.corr_id, task, tokens);
         }
-        f.apply(f.read());
+        f.apply(f.read().await);
         assert_eq!(f.tokens(task_key("1.aaaa")), Some(110));
         assert_eq!(f.tokens(task_key("1.aaaa.3.bbbb")), Some(10));
         assert_eq!(f.tokens(stage("loop.work")), Some(110));
@@ -267,7 +270,7 @@ fn task_usage_is_inclusive_and_survives_completion() {
         assert_eq!(f.tokens(task_key("1.aaaa.3.bbbb")), Some(10));
         f.tree()
             .observe_record(&boundary(&id, "loop.work", "a", "agent", false));
-        f.apply(f.read());
+        f.apply(f.read().await);
         assert_eq!(f.tokens(task_key("1.aaaa")), Some(110));
         assert_eq!(f.tokens(task_key("1.aaaa.3.bbbb")), Some(10));
         assert_eq!(f.tokens(stage("loop.work")), Some(110));
@@ -279,7 +282,7 @@ fn task_usage_is_inclusive_and_survives_completion() {
         );
         assert_eq!(
             f.app.watch_tree.as_ref().unwrap().usage.totals[&RowKey::Root],
-            f.gremlin.status_view().unwrap().usage
+            f.gremlin.status_view().await.unwrap().usage
         );
         f.tree().finish_usage();
         let record = task_log(&id, "2.cccc", None);
@@ -296,9 +299,10 @@ fn task_usage_is_inclusive_and_survives_completion() {
             },
         );
         assert!(f.tree().take_usage_request().is_some());
-        f.apply(f.read());
+        f.apply(f.read().await);
         assert_eq!(f.tokens(task_key("2.cccc")), Some(5));
-    });
+    })
+    .await;
 }
 
 fn stage(path: &str) -> RowKey {
@@ -312,13 +316,14 @@ fn execution(path: &str, stage_run_id: &str) -> RowKey {
     }
 }
 
-fn execution_fixture() -> Fixture {
+async fn execution_fixture() -> Fixture {
     Fixture::with_definition(
         r#"{"default_model": "openai/true", "stages": [
             {"name": "loop", "type": "sequence", "max-iterations": 3, "body": [
                 {"name": "work", "type": "agent", "prompt": ["Work"]},
                 {"name": "check", "type": "exec", "options": {"cmds": ["true"]}}]}]}"#,
     )
+    .await
 }
 
 fn boundary(run: &str, path: &str, invocation: &str, kind: &str, active: bool) -> LogRecord {
@@ -333,10 +338,10 @@ fn boundary(run: &str, path: &str, invocation: &str, kind: &str, active: bool) -
     )
 }
 
-#[test]
-fn execution_usage_is_exact_and_refresh_preserves_other_invocations() {
-    with_sandbox(|| {
-        let mut f = execution_fixture();
+#[tokio::test]
+async fn execution_usage_is_exact_and_refresh_preserves_other_invocations() {
+    with_sandbox(|| async {
+        let mut f = execution_fixture().await;
         let id = f.gremlin.id().to_string();
         for (invocation, active) in [("a", true), ("a", false), ("b", true)] {
             f.tree()
@@ -347,7 +352,7 @@ fn execution_usage_is_exact_and_refresh_preserves_other_invocations() {
         f.commit_execution(&id, "loop.work", "a", "request-a", 1000);
         f.commit_execution(&id, "loop.work", "b", "request-b", 300);
         assert!(f.tree().take_usage_request().is_some());
-        f.apply(f.read());
+        f.apply(f.read().await);
         assert_eq!(f.tokens(execution("loop.work", "a")), Some(1000));
         assert_eq!(f.tokens(execution("loop.work", "b")), Some(300));
         assert_eq!(f.tokens(stage("loop.work")), Some(1300));
@@ -361,7 +366,7 @@ fn execution_usage_is_exact_and_refresh_preserves_other_invocations() {
         );
         assert_eq!(
             f.app.watch_tree.as_ref().unwrap().usage.totals[&RowKey::Root],
-            f.gremlin.status_view().unwrap().usage
+            f.gremlin.status_view().await.unwrap().usage
         );
 
         f.commit_execution(&id, "loop.work", "b", "request-b-next", 50);
@@ -376,7 +381,7 @@ fn execution_usage_is_exact_and_refresh_preserves_other_invocations() {
             },
         );
         assert!(f.tree().take_usage_request().is_some());
-        f.apply(f.read());
+        f.apply(f.read().await);
         assert_eq!(f.tokens(execution("loop.work", "a")), Some(1000));
         assert_eq!(f.tokens(execution("loop.work", "b")), Some(350));
         assert_eq!(f.tokens(stage("loop.work")), Some(1350));
@@ -389,20 +394,21 @@ fn execution_usage_is_exact_and_refresh_preserves_other_invocations() {
         );
         assert_eq!(
             f.app.watch_tree.as_ref().unwrap().usage.totals[&RowKey::Root],
-            f.gremlin.status_view().unwrap().usage
+            f.gremlin.status_view().await.unwrap().usage
         );
         assert!(f.tree().take_usage_request().is_none());
-    });
+    })
+    .await;
 }
 
-#[test]
-fn persisted_execution_history_seeds_hidden_and_repeated_invocations() {
-    with_sandbox(|| {
-        tokio::runtime::Runtime::new().unwrap().block_on(async {
+#[tokio::test]
+async fn persisted_execution_history_seeds_hidden_and_repeated_invocations() {
+    with_sandbox(|| async {
+        (async {
             gremlins::config::init_global().unwrap();
-            let mut f = execution_fixture();
+            let mut f = execution_fixture().await;
             let id = f.gremlin.id().to_string();
-            let definition = f.gremlin.definition_snapshot().unwrap();
+            let definition = f.gremlin.definition_snapshot().await.unwrap();
             let mut records = Vec::new();
             for (path, invocation, kind, active) in [
                 ("loop", "loop-run", "sequence", true),
@@ -608,8 +614,10 @@ fn persisted_execution_history_seeds_hidden_and_repeated_invocations() {
             reloaded.load(&definition);
             reloaded.seed(seeded.statuses());
             assert_eq!(reloaded.rows, seeded.rows);
-        });
-    });
+        })
+        .await;
+    })
+    .await;
 }
 
 fn rendered_usage(app: &App, width: u16) -> Vec<String> {
@@ -624,10 +632,10 @@ fn rendered_usage(app: &App, width: u16) -> Vec<String> {
         .collect()
 }
 
-#[test]
-fn live_tree_collapsed_watch_and_ls_agree_at_the_same_ledger_commit() {
-    with_sandbox(|| {
-        let mut f = execution_fixture();
+#[tokio::test]
+async fn live_tree_collapsed_watch_and_ls_agree_at_the_same_ledger_commit() {
+    with_sandbox(|| async {
+        let mut f = execution_fixture().await;
         let id = f.gremlin.id().to_string();
         f.tree()
             .observe_record(&boundary(&id, "loop.work", "a", "agent", true));
@@ -695,8 +703,8 @@ fn live_tree_collapsed_watch_and_ls_agree_at_the_same_ledger_commit() {
             4,
         );
         assert!(f.tree().take_usage_request().is_some());
-        let snapshot = f.read();
-        let view = f.gremlin.status_view().unwrap();
+        let snapshot = f.read().await;
+        let view = f.gremlin.status_view().await.unwrap();
         let listing =
             RunListing::Readable(Box::new(gremlins::executor::gremlin::RunListingStatus {
                 root_stage: String::new(),
@@ -757,13 +765,14 @@ fn live_tree_collapsed_watch_and_ls_agree_at_the_same_ledger_commit() {
                 .any(|cells| cells == &ls[6..12]),
             "{rows:?}"
         );
-    });
+    })
+    .await;
 }
 
-#[test]
-fn parallel_total_includes_both_children_and_its_own_usage() {
-    with_sandbox(|| {
-        let mut f = Fixture::new();
+#[tokio::test]
+async fn parallel_total_includes_both_children_and_its_own_usage() {
+    with_sandbox(|| async {
+        let mut f = Fixture::new().await;
         let id = f.gremlin.id().to_string();
         let right = format!("{id}.fork.1.right");
         f.tree().observe_record(&bus_record(
@@ -776,7 +785,7 @@ fn parallel_total_includes_both_children_and_its_own_usage() {
         f.commit(&f.child, "work", "left", 800);
         f.commit(&right, "work", "right", 200);
         f.commit(&id, "inspect.fork", "own", 100);
-        f.apply(f.read());
+        f.apply(f.read().await);
         assert_eq!(f.tokens(stage("inspect.fork")), Some(1100));
         let tree = f.tree();
         let parallel = tree.usage.totals[&stage("inspect.fork")];
@@ -786,35 +795,37 @@ fn parallel_total_includes_both_children_and_its_own_usage() {
             tree.usage.totals[&RowKey::Child(right)].prompt_tokens,
             Some(200)
         );
-    });
+    })
+    .await;
 }
 
-#[test]
-fn child_stage_paths_do_not_leak_into_unrelated_parent_rows() {
-    with_sandbox(|| {
-        let mut f = Fixture::new();
+#[tokio::test]
+async fn child_stage_paths_do_not_leak_into_unrelated_parent_rows() {
+    with_sandbox(|| async {
+        let mut f = Fixture::new().await;
         let id = f.gremlin.id().to_string();
         f.commit(&id, "inspect.agent", "parent", 100);
         f.commit(&f.child, "inspect.agent", "child", 800);
-        f.apply(f.read());
+        f.apply(f.read().await);
 
         assert_eq!(f.tokens(stage("inspect.agent")), Some(100));
         assert_eq!(f.tokens(stage("inspect.fork")), Some(800));
         assert_eq!(f.tokens(stage("inspect")), Some(900));
         assert_eq!(f.tokens(RowKey::Child(f.child.clone())), Some(800));
         assert_eq!(f.tokens(RowKey::Root), Some(900));
-    });
+    })
+    .await;
 }
 
-#[test]
-fn descendant_commit_refreshes_and_stale_snapshot_cannot_regress_rows() {
-    with_sandbox(|| {
-        let mut f = Fixture::new();
+#[tokio::test]
+async fn descendant_commit_refreshes_and_stale_snapshot_cannot_regress_rows() {
+    with_sandbox(|| async {
+        let mut f = Fixture::new().await;
         let id = f.gremlin.id().to_string();
         f.commit(&id, "inspect.agent", "a", 12000);
         assert!(f.tree().take_usage_request().is_some());
-        let stale = f.read();
-        f.apply(f.read());
+        let stale = f.read().await;
+        f.apply(f.read().await);
         assert!(f.tree().take_usage_request().is_none());
         let child = f.child.clone();
         f.commit(&child, "work", "b", 800);
@@ -829,27 +840,28 @@ fn descendant_commit_refreshes_and_stale_snapshot_cannot_regress_rows() {
             },
         );
         assert!(f.tree().take_usage_request().is_some());
-        f.apply(f.read());
+        f.apply(f.read().await);
         f.apply(stale);
         assert_eq!(f.tokens(RowKey::Root), Some(12800));
         assert_eq!(f.tokens(stage("inspect")), Some(12800));
         assert_eq!(f.tokens(RowKey::Child(child)), Some(800));
         assert!(f.tree().take_usage_request().is_none());
-    });
+    })
+    .await;
 }
 
-#[test]
-fn failed_read_preserves_totals_and_releases_inflight_request() {
-    with_sandbox(|| {
-        let mut f = Fixture::new();
+#[tokio::test]
+async fn failed_read_preserves_totals_and_releases_inflight_request() {
+    with_sandbox(|| async {
+        let mut f = Fixture::new().await;
         let id = f.gremlin.id().to_string();
         f.commit(&id, "inspect.agent", "a", 12000);
         assert!(f.tree().take_usage_request().is_some());
-        f.apply(f.read());
+        f.apply(f.read().await);
         f.tree().request_usage();
         let scopes = f.tree().take_usage_request().unwrap();
         store_test_support::corrupt_watch_usage_companion(&f.gremlin);
-        let failed = store_queries::read_watch_usage(&f.view, scopes);
+        let failed = store_queries::read_watch_usage(&f.view, scopes).await;
         assert!(failed.is_err());
         f.app.apply_watch_usage(true, &id, failed);
         assert_eq!(f.tokens(RowKey::Root), Some(12000));
@@ -860,15 +872,16 @@ fn failed_read_preserves_totals_and_releases_inflight_request() {
         assert!(f.tree().take_usage_request().is_none());
         f.tree().finish_usage();
         assert!(f.tree().take_usage_request().is_none());
-    });
+    })
+    .await;
 }
 
-#[test]
-fn three_commits_during_read_coalesce_into_one_followup() {
-    with_sandbox(|| {
-        let mut f = Fixture::new();
+#[tokio::test]
+async fn three_commits_during_read_coalesce_into_one_followup() {
+    with_sandbox(|| async {
+        let mut f = Fixture::new().await;
         assert!(f.tree().take_usage_request().is_some());
-        let before = f.read();
+        let before = f.read().await;
         let child = f.child.clone();
         for (request, tokens, usage) in [
             (
@@ -912,11 +925,14 @@ fn three_commits_during_read_coalesce_into_one_followup() {
         f.apply(before);
         let scopes = f.tree().take_usage_request().expect("one queued refresh");
         assert!(f.tree().take_usage_request().is_none());
-        let refreshed = store_queries::read_watch_usage(&f.view, scopes).unwrap();
+        let refreshed = store_queries::read_watch_usage(&f.view, scopes)
+            .await
+            .unwrap();
         assert_eq!(refreshed.revision, 3);
         f.apply(refreshed);
         assert_eq!(f.tokens(RowKey::Root), Some(12900));
         assert_eq!(f.tokens(stage("inspect.fork")), Some(12900));
         assert!(f.tree().take_usage_request().is_none(), "no third read");
-    });
+    })
+    .await;
 }

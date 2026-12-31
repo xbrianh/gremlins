@@ -35,7 +35,7 @@ pub(crate) async fn run_gremlin_task(
         Ok((Ok(RunCompletion::Bail), Err(error))) => {
             let recording_failed = error.recording_failed();
             let error = crate::executor::RunError::from(error);
-            let completion = match gremlin.report_run_error(&error.to_string()) {
+            let completion = match gremlin.report_run_error(&error.to_string()).await {
                 Ok(()) if !recording_failed => RunCompletion::Bail,
                 Ok(()) | Err(_) => RunCompletion::Exit(1),
             };
@@ -54,7 +54,7 @@ pub(crate) async fn run_gremlin_task(
         Ok(completion) => (completion, gremlin, None),
         Err(error) => {
             // The owner has already emitted all diagnostics, including recording failures.
-            match gremlin.report_run_error(&error.to_string()) {
+            match gremlin.report_run_error(&error.to_string()).await {
                 Ok(()) | Err(_) => {}
             }
             (RunCompletion::Exit(1), gremlin, storage_error(error))

@@ -91,7 +91,7 @@ fn writer_with_status(agent: bool, ready: &Path, release: &Path, status: i32) ->
 }
 
 async fn publication_barrier(agent: bool, interrupt: bool) {
-    let (sandbox, mut gremlin) = GremlinBuilder::new([]).build();
+    let (sandbox, mut gremlin) = GremlinBuilder::new([]).build().await;
     let ready = sandbox.path().join("ready");
     let release = sandbox.path().join("release");
     let stage = writer(agent, &ready, &release);
@@ -107,7 +107,7 @@ async fn publication_barrier(agent: bool, interrupt: bool) {
     let stage = crate::definition::GremlinDefinition::next_stage(&mut definition)
         .await
         .unwrap();
-    let view = GremlinView::from(gremlin.id().as_str()).unwrap();
+    let view = GremlinView::from(gremlin.id().as_str()).await.unwrap();
     {
         let execution = run_stage(&stage, &mut gremlin);
         tokio::pin!(execution);
@@ -117,6 +117,7 @@ async fn publication_barrier(agent: bool, interrupt: bool) {
         }
         assert_eq!(
             GremlinView::from(view.id().as_str())
+                .await
                 .unwrap()
                 .status_view()
                 .stage,
@@ -136,6 +137,7 @@ async fn publication_barrier(agent: bool, interrupt: bool) {
     if interrupt {
         assert_eq!(
             GremlinView::from(view.id().as_str())
+                .await
                 .unwrap()
                 .status_view()
                 .stage,
@@ -177,7 +179,7 @@ async fn interrupted_agent_keeps_pending_leaf_and_no_outputs() {
 }
 
 async fn failed_writer_keeps_pending_leaf_and_no_outputs(agent: bool, cancel: bool) {
-    let (sandbox, mut gremlin) = GremlinBuilder::new([]).build();
+    let (sandbox, mut gremlin) = GremlinBuilder::new([]).build().await;
     let ready = sandbox.path().join("ready");
     let release = sandbox.path().join("release");
     let token = CancelToken::new();
@@ -198,7 +200,7 @@ async fn failed_writer_keeps_pending_leaf_and_no_outputs(agent: bool, cancel: bo
     let stage = crate::definition::GremlinDefinition::next_stage(&mut definition)
         .await
         .unwrap();
-    let view = GremlinView::from(gremlin.id().as_str()).unwrap();
+    let view = GremlinView::from(gremlin.id().as_str()).await.unwrap();
     let execution = run_stage(&stage, &mut gremlin);
     tokio::pin!(execution);
     tokio::select! {
@@ -221,6 +223,7 @@ async fn failed_writer_keeps_pending_leaf_and_no_outputs(agent: bool, cancel: bo
     );
     assert_eq!(
         GremlinView::from(view.id().as_str())
+            .await
             .unwrap()
             .status_view()
             .stage,
@@ -252,7 +255,7 @@ async fn nonzero_agent_keeps_pending_leaf_and_no_outputs() {
 }
 
 async fn duplicate_publication(agent: bool) {
-    let (sandbox, mut gremlin) = GremlinBuilder::new([]).build();
+    let (sandbox, mut gremlin) = GremlinBuilder::new([]).build().await;
     let ready = sandbox.path().join("ready");
     let release = sandbox.path().join("release");
     std::fs::write(&release, "").unwrap();
@@ -268,12 +271,13 @@ async fn duplicate_publication(agent: bool) {
     let stage = crate::definition::GremlinDefinition::next_stage(&mut definition)
         .await
         .unwrap();
-    let view = GremlinView::from(gremlin.id().as_str()).unwrap();
+    let view = GremlinView::from(gremlin.id().as_str()).await.unwrap();
     assert!(run_stage(&stage, &mut gremlin).await.is_err());
     let keys = view.artifact_keys().await.unwrap();
     assert!(!keys.contains(&"artifact://one.txt".to_owned()));
     assert_eq!(
         GremlinView::from(view.id().as_str())
+            .await
             .unwrap()
             .status_view()
             .stage,
@@ -282,7 +286,7 @@ async fn duplicate_publication(agent: bool) {
 }
 
 async fn missing_required_output_does_not_publish_sibling(agent: bool) {
-    let (_sandbox, mut gremlin) = GremlinBuilder::new([]).build();
+    let (_sandbox, mut gremlin) = GremlinBuilder::new([]).build().await;
     let stage = if agent {
         let model = ModelURI::parse("openai/cursor-missing-required-output").unwrap();
         install_test_backend(
@@ -319,7 +323,7 @@ async fn missing_required_output_does_not_publish_sibling(agent: bool) {
     let stage = crate::definition::GremlinDefinition::next_stage(&mut definition)
         .await
         .unwrap();
-    let view = GremlinView::from(gremlin.id().as_str()).unwrap();
+    let view = GremlinView::from(gremlin.id().as_str()).await.unwrap();
     assert!(
         tokio::time::timeout(Duration::from_secs(15), run_stage(&stage, &mut gremlin))
             .await
@@ -331,6 +335,7 @@ async fn missing_required_output_does_not_publish_sibling(agent: bool) {
     assert!(!keys.contains(&"artifact://two.txt".to_owned()));
     assert_eq!(
         GremlinView::from(view.id().as_str())
+            .await
             .unwrap()
             .status_view()
             .stage,
@@ -375,7 +380,7 @@ impl crate::clients::backend::Backend for FailedOnceBackend {
 
 #[tokio::test]
 async fn retrying_failed_agent_publishes_outputs_and_completes_cursor() {
-    let (_sandbox, mut gremlin) = GremlinBuilder::new([]).build();
+    let (_sandbox, mut gremlin) = GremlinBuilder::new([]).build().await;
     let model = ModelURI::parse("openai/failed-agent-regression").unwrap();
     crate::clients::client::install_test_backend(
         &model.to_string(),
@@ -396,7 +401,7 @@ async fn retrying_failed_agent_publishes_outputs_and_completes_cursor() {
     let stage = crate::definition::GremlinDefinition::next_stage(&mut definition)
         .await
         .unwrap();
-    let view = GremlinView::from(gremlin.id().as_str()).unwrap();
+    let view = GremlinView::from(gremlin.id().as_str()).await.unwrap();
     let result = run_stage(&stage, &mut gremlin).await;
     assert!(
         matches!(result, Err(super::RunError::StageFailed { .. })),

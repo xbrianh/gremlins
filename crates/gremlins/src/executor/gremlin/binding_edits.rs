@@ -27,7 +27,7 @@ async fn publish(
     source: ArtifactSource,
 ) -> Result<(), Box<dyn std::error::Error>> {
     store.write_artifact(uri, source).await?;
-    publish_key(store, uri)?;
+    publish_key(store, uri).await?;
     Ok(())
 }
 
@@ -43,16 +43,17 @@ pub(super) async fn publish_stage_input(
         log::warn!("launch: could not register stage input {uri}: {error}");
         return Ok(());
     }
-    publish_key(store, uri)
+    publish_key(store, uri).await
 }
 
-fn publish_key(store: &dyn StateStore, uri: &Uri) -> Result<(), StateError> {
+async fn publish_key(store: &dyn StateStore, uri: &Uri) -> Result<(), StateError> {
     edit_checkpoint(store, |checkpoint| {
         let mut keys = listed_keys(checkpoint)?;
         keys.insert(uri.to_string());
         set_listed_keys(checkpoint, keys);
         Ok::<_, StateError>(Change::Write(()))
     })
+    .await
 }
 
 pub(in crate::executor) async fn prepare_binding_namespace(

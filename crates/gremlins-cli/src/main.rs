@@ -606,7 +606,7 @@ async fn ls(here: bool) -> Result<(), String> {
     let now = chrono::Utc::now();
     let mut listings = Vec::new();
 
-    for listing in list_runs().map_err(|error| error.to_string())? {
+    for listing in list_runs().await.map_err(|error| error.to_string())? {
         if let (true, RunListing::Readable(status)) = (here, &listing) {
             let project = status.view.project_root.to_string_lossy();
             let project = project.as_ref();
@@ -752,7 +752,7 @@ async fn status(id: &str) -> Result<(), String> {
 
     check_gremlin_id(id)?;
 
-    let gremlin = GremlinView::from(id).map_err(run_lookup_error)?;
+    let gremlin = GremlinView::from(id).await.map_err(run_lookup_error)?;
     let view = gremlin.status_view();
 
     println!("id:            {}", view.id);
@@ -782,8 +782,8 @@ async fn info(id: &str) -> Result<(), String> {
 
     check_gremlin_id(id)?;
 
-    let gremlin = GremlinView::from(id).map_err(run_lookup_error)?;
-    let response = info_response(gremlin)?;
+    let gremlin = GremlinView::from(id).await.map_err(run_lookup_error)?;
+    let response = info_response(gremlin).await?;
 
     println!(
         "{}",
@@ -792,9 +792,10 @@ async fn info(id: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn info_response(view: GremlinView) -> Result<serde_json::Map<String, Value>, String> {
+async fn info_response(view: GremlinView) -> Result<serde_json::Map<String, Value>, String> {
     let active_invocations = view
         .active_invocations()
+        .await
         .map_err(|error| error.to_string())?;
     let mut response = view.status_view().info_json();
     response.insert(
@@ -1089,7 +1090,7 @@ async fn log_gremlin(id: &str, json: bool, corr: Option<&str>) -> Result<(), Str
     } else {
         daemon_client::Format::Text
     };
-    let (mut follower, initial) = daemon_client::LogFollow::start(id, None, format, corr)?;
+    let (mut follower, initial) = daemon_client::LogFollow::start(id, None, format, corr).await?;
     for line in initial {
         println!("{line}");
     }
@@ -1097,7 +1098,7 @@ async fn log_gremlin(id: &str, json: bool, corr: Option<&str>) -> Result<(), Str
         return Ok(());
     }
     loop {
-        let tick = follower.tick();
+        let tick = follower.tick().await;
         for line in tick.lines {
             println!("{line}");
         }
@@ -1293,7 +1294,7 @@ async fn rm_one(id: &str, purge: bool) -> Result<(), String> {
 async fn rm_all(purge: bool) -> Result<(), String> {
     config::init_global().map_err(|e| e.to_string())?;
 
-    let entries = list_runs().map_err(|error| error.to_string())?;
+    let entries = list_runs().await.map_err(|error| error.to_string())?;
     if entries.is_empty() {
         return Ok(());
     }
@@ -1429,9 +1430,9 @@ async fn clean(id: &str, keep: bool) -> Result<(), String> {
 // land
 // ---------------------------------------------------------------------------
 
-fn read_land_definition(preparation: &LandPreparation) -> Result<StaticDefinition, String> {
+async fn read_land_definition(preparation: &LandPreparation) -> Result<StaticDefinition, String> {
     read_land_definition_bytes(
-        preparation.definition_bytes(),
+        preparation.definition_bytes().await,
         &preparation.status_view().id,
     )
 }
@@ -1451,10 +1452,10 @@ async fn land(id: &str) -> Result<(), String> {
 
     check_gremlin_id(id)?;
 
-    let preparation = LandPreparation::open(id).map_err(run_lookup_error)?;
+    let preparation = LandPreparation::open(id).await.map_err(run_lookup_error)?;
     let view = preparation.status_view();
 
-    let definition = read_land_definition(&preparation)?;
+    let definition = read_land_definition(&preparation).await?;
 
     let exec = match definition.land() {
         Some(ExecutorStage::Exec { stage, .. }) => stage,
@@ -1498,6 +1499,7 @@ async fn land(id: &str) -> Result<(), String> {
 
     let scripts = preparation
         .materialize_scripts()
+        .await
         .map_err(|e| format!("gremlin {id}: land: {e}"))?;
     let mut env: HashMap<String, String> = std::env::vars().collect();
     env.extend(system_env(id, project_root, worktree, scripts.path()));
@@ -2446,8 +2448,8 @@ fn auth_copilot_logout() -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn rm_all_removes_orphan_entry() {
+    #[tokio::test]
+    async fn rm_all_removes_orphan_entry() {
         let sandbox = LandSandbox::new();
         let mut child = std::process::Command::new("sh")
             .args(["-c", "exit 0"])
@@ -2457,6 +2459,7 @@ mod tests {
         child.wait().unwrap();
         gremlins::store_test_support::seed_cli_crashed(&sandbox.root, pid);
         let listing = list_runs()
+            .await
             .unwrap()
             .into_iter()
             .find(|run| run.id() == "gr-crashed-fixture")
@@ -2467,16 +2470,15 @@ mod tests {
         let view = status.view;
         assert_eq!(view.status, "orphan");
 
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        runtime.block_on(async {
+        {
             let state_root = config::state_root();
             let listener = socket::bind_socket(&state_root).unwrap();
             let daemon = tokio::spawn(supervisor::run_supervisor(listener, state_root));
             let (outcome, _) = rm_all_entry(&view, None, true).await;
             daemon.abort();
             assert!(matches!(outcome, RmAllEntry::Removed));
-            assert!(GremlinView::from(&view.id).is_err());
-        });
+            assert!(GremlinView::from(&view.id).await.is_err());
+        }
     }
 
     #[test]
@@ -2490,11 +2492,12 @@ mod tests {
         }
     }
 
-    #[test]
-    fn ls_shows_root_stage_with_compact_usage() {
+    #[tokio::test]
+    async fn ls_shows_root_stage_with_compact_usage() {
         let _sandbox = LandSandbox::new();
-        gremlins::store_test_support::persist_compact_usage_listing();
+        gremlins::store_test_support::persist_compact_usage_listing().await;
         let listing = list_runs()
+            .await
             .unwrap()
             .into_iter()
             .find(|run| run.id() == "gr-ls-usage")
@@ -2504,17 +2507,17 @@ mod tests {
         assert_eq!(&row[6..12], ["740", "36", "5", "26%", "1k", "4"]);
     }
 
-    #[test]
-    fn info_lists_sorted_active_invocations_and_ignores_finished_leftovers() {
+    #[tokio::test]
+    async fn info_lists_sorted_active_invocations_and_ignores_finished_leftovers() {
         use gremlins::store_test_support::{
             assert_info_active_entries_saved, persist_info_active_done, persist_info_active_running,
         };
 
         let _sandbox = LandSandbox::new();
         persist_info_active_running();
-        let view = GremlinView::from("gr-info-active").unwrap();
+        let view = GremlinView::from("gr-info-active").await.unwrap();
         assert_eq!(
-            info_response(view).unwrap()["active_invocations"],
+            info_response(view).await.unwrap()["active_invocations"],
             json!([
                 {"stage_run_id": "a-agent", "stage": "implement", "stage_type": "agent"},
                 {"stage_run_id": "z-exec", "stage": "build", "stage_type": "exec"}
@@ -2522,11 +2525,12 @@ mod tests {
         );
         persist_info_active_done();
         assert_eq!(
-            info_response(GremlinView::from("gr-info-active").unwrap()).unwrap()
-                ["active_invocations"],
+            info_response(GremlinView::from("gr-info-active").await.unwrap())
+                .await
+                .unwrap()["active_invocations"],
             json!([])
         );
-        assert_info_active_entries_saved();
+        assert_info_active_entries_saved().await;
     }
 
     fn watch_help() -> String {
@@ -2722,11 +2726,12 @@ mod tests {
             }
         }
 
-        fn gremlin(&self, with_land: bool) -> Gremlin {
+        async fn gremlin(&self, with_land: bool) -> Gremlin {
             self.gremlin_with_definition(&land_definition_fixture(with_land))
+                .await
         }
 
-        fn gremlin_with_definition(&self, bytes: &[u8]) -> Gremlin {
+        async fn gremlin_with_definition(&self, bytes: &[u8]) -> Gremlin {
             let definition = StaticDefinition::from_expanded_bytes(bytes).unwrap();
             Gremlin::init(
                 "land-test",
@@ -2737,6 +2742,7 @@ mod tests {
                 &GremlinConfig::default(),
                 std::sync::Arc::new(gremlins::config::Config::default()),
             )
+            .await
             .unwrap()
         }
     }
@@ -2751,21 +2757,25 @@ mod tests {
         }
     }
 
-    #[test]
-    fn land_definition_reads_initialized_gremlin_snapshot() {
+    #[tokio::test]
+    async fn land_definition_reads_initialized_gremlin_snapshot() {
         let sandbox = LandSandbox::new();
-        let gremlin = sandbox.gremlin(true);
-        let preparation = LandPreparation::open(gremlin.id()).unwrap();
-        let bytes = preparation.definition_bytes().unwrap();
+        let gremlin = sandbox.gremlin(true).await;
+        let preparation = LandPreparation::open(gremlin.id()).await.unwrap();
+        let bytes = preparation.definition_bytes().await.unwrap();
         assert!(StaticDefinition::from_expanded_bytes(&bytes)
             .unwrap()
             .land()
             .is_some());
-        assert!(read_land_definition(&preparation).unwrap().land().is_some());
+        assert!(read_land_definition(&preparation)
+            .await
+            .unwrap()
+            .land()
+            .is_some());
     }
 
-    #[test]
-    fn land_exec_prepares_through_read_only_checkout() {
+    #[tokio::test]
+    async fn land_exec_prepares_through_read_only_checkout() {
         let sandbox = LandSandbox::new();
         let bytes = serde_json::to_vec(&json!({
             "name": "land-test",
@@ -2796,20 +2806,19 @@ mod tests {
             }
         }))
         .unwrap();
-        let gremlin = sandbox.gremlin_with_definition(&bytes);
+        let gremlin = sandbox.gremlin_with_definition(&bytes).await;
         let id = gremlin.id().to_string();
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let run_result = runtime.block_on(gremlin.run(None));
+        let run_result = gremlin.run(None).await;
         run_result.outcome().as_ref().unwrap();
         let payload = b"binary\0payload\n";
         let text = "committed 'text' $(must-not-run)";
         // Preparation opens persisted state independently of the launched writer.
-        let preparation = LandPreparation::open(&id).unwrap();
-        let definition = read_land_definition(&preparation).unwrap();
+        let preparation = LandPreparation::open(&id).await.unwrap();
+        let definition = read_land_definition(&preparation).await.unwrap();
         let Some(ExecutorStage::Exec { stage, .. }) = definition.land() else {
             panic!("expected land exec");
         };
-        let prepared = runtime.block_on(preparation.prepare(&stage)).unwrap();
+        let prepared = preparation.prepare(&stage).await.unwrap();
         assert_eq!(prepared.timeout(), Some(10.0));
         let checkout_file = prepared
             .substitution_env()
@@ -2820,14 +2829,15 @@ mod tests {
         assert_eq!(fs::read(&checkout_file).unwrap(), payload);
         let mut env: HashMap<String, String> = std::env::vars().collect();
         env.extend(prepared.substitution_env().clone());
-        let result = runtime.block_on(run_shell_async(
+        let result = run_shell_async(
             &prepared.commands().join(" && "),
             Some(sandbox.root.path()),
             Some(&env),
             prepared.timeout(),
             None,
             None,
-        ));
+        )
+        .await;
         drop(prepared);
         let result = result.unwrap();
         assert_eq!(result.returncode, 0, "{:?}", result.stderr);
@@ -2836,23 +2846,25 @@ mod tests {
             [payload.as_slice(), text.as_bytes()].concat()
         );
         assert_eq!(
-            runtime
-                .block_on(run_result.content("artifact://payload.bin", None))
+            run_result
+                .content("artifact://payload.bin", None)
+                .await
                 .unwrap()
                 .as_bytes(),
             payload
         );
         assert_eq!(
-            runtime
-                .block_on(run_result.content("artifact://message.txt", None))
+            run_result
+                .content("artifact://message.txt", None)
+                .await
                 .unwrap(),
             text
         );
         assert!(!checkout_file.exists());
     }
 
-    #[test]
-    fn land_prepares_optional_inputs_and_unregistered_outputs() {
+    #[tokio::test]
+    async fn land_prepares_optional_inputs_and_unregistered_outputs() {
         let sandbox = LandSandbox::new();
         let bytes = serde_json::to_vec(&json!({
             "name": "land-test",
@@ -2879,29 +2891,28 @@ mod tests {
             }
         }))
         .unwrap();
-        let gremlin = sandbox.gremlin_with_definition(&bytes);
+        let gremlin = sandbox.gremlin_with_definition(&bytes).await;
         let id = gremlin.id().to_string();
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let run_result = runtime.block_on(gremlin.run(None));
+        let run_result = gremlin.run(None).await;
         run_result.outcome().as_ref().unwrap();
-        let preparation = LandPreparation::open(&id).unwrap();
-        let definition = read_land_definition(&preparation).unwrap();
+        let preparation = LandPreparation::open(&id).await.unwrap();
+        let definition = read_land_definition(&preparation).await.unwrap();
         let Some(ExecutorStage::Exec { stage, .. }) = definition.land() else {
             panic!("expected land exec");
         };
-        let prepared = runtime.block_on(preparation.prepare(&stage)).unwrap();
+        let prepared = preparation.prepare(&stage).await.unwrap();
         let mut env: HashMap<String, String> = std::env::vars().collect();
         env.extend(prepared.substitution_env().clone());
-        let result = runtime
-            .block_on(run_shell_async(
-                &prepared.commands().join(" && "),
-                Some(sandbox.root.path()),
-                Some(&env),
-                prepared.timeout(),
-                None,
-                None,
-            ))
-            .unwrap();
+        let result = run_shell_async(
+            &prepared.commands().join(" && "),
+            Some(sandbox.root.path()),
+            Some(&env),
+            prepared.timeout(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(result.returncode, 0, "{:?}", result.stderr);
         assert_eq!(result.stdout, b"committednone");
         let summary = prepared
@@ -2913,18 +2924,17 @@ mod tests {
         drop(prepared);
         assert!(!summary.exists());
         assert_eq!(
-            runtime
-                .block_on(run_result.content("artifact://report", None))
-                .unwrap(),
+            run_result.content("artifact://report", None).await.unwrap(),
             "committed"
         );
-        assert!(runtime
-            .block_on(run_result.content("artifact://summary", None))
+        assert!(run_result
+            .content("artifact://summary", None)
+            .await
             .is_err());
     }
 
-    #[test]
-    fn land_cleanup_only_block_is_a_successful_noop() {
+    #[tokio::test]
+    async fn land_cleanup_only_block_is_a_successful_noop() {
         let sandbox = LandSandbox::new();
         let marker = sandbox.root.path().join("cleanup-ran");
         let bytes = serde_json::to_vec(&json!({
@@ -2934,11 +2944,10 @@ mod tests {
             "land": {"clean_cmds": [format!("touch '{}'", marker.display())]}
         }))
         .unwrap();
-        let gremlin = sandbox.gremlin_with_definition(&bytes);
+        let gremlin = sandbox.gremlin_with_definition(&bytes).await;
         let id = gremlin.id().to_string();
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        runtime.block_on(gremlin.run(None)).into_outcome().unwrap();
-        runtime.block_on(land(&id)).unwrap();
+        gremlin.run(None).await.into_outcome().unwrap();
+        land(&id).await.unwrap();
         assert!(!marker.exists());
     }
 

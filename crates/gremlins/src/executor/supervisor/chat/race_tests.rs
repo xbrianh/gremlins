@@ -91,10 +91,16 @@ async fn previous_turn_cancel_leaves_next_turn_running_and_not_hard() {
         &HashMap::new(),
         Arc::new(config::Config::default()),
     )
+    .await
     .unwrap();
-    let _handle = super::turn::spawn_chat_gremlin(worker, lock, registry.clone(), session.clone())
-        .await
-        .unwrap();
+    let _handle = super::turn::spawn_chat_gremlin(
+        worker,
+        std::sync::Arc::new(lock),
+        registry.clone(),
+        session.clone(),
+    )
+    .await
+    .unwrap();
     let previous_cancel = CancelToken::new();
     let (previous_done, done) = watch::channel(false);
     assert!(

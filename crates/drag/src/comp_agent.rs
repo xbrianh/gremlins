@@ -427,6 +427,7 @@ async fn run_comp_agent(
         &config,
         settings,
     )
+    .await
     .map_err(|e| CompAgentError::Fatal(format!("gremlin init: {e}")))?;
 
     if verbose {

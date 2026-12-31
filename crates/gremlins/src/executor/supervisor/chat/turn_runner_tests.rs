@@ -22,6 +22,7 @@ async fn soft_interrupt_before_stage_emits_interrupted_terminal() {
         &Default::default(),
         std::sync::Arc::new(crate::config::Config::default()),
     )
+    .await
     .unwrap();
     let id = gremlin.id().to_string();
     let checkpoint = gremlin.turn_checkpoint();
@@ -33,10 +34,14 @@ async fn soft_interrupt_before_stage_emits_interrupted_terminal() {
     );
     assert!(session.reserve_chat_run_id(id.clone()).await);
     let lock = registry.lock_inactive(&id).await.unwrap();
-    let handle =
-        super::super::turn::spawn_chat_gremlin(gremlin, lock, registry.clone(), session.clone())
-            .await
-            .unwrap();
+    let handle = super::super::turn::spawn_chat_gremlin(
+        gremlin,
+        std::sync::Arc::new(lock),
+        registry.clone(),
+        session.clone(),
+    )
+    .await
+    .unwrap();
     let persistent = handle.cancel.clone();
     let turn_cancel = CancelToken::new();
     let gremlin = session.take_gremlin(&id).await.unwrap();
@@ -125,6 +130,7 @@ async fn check_background_notice_delivery(soft_interrupt: bool) {
         &Default::default(),
         std::sync::Arc::new(crate::config::Config::default()),
     )
+    .await
     .unwrap();
     let commands: JobTable = gremlin.command_context(None).jobs.unwrap();
     let runtime = AgentLoopRuntime {
@@ -189,10 +195,14 @@ async fn check_background_notice_delivery(soft_interrupt: bool) {
         .unwrap();
         assert_eq!(outcome.status, crate::events::ToolStatus::Running);
     }
-    let handle =
-        super::super::turn::spawn_chat_gremlin(gremlin, lock, registry.clone(), session.clone())
-            .await
-            .unwrap();
+    let handle = super::super::turn::spawn_chat_gremlin(
+        gremlin,
+        std::sync::Arc::new(lock),
+        registry.clone(),
+        session.clone(),
+    )
+    .await
+    .unwrap();
 
     for index in 0..6 {
         if index == 2 {
@@ -342,6 +352,7 @@ async fn background_notices_follow_wake_delivery() {
         &Default::default(),
         std::sync::Arc::new(crate::config::Config::default()),
     )
+    .await
     .unwrap();
     let commands: JobTable = gremlin.command_context(None).jobs.unwrap();
     let runtime = AgentLoopRuntime {
@@ -387,10 +398,14 @@ async fn background_notices_follow_wake_delivery() {
     .await
     .unwrap();
     assert_eq!(outcome.status, crate::events::ToolStatus::Running);
-    let handle =
-        super::super::turn::spawn_chat_gremlin(gremlin, lock, registry.clone(), session.clone())
-            .await
-            .unwrap();
+    let handle = super::super::turn::spawn_chat_gremlin(
+        gremlin,
+        std::sync::Arc::new(lock),
+        registry.clone(),
+        session.clone(),
+    )
+    .await
+    .unwrap();
 
     let (server, client) = tokio::net::UnixStream::pair().unwrap();
     let (_, output) = server.into_split();
@@ -1362,6 +1377,7 @@ async fn cancelled_turn_discard_failure_emits_failed_terminal() {
         &Default::default(),
         Arc::new(crate::config::Config::default()),
     )
+    .await
     .unwrap();
     gremlin
         .set_pending_with_hooks("Partial turn", &model, "", None, None, Vec::new())
@@ -1374,10 +1390,14 @@ async fn cancelled_turn_discard_failure_emits_failed_terminal() {
         None,
     );
     assert!(session.reserve_chat_run_id(id.clone()).await);
-    let handle =
-        super::super::turn::spawn_chat_gremlin(gremlin, lock, registry.clone(), session.clone())
-            .await
-            .unwrap();
+    let handle = super::super::turn::spawn_chat_gremlin(
+        gremlin,
+        std::sync::Arc::new(lock),
+        registry.clone(),
+        session.clone(),
+    )
+    .await
+    .unwrap();
     let persistent = handle.cancel.clone();
     let mut gremlin = session.take_gremlin(&id).await.unwrap();
     let turn_cancel = CancelToken::new();
@@ -1401,7 +1421,8 @@ async fn cancelled_turn_discard_failure_emits_failed_terminal() {
         .cancel_chat_turn(Some("discard".into()), CancelMode::Hard)
         .await;
     let invocation =
-        StageInvocation::new_with_model(&gremlin, stage.name(), &stage, Some("discard"), None);
+        StageInvocation::new_with_model(&gremlin, stage.name(), &stage, Some("discard"), None)
+            .await;
     let client = gremlin.resolve_agent_client(&stage).await;
     let mut runner = TurnRunner::new(TurnRunnerCfg {
         id: id.clone(),
@@ -1419,11 +1440,14 @@ async fn cancelled_turn_discard_failure_emits_failed_terminal() {
     let blocked = obstruction.clone();
     let obstructed_id = id.clone();
     runner.before_accounting_flush = Some(Box::new(move || {
-        let uri = crate::artifacts::uri::Uri::parse(
-            &crate::executor::chat_conversation::conversation_uri(1),
-        )
-        .unwrap();
-        *blocked.lock().unwrap() = Some(obstruct(&obstructed_id, StoredObject::Artifact(&uri)));
+        Box::pin(async move {
+            let uri = crate::artifacts::uri::Uri::parse(
+                &crate::executor::chat_conversation::conversation_uri(1),
+            )
+            .unwrap();
+            let guard = obstruct(&obstructed_id, StoredObject::Artifact(&uri)).await;
+            *blocked.lock().unwrap() = Some(guard);
+        })
     }));
     let (_subscription, mut events) = subscribe_run(&id);
     tokio::time::timeout(
@@ -1497,6 +1521,7 @@ async fn accounting_failure_after_done_keeps_completed_turn() {
         &Default::default(),
         Arc::new(crate::config::Config::default()),
     )
+    .await
     .unwrap();
     gremlin
         .set_pending_with_hooks("Keep this conversation", &model, "", None, None, Vec::new())
@@ -1509,10 +1534,14 @@ async fn accounting_failure_after_done_keeps_completed_turn() {
         None,
     );
     assert!(session.reserve_chat_run_id(id.clone()).await);
-    let handle =
-        super::super::turn::spawn_chat_gremlin(gremlin, lock, registry.clone(), session.clone())
-            .await
-            .unwrap();
+    let handle = super::super::turn::spawn_chat_gremlin(
+        gremlin,
+        std::sync::Arc::new(lock),
+        registry.clone(),
+        session.clone(),
+    )
+    .await
+    .unwrap();
     let persistent = handle.cancel.clone();
     let mut gremlin = session.take_gremlin(&id).await.unwrap();
     let turn_cancel = CancelToken::new();
@@ -1523,7 +1552,8 @@ async fn accounting_failure_after_done_keeps_completed_turn() {
         .unwrap();
     let (done, finished) = watch::channel(false);
     let invocation =
-        StageInvocation::new_with_model(&gremlin, stage.name(), &stage, Some("delivered"), None);
+        StageInvocation::new_with_model(&gremlin, stage.name(), &stage, Some("delivered"), None)
+            .await;
     let client = gremlin.resolve_agent_client(&stage).await;
     let mut runner = TurnRunner::new(TurnRunnerCfg {
         id: id.clone(),
@@ -1541,10 +1571,14 @@ async fn accounting_failure_after_done_keeps_completed_turn() {
     let blocked = obstruction.clone();
     let obstructed_id = id.clone();
     runner.before_accounting_flush = Some(Box::new(move || {
-        *blocked.lock().unwrap() = Some(obstruct(
-            &obstructed_id,
-            StoredObject::Blob(crate::executor::accounting::USAGE_CHECKPOINT),
-        ));
+        Box::pin(async move {
+            let guard = obstruct(
+                &obstructed_id,
+                StoredObject::Blob(crate::executor::accounting::USAGE_CHECKPOINT),
+            )
+            .await;
+            *blocked.lock().unwrap() = Some(guard);
+        })
     }));
     let (_subscription, mut events) = subscribe_run(&id);
     tokio::time::timeout(

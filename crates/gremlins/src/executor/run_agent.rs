@@ -90,7 +90,7 @@ pub(crate) async fn run_agent_with_client(
         gremlin.cancel_token.as_deref(),
     );
     let corr_id = invocation.corr_id();
-    let framework_subs = gremlin.framework_subs(&agent.name)?;
+    let framework_subs = gremlin.framework_subs(&agent.name).await?;
     let loop_iter = gremlin.loop_iter.clone();
     let (mut prepared, mut checkout) = match preparation {
         Some(preparation) => preparation,
@@ -216,6 +216,7 @@ pub(crate) async fn run_agent_with_client(
     let usage_history = if is_chat {
         gremlin
             .usage_ledger()
+            .await
             .map_err(|error| RunError::accounting_failed(&agent.name, error))?
             .conversational_records(gremlin.id().as_str())
     } else {
@@ -554,8 +555,8 @@ mod tests {
             }
         }
 
-        let mut fixture = RunFixture::new(chat_gremlin());
-        fixture.gremlin.arrange_agent_chat();
+        let mut fixture = RunFixture::new(chat_gremlin().await);
+        fixture.gremlin.arrange_agent_chat().await;
         let spec = "anthropic/retained-chat-persistence";
         fixture.backend(
             spec,
@@ -620,7 +621,7 @@ mod tests {
 
     #[tokio::test]
     async fn chat_request_context_tracks_committed_history() {
-        let (_sandbox, gremlin) = chat_gremlin();
+        let (_sandbox, gremlin) = chat_gremlin().await;
         let context: ResolvedRequestContext = serde_json::from_value(json!({
             "usage_attribution": null, "provider": "anthropic", "model": "retained-model",
             "system": "resolved workspace and skills", "tools": [],
@@ -719,14 +720,16 @@ mod tests {
                 self.gremlin.id().as_str(),
                 &crate::executor::stage_boundary::stage_path(&[], node.name()),
                 "agent",
-            );
+            )
+            .await;
             (node, invocation)
         }
 
         async fn reopen(&mut self) {
             self.gremlin.retire_fixture().await;
             let mut reopened = chat_gremlin_builder()
-                .reconstruct(&self.gremlin, self.gremlin.project_root.clone());
+                .reconstruct(&self.gremlin, self.gremlin.project_root.clone())
+                .await;
             reopened.runtime_config = self.gremlin.runtime_config.clone();
             reopened.execution_inputs = self.gremlin.execution_inputs.clone();
             reopened.resume_cursor = self.gremlin.resume_cursor.clone();
@@ -782,9 +785,10 @@ mod tests {
         serde_json::to_value(value).unwrap()
     }
 
-    fn native_prompt_tokens(gremlin: &Gremlin) -> Option<u64> {
+    async fn native_prompt_tokens(gremlin: &Gremlin) -> Option<u64> {
         let records = gremlin
             .usage_ledger()
+            .await
             .unwrap()
             .conversational_records(gremlin.id().as_str());
         records
@@ -820,7 +824,7 @@ mod tests {
             (UsageMode::Reported, Outcome::Failure, 306),
         ] {
             // Sandbox owns the environment lock until after the restore guard drops.
-            let mut fixture = RunFixture::new(chat_gremlin());
+            let mut fixture = RunFixture::new(chat_gremlin().await);
             let _restore = RestoreLogLevel(std::env::var_os("GREMLINS_LOG_LEVEL"));
             std::env::set_var("GREMLINS_LOG_LEVEL", "debug");
             fixture.backend(
@@ -830,14 +834,14 @@ mod tests {
             let result = fixture.run(1).await;
             assert_eq!(result.is_ok(), matches!(outcome, Outcome::Success));
             fixture.reopen().await;
-            fixture.gremlin.bind_prompt_tokens_assertion()(expected_tokens);
+            fixture.gremlin.bind_prompt_tokens_assertion()(expected_tokens).await;
         }
     }
 
     #[tokio::test]
     async fn agent_lifecycle_logs_use_model_context_without_text_prefixes() {
-        let mut fixture = RunFixture::new(chat_gremlin());
-        fixture.gremlin.arrange_agent_chat();
+        let mut fixture = RunFixture::new(chat_gremlin().await);
+        fixture.gremlin.arrange_agent_chat().await;
         fixture.backend(
             "openai/lifecycle-log-context",
             usage_backend(UsageMode::Reported, Outcome::Success),
@@ -885,8 +889,12 @@ mod tests {
             } else {
                 "openai/unselected-default"
             };
-            let mut fixture =
-                RunFixture::new(GremlinBuilder::new([stage]).model(default_spec).build());
+            let mut fixture = RunFixture::new(
+                GremlinBuilder::new([stage])
+                    .model(default_spec)
+                    .build()
+                    .await,
+            );
             let backend = usage_backend(UsageMode::Reported, Outcome::Success);
             install_backend(&spec, backend);
             let mut node = fixture.gremlin.next_stage().await.unwrap();
@@ -953,7 +961,8 @@ mod tests {
                 )
                 .build()
                 .unwrap();
-            let mut fixture = RunFixture::new(GremlinBuilder::new([stage]).model(&base).build());
+            let mut fixture =
+                RunFixture::new(GremlinBuilder::new([stage]).model(&base).build().await);
             install_backend(
                 &expected_spec,
                 usage_backend(UsageMode::Reported, Outcome::Success),
@@ -997,7 +1006,7 @@ mod tests {
             .option("model", json!("{variant}"))
             .build()
             .unwrap();
-        let mut fixture = RunFixture::new(GremlinBuilder::new([stage]).model(base).build());
+        let mut fixture = RunFixture::new(GremlinBuilder::new([stage]).model(base).build().await);
         let backend = usage_backend(UsageMode::Capture, Outcome::Success);
         install_backend(effective, backend.clone());
         let mut node = fixture.gremlin.next_stage().await.unwrap();
@@ -1018,7 +1027,8 @@ mod tests {
             &node,
             None,
             Some(resolved.client.to_string()),
-        );
+        )
+        .await;
         let ExecutorStage::Agent { stage, .. } = &mut node else {
             unreachable!()
         };
@@ -1049,7 +1059,7 @@ mod tests {
     async fn announced_client_survives_selection_changes_before_dispatch() {
         let spec = "openai/announced-client?temperature=0.2";
         let stage = AgentBuilder::new("announced").prompt("hi").build().unwrap();
-        let mut fixture = RunFixture::new(GremlinBuilder::new([stage]).model(spec).build());
+        let mut fixture = RunFixture::new(GremlinBuilder::new([stage]).model(spec).build().await);
         install_backend(spec, usage_backend(UsageMode::Reported, Outcome::Success));
         let node = fixture.gremlin.next_stage().await.unwrap();
         let client = fixture.gremlin.resolve_agent_client(&node).await;
@@ -1060,7 +1070,8 @@ mod tests {
             &node,
             None,
             Some(expected.clone()),
-        );
+        )
+        .await;
         // No backend exists for this new selection. Re-resolving at dispatch
         // would fail instead of running the client announced by the boundary.
         fixture
@@ -1130,8 +1141,8 @@ mod tests {
     #[tokio::test]
     async fn chat_real_loop_correction_and_next_turn_usage() {
         within(30, "real loop correction and next turn", async {
-            let mut fixture = RunFixture::new(chat_gremlin());
-            fixture.gremlin.arrange_agent_chat_prompt_tokens(900);
+            let mut fixture = RunFixture::new(chat_gremlin().await);
+            fixture.gremlin.arrange_agent_chat_prompt_tokens(900).await;
             let backend = usage_backend(
                 UsageMode::Native(Some(fixture.gremlin.execution_inputs.clone())),
                 Outcome::Success,
@@ -1142,7 +1153,7 @@ mod tests {
                 let (node, invocation) = fixture.stage(turn, CHAT_A).await;
                 fixture.execute(&node, &invocation).await.unwrap();
                 let gremlin = &fixture.gremlin;
-                let rows = recorded_rows(gremlin);
+                let rows = recorded_rows(gremlin).await;
                 assert_eq!(rows.len(), turn, "{name}: stage rows");
                 let current = rows
                     .iter()
@@ -1165,9 +1176,12 @@ mod tests {
                     .await;
                 assert_eq!(events.terminal, 1);
                 assert_eq!(events.live.last(), Some(&if turn == 1 { 50 } else { 20 }));
-                assert_eq!(native_prompt_tokens(gremlin), Some(native_tokens));
+                assert_eq!(native_prompt_tokens(gremlin).await, Some(native_tokens));
                 fixture.reopen().await;
-                assert_eq!(native_prompt_tokens(&fixture.gremlin), Some(native_tokens));
+                assert_eq!(
+                    native_prompt_tokens(&fixture.gremlin).await,
+                    Some(native_tokens)
+                );
             }
             assert_eq!(*backend.locals.lock().unwrap(), [150, 20]);
             assert_eq!(*backend.baselines.lock().unwrap(), [0, 150]);
@@ -1182,9 +1196,9 @@ mod tests {
             for (is_chat, missing_output) in
                 [(false, false), (true, false), (false, true), (true, true)]
             {
-                let mut fixture = RunFixture::new(chat_gremlin());
+                let mut fixture = RunFixture::new(chat_gremlin().await);
                 if is_chat {
-                    fixture.gremlin.arrange_agent_chat();
+                    fixture.gremlin.arrange_agent_chat().await;
                 }
                 let backend = usage_backend(UsageMode::Native(None), Outcome::Success);
                 fixture.backend("anthropic/native-done-barrier", backend);
@@ -1200,7 +1214,7 @@ mod tests {
                 let result = fixture.execute(&node, &invocation).await;
                 let gremlin = &fixture.gremlin;
                 assert_eq!(result.is_err(), missing_output);
-                gremlin.bind_prompt_tokens_assertion()(180);
+                gremlin.bind_prompt_tokens_assertion()(180).await;
                 let done = done_events(&fixture.rx.drain());
                 for (corr, payload) in &done {
                     assert_eq!(corr, &invocation.corr_id());
@@ -1216,14 +1230,15 @@ mod tests {
 
     #[tokio::test]
     async fn chat_corrupt_usage_history_fails_before_backend_request() {
-        let mut fixture = RunFixture::new(chat_gremlin());
-        fixture.gremlin.arrange_agent_chat();
+        let mut fixture = RunFixture::new(chat_gremlin().await);
+        fixture.gremlin.arrange_agent_chat().await;
         let backend = usage_backend(UsageMode::Capture, Outcome::Success);
         fixture.backend("anthropic/session-chat-corrupt-history", backend.clone());
         let accounting = crate::executor::accounting_test_support::PinnedAccounting::open(
             fixture.gremlin.id().as_str(),
-        );
-        accounting.corrupt_journal();
+        )
+        .await;
+        accounting.corrupt_journal().await;
         let error = fixture.run(1).await.unwrap_err();
         assert!(matches!(error, RunError::StageFailed { stage, .. } if stage == "chat-0001"));
         assert!(backend.captured.lock().unwrap().is_none());
@@ -1232,19 +1247,19 @@ mod tests {
     #[tokio::test]
     async fn chat_native_failure_flushes_corrected_and_task_usage_before_error() {
         within(30, "native failure accounting", async {
-            let mut fixture = RunFixture::new(chat_gremlin());
-            fixture.gremlin.arrange_agent_chat();
+            let mut fixture = RunFixture::new(chat_gremlin().await);
+            fixture.gremlin.arrange_agent_chat().await;
             for (outcome, turns) in [(Outcome::Failure, 1), (Outcome::Success, 2)] {
                 let backend = usage_backend(UsageMode::Reported, outcome);
                 fixture.backend("anthropic/session_chat-failed-usage", backend.clone());
                 let result = fixture.run(1).await;
                 let gremlin = &fixture.gremlin;
-                assert_eq!(native_prompt_tokens(gremlin), Some(6 * turns));
-                gremlin.bind_prompt_tokens_assertion()(306 * turns);
+                assert_eq!(native_prompt_tokens(gremlin).await, Some(6 * turns));
+                gremlin.bind_prompt_tokens_assertion()(306 * turns).await;
                 if matches!(outcome, Outcome::Failure) {
                     let error = result.unwrap_err();
                     assert_contains(error, CAPTURED);
-                    assert_eq!(native_prompt_tokens(gremlin), Some(6));
+                    assert_eq!(native_prompt_tokens(gremlin).await, Some(6));
                     assert_eq!(usage_events(&fixture.rx.drain()).terminal, 0);
                     // Reopening recovers the failed attempt from the ledger.
                     fixture.reopen().await;
@@ -1258,8 +1273,8 @@ mod tests {
         .await;
     }
 
-    fn chat_gremlin() -> (Sandbox, Gremlin) {
-        chat_gremlin_builder().build()
+    async fn chat_gremlin() -> (Sandbox, Gremlin) {
+        chat_gremlin_builder().build().await
     }
 
     fn chat_gremlin_builder() -> GremlinBuilder {
@@ -1289,8 +1304,8 @@ mod tests {
     }
 
     async fn assert_cancelled_chat_recovery(_name: &str, retry: bool) {
-        let mut fixture = RunFixture::new(chat_gremlin());
-        fixture.gremlin.arrange_agent_chat();
+        let mut fixture = RunFixture::new(chat_gremlin().await);
+        fixture.gremlin.arrange_agent_chat().await;
         let backend = Arc::new(ChatCancellationBackend::default());
         fixture.backend(&format!("openai/chat-cancel-{_name}"), backend.clone());
         fixture.run(1).await.unwrap();
@@ -1345,7 +1360,8 @@ mod tests {
         let mut fixture = RunFixture::new(
             GremlinBuilder::new([stage])
                 .model("openai/run-agent-old-default")
-                .build(),
+                .build()
+                .await,
         );
         let gremlin = &mut fixture.gremlin;
         let backend = usage_backend(UsageMode::Capture, Outcome::Success);
@@ -1355,7 +1371,8 @@ mod tests {
             gremlin.id().as_str(),
             &crate::executor::stage_boundary::stage_path(&[], node.name()),
             "agent",
-        );
+        )
+        .await;
         let error = fixture.execute(&node, &invocation).await.unwrap_err();
         assert!(error.to_string().contains(CAPTURED), "{error}");
         let params = backend.captured.lock().unwrap().take().unwrap();

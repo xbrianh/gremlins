@@ -155,7 +155,10 @@ impl<'a> Replay<'a> {
                 || (eof
                     && (self.ended
                         || boundary.is_none()
-                        || gremlin.is_finished().map_err(|error| error.to_string())?))
+                        || gremlin
+                            .is_finished()
+                            .await
+                            .map_err(|error| error.to_string())?))
             {
                 return Ok(());
             }
@@ -220,7 +223,9 @@ impl<'a> Replay<'a> {
                 self.receive(Some(frame)).await;
             }
         }
-        let source = GremlinView::from(gremlin.id().as_str()).map_err(|e| e.to_string())?;
+        let source = GremlinView::from(gremlin.id().as_str())
+            .await
+            .map_err(|e| e.to_string())?;
         let (mut reader, tail) = self.during(Reader::open(source, corr, n)).await?;
         self.history(tail);
         self.forward(&mut reader, gremlin).await
@@ -246,8 +251,13 @@ impl Source {
         }
         let request = stream::watch_request(corr.clone())?;
         let gremlin = GremlinView::from(corr.run().ok_or("watch corr must include a run")?)
+            .await
             .map_err(|e| e.to_string())?;
-        if gremlin.is_finished().map_err(|error| error.to_string())? {
+        if gremlin
+            .is_finished()
+            .await
+            .map_err(|error| error.to_string())?
+        {
             let (reader, tail) = Reader::open(gremlin, corr.clone(), n).await?;
             return Ok(Self::Finished(reader, tail));
         }

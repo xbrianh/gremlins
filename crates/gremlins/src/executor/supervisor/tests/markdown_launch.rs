@@ -33,8 +33,8 @@ async fn markdown_file_launch_and_snapshot_export() {
     assert!(id.starts_with("markdown-launch-"), "{id}");
     drained(&registry, id).await;
     assert_eq!(fs::read_to_string(&output).unwrap(), "executed");
-    let run = GremlinView::from(id).unwrap();
-    let snapshot: Value = serde_json::from_slice(&run.definition_bytes().unwrap()).unwrap();
+    let run = GremlinView::from(id).await.unwrap();
+    let snapshot: Value = serde_json::from_slice(&run.definition_bytes().await.unwrap()).unwrap();
     let status = run.status_view();
     assert_eq!(status.status, "done");
     assert_eq!(status.definition, "markdown-launch");

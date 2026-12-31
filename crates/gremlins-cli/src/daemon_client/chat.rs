@@ -217,30 +217,34 @@ impl ChatReader {
         Ok(())
     }
 }
-// Each blocking read owns the follower until it returns. Cancelling the async task
-// discards that result, so even a remote store cannot delay an identity boundary.
 async fn follow_log(run: String, events: mpsc::Sender<SessionEvent>) {
     const INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
     let mut follower: Option<LineFollower<StreamReader>> = None;
     loop {
-        let read_run = run.clone();
-        let result = tokio::task::spawn_blocking(move || {
-            if follower.is_none() {
-                // The reserved run and its log may not exist until enqueue runs.
-                match GremlinView::persisted(&read_run) {
-                    Ok(Some(view)) => match view.open_log() {
-                        Ok(blob) => follower = blob.map(LineFollower::new),
-                        Err(error) => return (follower, Vec::new(), Err(error.to_string())),
-                    },
-                    Ok(None) => {}
-                    Err(error) => return (follower, Vec::new(), Err(error.to_string())),
+        if follower.is_none() {
+            let opened = async {
+                match GremlinView::persisted(&run).await {
+                    Ok(Some(view)) => view.open_log().await.map_err(|error| error.to_string()),
+                    Ok(None) => Ok(None),
+                    Err(error) => Err(error.to_string()),
                 }
             }
+            .await;
+            match opened {
+                Ok(blob) => follower = blob.map(LineFollower::new),
+                Err(error) => {
+                    log::warn!("chat log {}: {}", run, error);
+                    return;
+                }
+            }
+        }
+        let read_run = run.clone();
+        let (records, outcome) = {
             let mut records = Vec::new();
             let mut outcome = Ok(None);
             if let Some(reader) = follower.as_mut() {
                 for _ in 0..128 {
-                    match reader.next_line() {
+                    match reader.next_line().await {
                         Ok(Some((offset, bytes))) => {
                             let record = std::str::from_utf8(&bytes)
                                 .map_err(|error| error.to_string())
@@ -269,13 +273,8 @@ async fn follow_log(run: String, events: mpsc::Sender<SessionEvent>) {
                     }
                 }
             }
-            (follower, records, outcome)
-        })
-        .await;
-        let Ok((next, records, outcome)) = result else {
-            return;
+            (records, outcome)
         };
-        follower = next;
         for record in records {
             if let Some(event) = forward_record(record, &run) {
                 if events.send(SessionEvent::Chat(event)).await.is_err() {

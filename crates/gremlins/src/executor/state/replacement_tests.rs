@@ -6,7 +6,7 @@ fn item(name: &str, bytes: &[u8]) -> CheckpointReplacement {
 }
 
 async fn contract(store: &dyn StateStore) {
-    let original = store.read_checkpoint().unwrap();
+    let original = store.read_checkpoint().await.unwrap();
     assert_eq!(
         store
             .replace_checkpoint_with_replacements(
@@ -22,13 +22,19 @@ async fn contract(store: &dyn StateStore) {
         CheckpointWrite::Applied
     );
     assert_eq!(
-        store.read_blob("companion-checkpoint").unwrap(),
+        store.read_blob("companion-checkpoint").await.unwrap(),
         b"checkpoint\xff"
     );
-    assert_eq!(store.read_blob("companion-rows").unwrap(), b"rows\0\xff");
-    let current = store.read_checkpoint().unwrap();
+    assert_eq!(
+        store.read_blob("companion-rows").await.unwrap(),
+        b"rows\0\xff"
+    );
+    let current = store.read_checkpoint().await.unwrap();
     assert_eq!(current.bytes(), br#"{"opaque": [null, 3]}"#);
-    assert_eq!(store.read_blob("state.json").unwrap(), current.bytes());
+    assert_eq!(
+        store.read_blob("state.json").await.unwrap(),
+        current.bytes()
+    );
     for replacements in [Vec::new(), vec![item("companion-checkpoint", b"loser")]] {
         assert_eq!(
             store
@@ -41,12 +47,18 @@ async fn contract(store: &dyn StateStore) {
                 .unwrap(),
             CheckpointWrite::Conflict
         );
-        assert_eq!(store.read_checkpoint().unwrap().bytes(), current.bytes());
         assert_eq!(
-            store.read_blob("companion-checkpoint").unwrap(),
+            store.read_checkpoint().await.unwrap().bytes(),
+            current.bytes()
+        );
+        assert_eq!(
+            store.read_blob("companion-checkpoint").await.unwrap(),
             b"checkpoint\xff"
         );
-        assert_eq!(store.read_blob("companion-rows").unwrap(), b"rows\0\xff");
+        assert_eq!(
+            store.read_blob("companion-rows").await.unwrap(),
+            b"rows\0\xff"
+        );
     }
     assert!(store
         .replace_checkpoint_with_replacements(
@@ -59,9 +71,12 @@ async fn contract(store: &dyn StateStore) {
         )
         .await
         .is_err());
-    assert_eq!(store.read_checkpoint().unwrap().bytes(), current.bytes());
     assert_eq!(
-        store.read_blob("companion-checkpoint").unwrap(),
+        store.read_checkpoint().await.unwrap().bytes(),
+        current.bytes()
+    );
+    assert_eq!(
+        store.read_blob("companion-checkpoint").await.unwrap(),
         b"checkpoint\xff"
     );
     assert_eq!(
@@ -76,11 +91,11 @@ async fn contract(store: &dyn StateStore) {
         CheckpointWrite::Applied
     );
     assert_eq!(
-        store.read_blob("companion-checkpoint").unwrap(),
+        store.read_blob("companion-checkpoint").await.unwrap(),
         b"checkpoint\xff"
     );
-    assert_eq!(store.read_blob("companion-rows").unwrap(), b"");
-    let current = store.read_checkpoint().unwrap();
+    assert_eq!(store.read_blob("companion-rows").await.unwrap(), b"");
+    let current = store.read_checkpoint().await.unwrap();
     assert_eq!(
         store
             .replace_checkpoint_with_replacements(
@@ -93,20 +108,23 @@ async fn contract(store: &dyn StateStore) {
         CheckpointWrite::Applied
     );
     assert_eq!(
-        store.read_blob("companion-checkpoint").unwrap(),
+        store.read_blob("companion-checkpoint").await.unwrap(),
         b"checkpoint\xff"
     );
-    assert_eq!(store.read_blob("companion-rows").unwrap(), b"");
+    assert_eq!(store.read_blob("companion-rows").await.unwrap(), b"");
 
-    let before = store.read_checkpoint().unwrap();
+    let before = store.read_checkpoint().await.unwrap();
     let spaced = b" { \"only\" : \"checkpoint\" } \n";
     assert_eq!(
-        store.replace_checkpoint(before.version(), spaced).unwrap(),
+        store
+            .replace_checkpoint(before.version().clone(), spaced.to_vec())
+            .await
+            .unwrap(),
         CheckpointWrite::Applied
     );
-    let after = store.read_checkpoint().unwrap();
+    let after = store.read_checkpoint().await.unwrap();
     assert_eq!(after.bytes(), spaced);
-    assert_eq!(store.read_blob("state.json").unwrap(), spaced);
+    assert_eq!(store.read_blob("state.json").await.unwrap(), spaced);
     assert_eq!(before.bytes(), br#"{"only":"checkpoint"}"#);
     assert_eq!(
         before.decode_object().unwrap(),
@@ -123,12 +141,12 @@ async fn contract(store: &dyn StateStore) {
             .unwrap(),
         CheckpointWrite::Conflict
     );
-    assert_eq!(store.read_checkpoint().unwrap().bytes(), spaced);
+    assert_eq!(store.read_checkpoint().await.unwrap().bytes(), spaced);
     assert_eq!(
-        store.read_blob("companion-checkpoint").unwrap(),
+        store.read_blob("companion-checkpoint").await.unwrap(),
         b"checkpoint\xff"
     );
-    assert_eq!(store.read_blob("companion-rows").unwrap(), b"");
+    assert_eq!(store.read_blob("companion-rows").await.unwrap(), b"");
 }
 
 #[tokio::test]
@@ -145,13 +163,13 @@ async fn missing_checkpoint_is_not_an_empty_object() {
     let empty = super::contracts::CheckpointSnapshot::from_bytes(b"{}".to_vec());
     {
         let store = &filesystem as &dyn StateStore;
-        assert!(!store.exists("state.json").unwrap());
-        assert!(store.list_blobs("").unwrap().is_empty());
+        assert!(!store.exists("state.json").await.unwrap());
+        assert!(store.list_blobs("").await.unwrap().is_empty());
         assert!(
-            matches!(store.read_checkpoint(), Err(StateError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound)
+            matches!(store.read_checkpoint().await, Err(StateError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound)
         );
-        assert!(store.read_blob("state.json").is_err());
-        assert!(store.read_stream("state.json", 0..u64::MAX).is_err());
+        assert!(store.read_blob("state.json").await.is_err());
+        assert!(store.read_stream("state.json", 0..u64::MAX).await.is_err());
         assert!(store
             .replace_checkpoint_with_replacements(
                 empty.version().clone(),
@@ -160,29 +178,29 @@ async fn missing_checkpoint_is_not_an_empty_object() {
             )
             .await
             .is_err());
-        assert!(!store.exists("state.json").unwrap());
-        assert!(!store.exists("companion-checkpoint").unwrap());
+        assert!(!store.exists("state.json").await.unwrap());
+        assert!(!store.exists("companion-checkpoint").await.unwrap());
     }
 }
 
-#[test]
-fn concurrent_blob_publication_has_one_winner_and_no_leftovers() {
+#[tokio::test]
+async fn concurrent_blob_publication_has_one_winner_and_no_leftovers() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("state.json"), b"{}").unwrap();
-    let winners: usize = (0..16)
-        .map(|index| {
-            let root = dir.path().to_owned();
-            std::thread::spawn(move || {
-                let store = FileSystemStateStore::from_path(root);
-                store
-                    .publish_blob_if_absent("bail_a1.json", format!("writer-{index}").as_bytes())
-                    .unwrap()
-            })
-        })
-        .collect::<Vec<_>>()
-        .into_iter()
-        .map(|writer| usize::from(writer.join().unwrap()))
-        .sum();
+    let mut writers = Vec::new();
+    for index in 0..16 {
+        let store = FileSystemStateStore::from_path(dir.path().to_owned());
+        writers.push(tokio::spawn(async move {
+            store
+                .publish_blob_if_absent("bail_a1.json", format!("writer-{index}").into_bytes())
+                .await
+                .unwrap()
+        }));
+    }
+    let mut winners = 0;
+    for writer in writers {
+        winners += usize::from(writer.await.unwrap());
+    }
     assert_eq!(winners, 1);
     let names: Vec<_> = std::fs::read_dir(dir.path())
         .unwrap()

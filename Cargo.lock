@@ -1283,6 +1283,7 @@ dependencies = [
  "clap",
  "crossterm",
  "env_logger",
+ "futures",
  "gremlins",
  "gremlins-magic-bus",
  "libc",

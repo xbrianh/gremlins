@@ -38,6 +38,7 @@ async fn prompt_tokens(session: &SessionTaskHandle, id: &str) -> u64 {
     gremlin.flush_accounting().await.unwrap();
     let tokens = gremlin
         .usage_ledger()
+        .await
         .unwrap()
         .totals(&[CorrId::new().with_run(id)])
         .prompt_tokens
@@ -139,13 +140,19 @@ async fn chat_background_tasks_outlive_done_and_soft_interrupt_until_run_stop() 
         &Default::default(),
         Arc::new(crate::config::Config::default()),
     )
+    .await
     .unwrap();
     let scratchpad_probe = gremlin.ensure_scratchpad().unwrap().join("worker-note");
     let jobs = gremlin.command_context(None).jobs.unwrap();
     let persisted_tokens = gremlin.bind_prompt_tokens_assertion();
-    super::spawn_chat_gremlin(gremlin, lock, registry.clone(), session.clone())
-        .await
-        .unwrap();
+    super::spawn_chat_gremlin(
+        gremlin,
+        std::sync::Arc::new(lock),
+        registry.clone(),
+        session.clone(),
+    )
+    .await
+    .unwrap();
     let (_subscription, mut events) = subscribe_run(&id);
     let (server, client) = tokio::net::UnixStream::pair().unwrap();
     let (_, output) = server.into_split();
@@ -303,7 +310,7 @@ async fn chat_background_tasks_outlive_done_and_soft_interrupt_until_run_stop() 
     assert!(!registry.contains_run(&id).await);
     assert!(!jobs.list().iter().any(|row| row["state"] == "running"));
     assert!(jobs.list().iter().any(|row| row["state"] == "stopped"));
-    persisted_tokens(800);
+    persisted_tokens(800).await;
     assert_eq!(child.requests().len(), 2);
     assert_eq!(parent.requests().len(), 5);
     session.teardown(true).await;

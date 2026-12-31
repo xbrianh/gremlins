@@ -204,7 +204,7 @@ async fn launch_initialized_with_outcome(
     log_level: Option<RunLogLevel>,
     outcome: Option<tokio::sync::oneshot::Sender<super::super::run_registry::LaunchOutcome>>,
 ) -> Value {
-    let ready = match preparation.save_options(&launch_cmd, log_level) {
+    let ready = match preparation.save_options(&launch_cmd, log_level).await {
         Ok(ready) => ready,
         Err((preparation, error)) => {
             (*preparation).cleanup_failed_options().await;
@@ -439,12 +439,13 @@ mod tests {
             &HashMap::new(),
             std::sync::Arc::new(crate::config::Config::default()),
         )
+        .await
         .unwrap();
         let id = gremlin.id().to_owned();
         let lock = registry.lock_inactive(&id).await.unwrap();
         let preparation = Gremlin::arrange_pipeline_preparation_for_test(gremlin, lock);
-        let attempt = crate::executor::gremlin::Attempt::select(&id);
-        let _blocked = crate::executor::gremlin::block_checkpoint_writes(&id);
+        let attempt = crate::executor::gremlin::Attempt::select(&id).await;
+        let _blocked = crate::executor::gremlin::block_checkpoint_writes(&id).await;
         let response = launch_initialized_with_outcome(
             &registry,
             preparation,
@@ -460,7 +461,7 @@ mod tests {
             .unwrap()
             .contains("persist launch options"));
         assert!(!registry.contains_run(&id).await);
-        attempt.assert_removed();
+        attempt.assert_removed().await;
     }
 
     #[test]

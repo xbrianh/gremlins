@@ -87,11 +87,12 @@ impl Job for Bash {
         if let Some(reason) = finished.and_then(|_| self.incomplete.get()) {
             prefix.push_str(&format!("[output incomplete: {reason}]\n"));
         }
-        super::super::util::blocking_result(move || {
-            Ok(super::super::command_output::stored_result(
-                &streams, &id, &prefix, None, cap,
-            ))
-        })
+        async move {
+            Ok(
+                super::super::command_output::stored_result(&streams, &id, &prefix, None, cap)
+                    .await,
+            )
+        }
         .boxed()
     }
 

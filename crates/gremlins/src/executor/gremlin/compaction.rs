@@ -293,13 +293,14 @@ mod tests {
 
         let (_sandbox, mut gremlin) = crate::executor::test_harness::GremlinBuilder::new([])
             .random_id()
-            .build();
+            .build()
+            .await;
         let messages = [Message::user("question"), Message::assistant("answer")];
         let _ = gremlin.arrange_short_chat(&messages).await;
         let first = gremlin.saved_chat_conversation(1).await;
         let second = gremlin.saved_chat_conversation(2).await;
 
-        let obstruction = obstruct(gremlin.id().as_str(), state::StoredObject::Checkpoint);
+        let obstruction = obstruct(gremlin.id().as_str(), state::StoredObject::Checkpoint).await;
         let error = gremlin
             .compact_chat(CompactionState::default(), "test system")
             .await
@@ -316,9 +317,11 @@ mod tests {
         let (_sandbox, mut gremlin) = crate::executor::test_harness::GremlinBuilder::new([])
             .land(None)
             .random_id()
-            .build();
+            .build()
+            .await;
         let evidence =
-            crate::executor::accounting_test_support::PinnedAccounting::open(gremlin.id().as_str());
+            crate::executor::accounting_test_support::PinnedAccounting::open(gremlin.id().as_str())
+                .await;
         // A prior chat turn left the collector live.
         let collector = gremlin.ensure_accounting().unwrap();
         let corr = register_compaction_route(&mut gremlin).unwrap();
@@ -332,10 +335,10 @@ mod tests {
         usage.mark_compaction();
         drop(usage);
         collector.flush().await.unwrap();
-        let rows = evidence.rows();
+        let rows = evidence.rows().await;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["stage"], "compact");
-        let records = evidence.records();
+        let records = evidence.records().await;
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].corr_id.stage(), Some("compact"));
         // Not sticky: later flushes stay healthy.

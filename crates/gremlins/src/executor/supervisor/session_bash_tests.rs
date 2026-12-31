@@ -69,13 +69,13 @@ async fn session_background_lifecycle() {
             "helpful",
             sandbox.path(),
             &Default::default(),
-         std::sync::Arc::new(crate::config::Config::default()))
+         std::sync::Arc::new(crate::config::Config::default())).await
         .unwrap();
         let jobs = gremlin.command_context(None).jobs.unwrap();
         let streams = gremlin.command_context(None).command_streams;
         let handle = super::super::chat::spawn_chat_gremlin(
             gremlin,
-            lock,
+            std::sync::Arc::new(lock),
             registry.clone(),
             session.clone(),
         )

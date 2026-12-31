@@ -2,8 +2,8 @@ use super::*;
 
 #[tokio::test]
 async fn request_cache_key_survives_chat_submissions_but_not_new_chats() {
-    let mut fixture = RunFixture::new(chat_gremlin());
-    fixture.gremlin.arrange_agent_chat();
+    let mut fixture = RunFixture::new(chat_gremlin().await);
+    fixture.gremlin.arrange_agent_chat().await;
     let spec = "openai/executor-chat-cache-lifetime";
     let model = ModelURI::parse(spec).unwrap();
     let backend = request_backend(3);
@@ -32,7 +32,7 @@ async fn request_cache_key_survives_chat_submissions_but_not_new_chats() {
 
 #[tokio::test]
 async fn request_cache_key_is_fresh_for_each_nonchat_stage_invocation() {
-    let mut fixture = RunFixture::new(chat_gremlin());
+    let mut fixture = RunFixture::new(chat_gremlin().await);
     let spec = "openai/executor-stage-cache-lifetime";
     let backend = request_backend(2);
     fixture.backend(spec, backend.clone());

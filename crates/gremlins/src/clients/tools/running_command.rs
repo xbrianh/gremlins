@@ -563,7 +563,7 @@ impl Pump {
             .take();
         if let Some(request) = request {
             self.flush().await;
-            let len = match self.streams.read(&self.stream_id, 0..0) {
+            let len = match self.streams.read(&self.stream_id, 0..0).await {
                 Ok(chunk) => chunk.len,
                 Err(error) => {
                     self.incomplete = Some(error.to_string());

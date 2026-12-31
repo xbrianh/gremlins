@@ -1,5 +1,4 @@
 use std::{
-    io::Read,
     path::Path,
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -86,7 +85,7 @@ impl GremlinDefinition for WritingDefinition {
             }
             tokio::task::yield_now().await;
         }
-        self.pin.publish_final();
+        self.pin.publish_final().await;
         Ok(ExecutorStage::Done)
     }
 }
@@ -103,14 +102,15 @@ async fn race(stop: bool) {
         &Default::default(),
         Arc::new(crate::config::Config::default()),
     )
+    .await
     .unwrap();
     let mut gremlin = gremlin;
     let id = gremlin.id().to_string();
     let lock = registry.lock_inactive(&id).await.unwrap();
-    let pin = Arc::new(Attempt::select(&id));
-    gremlin.assert_attempt(&pin);
+    let pin = Arc::new(Attempt::select(&id).await);
+    gremlin.assert_attempt(&pin).await;
     let observation = pin.observe_terminal();
-    let view = GremlinView::from(&id).unwrap();
+    let view = GremlinView::from(&id).await.unwrap();
     let accepted = Arc::new(AtomicUsize::new(0));
     gremlin.set_fixture_definition(Box::new(WritingDefinition {
         inner: gremlin.clone_definition(),
@@ -121,7 +121,7 @@ async fn race(stop: bool) {
     }));
     registry
         .launch_locked(
-            lock,
+            std::sync::Arc::new(lock),
             gremlin,
             "starting".into(),
             None,
@@ -134,18 +134,23 @@ async fn race(stop: bool) {
     let progress = accepted.clone();
     let (seen_tx, seen_rx) = oneshot::channel();
     let reader = tokio::spawn(async move {
-        while !view.is_finished().unwrap() {
+        while !view.is_finished().await.unwrap() {
             tokio::task::yield_now().await;
         }
         let _ = seen_tx.send(());
         let count = accepted.load(Ordering::SeqCst);
         assert!(count >= 10);
-        let mut log = String::new();
-        view.open_log()
-            .unwrap()
-            .unwrap()
-            .read_to_string(&mut log)
-            .unwrap();
+        let log = String::from_utf8(
+            view.open_log()
+                .await
+                .unwrap()
+                .unwrap()
+                .chunk(0..u64::MAX)
+                .await
+                .unwrap()
+                .bytes,
+        )
+        .unwrap();
         let lines: Vec<_> = log
             .lines()
             .map(|line| crate::log_record::LogRecord::decode(line).unwrap())
@@ -160,9 +165,10 @@ async fn race(stop: bool) {
         pin.assert_terminal(
             if stop { "stopped" } else { "done" },
             if stop { 1 } else { 0 },
-        );
+        )
+        .await;
         if !stop {
-            pin.assert_final();
+            pin.assert_final().await;
             assert_eq!(count, 32);
         }
     });
@@ -209,15 +215,16 @@ async fn stop_joins_background_command_before_drain_and_finished_marker() {
             &Default::default(),
             Arc::new(crate::config::Config::default()),
         )
+        .await
         .unwrap();
         let mut gremlin = gremlin;
         let id = gremlin.id().to_string();
         let lock = registry.lock_inactive(&id).await.unwrap();
-        let pin = Arc::new(Attempt::select(&id));
-        gremlin.assert_attempt(&pin);
+        let pin = Arc::new(Attempt::select(&id).await);
+        gremlin.assert_attempt(&pin).await;
         let observation = pin.gate_command_close();
         let commands = gremlin.command_context(None).jobs.unwrap();
-        let view = GremlinView::from(&id).unwrap();
+        let view = GremlinView::from(&id).await.unwrap();
         let streams = gremlin.command_context(None).command_streams.unwrap();
         let runtime = AgentLoopRuntime {
             max_read_tokens: crate::config::RunLimits::default().max_read_tokens,
@@ -271,7 +278,7 @@ async fn stop_joins_background_command_before_drain_and_finished_marker() {
             .lines()
             .next()
             .unwrap();
-        let output = streams.read(stream_id, 0..u64::MAX).unwrap().bytes;
+        let output = streams.read(stream_id, 0..u64::MAX).await.unwrap().bytes;
         let pid = String::from_utf8(output.clone())
             .unwrap()
             .trim()
@@ -292,7 +299,7 @@ async fn stop_joins_background_command_before_drain_and_finished_marker() {
         let (receipt_tx, mut receipt) = oneshot::channel();
         registry
             .launch_locked(
-                lock,
+                std::sync::Arc::new(lock),
                 gremlin,
                 "starting".into(),
                 None,
@@ -316,7 +323,7 @@ async fn stop_joins_background_command_before_drain_and_finished_marker() {
         observation.wait_for_command_close().await;
         observation.assert_command_reaped();
         assert!(!stopping.is_finished());
-        assert!(!view.is_finished().unwrap());
+        assert!(!view.is_finished().await.unwrap());
         assert_eq!(observation.marker_attempts(), 0);
         assert_eq!(observation.drains(), 0);
         stopping.abort();
@@ -357,12 +364,15 @@ async fn stop_joins_background_command_before_drain_and_finished_marker() {
             }
         }
         assert_eq!(stopped, 1);
-        assert!(view.is_finished().unwrap());
+        assert!(view.is_finished().await.unwrap());
         assert_eq!(observation.marker_attempts(), 1);
         observation.assert_command_reaped();
         assert_eq!(observation.successful_command_closes(), 1);
         assert!(observation.drains() > 0);
-        assert_eq!(streams.read(stream_id, 0..u64::MAX).unwrap().bytes, output);
+        assert_eq!(
+            streams.read(stream_id, 0..u64::MAX).await.unwrap().bytes,
+            output
+        );
         assert!(commands.notices().0.contains("background finished: killed"));
     })
     .await

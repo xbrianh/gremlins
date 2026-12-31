@@ -51,10 +51,11 @@ impl Backend for PipelineBackend {
     }
 }
 
-fn assert_totals(id: &str, tokens: u64) {
-    let usage = GremlinView::from(id).unwrap().status_view().usage;
+async fn assert_totals(id: &str, tokens: u64) {
+    let usage = GremlinView::from(id).await.unwrap().status_view().usage;
     assert_eq!(usage.prompt_tokens, Some(tokens));
     let RunListing::Readable(listing) = list_runs()
+        .await
         .unwrap()
         .into_iter()
         .find(|run| run.id() == id)
@@ -82,7 +83,7 @@ async fn two_native_stages_persist_additive_totals_while_second_is_running() {
         })
         .build()
         .unwrap();
-    let (_sandbox, gremlin) = GremlinBuilder::new([sequence]).model(spec).build();
+    let (_sandbox, gremlin) = GremlinBuilder::new([sequence]).model(spec).build().await;
     let started = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
     let committed = Arc::new(Notify::new());
@@ -112,21 +113,21 @@ async fn two_native_stages_persist_additive_totals_while_second_is_running() {
             2,
             "B has started its real native request"
         );
-        assert_totals(&id, 12000);
+        assert_totals(&id, 12000).await;
         release.notify_one();
         loop {
             let Recv::Event(event) = rx.recv().await else {
                 panic!("subscription lost");
             };
             if matches!(event.kind(), EventKind::UsageCommitted { .. }) {
-                let usage = GremlinView::from(&id).unwrap().status_view().usage;
+                let usage = GremlinView::from(&id).await.unwrap().status_view().usage;
                 if usage.prompt_tokens == Some(12800) {
                     committed.notified().await;
                     assert!(
                         !run_finished.get(),
                         "B must still be running after usage commits"
                     );
-                    assert_totals(&id, 12800);
+                    assert_totals(&id, 12800).await;
                     finish.notify_one();
                     break;
                 }
@@ -145,7 +146,7 @@ async fn two_native_stages_persist_additive_totals_while_second_is_running() {
     .expect("native pipeline stalled");
     result.into_outcome().unwrap();
     let (records, rows) = crate::executor::accounting_test_support::finished_accounting(&id).await;
-    assert_totals(&id, 12800);
+    assert_totals(&id, 12800).await;
     assert_eq!(records.len(), 2);
     assert_eq!(
         records
@@ -154,7 +155,7 @@ async fn two_native_stages_persist_additive_totals_while_second_is_running() {
             .collect::<Vec<_>>(),
         vec![12000, 800]
     );
-    let usage = GremlinView::from(&id).unwrap().status_view().usage;
+    let usage = GremlinView::from(&id).await.unwrap().status_view().usage;
     assert_eq!(usage.turns, Some(2));
     assert_eq!(rows.len(), 2);
     for (stage, tokens) in [("pipeline.A", 12000), ("pipeline.B", 800)] {

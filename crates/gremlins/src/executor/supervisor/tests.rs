@@ -86,10 +86,16 @@ async fn reusable_chat_gremlin_id_returns_none_when_done_turn_has_no_gremlin() {
         &HashMap::new(),
         Arc::new(crate::config::Config::default()),
     )
+    .await
     .unwrap();
-    spawn_chat_gremlin(gremlin, lock, registry.clone(), session_task.clone())
-        .await
-        .unwrap();
+    spawn_chat_gremlin(
+        gremlin,
+        std::sync::Arc::new(lock),
+        registry.clone(),
+        session_task.clone(),
+    )
+    .await
+    .unwrap();
 
     let (_tx, rx) = watch::channel(true); // already completed
     let turn = CurrentTurn {
@@ -478,7 +484,7 @@ async fn handle_artifact_put_waits_for_id_lock_and_round_trips_content() {
     let mut initial = serde_json::Map::new();
     initial.insert("id".into(), Value::String("gr-1".into()));
     initial.insert("status".into(), Value::String("done".into()));
-    crate::executor::state::persistent_fixture("gr-1", &initial);
+    crate::executor::state::persistent_fixture("gr-1", &initial).await;
     let lock = registry.acquire_id_lock("gr-1").await;
     let request = serde_json::json!({
         "op": "artifact", "id": "gr-1", "artifact": "artifact://out",
@@ -531,6 +537,7 @@ async fn removal_waits_for_id_lock_runs_cleanup_and_publishes_once() {
         &HashMap::new(),
         Arc::new(crate::config::Config::default()),
     )
+    .await
     .unwrap();
     let registered_id = registered.id().to_string();
     let registered = registry
@@ -559,7 +566,8 @@ async fn removal_waits_for_id_lock_runs_cleanup_and_publishes_once() {
         sandbox.path(),
         &workspace,
         &marker,
-    );
+    )
+    .await;
     let (subscription, mut events) = crate::events::subscribe_run(id);
     let lock = registry.acquire_id_lock(id).await;
     let request = serde_json::json!({"id": id, "purge": false});
@@ -577,7 +585,7 @@ async fn removal_waits_for_id_lock_runs_cleanup_and_publishes_once() {
         "clean commands observe assets before teardown"
     );
     assert!(!workspace.exists());
-    observation.assert_closed_checkpoint();
+    observation.assert_closed_checkpoint().await;
 
     drop(subscription);
     let mut removed = 0;
@@ -590,7 +598,7 @@ async fn removal_waits_for_id_lock_runs_cleanup_and_publishes_once() {
 
     let purged = super::handle_rm(&serde_json::json!({"id": id, "purge": true}), &registry).await;
     assert_eq!(purged["removed"], true);
-    observation.assert_removed();
+    observation.assert_removed().await;
 }
 
 #[tokio::test]
@@ -616,14 +624,20 @@ async fn handle_artifact_reads_live_run_map_store() {
     let id = gremlin.id().to_string();
     let live_display = gremlin
         .status_view()
+        .await
         .unwrap()
         .state_dir
         .display()
         .to_string();
 
-    spawn_chat_gremlin(gremlin, lock, registry.clone(), session_task.clone())
-        .await
-        .unwrap();
+    spawn_chat_gremlin(
+        gremlin,
+        std::sync::Arc::new(lock),
+        registry.clone(),
+        session_task.clone(),
+    )
+    .await
+    .unwrap();
 
     let status = handle_status(&serde_json::json!({"id": id}), &registry).await;
     assert_eq!(status["status"], "running");
@@ -683,7 +697,7 @@ async fn handle_artifact_returns_error_for_unpublished_artifact() {
     let (registry, _shutdown) = test_registry().await;
     let mut initial = serde_json::Map::new();
     initial.insert("id".into(), Value::String("gr-2".into()));
-    let _store = crate::executor::state::persistent_fixture("gr-2", &initial);
+    let _store = crate::executor::state::persistent_fixture("gr-2", &initial).await;
 
     let resp = handle_artifact(
         &serde_json::json!({"op": "artifact", "id": "gr-2", "artifact": "artifact://missing"}),
@@ -725,10 +739,16 @@ async fn stop_session_chat_gremlin_removes_ownership_and_cancels_turn() {
         &HashMap::new(),
         Arc::new(crate::config::Config::default()),
     )
+    .await
     .unwrap();
-    spawn_chat_gremlin(gremlin, lock, registry.clone(), session_task.clone())
-        .await
-        .unwrap();
+    spawn_chat_gremlin(
+        gremlin,
+        std::sync::Arc::new(lock),
+        registry.clone(),
+        session_task.clone(),
+    )
+    .await
+    .unwrap();
     let cancel = CancelToken::new();
     let (done_tx, done_rx) = watch::channel(true);
     let _done_tx = Arc::new(done_tx);
@@ -774,9 +794,12 @@ async fn chat_launch_seeds_project_root() {
         &HashMap::new(),
         std::sync::Arc::new(crate::config::Config::default()),
     )
+    .await
     .unwrap();
 
-    gremlin.assert_chat_project_root(&project_root.to_string_lossy());
+    gremlin
+        .assert_chat_project_root(&project_root.to_string_lossy())
+        .await;
     assert_eq!(
         gremlin.cwd(),
         project_root,
@@ -802,14 +825,15 @@ async fn chat_launch_persists_state_log_and_artifacts_after_drop() {
         &HashMap::new(),
         std::sync::Arc::new(crate::config::Config::default()),
     )
+    .await
     .unwrap();
     let id = gremlin.id().to_owned();
     let assert_persisted = gremlin.arrange_chat_launch_persistence().await;
     drop(gremlin);
 
-    let reopened = GremlinView::from(&id).unwrap();
+    let reopened = GremlinView::from(&id).await.unwrap();
     assert_eq!(reopened.status_view().kind, "chat");
-    assert_persisted();
+    assert_persisted().await;
 }
 
 #[tokio::test]
@@ -826,15 +850,16 @@ async fn reserve_chat_id_skips_disk_state_after_registry_restart() {
         &HashMap::new(),
         Arc::new(crate::config::Config::default()),
     )
+    .await
     .unwrap();
-    let pin = crate::executor::gremlin::Attempt::select(prepared.id());
-    prepared.assert_attempt(&pin);
-    let bytes = pin.record_snapshot();
+    let pin = crate::executor::gremlin::Attempt::select(prepared.id()).await;
+    prepared.assert_attempt(&pin).await;
+    let bytes = pin.record_snapshot().await;
     drop(prepared);
     drop(registry);
     let (registry, _) = test_registry().await;
     assert_eq!(registry.reserve_chat_id().await.unwrap(), "chat-0002");
-    assert_eq!(pin.record_snapshot(), bytes);
+    assert_eq!(pin.record_snapshot().await, bytes);
     // An incomplete first attempt must not be overwritten either.
     crate::executor::state::seed_empty_attempt("chat-0003", 1);
     assert_eq!(registry.reserve_chat_id().await.unwrap(), "chat-0004");
@@ -888,10 +913,16 @@ async fn handle_compact_parked_gremlin_no_history_returns_nothing_to_compact() {
         &HashMap::new(),
         std::sync::Arc::new(crate::config::Config::default()),
     )
+    .await
     .unwrap();
-    spawn_chat_gremlin(gremlin, lock, registry.clone(), session_task.clone())
-        .await
-        .unwrap();
+    spawn_chat_gremlin(
+        gremlin,
+        std::sync::Arc::new(lock),
+        registry.clone(),
+        session_task.clone(),
+    )
+    .await
+    .unwrap();
 
     let resp = handle_compact(&serde_json::Value::Null, &session_task).await;
     // Fresh chat gremlin has no conversation history, so there is nothing
@@ -971,15 +1002,21 @@ async fn compact_short_chat(summary: &str, succeeds: bool) {
         &HashMap::new(),
         Arc::new(crate::config::Config::default()),
     )
+    .await
     .unwrap();
     let original = [
         Message::user("short question"),
         Message::assistant("short answer"),
     ];
     let assert_history = gremlin.arrange_short_chat(&original).await;
-    spawn_chat_gremlin(gremlin, lock, registry.clone(), session.clone())
-        .await
-        .unwrap();
+    spawn_chat_gremlin(
+        gremlin,
+        std::sync::Arc::new(lock),
+        registry.clone(),
+        session.clone(),
+    )
+    .await
+    .unwrap();
 
     let response = handle_compact(&Value::Null, &session).await;
     if succeeds {
@@ -1152,7 +1189,7 @@ async fn exists_scopes_are_per_invocation_and_revocable() {
     let (registry, _shutdown) = test_registry().await;
     let mut initial = serde_json::Map::new();
     initial.insert("id".into(), Value::String("gr-1".into()));
-    crate::executor::state::persistent_fixture("gr-1", &initial);
+    crate::executor::state::persistent_fixture("gr-1", &initial).await;
 
     let uri = "artifact://out.txt";
     let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -1212,7 +1249,7 @@ async fn artifact_exists_handler_validates_the_entire_request() {
     let _sandbox = Sandbox::new();
     let (registry, _shutdown) = test_registry().await;
     let initial = serde_json::Map::from_iter([("id".into(), "gr-1".into())]);
-    let store = crate::executor::state::persistent_fixture("gr-1", &initial);
+    let store = crate::executor::state::persistent_fixture("gr-1", &initial).await;
     crate::executor::gremlin::publish_bytes(
         store.as_ref(),
         &crate::artifacts::uri::Uri::parse("artifact://present").unwrap(),

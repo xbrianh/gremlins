@@ -3,36 +3,40 @@ use std::path::Path;
 
 pub(super) const CHECKPOINT: &str = "state.json";
 
-pub(in crate::executor) fn checkpoint_entry_present(
+pub(in crate::executor) async fn checkpoint_entry_present(
     store: &dyn StateStore,
 ) -> Result<bool, StateError> {
-    store.exists(CHECKPOINT)
+    store.exists(CHECKPOINT).await
 }
 
 /// Remove the checkpoint around its writer lock, for loss scenarios only.
 #[cfg(test)]
-pub(in crate::executor) fn delete_checkpoint(store: &dyn StateStore) -> Result<(), StateError> {
-    damaging(|| store.delete_blob(CHECKPOINT))
+pub(in crate::executor) async fn delete_checkpoint(
+    store: &dyn StateStore,
+) -> Result<(), StateError> {
+    DAMAGE_SCOPE.scope((), store.delete_blob(CHECKPOINT)).await
 }
 
 #[cfg(test)]
-thread_local! {
-    static DAMAGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+tokio::task_local! {
+    static DAMAGE_SCOPE: ();
 }
 
-/// Run `edit` with generic blob mutation admitted on checkpoint entries, for
-/// damage and loss scenarios only.
 #[cfg(test)]
-pub(super) fn damaging<R>(edit: impl FnOnce() -> R) -> R {
-    DAMAGE.set(true);
-    let result = edit();
-    DAMAGE.set(false);
-    result
+pub(super) fn with_damage_context<T, R>(job: impl FnOnce(&T) -> R) -> impl FnOnce(&T) -> R {
+    let admitted = damage_admitted();
+    move |arg| {
+        if admitted {
+            DAMAGE_SCOPE.sync_scope((), || job(arg))
+        } else {
+            job(arg)
+        }
+    }
 }
 
 fn damage_admitted() -> bool {
     #[cfg(test)]
-    return DAMAGE.get();
+    return DAMAGE_SCOPE.try_with(|()| ()).is_ok();
     #[cfg(not(test))]
     false
 }

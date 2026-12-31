@@ -31,8 +31,14 @@ impl std::error::Error for DefinitionSnapshotError {
 }
 
 /// Write the run's snapshot; a run that already has one is an error.
-pub(in crate::executor) fn save(store: &dyn StateStore, bytes: &[u8]) -> Result<(), StateError> {
-    if store.publish_blob_if_absent(DEFINITION, bytes)? {
+pub(in crate::executor) async fn save(
+    store: &dyn StateStore,
+    bytes: &[u8],
+) -> Result<(), StateError> {
+    if store
+        .publish_blob_if_absent(DEFINITION, bytes.to_vec())
+        .await?
+    {
         Ok(())
     } else {
         Err(StateError::Other(
@@ -41,29 +47,31 @@ pub(in crate::executor) fn save(store: &dyn StateStore, bytes: &[u8]) -> Result<
     }
 }
 
-pub(crate) fn read(store: &dyn StateStore) -> Result<Vec<u8>, StateError> {
-    store.read_blob(DEFINITION)
+pub(crate) async fn read(store: &dyn StateStore) -> Result<Vec<u8>, StateError> {
+    store.read_blob(DEFINITION).await
 }
 
 /// Replace the snapshot of a child that a retried fork creates again.
-pub(in crate::executor) fn recreate(
+pub(in crate::executor) async fn recreate(
     store: &dyn StateStore,
     bytes: &[u8],
 ) -> Result<(), StateError> {
-    store.delete_blob(DEFINITION)?;
-    save(store, bytes)
+    store.delete_blob(DEFINITION).await?;
+    save(store, bytes).await
 }
 
 impl super::Gremlin {
-    pub(super) fn read_snapshot(&self) -> Result<Vec<u8>, super::RunError> {
-        read(self.state.as_ref()).map_err(|error| {
+    pub(super) async fn read_snapshot(&self) -> Result<Vec<u8>, super::RunError> {
+        read(self.state.as_ref()).await.map_err(|error| {
             super::RunError::Message(format!("failed to read definition snapshot: {error}"))
         })
     }
 }
 
-pub(super) fn load(store: &dyn StateStore) -> Result<StaticDefinition, DefinitionSnapshotError> {
-    let bytes = read(store).map_err(DefinitionSnapshotError::Read)?;
+pub(super) async fn load(
+    store: &dyn StateStore,
+) -> Result<StaticDefinition, DefinitionSnapshotError> {
+    let bytes = read(store).await.map_err(DefinitionSnapshotError::Read)?;
     StaticDefinition::from_expanded_bytes(&bytes).map_err(|error| {
         DefinitionSnapshotError::Parse(DefinitionError::Message(error.to_string()))
     })

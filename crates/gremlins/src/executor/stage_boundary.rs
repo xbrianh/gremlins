@@ -31,7 +31,7 @@ pub(crate) fn stage_path(sequences: &[&str], name: &str) -> String {
 ///
 /// Gremlin retains backing and checked mutation authority behind an opaque,
 /// non-cloneable registration. Registration precedes the opening boundary;
-/// synchronous retirement precedes the closing boundary, including cancellation.
+/// retirement precedes the closing boundary; run-owned cleanup handles cancellation.
 /// Display persistence failures are reported externally and never suppress events.
 ///
 /// The process-global bus must outlive every invocation (it is never shut down).
@@ -45,16 +45,22 @@ pub(crate) struct StageInvocation {
     stage_type: String,
     registration: Option<InvocationRegistration>,
     context: EventContext,
+    closed: bool,
 }
 
 impl StageInvocation {
     #[cfg(test)]
-    pub(crate) fn enter(run_id: &str, name: &str, stage_type: &str) -> Self {
-        Self::new_inner(run_id, name, stage_type, None, None, None)
+    pub(crate) async fn enter(run_id: &str, name: &str, stage_type: &str) -> Self {
+        Self::new_inner(run_id, name, stage_type, None, None, None).await
     }
 
     #[cfg(test)]
-    pub(crate) fn new(worker: &Gremlin, name: &str, stage_type: &str, turn: Option<&str>) -> Self {
+    pub(crate) async fn new(
+        worker: &Gremlin,
+        name: &str,
+        stage_type: &str,
+        turn: Option<&str>,
+    ) -> Self {
         Self::new_inner(
             worker.id().as_str(),
             name,
@@ -63,9 +69,10 @@ impl StageInvocation {
             Some(worker),
             None,
         )
+        .await
     }
 
-    pub(crate) fn new_with_model(
+    pub(crate) async fn new_with_model(
         worker: &Gremlin,
         name: &str,
         stage: &ExecutorStage,
@@ -83,9 +90,10 @@ impl StageInvocation {
             Some(worker),
             model,
         )
+        .await
     }
 
-    fn new_inner(
+    async fn new_inner(
         run_id: &str,
         name: &str,
         stage_type: &str,
@@ -110,8 +118,15 @@ impl StageInvocation {
             run_id: run_id.to_owned(),
             name: name.to_owned(),
             stage_type: stage_type.to_owned(),
-            registration: worker
-                .and_then(|worker| worker.register_invocation(&stage_run_id, name, stage_type)),
+            registration: match worker {
+                Some(worker) => {
+                    worker
+                        .register_invocation(&stage_run_id, name, stage_type)
+                        .await
+                }
+                None => None,
+            },
+            closed: false,
             context: EventContext {
                 model,
                 task_kind: None,
@@ -147,15 +162,44 @@ impl StageInvocation {
     }
 }
 
+impl StageInvocation {
+    fn prepare_close(
+        &mut self,
+    ) -> Option<(InvocationRegistration, impl FnOnce() + Send + 'static)> {
+        if self.closed {
+            return None;
+        }
+        self.closed = true;
+        if let Some(registration) = self.registration.take() {
+            let corr = self.corr_id.clone();
+            let context = self.context.clone();
+            let event = EventKind::StageBoundary {
+                stage: self.name.clone(),
+                stage_run_id: self.stage_run_id.clone(),
+                stage_type: self.stage_type.clone(),
+                active: false,
+            };
+            Some((registration, move || {
+                emit_corr_event_with_context(&corr, context, event)
+            }))
+        } else {
+            self.publish(false);
+            None
+        }
+    }
+
+    pub(crate) async fn close(mut self) {
+        if let Some((registration, callback)) = self.prepare_close() {
+            registration.close(callback).await;
+        }
+    }
+}
+
 impl Drop for StageInvocation {
     fn drop(&mut self) {
-        // Intentionally blocking: cancellation/abort must attempt retirement before
-        // publishing the closing boundary. Drop cannot await; spawning cleanup
-        // would race terminal writes and violate run-owned writer ordering.
-        if let Some(registration) = self.registration.take() {
-            registration.retire();
+        if let Some((registration, callback)) = self.prepare_close() {
+            registration.defer_close(callback);
         }
-        self.publish(false);
     }
 }
 
@@ -192,7 +236,7 @@ mod tests {
         let run = format!("boundary-context-{}", crate::core::entropy::token_hex(16));
         let (_subscription, mut events) = crate::events::subscribe_run(&run);
         set_run_log_level(&run, RunLogLevel::Off);
-        let (_sandbox, worker) = GremlinBuilder::new([]).id(&run).build();
+        let (_sandbox, worker) = GremlinBuilder::new([]).id(&run).build().await;
         let context = EventContext {
             model: Some("model://openai/selected?temperature=0.2,reasoning_effort=high".into()),
             task_kind: None,
@@ -203,9 +247,10 @@ mod tests {
             &agent_stage(),
             Some("turn-1"),
             context.model.clone(),
-        );
+        )
+        .await;
         let corr = invocation.corr_id();
-        drop(invocation);
+        invocation.close().await;
         remove_run_log_level(&run);
         for active in [true, false] {
             let Recv::Event(event) = events.recv().await else {
@@ -223,19 +268,21 @@ mod tests {
         );
     }
 
-    #[test]
-    fn only_agent_boundaries_get_model_context() {
+    #[tokio::test]
+    async fn only_agent_boundaries_get_model_context() {
         for stage in [agent_stage(), ExecutorStage::Done] {
             let (_sandbox, worker) = GremlinBuilder::new([])
                 .id(&format!("boundary-{}", crate::core::entropy::token_hex(16)))
-                .build();
+                .build()
+                .await;
             let invocation = StageInvocation::new_with_model(
                 &worker,
                 "worker",
                 &stage,
                 None,
                 Some("openai/selected".into()),
-            );
+            )
+            .await;
             assert_eq!(
                 invocation.context.model.as_deref(),
                 matches!(stage, ExecutorStage::Agent { .. }).then_some("openai/selected")
@@ -259,7 +306,7 @@ mod tests {
     async fn invocation_corr_id_carries_stage_type() {
         let run = format!("stage-type-{}", crate::core::entropy::token_hex(16));
         let (_subscription, mut events) = crate::events::subscribe_run(&run);
-        let invocation = StageInvocation::enter(&run, "worker", "exec");
+        let invocation = StageInvocation::enter(&run, "worker", "exec").await;
         assert_eq!(invocation.corr_id().stage_type(), Some("exec"));
         assert_eq!(invocation.corr_id().with_turn(1).stage_type(), Some("exec"));
         let Recv::Event(event) =
@@ -274,7 +321,7 @@ mod tests {
             event.kind(),
             EventKind::StageBoundary { active: true, .. }
         ));
-        drop(invocation);
+        invocation.close().await;
         let Recv::Event(event) =
             tokio::time::timeout(std::time::Duration::from_secs(5), events.recv())
                 .await
@@ -289,56 +336,60 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn persistent_guards_coexist_and_drop_independently_across_threads() {
+    #[tokio::test]
+    async fn persistent_guards_coexist_and_drop_independently_across_threads() {
         use std::sync::mpsc;
 
         let (_sandbox, worker) = GremlinBuilder::new([])
             .id(&format!("guards-{}", crate::core::entropy::token_hex(16)))
-            .build();
-        worker.arrange_guard_pipeline_cursor();
-        let guards: Vec<_> = (0..8)
-            .map(|_| StageInvocation::new(&worker, "pipeline/worker", "exec", None))
-            .collect();
+            .build()
+            .await;
+        worker.arrange_guard_pipeline_cursor().await;
+        let mut guards = Vec::new();
+        for _ in 0..8 {
+            guards.push(StageInvocation::new(&worker, "pipeline/worker", "exec", None).await);
+        }
         let ids: Vec<_> = guards
             .iter()
             .map(|guard| guard.stage_run_id.clone())
             .collect();
         let (dropped_tx, dropped_rx) = mpsc::channel();
 
-        std::thread::scope(|scope| {
-            let mut releases = Vec::new();
-            for (index, guard) in guards.into_iter().enumerate() {
-                let (release_tx, release_rx) = mpsc::channel();
-                releases.push(release_tx);
-                let dropped_tx = dropped_tx.clone();
-                scope.spawn(move || {
-                    let _ = release_rx.recv();
-                    drop(guard);
-                    let _ = dropped_tx.send(index);
-                });
-            }
-            let mut expected = serde_json::Map::new();
-            for id in &ids {
-                assert!(
-                    expected
-                        .insert(
-                            id.clone(),
-                            serde_json::json!({"stage": "pipeline/worker", "stage_type": "exec"}),
-                        )
-                        .is_none(),
-                    "each guard needs a unique identity"
-                );
-            }
-            worker.assert_active_invocations(&expected);
-            for (index, release) in releases.into_iter().enumerate() {
-                release.send(()).unwrap();
-                assert_eq!(dropped_rx.recv().unwrap(), index);
-                expected.remove(&ids[index]);
-                worker.assert_active_invocations(&expected);
-                worker.assert_guard_pipeline_stage();
-            }
-        });
+        let mut handles = Vec::new();
+        let mut releases = Vec::new();
+        for (index, guard) in guards.into_iter().enumerate() {
+            let (release_tx, release_rx) = mpsc::channel();
+            releases.push(release_tx);
+            let dropped_tx = dropped_tx.clone();
+            handles.push(std::thread::spawn(move || {
+                let _ = release_rx.recv();
+                drop(guard);
+                let _ = dropped_tx.send(index);
+            }));
+        }
+        let mut expected = serde_json::Map::new();
+        for id in &ids {
+            assert!(
+                expected
+                    .insert(
+                        id.clone(),
+                        serde_json::json!({"stage": "pipeline/worker", "stage_type": "exec"}),
+                    )
+                    .is_none(),
+                "each guard needs a unique identity"
+            );
+        }
+        worker.assert_active_invocations(&expected).await;
+        for (index, release) in releases.into_iter().enumerate() {
+            release.send(()).unwrap();
+            assert_eq!(dropped_rx.recv().unwrap(), index);
+            expected.remove(&ids[index]);
+            worker.assert_active_invocations(&expected).await;
+            worker.assert_guard_pipeline_stage().await;
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
     }
 
     #[tokio::test]
@@ -346,11 +397,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let run = format!("failed-persistence-{}", crate::core::entropy::token_hex(16));
         let (_sandbox, worker, initial, evidence) =
-            GremlinBuilder::new([]).id(&run).failed_boundary(&dir);
+            GremlinBuilder::new([]).id(&run).failed_boundary(&dir).await;
         let (_subscription, mut events) = crate::events::subscribe_run(&run);
-        let guard = StageInvocation::new(&worker, "pipeline/worker", "agent", Some("turn-token"));
+        let guard =
+            StageInvocation::new(&worker, "pipeline/worker", "agent", Some("turn-token")).await;
         let identity = guard.input_identity();
-        drop(guard);
+        guard.close().await;
 
         for expected_active in [true, false] {
             let Recv::Event(event) =
@@ -383,12 +435,12 @@ mod tests {
             assert_eq!(event.corr_id().stage_type(), Some("agent"));
             assert_eq!(event.corr_id().turn_token(), Some("turn-token"));
         }
-        assert_eq!(evidence.checkpoint_text(), initial);
+        assert_eq!(evidence.checkpoint_text().await, initial);
     }
 
-    #[test]
-    fn empty_stage_type_is_omitted() {
-        let invocation = StageInvocation::enter("untyped-invocation", "worker", "");
+    #[tokio::test]
+    async fn empty_stage_type_is_omitted() {
+        let invocation = StageInvocation::enter("untyped-invocation", "worker", "").await;
         assert_eq!(invocation.corr_id().stage_type(), None);
     }
 }

@@ -28,7 +28,6 @@ pub(super) enum ReplaceFault {
 
 #[cfg(test)]
 thread_local! {
-    static REPLACE_FAULT: std::cell::Cell<Option<ReplaceFault>> = const { std::cell::Cell::new(None) };
     static REPLACE_PROBE: std::cell::RefCell<Option<ReplaceProbe>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -55,22 +54,45 @@ fn replacement_probe(path: &Path, point: ReplaceFault) -> Result<(), StateError>
     })
 }
 
-/// Scope injection to this thread and restore even when the operation unwinds.
 #[cfg(test)]
-pub(super) fn with_replace_fault<T>(point: ReplaceFault, operation: impl FnOnce() -> T) -> T {
-    struct Restore(Option<ReplaceFault>);
+static REPLACE_FAULTS: std::sync::Mutex<Vec<(PathBuf, ReplaceFault)>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(super) async fn with_replace_fault<T>(
+    root: &Path,
+    point: ReplaceFault,
+    operation: impl std::future::Future<Output = T>,
+) -> T {
+    struct Restore(PathBuf, ReplaceFault);
     impl Drop for Restore {
         fn drop(&mut self) {
-            REPLACE_FAULT.with(|fault| fault.set(self.0));
+            REPLACE_FAULTS
+                .lock()
+                .unwrap()
+                .retain(|(root, point)| root != &self.0 || point != &self.1);
         }
     }
-    let _restore = Restore(REPLACE_FAULT.with(|fault| fault.replace(Some(point))));
-    operation()
+    REPLACE_FAULTS
+        .lock()
+        .unwrap()
+        .push((root.to_owned(), point));
+    let _restore = Restore(root.to_owned(), point);
+    operation.await
 }
 
 #[cfg(test)]
-fn replace_fault(point: ReplaceFault) -> Result<(), StateError> {
-    if REPLACE_FAULT.with(|fault| fault.get() == Some(point)) {
+fn fault_armed(path: &Path, point: ReplaceFault) -> bool {
+    REPLACE_FAULTS
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(root, fault)| path.parent() == Some(root.as_path()) && *fault == point)
+}
+
+#[cfg(test)]
+fn replace_fault(path: &Path, point: ReplaceFault) -> Result<(), StateError> {
+    if fault_armed(path, point) {
         return Err(StateError::Io(std::io::Error::other(format!(
             "injected durable replacement failure: {point:?}"
         ))));
@@ -119,15 +141,15 @@ pub(super) fn durable_append(
     file.set_len(append.committed_bytes())?;
     file.seek(SeekFrom::Start(append.committed_bytes()))?;
     #[cfg(test)]
-    if REPLACE_FAULT.with(|fault| fault.get() == Some(ReplaceFault::DuringAppend)) {
+    if fault_armed(path, ReplaceFault::DuringAppend) {
         file.write_all(&append.suffix()[..append.suffix().len().div_ceil(2)])?;
-        replace_fault(ReplaceFault::DuringAppend)?;
+        replace_fault(path, ReplaceFault::DuringAppend)?;
     }
     file.write_all(append.suffix())?;
     crate::core::durable::sync(&file)?;
     crate::core::durable::sync(&File::open(path.parent().unwrap())?)?;
     #[cfg(test)]
-    replace_fault(ReplaceFault::AfterAppendDirectorySync)?;
+    replace_fault(path, ReplaceFault::AfterAppendDirectorySync)?;
     Ok(())
 }
 
@@ -183,7 +205,7 @@ fn durable_replace_with_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<(),
         #[cfg(test)]
         {
             replacement_probe(path, ReplaceFault::BeforeRename)?;
-            replace_fault(ReplaceFault::BeforeRename)?;
+            replace_fault(path, ReplaceFault::BeforeRename)?;
         }
         std::fs::rename(&tmp, path)?;
         Ok((cleanup, file))
@@ -193,7 +215,7 @@ fn durable_replace_with_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<(),
         #[cfg(test)]
         {
             replacement_probe(path, ReplaceFault::BeforeDirectorySync)?;
-            replace_fault(ReplaceFault::BeforeDirectorySync)?;
+            replace_fault(path, ReplaceFault::BeforeDirectorySync)?;
         }
         crate::core::durable::sync(&File::open(path.parent().unwrap())?)?;
         #[cfg(test)]

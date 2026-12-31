@@ -39,6 +39,10 @@ struct StageProducer {
     _lifetime: Arc<oneshot::Sender<()>>,
 }
 
+#[cfg(test)]
+type BeforeAccountingFlush =
+    Box<dyn FnOnce() -> futures::future::BoxFuture<'static, ()> + Send + Sync>;
+
 /// Owns re-parking, cancel-token restoration, and completion notification.
 pub(super) struct TurnRunner {
     pub(super) id: String,
@@ -53,7 +57,7 @@ pub(super) struct TurnRunner {
     notice_receipts: NoticeReceipts,
     producer: Option<Arc<oneshot::Sender<()>>>,
     #[cfg(test)]
-    before_accounting_flush: Option<Box<dyn FnOnce() + Send + Sync>>,
+    before_accounting_flush: Option<BeforeAccountingFlush>,
 }
 
 pub(super) struct TurnRunnerCfg {
@@ -153,7 +157,8 @@ impl TurnRunner {
                 },
             }
         };
-        // Detach first: late run publishers must not extend terminal cleanup.
+        cleanup.drain_invocations().await;
+        // Detach after retirement: late run publishers must not extend terminal cleanup.
         // Lossless sends are synchronous, so the joined producer's events are
         // already queued. Snapshot a finite drain even if a sender is in flight.
         drop(subscriber);
@@ -171,7 +176,7 @@ impl TurnRunner {
         // background jobs may publish later; their usage remains registered.
         #[cfg(test)]
         if let Some(before_flush) = self.before_accounting_flush.take() {
-            before_flush();
+            before_flush().await;
         }
         let accounting_error = cleanup.flush_accounting().await.err();
         let (gremlin, mut end) = self.classify_task_result(result, saw_done);
@@ -189,7 +194,7 @@ impl TurnRunner {
                 .await;
             } else {
                 // The owner has already emitted all recording diagnostics.
-                end = match cleanup.report_run_error(&message) {
+                end = match cleanup.report_run_error(&message).await {
                     Ok(()) | Err(_) => TurnEnd::Failed(message),
                 };
             }
@@ -255,11 +260,15 @@ impl TurnRunner {
             _ => return end,
         };
         self.restore_notices();
-        match cleanup.discard_artifact().await {
-            Ok(()) => end,
-            Err(error) => {
-                let message = format!("{reason}; failed to discard partial turn: {error}");
-                let _ = cleanup.report_run_error(&message);
+        let failure = cleanup
+            .discard_artifact()
+            .await
+            .err()
+            .map(|error| format!("{reason}; failed to discard partial turn: {error}"));
+        match failure {
+            None => end,
+            Some(message) => {
+                let _ = cleanup.report_run_error(&message).await;
                 TurnEnd::Failed(message)
             }
         }
@@ -312,7 +321,7 @@ impl TurnRunner {
             Err(error) => {
                 let detail = format!("{message}; accounting flush failed: {error}");
                 // The owner has already emitted all recording diagnostics.
-                match gremlin.report_run_error(&detail) {
+                match gremlin.report_run_error(&detail).await {
                     Ok(()) | Err(_) => detail,
                 }
             }

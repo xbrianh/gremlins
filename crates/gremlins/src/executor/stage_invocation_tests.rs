@@ -45,7 +45,11 @@ const READY: &str = "artifact://ready";
 type Event = DispatchEvent<EventKind>;
 type RunResult = Result<(), super::RunError>;
 type Task = tokio::task::JoinHandle<(Gremlin, RunResult)>;
-type InvocationAssertion = Box<dyn Fn(&Map<String, Value>) + Send + Sync>;
+type InvocationAssertion = Box<
+    dyn Fn(&Map<String, Value>) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+        + Send
+        + Sync,
+>;
 fn single<'a>(events: &[&'a Event]) -> &'a Event {
     assert_eq!(events.len(), 1);
     events[0]
@@ -88,23 +92,23 @@ struct Fixture {
     chat: bool,
 }
 impl Fixture {
-    fn assert_active(&self, case: &str, count: usize) {
+    async fn assert_active(&self, case: &str, count: usize) {
         let expected = active_boundaries(&self.trace.events);
         assert_eq!(expected.len(), count, "{case}: count");
-        (self.assert_invocations)(&expected);
+        (self.assert_invocations)(&expected).await;
     }
     fn subscriptions<const N: usize>(&mut self, names: [&str; N]) -> [Subscription; N] {
         let prefix = CorrId::new().with_run(&self.trace.run);
         names.map(|name| Subscription::new(prefix.clone().with_stage(name)))
     }
     async fn new(stage: StageSpec, chat: bool) -> Self {
-        let (sandbox, mut g) = GremlinBuilder::new([stage]).random_id().build();
+        let (sandbox, mut g) = GremlinBuilder::new([stage]).random_id().build().await;
         let node = Arc::new(g.next_stage().await.unwrap());
         let handle = if chat {
             let (sessions, handle) = Sessions::new();
             handle.set_input_registry(g.execution_inputs.clone());
             g.interactive_sessions = Some(sessions);
-            g.arrange_agent_chat();
+            g.arrange_agent_chat().await;
             Some(handle)
         } else {
             None
@@ -144,21 +148,24 @@ impl Fixture {
             .await;
         fx
     }
-    fn spawn(&mut self) -> Option<String> {
+    async fn spawn(&mut self) -> Option<String> {
         let mut g = self.gremlin.take().unwrap();
         let node = self.node.clone();
         self.cancel = CancelToken::new();
         let token = self.cancel.clone();
-        let invocation = self
-            .chat
-            .then(|| StageInvocation::new(&g, TURN, "agent", Some("turn-0001")));
+        let invocation = if self.chat {
+            Some(StageInvocation::new(&g, TURN, "agent", Some("turn-0001")).await)
+        } else {
+            None
+        };
         if let Some(invocation) = &invocation {
             let id = &invocation.stage_run_id;
             g.assert_active_invocations(
                 json!({id: {"stage": TURN, "stage_type": "agent"}})
                     .as_object()
                     .unwrap(),
-            );
+            )
+            .await;
         }
         let id = invocation.as_ref().map(|value| value.stage_run_id.clone());
         self.running = Some(tokio::spawn(async move {
@@ -176,8 +183,8 @@ impl Fixture {
         self.trace.events.extend(events);
         self.trace.events.last().unwrap().clone()
     }
-    fn trace(&mut self) -> Trace {
-        (self.assert_invocations)(&Map::new());
+    async fn trace(&mut self) -> Trace {
+        (self.assert_invocations)(&Map::new()).await;
         self.trace.events.extend(self.bus.drain());
         Trace::new(&self.trace.run, std::mem::take(&mut self.trace.events))
     }
@@ -194,7 +201,7 @@ impl Fixture {
             let expected = format!("scripted {kind} failure");
             assert!(error.to_string().contains(&expected), "{case}: {error}");
         }
-        self.trace()
+        self.trace().await
     }
     // Aborting drops the task's gremlin, so the fixture cannot be reused.
     async fn abort(mut self, case: &str) -> Trace {
@@ -205,7 +212,7 @@ impl Fixture {
             .err()
             .expect("aborted task completed");
         assert!(error.is_cancelled(), "{case}: {error}");
-        self.trace()
+        self.trace().await
     }
     async fn assert_excluded(&mut self, prefix: CorrId) {
         let mut exact = Subscription::new(prefix);
@@ -222,7 +229,7 @@ impl Fixture {
     }
     async fn dispatch(&mut self) -> (RunResult, Trace) {
         let result = run_stage(&self.node, self.gremlin.as_mut().unwrap()).await;
-        (result, self.trace())
+        (result, self.trace().await)
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -480,7 +487,7 @@ async fn nested_leaf_transition_keeps_display_payload_but_uses_leaf_invocation_r
 #[tokio::test]
 async fn sequence_paths_match_boundary_payloads_and_isolate_prefix_subscriptions() {
     let stages = ["inspect", "other"].map(|name| sequence(name, [exec("plan", "true")]));
-    let (_sandbox, mut g) = GremlinBuilder::new(stages).random_id().build();
+    let (_sandbox, mut g) = GremlinBuilder::new(stages).random_id().build().await;
     let mut bus = Subscription::for_run(&g);
     let mut inspect = Subscription::new(
         CorrId::new()
@@ -558,10 +565,10 @@ async fn backend_invocation_outcome_cases() {
         let (stage, _) = backend("agent", outcome.unwrap_or(Cancel), false);
         let mut fx = Fixture::new(sequence(OUTER, [stage]), false).await;
         let interactive = fx.pipeline_sessions();
-        fx.spawn();
+        fx.spawn().await;
         let marker = fx.until("backend dispatch", backend_marker).await;
         if matches!(outcome, Some(Cancel) | None) {
-            fx.assert_active(case, 2);
+            fx.assert_active(case, 2).await;
             let target = interactive.target();
             assert_eq!(
                 target.stage_run_id(),
@@ -586,15 +593,17 @@ async fn active_invocations_accessor_tracks_blocked_two_stage_pipeline_and_cance
     });
     let mut fx = Fixture::new(sequence(OUTER, stages), false).await;
     fx.pipeline_sessions();
-    fx.gremlin.as_ref().unwrap().arrange_running_resume();
-    let observer = crate::executor::gremlin::GremlinView::from(&fx.trace.run).unwrap();
-    assert!(observer.active_invocations().unwrap().is_empty());
-    fx.spawn();
+    fx.gremlin.as_ref().unwrap().arrange_running_resume().await;
+    let observer = crate::executor::gremlin::GremlinView::from(&fx.trace.run)
+        .await
+        .unwrap();
+    assert!(observer.active_invocations().await.unwrap().is_empty());
+    fx.spawn().await;
     let mut previous_id = None;
     for (index, name) in ["first", "second"].into_iter().enumerate() {
         fx.until("pipeline dispatch", chat_marker).await;
         let events = &fx.trace.events;
-        let active = observer.active_invocations().unwrap();
+        let active = observer.active_invocations().await.unwrap();
         let mut expected = active_boundaries(events);
         let path = format!("{OUTER}.{name}");
         expected.retain(|_, entry| entry["stage"] == OUTER || entry["stage"] == path);
@@ -616,9 +625,9 @@ async fn active_invocations_accessor_tracks_blocked_two_stage_pipeline_and_cance
         releases[index].notify_one();
     }
     fx.finish("cancelled pipeline", Cancel, "chat").await;
-    assert!(observer.active_invocations().unwrap().is_empty());
+    assert!(observer.active_invocations().await.unwrap().is_empty());
     let writer = fx.gremlin.as_ref().unwrap();
-    writer.assert_active_invocations(&Map::new());
+    writer.assert_active_invocations(&Map::new()).await;
 }
 #[tokio::test]
 async fn chat_input_and_output_use_invocation_identity() {
@@ -636,11 +645,11 @@ async fn chat_input_and_output_use_invocation_identity() {
             let Some(mut fx) = fixture.take() else {
                 break;
             };
-            let invocation = fx.spawn();
+            let invocation = fx.spawn().await;
             let marker = fx.until("chat backend dispatch", chat_session).await;
             let leaf_id = stage_run(&marker);
             assert_eq!(Some(leaf_id), invocation.as_deref());
-            fx.assert_active(mode, 1);
+            fx.assert_active(mode, 1).await;
             let target = handle.target();
             let execution_end = target.end_signal();
             assert_eq!(target.stage_run_id(), Some(leaf_id));

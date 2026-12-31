@@ -53,14 +53,14 @@ async fn execute(gremlin: &mut Gremlin, spec: &str) {
             .build()
             .unwrap(),
     );
-    let invocation = StageInvocation::enter(gremlin.id().as_str(), node.name(), "agent");
+    let invocation = StageInvocation::enter(gremlin.id().as_str(), node.name(), "agent").await;
     run_agent(&node, gremlin, &invocation).await.unwrap();
 }
 
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn concurrent_gremlins_keep_snapshotted_tool_output_caps_after_config_reload() {
-    let (sandbox, mut small) = GremlinBuilder::new([]).random_id().build();
+    let (sandbox, mut small) = GremlinBuilder::new([]).random_id().build().await;
     let settings_path = sandbox.join("config/settings.yaml");
     std::fs::create_dir_all(settings_path.parent().unwrap()).unwrap();
     let reload = |cap| {
@@ -69,7 +69,7 @@ async fn concurrent_gremlins_keep_snapshotted_tool_output_caps_after_config_relo
     };
     small.runtime_config = RuntimeConfig::snapshot(reload(256));
 
-    let prepared = crate::executor::test_harness::prepare_large_limits(&sandbox);
+    let prepared = crate::executor::test_harness::prepare_large_limits(&sandbox).await;
     let large_settings = reload(4096);
     let mut large = prepared.finish();
     large.runtime_config = RuntimeConfig::snapshot(large_settings);

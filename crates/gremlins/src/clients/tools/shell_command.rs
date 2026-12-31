@@ -125,24 +125,12 @@ async fn handoff_command(
         .expect("validated store")
         .clone();
     let display = background_display(&stream_id);
-    let text = super::util::blocking_result(move || {
-        Ok(stored_result(
-            &streams,
-            &stream_id,
-            &prefix,
-            Some(snapshot.len),
-            cap,
-        ))
-    })
-    .await;
-    match text {
-        Ok(text) => CommandResult {
-            display,
-            text,
-            status: ToolStatus::Running,
-            exit_code: None,
-        },
-        Err(error) => CommandResult::failed(error),
+    let text = stored_result(&streams, &stream_id, &prefix, Some(snapshot.len), cap).await;
+    CommandResult {
+        display,
+        text,
+        status: ToolStatus::Running,
+        exit_code: None,
     }
 }
 
@@ -186,24 +174,19 @@ async fn completion_result(completion: Completion, cap: u64) -> CommandResult {
     if let Some(error) = completion.incomplete {
         prefix.push_str(&format!("[output incomplete: {error}]\n"));
     }
-    let text = tokio::task::spawn_blocking(move || {
-        stored_result_and_display(
-            &completion.streams,
-            &completion.stream_id,
-            &prefix,
-            cap,
-            note,
-        )
-    })
+    let (text, display) = stored_result_and_display(
+        &completion.streams,
+        &completion.stream_id,
+        &prefix,
+        cap,
+        note,
+    )
     .await;
-    match text {
-        Ok((text, display)) => CommandResult {
-            text,
-            display,
-            status,
-            exit_code,
-        },
-        Err(error) => CommandResult::failed(format!("Error: {error}")),
+    CommandResult {
+        text,
+        display,
+        status,
+        exit_code,
     }
 }
 

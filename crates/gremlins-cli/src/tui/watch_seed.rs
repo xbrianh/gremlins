@@ -187,13 +187,16 @@ fn fetch_active_invocations(
     selector: Target,
 ) {
     let sender = sender.clone();
-    tokio::task::spawn_blocking(move || {
+    tokio::spawn(async move {
         let run_id = selector.run().unwrap_or_default().to_owned();
         // Even failed reads complete the seed window; bus frames remain authoritative.
-        let invocations = store_queries::store_read("active invocations", || {
+        let invocations = store_queries::store_read("active invocations", async {
             gremlins::executor::gremlin::GremlinView::from(&run_id)
-                .and_then(|view| view.active_invocations())
+                .await?
+                .active_invocations()
+                .await
         })
+        .await
         .ok()
         .and_then(Result::ok);
         let executions = invocations.map(|invocations| {
@@ -614,8 +617,10 @@ mod tests {
         sandbox.persist("parent.child", "child-invocation");
         assert_eq!(
             gremlins::executor::gremlin::GremlinView::from("parent.child")
+                .await
                 .unwrap()
                 .active_invocations()
+                .await
                 .unwrap()
                 .len(),
             1

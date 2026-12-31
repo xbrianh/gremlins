@@ -33,7 +33,7 @@ async fn regular_artifacts_uses_only_published_files_without_writes() {
     publish_bytes(&store, &Uri::parse(&keys[1]).unwrap(), b"published")
         .await
         .unwrap();
-    let before = store.read_checkpoint().unwrap();
+    let before = store.read_checkpoint().await.unwrap();
     assert_eq!(
         ArtifactReader::new(&store)
             .bound_regular_files(&keys)
@@ -41,7 +41,10 @@ async fn regular_artifacts_uses_only_published_files_without_writes() {
             .unwrap(),
         HashSet::from([keys[1].clone()])
     );
-    assert_eq!(store.read_checkpoint().unwrap().bytes(), before.bytes());
+    assert_eq!(
+        store.read_checkpoint().await.unwrap().bytes(),
+        before.bytes()
+    );
 }
 
 #[tokio::test]
@@ -55,7 +58,12 @@ async fn published_bytes_persist_and_roundtrip() {
             publish_bytes(store, &uri, bytes).await.unwrap();
             assert!(ArtifactReader::new(store).contains(key).await.unwrap());
             assert_eq!(
-                store.read_checkpoint().unwrap().decode_object().unwrap()["artifacts"],
+                store
+                    .read_checkpoint()
+                    .await
+                    .unwrap()
+                    .decode_object()
+                    .unwrap()["artifacts"],
                 serde_json::json!([key])
             );
             assert_eq!(
@@ -135,11 +143,15 @@ async fn test_path_escape_prevention() {
 async fn artifact_key_lookups_reject_malformed_publication_list() {
     let store = temporary_store();
     write_file(&store, "a", "").await;
-    let snapshot = store.read_checkpoint().unwrap();
+    let snapshot = store.read_checkpoint().await.unwrap();
     let mut state = snapshot.decode_object().unwrap();
     state.insert("artifacts".into(), "corrupt".into());
     store
-        .replace_checkpoint(snapshot.version(), &serde_json::to_vec(&state).unwrap())
+        .replace_checkpoint(
+            snapshot.version().clone(),
+            serde_json::to_vec(&state).unwrap(),
+        )
+        .await
         .unwrap();
     let reader = ArtifactReader::new(&store);
     assert!(reader.keys().await.is_err());

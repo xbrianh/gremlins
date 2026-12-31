@@ -65,7 +65,7 @@ impl Gremlin {
         &self,
         stage: &str,
     ) -> Result<AgentConversation, RunError> {
-        let checkpoint = super::strict_checkpoint(self.state.as_ref())?;
+        let checkpoint = super::strict_checkpoint(self.state.as_ref()).await?;
         let scope = if Self::checkpoint_is_chat(&checkpoint) {
             Scope::Chat
         } else {

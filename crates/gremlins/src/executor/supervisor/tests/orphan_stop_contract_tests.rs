@@ -13,7 +13,7 @@ fn control_stop_updates_only_the_selected_orphan_checkpoint() {
                 "stage": "worker-progress", "cost": 99,
                 "progress": {"completed": ["prepare"], "current": "work"}
             });
-            let store = state::persistent_fixture(id, initial.as_object().unwrap());
+            let store = state::persistent_fixture(id, initial.as_object().unwrap()).await;
             let (shutdown, _) = tokio::sync::watch::channel(false);
             let registry = Arc::new(RunRegistry::new(shutdown));
             let request = json!({"id": id});
@@ -22,7 +22,7 @@ fn control_stop_updates_only_the_selected_orphan_checkpoint() {
                 json!({"type": "ok", "id": id, "status": "stopped",
                     "message": "orphaned gremlin marked stopped"})
             );
-            let stopped = store.read_checkpoint().unwrap();
+            let stopped = store.read_checkpoint().await.unwrap();
             let stopped_object = stopped.decode_object().unwrap();
             let ended_at = stopped_object["ended_at"].as_str().unwrap();
             assert!(!ended_at.is_empty());
@@ -35,7 +35,10 @@ fn control_stop_updates_only_the_selected_orphan_checkpoint() {
                 json!({"type": "ok", "id": id, "status": "stopped",
                     "message": "already terminal"})
             );
-            assert_eq!(store.read_checkpoint().unwrap().bytes(), stopped.bytes());
+            assert_eq!(
+                store.read_checkpoint().await.unwrap().bytes(),
+                stopped.bytes()
+            );
         });
     });
 }

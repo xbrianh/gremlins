@@ -986,7 +986,7 @@ mod tests {
         while let Ok(event) = rx.try_recv() {
             events.push(event.text);
         }
-        let log = store.text();
+        let log = store.text().await;
         assert!(log.contains("resolved: echo [redacted] visible-name"));
         for text in [log, result.output, events.join("\n")] {
             assert!(text.contains("--- cmd 1/1: echo [redacted] visible-name ---"));
@@ -1044,7 +1044,7 @@ mod tests {
 
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                let contents = store.text();
+                let contents = store.text().await;
                 if contents.contains("marker1") {
                     assert!(!contents.contains("marker2"));
                     break;
@@ -1055,7 +1055,7 @@ mod tests {
         .await
         .expect("marker1 was not published during execution");
         assert_eq!(handle.await.unwrap().returncode, 0);
-        let written = store.text();
+        let written = store.text().await;
         assert!(written.contains("marker1"));
         assert!(written.contains("marker2"));
     }
@@ -1082,7 +1082,7 @@ mod tests {
         });
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                if store.text().ends_with("published\n") {
+                if store.text().await.ends_with("published\n") {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1093,14 +1093,14 @@ mod tests {
         handle.abort();
         assert!(handle.await.unwrap_err().is_cancelled());
         store.drain_writers().await;
-        let before = store.text();
+        let before = store.text().await;
         assert!(!before.contains("--- exit:"));
         let mut reopened = store.append().await.unwrap();
         reopened.write(b"sentinel\n").await.unwrap();
         reopened.close().await.unwrap();
         tokio::time::sleep(Duration::from_millis(1200)).await;
         store.drain_writers().await;
-        assert_eq!(store.text(), format!("{before}sentinel\n"));
+        assert_eq!(store.text().await, format!("{before}sentinel\n"));
     }
 
     #[cfg(unix)]
@@ -1152,7 +1152,7 @@ mod tests {
         assert!(started.elapsed() >= Duration::from_secs(5));
         assert!(!dir.path().join("late-attempt").exists());
         store.drain_writers().await;
-        let before = store.text();
+        let before = store.text().await;
         let output = before.replace(cmd, "");
         assert!(output.contains("partial-out"));
         assert!(output.contains("partial-err"));
@@ -1170,7 +1170,7 @@ mod tests {
         .expect("background child did not attempt late output");
         tokio::time::sleep(Duration::from_millis(100)).await;
         store.drain_writers().await;
-        assert_eq!(store.text(), format!("{before}sentinel\n"));
+        assert_eq!(store.text().await, format!("{before}sentinel\n"));
     }
 
     struct FailingStreamWriter {

@@ -7,20 +7,19 @@ use crate::executor::state;
 use crate::executor::state::contracts::{self, ArtifactRead, CheckpointWrite, StateStore};
 use crate::test_support::with_sandbox;
 
-fn blob_image(store: &dyn StateStore) -> Vec<(String, Vec<u8>)> {
-    let mut names = store.list_blobs("").unwrap();
+async fn blob_image(store: &dyn StateStore) -> Vec<(String, Vec<u8>)> {
+    let mut names = store.list_blobs("").await.unwrap();
     names.sort();
-    names
-        .into_iter()
-        .map(|name| {
-            let bytes = store.read_blob(&name).unwrap();
-            (name, bytes)
-        })
-        .collect()
+    let mut image = Vec::new();
+    for name in names {
+        let bytes = store.read_blob(&name).await.unwrap();
+        image.push((name, bytes));
+    }
+    image
 }
 
-fn selected_attempt(id: &str) -> Box<dyn StateStore + Send + Sync> {
-    state::open_attempt(&discovery::fixture_attempt_key(id))
+async fn selected_attempt(id: &str) -> Box<dyn StateStore + Send + Sync> {
+    state::open_attempt(&discovery::fixture_attempt_key(id).await).await
 }
 
 #[test]
@@ -31,13 +30,19 @@ fn failed_self_copy_preserves_source_through_state_store() {
             let initial = [("id".into(), Value::String(id.into()))]
                 .into_iter()
                 .collect();
-            let store: Box<dyn StateStore + Send + Sync> = state::persistent_fixture(id, &initial);
-            super::snapshot::save(store.as_ref(), b"original definition").unwrap();
+            let store: Box<dyn StateStore + Send + Sync> =
+                state::persistent_fixture(id, &initial).await;
+            super::snapshot::save(store.as_ref(), b"original definition")
+                .await
+                .unwrap();
             let uri = Uri::new("artifact".into(), "kept".into());
             super::publish_bytes(store.as_ref(), &uri, b"preserved")
                 .await
                 .unwrap();
-            let snapshot = store.read_checkpoint().expect("read terminal checkpoint");
+            let snapshot = store
+                .read_checkpoint()
+                .await
+                .expect("read terminal checkpoint");
             let mut candidate = snapshot
                 .decode_object()
                 .expect("decode terminal checkpoint");
@@ -46,22 +51,24 @@ fn failed_self_copy_preserves_source_through_state_store() {
             let bytes = serde_json::to_vec(&candidate).expect("encode terminal checkpoint");
             assert_eq!(
                 store
-                    .replace_checkpoint(snapshot.version(), &bytes)
+                    .replace_checkpoint(snapshot.version().clone(), bytes.to_vec())
+                    .await
                     .expect("seed terminal checkpoint"),
                 CheckpointWrite::Applied
             );
             assert!(store
                 .as_ref()
-                .publish_blob_if_absent(crate::executor::gremlin::FINISHED, b"")
+                .publish_blob_if_absent(crate::executor::gremlin::FINISHED, b"".to_vec())
+                .await
                 .unwrap());
-            let before = materialize_history(store.as_ref()).unwrap();
-            let blobs = blob_image(store.as_ref());
+            let before = materialize_history(store.as_ref()).await.unwrap();
+            let blobs = blob_image(store.as_ref()).await;
 
             super::prepare_binding_namespace(store.as_ref(), &discovery::first_key(id))
                 .await
                 .unwrap_err();
-            assert_eq!(materialize_history(store.as_ref()).unwrap(), before);
-            assert_eq!(blob_image(store.as_ref()), blobs);
+            assert_eq!(materialize_history(store.as_ref()).await.unwrap(), before);
+            assert_eq!(blob_image(store.as_ref()).await, blobs);
             assert_eq!(
                 contracts::ArtifactRead::content(
                     &ArtifactReader::new(store.as_ref()),
@@ -72,8 +79,11 @@ fn failed_self_copy_preserves_source_through_state_store() {
                 .unwrap(),
                 "preserved"
             );
-            let reopened = selected_attempt(id);
-            assert_eq!(materialize_history(reopened.as_ref()).unwrap(), before);
+            let reopened = selected_attempt(id).await;
+            assert_eq!(
+                materialize_history(reopened.as_ref()).await.unwrap(),
+                before
+            );
             assert_eq!(
                 contracts::ArtifactRead::content(
                     &ArtifactReader::new(reopened.as_ref()),
@@ -104,9 +114,10 @@ fn successor_success_cases() {
             initial.insert("status".into(), Value::String("stopped".into()));
             let store = state::Namespace::capture()
                 .create(&format!("{id}-0001"), &initial)
+                .await
                 .unwrap();
 
-            let snapshot = store.read_checkpoint().expect("read fork checkpoint");
+            let snapshot = store.read_checkpoint().await.expect("read fork checkpoint");
             let mut candidate = snapshot.decode_object().expect("decode fork checkpoint");
             candidate.insert(
                 ACTIVE_INVOCATIONS.into(),
@@ -117,7 +128,8 @@ fn successor_success_cases() {
             let bytes = serde_json::to_vec(&candidate).expect("encode fork checkpoint");
             assert_eq!(
                 store
-                    .replace_checkpoint(snapshot.version(), &bytes)
+                    .replace_checkpoint(snapshot.version().clone(), bytes.to_vec())
+                    .await
                     .expect("seed fork checkpoint"),
                 CheckpointWrite::Applied
             );
@@ -131,7 +143,7 @@ fn successor_success_cases() {
                 .await
                 .unwrap();
 
-            let source = materialize_history(store.as_ref()).unwrap();
+            let source = materialize_history(store.as_ref()).await.unwrap();
             let mut rewind = Map::new();
             rewind.insert("id".into(), Value::String(id.into()));
             rewind.insert(
@@ -167,6 +179,7 @@ fn successor_success_cases() {
 
             let child = forked
                 .read_checkpoint()
+                .await
                 .expect("read published child checkpoint")
                 .decode_object()
                 .expect("decode published child checkpoint");
@@ -177,6 +190,7 @@ fn successor_success_cases() {
             );
             let parent = store
                 .read_checkpoint()
+                .await
                 .expect("read original parent checkpoint")
                 .decode_object()
                 .expect("decode original parent checkpoint");
@@ -219,8 +233,13 @@ fn successor_success_cases() {
                 "{name}: excluded key"
             );
             assert_eq!(
-                selected_attempt(id).read_checkpoint().unwrap().bytes(),
-                forked.read_checkpoint().unwrap().bytes()
+                selected_attempt(id)
+                    .await
+                    .read_checkpoint()
+                    .await
+                    .unwrap()
+                    .bytes(),
+                forked.read_checkpoint().await.unwrap().bytes()
             );
 
             let _ = sandbox;

@@ -476,8 +476,13 @@ async fn spawn_fresh_chat_gremlin(
         .lock_inactive(&id)
         .await
         .ok_or_else(|| error_response("session closed"))?;
-    let gremlin = Gremlin::init_chat(&id, chat_model, system_prompt, project_root, env, cfg)
-        .map_err(|error| error_response(&error))?;
+    let lock = Arc::new(lock);
+    let gremlin = crate::executor::state::contracts::storage_work_scope(
+        lock.clone(),
+        Gremlin::init_chat(&id, chat_model, system_prompt, project_root, env, cfg),
+    )
+    .await
+    .map_err(|error| error_response(&error))?;
     if session_task.is_closed().await {
         return Err(error_response("session closed"));
     }

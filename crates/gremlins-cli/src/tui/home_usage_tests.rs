@@ -21,7 +21,7 @@ fn cumulative_usage() -> RunUsage {
     usage(2, 1000, 260, 36, 5)
 }
 
-fn listing(id: &str, usage: RunUsage) -> RunListing {
+async fn listing(id: &str, usage: RunUsage) -> RunListing {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("home.json");
     std::fs::write(&path, r#"{"default_model": "openai/true", "stages": []}"#).unwrap();
@@ -38,8 +38,9 @@ fn listing(id: &str, usage: RunUsage) -> RunListing {
         },
         std::sync::Arc::new(gremlins::config::Config::default()),
     )
+    .await
     .unwrap();
-    let mut view = gremlin.status_view().unwrap();
+    let mut view = gremlin.status_view().await.unwrap();
     view.id = id.into();
     view.status = "running".into();
     view.usage = usage;
@@ -67,8 +68,8 @@ impl Home {
         self.app.chat_run_id().to_owned()
     }
 
-    fn snapshot(&mut self, usage: RunUsage) {
-        let row = listing(&self.id(), usage);
+    async fn snapshot(&mut self, usage: RunUsage) {
+        let row = listing(&self.id(), usage).await;
         assert!(store_queries::reconcile_store_snapshot(&mut self.app, &[row]).is_empty());
     }
 
@@ -96,8 +97,8 @@ impl Home {
     }
 }
 
-#[test]
-fn idle_home_saved_usage_does_not_change_the_rendered_frame() {
+#[tokio::test]
+async fn idle_home_saved_usage_does_not_change_the_rendered_frame() {
     let mut home = Home::idle();
     // Fill the viewport so the final known transcript row must abut the composer.
     for row in 0..24 {
@@ -106,9 +107,9 @@ fn idle_home_saved_usage_does_not_change_the_rendered_frame() {
     }
     home.app.replace_input("idle composer draft");
     // Keep the listing/status metadata identical across the accounting update.
-    home.snapshot(RunUsage::default());
+    home.snapshot(RunUsage::default()).await;
     let idle_frame = home.rendered();
-    home.snapshot(cumulative_usage());
+    home.snapshot(cumulative_usage()).await;
     for _ in 0..2 {
         let rendered = home.rendered();
         assert_eq!(rendered, idle_frame);

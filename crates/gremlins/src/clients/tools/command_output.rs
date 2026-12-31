@@ -23,38 +23,42 @@ enum Body {
 }
 
 /// Only requested store ranges are materialized, never the entire raw output.
-pub(super) fn stored_result(
+pub(super) async fn stored_result(
     streams: &CommandStreams,
     stream_id: &str,
     prefix: &str,
     end: Option<u64>,
     cap: u64,
 ) -> String {
-    rendered_result(streams, stream_id, prefix, end, cap).text
+    rendered_result(streams, stream_id, prefix, end, cap)
+        .await
+        .text
 }
 
-pub(super) fn stored_result_and_display(
+pub(super) async fn stored_result_and_display(
     streams: &CommandStreams,
     stream_id: &str,
     prefix: &str,
     cap: u64,
     note: Option<String>,
 ) -> (String, ToolDisplay) {
-    let rendered = rendered_result(streams, stream_id, prefix, None, cap);
+    let rendered = rendered_result(streams, stream_id, prefix, None, cap).await;
     let display = foreground_display(streams, stream_id, &rendered, note)
+        .await
         .unwrap_or_else(|_| incomplete_display());
     (rendered.text, display)
 }
 
-fn rendered_result(
+async fn rendered_result(
     streams: &CommandStreams,
     stream_id: &str,
     prefix: &str,
     end: Option<u64>,
     cap: u64,
 ) -> Rendered {
-    let mut rendered =
-        render_stored(streams, stream_id, prefix, end, cap).unwrap_or_else(|e| Rendered {
+    let mut rendered = render_stored(streams, stream_id, prefix, end, cap)
+        .await
+        .unwrap_or_else(|e| Rendered {
             text: format!("{prefix}[output incomplete: {e}; bash://{stream_id}]"),
             body: Body::Incomplete,
         });
@@ -66,7 +70,7 @@ fn incomplete_display() -> ToolDisplay {
     ToolDisplay::new("", DisplayEnd::End, Some("output incomplete".to_owned()))
 }
 
-fn foreground_display(
+async fn foreground_display(
     streams: &CommandStreams,
     stream_id: &str,
     rendered: &Rendered,
@@ -99,7 +103,9 @@ fn foreground_display(
             if tail.len() as u64 >= window {
                 return Ok(ToolDisplay::new(tail, DisplayEnd::End, note));
             }
-            let tail = streams.read(stream_id, len.saturating_sub(window)..len)?;
+            let tail = streams
+                .read(stream_id, len.saturating_sub(window)..len)
+                .await?;
             Ok(ToolDisplay::new(
                 String::from_utf8_lossy(&tail.bytes).as_ref(),
                 DisplayEnd::End,
@@ -110,7 +116,7 @@ fn foreground_display(
     }
 }
 
-fn render_stored(
+async fn render_stored(
     streams: &CommandStreams,
     stream_id: &str,
     prefix: &str,
@@ -119,7 +125,7 @@ fn render_stored(
 ) -> Result<Rendered, crate::executor::state::contracts::StateError> {
     let len = match end {
         Some(end) => end,
-        None => streams.read(stream_id, 0..0)?.len,
+        None => streams.read(stream_id, 0..0).await?.len,
     };
     let cap = if configured == 0 {
         usize::MAX
@@ -130,7 +136,7 @@ fn render_stored(
     let available = cap.saturating_sub(text.len());
     // UTF-8 replacement can expand invalid input, so cap decoded text too.
     if text.len() <= cap && len <= available as u64 {
-        let chunk = streams.read(stream_id, 0..len)?;
+        let chunk = streams.read(stream_id, 0..len).await?;
         let body = String::from_utf8_lossy(&chunk.bytes);
         if body.len() <= available {
             let start = text.len();
@@ -143,10 +149,10 @@ fn render_stored(
     }
     let hint = format!("[output: {len} bytes; bash://{stream_id}]\n");
     text.push_str(&hint);
-    render_excerpt(streams, stream_id, len, cap, text)
+    render_excerpt(streams, stream_id, len, cap, text).await
 }
 
-fn render_excerpt(
+async fn render_excerpt(
     streams: &CommandStreams,
     stream_id: &str,
     len: u64,
@@ -167,8 +173,12 @@ fn render_excerpt(
     let budget = remaining - marker.len();
     let head_budget = budget / 2;
     let tail_budget = budget - head_budget;
-    let head = streams.read(stream_id, 0..(head_budget as u64).min(len))?;
-    let tail = streams.read(stream_id, len.saturating_sub(tail_budget as u64)..len)?;
+    let head = streams
+        .read(stream_id, 0..(head_budget as u64).min(len))
+        .await?;
+    let tail = streams
+        .read(stream_id, len.saturating_sub(tail_budget as u64)..len)
+        .await?;
     text.push_str(&truncate_to_bytes(
         &String::from_utf8_lossy(&head.bytes),
         head_budget,

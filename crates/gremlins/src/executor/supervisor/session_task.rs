@@ -526,7 +526,7 @@ impl SessionState {
             return Ok(None);
         };
         if let Some(worker) = self.chat_gremlins.get(&id) {
-            if let Some(model) = worker.recorded_model_label()? {
+            if let Some(model) = worker.recorded_model_label().await? {
                 return Ok(Some(model));
             }
         }
@@ -1667,6 +1667,7 @@ mod retirement_tests {
             &HashMap::new(),
             std::sync::Arc::new(crate::config::Config::default()),
         )
+        .await
         .unwrap();
         let id = gremlin.id().to_string();
         let gremlin = registry
@@ -1679,7 +1680,7 @@ mod retirement_tests {
                 false,
             )
             .await;
-        let assert_finished = gremlin.assert_materialized_unchanged();
+        let assert_finished = gremlin.assert_materialized_unchanged().await;
         complete_chat_retirement(
             ChatRetirement {
                 previous_done: None,
@@ -1690,7 +1691,7 @@ mod retirement_tests {
             &registry,
         )
         .await;
-        assert_finished(&gremlin);
+        assert_finished(&gremlin).await;
         assert!(!registry.contains_run(&id).await);
     }
 }

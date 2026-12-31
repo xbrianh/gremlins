@@ -36,10 +36,11 @@ impl Fixture {
             &Default::default(),
             std::sync::Arc::new(crate::config::Config::default()),
         )
+        .await
         .unwrap();
         let run_id = gremlin.id().to_string();
         if kind == "pipeline" {
-            gremlin.arrange_pipeline_input_owner();
+            gremlin.arrange_pipeline_input_owner().await;
         }
         let mut session = None;
         let gremlin = if kind == "pipeline" {
@@ -57,9 +58,14 @@ impl Fixture {
             );
             assert!(owner.reserve_chat_run_id(run_id.clone()).await);
             let lock = registry.lock_inactive(&run_id).await.unwrap();
-            spawn_chat_gremlin(gremlin, lock, registry.clone(), owner.clone())
-                .await
-                .unwrap();
+            spawn_chat_gremlin(
+                gremlin,
+                std::sync::Arc::new(lock),
+                registry.clone(),
+                owner.clone(),
+            )
+            .await
+            .unwrap();
             session = Some(owner);
             None
         };

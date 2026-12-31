@@ -45,7 +45,7 @@ impl ChatGptOutputObserver {
 }
 
 impl ChatGptCheckoutAssertion {
-    pub(crate) fn assert_output_outside_backing(&self, output: &Path) {
-        self.store.assert_output_outside_backing(output);
+    pub(crate) async fn assert_output_outside_backing(&self, output: &Path) {
+        self.store.assert_output_outside_backing(output).await;
     }
 }
