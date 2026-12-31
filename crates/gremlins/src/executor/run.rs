@@ -688,8 +688,12 @@ impl Gremlin {
     /// Cut worker accounting, reap clients, and emit the final projected usage.
     async fn worker_cut(&mut self, exit_code: i32) -> (i32, Result<(), AccountingFailure>) {
         let corr = self.run_corr_id();
-        let accounting_result = match self.flush_accounting().await {
-            Ok(()) => Ok(()),
+        let accounting_result = match self
+            .flush_accounting()
+            .await
+            .and_then(|()| self.observed_usage().map_err(Into::into))
+        {
+            Ok(usage) => Ok(usage),
             Err(error) => {
                 let recording =
                     self.record_stage_error("other", &format!("accounting flush failed: {error}"));
@@ -714,10 +718,9 @@ impl Gremlin {
             client.reap_all(self.id().as_str());
         }
 
-        if accounting_result.is_ok() {
-            let usage = self.observed_usage();
+        let accounting_result = accounting_result.map(|usage| {
             crate::events::emit_usage_committed(&corr, usage);
-        }
+        });
         (exit_code, accounting_result)
     }
 }
@@ -1685,7 +1688,7 @@ test "{result}" = "{seed}" && printf '%s' "{result}" > {checked}
                     "content(\"artifact://drag/{loop_iter@1-0}/seed\")"
                 );
                 assert_eq!(inputs["seed_path"], "artifact://drag/{loop_iter@1-0}/seed");
-                assert_eq!(child.exit_code(), Some(0), "{child_id}");
+                assert_eq!(child.exit_code().unwrap(), Some(0), "{child_id}");
             }
         }
     }
@@ -2050,7 +2053,7 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
             vec![format!("{}.group.1.good", id)]
         );
         let bad = GremlinView::from(&bad_id).unwrap();
-        assert_eq!(bad.exit_code(), Some(1));
+        assert_eq!(bad.exit_code().unwrap(), Some(1));
         let bad_pin = Attempt::select(&bad_id);
         let parent = fresh_pinned_view(&id, &pin);
         let tries = parent
@@ -2087,7 +2090,7 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
         );
         assert!(parallel_child_starts(&events, id.as_str(), "good").is_empty());
         let bad = GremlinView::from(&bad_id).unwrap();
-        assert_eq!(bad.exit_code(), Some(1));
+        assert_eq!(bad.exit_code().unwrap(), Some(1));
         assert_eq!(Attempt::select(&bad_id), bad_pin);
 
         let parent = fresh_pinned_view(&id, &pin);
@@ -2123,7 +2126,7 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
         );
         assert!(parallel_child_starts(&events, id.as_str(), "good").is_empty());
         let bad = GremlinView::from(&fresh_bad_id).unwrap();
-        assert_eq!(bad.exit_code(), Some(1));
+        assert_eq!(bad.exit_code().unwrap(), Some(1));
         assert_eq!(Attempt::select(&fresh_bad_id), bad_pin);
         let parent = fresh_pinned_view(&id, &pin);
         assert_eq!(

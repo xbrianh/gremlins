@@ -493,7 +493,9 @@ async fn nested_stage_input_requires_exact_path() {
             .unwrap(),
         Delivery::Delivered
     );
-    let (state, child) = within(10, "nested run finishes", launched.wait()).await;
+    let (state, child) = within(10, "nested run finishes", launched.wait())
+        .await
+        .unwrap();
     assert_eq!(state.status, "done");
     assert!(child.is_some());
     session.teardown(true).await;

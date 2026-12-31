@@ -924,7 +924,7 @@ mod tests {
                         .unwrap()
                         .status_view()
                 } else {
-                    gremlin.status_view()
+                    gremlin.status_view().unwrap()
                 };
                 let text = |key: &str| entry[key].as_str().unwrap_or("").to_owned();
                 view.id = text("id");

@@ -249,7 +249,7 @@ async fn resume_parallel_branch_preserves_actual_inherited_artifact_inputs() {
     let selected = Attempt::select(&child_id);
     assert_eq!(selected, original);
     reopened.assert_attempt(&selected);
-    assert_eq!(reopened.status_view().status, "done");
+    assert_eq!(reopened.status_view().unwrap().status, "done");
     reopened
         .assert_artifact_text("artifact://diff.txt", "prior diff")
         .await;

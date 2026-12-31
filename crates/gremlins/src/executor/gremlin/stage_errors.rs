@@ -39,25 +39,29 @@ pub(super) fn observe<E>(
     decode(&bytes).ok()
 }
 
-fn decode(bytes: &[u8]) -> Result<Map<String, Value>, String> {
-    serde_json::from_slice(bytes).map_err(|error| error.to_string())
+fn decode(bytes: &[u8]) -> Result<Map<String, Value>, StateError> {
+    serde_json::from_slice(bytes).map_err(StateError::from)
 }
 
-pub(in crate::executor) fn current(store: &dyn StateStore) -> Option<Map<String, Value>> {
-    let suffix = current_suffix(store).ok()??;
-    read(store, &suffix).ok().flatten()
+pub(in crate::executor) fn current(
+    store: &dyn StateStore,
+) -> Result<Option<Map<String, Value>>, StateError> {
+    let Some(suffix) = current_suffix(store)? else {
+        return Ok(None);
+    };
+    read(store, &suffix)
 }
 
 pub(in crate::executor) fn read(
     store: &dyn StateStore,
     suffix: &str,
-) -> Result<Option<Map<String, Value>>, String> {
+) -> Result<Option<Map<String, Value>>, StateError> {
     let bytes = match store.read_blob(&name(suffix)) {
         Ok(bytes) => bytes,
         Err(StateError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
             return Ok(None);
         }
-        Err(error) => return Err(error.to_string()),
+        Err(error) => return Err(error),
     };
     decode(&bytes).map(Some)
 }

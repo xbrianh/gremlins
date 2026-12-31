@@ -8,7 +8,7 @@ use super::{projection, str_field, ACTIVE_INVOCATIONS};
 
 use crate::usage::RunUsage;
 
-use crate::executor::state::contracts::StateStore;
+use crate::executor::state::contracts::{StateError, StateStore};
 
 mod process;
 
@@ -144,8 +144,12 @@ pub(super) fn project_root(tree: &Map<String, Value>) -> PathBuf {
 }
 
 impl GremlinStatus {
-    pub(super) fn persisted(id: &str, tree: &Map<String, Value>, store: &dyn StateStore) -> Self {
-        Self::project(
+    pub(super) fn persisted(
+        id: &str,
+        tree: &Map<String, Value>,
+        store: &dyn StateStore,
+    ) -> Result<Self, StateError> {
+        Ok(Self::project(
             id,
             tree,
             store.state_uri_display().into(),
@@ -154,8 +158,8 @@ impl GremlinStatus {
                 .blob_uri_display(crate::executor::run_log::RUN_LOG)
                 .into(),
             classify(tree, store),
-            super::stage_errors::current(store),
-        )
+            super::stage_errors::current(store)?,
+        ))
     }
 
     fn project(
@@ -204,8 +208,12 @@ impl GremlinStatus {
         }
     }
 
-    pub(super) fn live(id: &str, tree: &Map<String, Value>, store: &dyn StateStore) -> Self {
-        Self::project(
+    pub(super) fn live(
+        id: &str,
+        tree: &Map<String, Value>,
+        store: &dyn StateStore,
+    ) -> Result<Self, StateError> {
+        Ok(Self::project(
             id,
             tree,
             store.state_uri_display().into(),
@@ -214,8 +222,8 @@ impl GremlinStatus {
                 .blob_uri_display(crate::executor::run_log::RUN_LOG)
                 .into(),
             "running".into(),
-            super::stage_errors::current(store),
-        )
+            super::stage_errors::current(store)?,
+        ))
     }
 
     /// Presentation-only location of this attempt's artifact space.

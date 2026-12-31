@@ -105,9 +105,9 @@ allow agency and where we refuse to.
   stage-error record policy in private `gremlin/stage_errors.rs`; state supplies
   physical storage operations only. Stage-error recording failures fail the
   affected run without crashing the daemon or stopping other runs; terminal
-  publication is still attempted. Status displays read bail records on a best-effort
-  basis. Resume checks the attempt selected by its planning snapshot and
-  propagates read or decode errors.
+  publication is still attempted. Per-run status reads propagate bail-record storage
+  and decode errors; listing observations remain best-effort. Resume checks the
+  attempt selected by its planning snapshot and propagates read or decode errors.
 
 **Delegate to a model for:**
 
@@ -200,10 +200,10 @@ any JSON number (including `0`) selects the suffix; missing, null and empty
 strings select nothing, while other types are errors. Recording requires a
 nonempty class and publishes only if absent (first writer wins). Checkpoint read,
 decode and publication errors propagate; losing to an earlier writer succeeds.
-Status reads are best-effort, treating storage or
-decode failures as no record. Resume instead uses a strict read with the explicit
-suffix selected from its planning snapshot: a missing record is allowed, while
-storage and decode errors propagate. Records retain their JSON values without
+Per-run status reads propagate storage and decode failures rather than treating
+them as no record; listing observations remain best-effort. Resume uses a strict
+read with the explicit suffix selected from its planning snapshot: a missing record
+is allowed, while storage and decode errors propagate. Records retain their JSON values without
 coercing fields to strings.
 
 Only confirmed publication of a reused stage-attempt transition authorizes

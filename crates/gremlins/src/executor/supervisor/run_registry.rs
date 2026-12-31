@@ -20,7 +20,7 @@ use crate::executor::gremlin::{
     ChildResult, Gremlin, GremlinStatus, GremlinView, PersistedStop, ReadyPipeline, TerminalOwner,
 };
 use crate::executor::run::RunCompletion;
-use crate::executor::RunError;
+use crate::executor::{RunError, StateError};
 
 use super::lifecycle::reap_client_for;
 use super::lifecycle::{run_gremlin_task, setup_gremlin_channels};
@@ -107,7 +107,7 @@ pub(super) enum ControlStop {
 /// Child observations become available only after registry terminal cleanup.
 pub(crate) struct LaunchResult {
     state_rx: watch::Receiver<RunState>,
-    child_rx: oneshot::Receiver<ChildResult>,
+    child_rx: Result<oneshot::Receiver<ChildResult>, StateError>,
 }
 
 impl LaunchResult {
@@ -115,7 +115,9 @@ impl LaunchResult {
         self.state_rx.borrow().clone()
     }
 
-    pub(in crate::executor) async fn wait(mut self) -> (RunState, Option<ChildResult>) {
+    pub(in crate::executor) async fn wait(
+        mut self,
+    ) -> Result<(RunState, Option<ChildResult>), StateError> {
         loop {
             let state = self.current_status();
             if state.status == "done" || state.status == "stopped" {
@@ -126,7 +128,7 @@ impl LaunchResult {
             }
         }
         let state = self.current_status();
-        (state, self.child_rx.await.ok())
+        Ok((state, self.child_rx?.await.ok()))
     }
 }
 
@@ -789,11 +791,48 @@ impl RunRegistry {
             id: id.clone(),
             identity: Arc::clone(&common.aborted),
         };
-        let definition_name = common.owner.definition_name();
+        let definition_name = match common.owner.definition_name() {
+            Ok(name) => name,
+            Err(error) => {
+                let diagnostic =
+                    format!("failed to read definition name for gremlin {id}: {error}");
+                log::error!("{diagnostic}");
+                if let Err(recording) = common.owner.record_error(&diagnostic) {
+                    log::error!("{diagnostic}; recording failure: {recording}");
+                }
+                let registry = Arc::clone(self);
+                let child_id = id.clone();
+                let task = tokio::spawn(async move {
+                    drop(gremlin);
+                    registry
+                        .handle_run_finished(child_id, RunCompletion::Exit(1), false)
+                        .await;
+                    drop(lock);
+                });
+                let state_rx = insert_run_entry_inner(
+                    &mut runs,
+                    id.clone(),
+                    common.cancel,
+                    Some(task),
+                    common.aborted,
+                    common.interactive,
+                    common.owner,
+                    RunKind::NonChat,
+                    terminal_state(&id, "starting"),
+                );
+                drop(runs);
+                return (
+                    LaunchResult {
+                        state_rx,
+                        child_rx: Err(error),
+                    },
+                    stop,
+                );
+            }
+        };
 
         let (go_tx, go_rx) = oneshot::channel::<()>();
         let (child_tx, child_rx) = oneshot::channel();
-
         let task = spawn_run_task(
             Arc::clone(self),
             id.clone(),
@@ -834,7 +873,13 @@ impl RunRegistry {
 
         drop(lock);
         let _ = go_tx.send(());
-        (LaunchResult { state_rx, child_rx }, stop)
+        (
+            LaunchResult {
+                state_rx,
+                child_rx: Ok(child_rx),
+            },
+            stop,
+        )
     }
 
     /// Re-drive only a still-registered chat, preserving its run-owned resources.
@@ -1272,7 +1317,7 @@ mod lifecycle_event_tests {
                 }
             );
             assert_eq!(
-                GremlinView::from(id.as_str()).unwrap().exit_code(),
+                GremlinView::from(id.as_str()).unwrap().exit_code().unwrap(),
                 Some(published_code)
             );
 
@@ -1430,9 +1475,10 @@ mod accounting_barrier_tests {
         let (launched_a, stop_a) = registry.launch_child(Arc::new(lock), worker_a).await;
         let (status, child) = tokio::time::timeout(Duration::from_secs(10), launched_a.wait())
             .await
+            .unwrap()
             .unwrap();
         assert_eq!(status.status, "done");
-        assert!(child.unwrap().assessment().is_ok());
+        assert!(child.unwrap().assessment().unwrap().is_ok());
         drop(sandbox_a);
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1461,9 +1507,9 @@ mod accounting_barrier_tests {
         release.unwrap().unwrap().unwrap();
         stopped.unwrap();
         assert!(registered.unwrap());
-        let (status, child) = result_b.unwrap();
+        let (status, child) = result_b.unwrap().unwrap();
         assert_eq!(status.status, "done");
-        assert!(child.unwrap().assessment().is_ok());
+        assert!(child.unwrap().assessment().unwrap().is_ok());
     }
 
     #[tokio::test]

@@ -75,7 +75,7 @@ async fn resume(registry: &Arc<RunRegistry>, id: &str, stage: Option<&str>) -> G
     .expect("resumed run did not finish");
     let run = GremlinView::from(id).unwrap();
     assert!(run.is_finished());
-    assert_eq!(run.exit_code(), Some(0));
+    assert_eq!(run.exit_code().unwrap(), Some(0));
     run
 }
 
@@ -170,7 +170,7 @@ async fn saved_scripts_parallel_child_own_id_resume_and_cleanup_use_parent_scrip
     let child = GremlinView::from(&child_id).unwrap();
     let output = fixture.repo_path().join("run-branch");
     assert!(child.is_finished());
-    assert_eq!(child.exit_code(), Some(1));
+    assert_eq!(child.exit_code().unwrap(), Some(1));
     assert_output(&output, "parent-saved");
     drop(child);
     let land = LandPreparation::open(&child_id).unwrap();

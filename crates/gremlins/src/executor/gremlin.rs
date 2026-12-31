@@ -180,11 +180,6 @@ fn strict_checkpoint(store: &dyn StateStore) -> Result<Map<String, Value>, State
     store.read_checkpoint()?.decode_object()
 }
 
-/// Read for status display, returning an empty map when the checkpoint can't be read.
-fn status_checkpoint(store: &dyn StateStore) -> Map<String, Value> {
-    strict_checkpoint(store).unwrap_or_default()
-}
-
 fn str_field(map: &Map<String, Value>, field: &str) -> String {
     map.get(field)
         .and_then(Value::as_str)
@@ -733,8 +728,10 @@ impl TerminalOwner {
     }
 
     /// Read the recorded definition label without status projection or history replay.
-    pub(in crate::executor) fn definition_name(&self) -> String {
-        status::definition_name(&status_checkpoint(self.store.as_ref()))
+    pub(in crate::executor) fn definition_name(&self) -> Result<String, StateError> {
+        Ok(status::definition_name(&strict_checkpoint(
+            self.store.as_ref(),
+        )?))
     }
 
     pub(in crate::executor) fn persist_log_level(
@@ -1192,16 +1189,16 @@ fn is_finished(store: &dyn StateStore) -> bool {
     store.exists(FINISHED)
 }
 
-fn stored_exit_code(store: &dyn StateStore) -> Option<i64> {
-    let checkpoint = store
-        .read_checkpoint()
-        .and_then(|snapshot| snapshot.decode_object())
-        .ok()?;
+fn stored_exit_code(store: &dyn StateStore) -> Result<Option<i64>, StateError> {
+    Ok(checkpoint_exit_code(&strict_checkpoint(store)?))
+}
+
+fn checkpoint_exit_code(checkpoint: &Map<String, Value>) -> Option<i64> {
     checkpoint.get("exit_code").and_then(Value::as_i64)
 }
 
-fn exit_code(store: &dyn StateStore) -> Option<i32> {
-    stored_exit_code(store).and_then(|code| i32::try_from(code).ok())
+fn exit_code(store: &dyn StateStore) -> Result<Option<i32>, StateError> {
+    Ok(stored_exit_code(store)?.and_then(|code| i32::try_from(code).ok()))
 }
 
 fn usage_ledger(store: &dyn StateStore) -> Result<UsageLedger, AccountingError> {
@@ -1220,16 +1217,18 @@ impl Gremlin {
     }
 
     /// Read metadata without loading the definition or initializing the runtime.
-    pub fn status_view(&self) -> GremlinStatus {
+    pub fn status_view(&self) -> Result<GremlinStatus, StateError> {
         GremlinStatus::persisted(
             self.id.as_str(),
-            &status_checkpoint(self.state.as_ref()),
+            &strict_checkpoint(self.state.as_ref())?,
             self.state.as_ref(),
         )
     }
 
-    pub(in crate::executor) fn observed_usage(&self) -> RunUsage {
-        RunUsage::from_tree(&status_checkpoint(self.state.as_ref()))
+    pub(in crate::executor) fn observed_usage(&self) -> Result<RunUsage, StateError> {
+        Ok(RunUsage::from_tree(&strict_checkpoint(
+            self.state.as_ref(),
+        )?))
     }
 
     /// Read native accounting without recovery, projection writes, or runtime initialization.
@@ -1251,18 +1250,18 @@ impl Gremlin {
     }
 
     /// The run's recorded exit code, if any (the same field status/info read).
-    pub fn exit_code(&self) -> Option<i32> {
+    pub fn exit_code(&self) -> Result<Option<i32>, StateError> {
         exit_code(self.state.as_ref())
     }
 
     /// Successful recovery requires publication, not merely terminal fields.
-    pub(in crate::executor) fn has_published_success(&self) -> bool {
-        self.exit_code() == Some(0)
+    pub(in crate::executor) fn has_published_success(&self) -> Result<bool, StateError> {
+        Ok(self.exit_code()? == Some(0)
             && self
                 .state
                 .as_ref()
                 .read_blob(FINISHED)
-                .is_ok_and(|marker| marker.is_empty())
+                .is_ok_and(|marker| marker.is_empty()))
     }
 
     pub(in crate::executor) fn install_registered_run_log(
@@ -1851,10 +1850,10 @@ mod tests {
         assert_eq!(reader.seek(SeekFrom::End(0)).unwrap(), 19);
 
         assert!(!view.is_finished());
-        assert_eq!(view.exit_code(), None);
+        assert_eq!(view.exit_code().unwrap(), None);
         Gremlin::publish_terminal_state(gremlin.id().as_str(), gremlin.state.as_ref(), 17).unwrap();
         assert!(view.is_finished());
-        assert_eq!(view.exit_code(), Some(17));
+        assert_eq!(view.exit_code().unwrap(), Some(17));
         gremlin.admit_relaunch().unwrap();
         assert!(!view.is_finished(), "finished checks must not be cached");
     }
@@ -2197,6 +2196,7 @@ mod tests {
         assert_eq!(gremlin.env["GREMLINS_GREMLIN_ID"], gremlin.id().as_str());
         assert!(gremlin
             .status_view()
+            .unwrap()
             .artifact_dir()
             .display()
             .to_string()
@@ -2221,7 +2221,12 @@ mod tests {
         let (_fx, mut launched) = git_fixture!(false);
         let id = launched.id().to_string();
         let scratchpad = launched.scratchpad.path().to_path_buf();
-        let state_display = launched.status_view().state_dir.display().to_string();
+        let state_display = launched
+            .status_view()
+            .unwrap()
+            .state_dir
+            .display()
+            .to_string();
         let project_root = launched.project_root.clone();
         let workdir = workspace_path(&launched);
         let definition_path = launched.definition_path.clone();
@@ -2233,7 +2238,12 @@ mod tests {
         assert_eq!(opened.id().as_str(), id);
         assert_eq!(opened.scratchpad.path(), scratchpad);
         assert_eq!(
-            opened.status_view().state_dir.display().to_string(),
+            opened
+                .status_view()
+                .unwrap()
+                .state_dir
+                .display()
+                .to_string(),
             state_display
         );
         assert_eq!(opened.project_root, project_root);
@@ -2446,10 +2456,20 @@ mod tests {
         assert_ne!(child.scratchpad.path(), parent.scratchpad.path());
         state::assert_definition_mirror_present(child.state.as_ref(), snapshot::DEFINITION, true);
 
-        let child_artifact_display = child.status_view().artifact_dir().display().to_string();
+        let child_artifact_display = child
+            .status_view()
+            .unwrap()
+            .artifact_dir()
+            .display()
+            .to_string();
         assert_ne!(
             child_artifact_display,
-            parent.status_view().artifact_dir().display().to_string()
+            parent
+                .status_view()
+                .unwrap()
+                .artifact_dir()
+                .display()
+                .to_string()
         );
         assert!(child_artifact_display.ends_with("artifacts"));
         child
@@ -2850,7 +2870,7 @@ mod tests {
         let child = fork_child(&parent, "gr-child", load_definition(&fx)).await;
 
         // Child state dir is temp-backed (not under config::state_root).
-        let child_state_display = child.status_view().state_dir.display().to_string();
+        let child_state_display = child.status_view().unwrap().state_dir.display().to_string();
         assert!(
             !child_state_display.starts_with(&config::state_root().to_string_lossy().into_owned()),
             "child state is temp-backed"

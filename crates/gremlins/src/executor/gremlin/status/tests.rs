@@ -483,7 +483,7 @@ fn live_forces_running_and_preserves_snapshot_and_bail() {
     );
     let tree = store.read_checkpoint().unwrap().decode_object().unwrap();
     super::super::stage_errors::record(store.as_ref(), "other", "live bail").unwrap();
-    let view = GremlinStatus::live("gr-live", &tree, store.as_ref());
+    let view = GremlinStatus::live("gr-live", &tree, store.as_ref()).unwrap();
     assert_eq!(view.status, "running");
     assert_eq!(view.stage, "last");
     assert_eq!(view.state_dir.display(), store.state_uri_display());
@@ -511,6 +511,7 @@ fn live_forces_running_and_preserves_snapshot_and_bail() {
     );
     super::super::stage_errors::clear(store.as_ref(), "live").unwrap();
     assert!(GremlinStatus::live("gr-live", &tree, store.as_ref())
+        .unwrap()
         .bail_info
         .is_none());
 }

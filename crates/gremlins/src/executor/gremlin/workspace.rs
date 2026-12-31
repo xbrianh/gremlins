@@ -72,24 +72,22 @@ struct WorkspaceTeardown {
 }
 
 impl Gremlin {
-    pub(in crate::executor) fn terminal_cursor_done(&self) -> bool {
-        super::strict_checkpoint(self.state.as_ref())
-            .is_ok_and(|checkpoint| super::progress::cursor_done(&checkpoint, &[]))
+    pub(in crate::executor) fn terminal_cursor_done(&self) -> Result<bool, StateError> {
+        let checkpoint = super::strict_checkpoint(self.state.as_ref())?;
+        Ok(super::progress::cursor_done(&checkpoint, &[]))
     }
 }
 
 impl ChildResult {
-    pub(in crate::executor) fn assessment(&self) -> Result<(), String> {
-        let code = super::stored_exit_code(self.teardown.store.as_ref()).unwrap_or(1);
+    pub(in crate::executor) fn assessment(&self) -> Result<Result<(), String>, StateError> {
+        let store = self.teardown.store.as_ref();
+        let checkpoint = super::strict_checkpoint(store)?;
+        let code = super::checkpoint_exit_code(&checkpoint).unwrap_or(1);
         if code == 0 {
-            Ok(())
-        } else {
-            Err(child_failure_reason(
-                &super::status_checkpoint(self.teardown.store.as_ref()),
-                super::stage_errors::current(self.teardown.store.as_ref()).as_ref(),
-                code,
-            ))
+            return Ok(Ok(()));
         }
+        let bail = super::stage_errors::current(store)?;
+        Ok(Err(child_failure_reason(&checkpoint, bail.as_ref(), code)))
     }
 
     pub(in crate::executor) async fn join(
@@ -776,7 +774,7 @@ mod shell_tests {
         assert!(matches!(error, RunError::State(_)));
         let view = GremlinView::from(&id).unwrap();
         assert!(view.is_finished());
-        assert_eq!(view.exit_code(), Some(1));
+        assert_eq!(view.exit_code().unwrap(), Some(1));
         assert!(!sandbox.path().join("command-started").exists());
     }
 

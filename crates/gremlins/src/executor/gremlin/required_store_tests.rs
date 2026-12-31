@@ -60,7 +60,7 @@ fn record_stage_error_requires_attempt() {
         );
         stage_errors::record(store.as_ref(), "other", "boom").unwrap();
         assert!(a1_exists(store.as_ref()));
-        let info = stage_errors::current(store.as_ref()).unwrap();
+        let info = stage_errors::current(store.as_ref()).unwrap().unwrap();
         assert_eq!(info.get("class").unwrap().as_str(), Some("other"));
         assert_eq!(info.get("detail").unwrap().as_str(), Some("boom"));
         assert!(info.get("ts").unwrap().as_str().unwrap().len() > 20);
@@ -68,7 +68,10 @@ fn record_stage_error_requires_attempt() {
         // Second write must not clobber the existing bail file.
         stage_errors::record(store.as_ref(), "security", "second").unwrap();
         assert_eq!(
-            stage_errors::current(store.as_ref()).unwrap().get("class"),
+            stage_errors::current(store.as_ref())
+                .unwrap()
+                .unwrap()
+                .get("class"),
             Some(&Value::String("other".into()))
         );
     });
@@ -88,10 +91,10 @@ fn stage_error_selection_and_strict_read_contracts() {
     select("A");
     stage_errors::record(store.as_ref(), "other", "A detail").unwrap();
     select("B");
-    assert!(stage_errors::current(store.as_ref()).is_none());
+    assert!(stage_errors::current(store.as_ref()).unwrap().is_none());
     stage_errors::record(store.as_ref(), "other", "B detail").unwrap();
     assert_eq!(
-        stage_errors::current(store.as_ref()).unwrap()["detail"],
+        stage_errors::current(store.as_ref()).unwrap().unwrap()["detail"],
         "B detail"
     );
     assert_eq!(
@@ -101,11 +104,11 @@ fn stage_error_selection_and_strict_read_contracts() {
     stage_errors::clear(store.as_ref(), "A").unwrap();
     stage_errors::clear(store.as_ref(), "A").unwrap();
     assert!(stage_errors::read(store.as_ref(), "A").unwrap().is_none());
-    assert!(stage_errors::current(store.as_ref()).is_some());
+    assert!(stage_errors::current(store.as_ref()).unwrap().is_some());
     for corrupt in ["not json", "[]", "null", "42"] {
         replace_diagnostic(store.as_ref(), "B", corrupt.as_bytes());
         assert!(stage_errors::read(store.as_ref(), "B").is_err());
-        assert!(stage_errors::current(store.as_ref()).is_none());
+        assert!(stage_errors::current(store.as_ref()).is_err());
     }
     assert!(stage_errors::read(store.as_ref(), "../invalid").is_err());
     store
@@ -116,7 +119,7 @@ fn stage_error_selection_and_strict_read_contracts() {
         stage_errors::read(store.as_ref(), "old").unwrap().unwrap()["detail"],
         "historical"
     );
-    assert!(stage_errors::current(store.as_ref()).is_none());
+    assert!(stage_errors::current(store.as_ref()).is_err());
     assert!(stage_errors::read(store.as_ref(), "B").is_err());
     assert!(stage_errors::read(store.as_ref(), "missing")
         .unwrap()

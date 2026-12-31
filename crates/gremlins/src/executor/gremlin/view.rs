@@ -25,7 +25,7 @@ impl GremlinView {
     /// Open an existing run through the configured storage backend, without writes.
     pub fn from(id: &str) -> Result<Self, RunError> {
         let (id, store, _, tree) = open_run_state(id)?;
-        let status = persisted_status(id.as_str(), store.as_ref(), &tree);
+        let status = persisted_status(id.as_str(), store.as_ref(), &tree)?;
         Ok(Self {
             id,
             store: Arc::from(store),
@@ -53,7 +53,7 @@ impl RegisteredObservation {
             .map_err(RunError::from)
             .and_then(|tree| {
                 validate_state_tree(id.as_str(), &tree)?;
-                Ok(GremlinStatus::live(id.as_str(), &tree, store.as_ref()))
+                GremlinStatus::live(id.as_str(), &tree, store.as_ref()).map_err(RunError::from)
             });
         GremlinView { id, store, status }
     }
@@ -70,7 +70,7 @@ impl GremlinView<Result<GremlinStatus, RunError>> {
             .map_err(RunError::from)
             .and_then(|tree| {
                 validate_state_tree(id.as_str(), &tree)?;
-                Ok(persisted_status(id.as_str(), store.as_ref(), &tree))
+                persisted_status(id.as_str(), store.as_ref(), &tree).map_err(RunError::from)
             });
         Ok(Some(Self {
             id,
@@ -108,7 +108,7 @@ impl<S> GremlinView<S> {
     }
 
     /// Read the current persisted exit code, not the open-time status.
-    pub fn exit_code(&self) -> Option<i32> {
+    pub fn exit_code(&self) -> Result<Option<i32>, StateError> {
         super::exit_code(self.store.as_ref())
     }
 
@@ -205,7 +205,7 @@ pub(super) fn persisted_status(
     id: &str,
     store: &dyn StateStore,
     tree: &Map<String, Value>,
-) -> GremlinStatus {
+) -> Result<GremlinStatus, StateError> {
     GremlinStatus::persisted(id, tree, store)
 }
 

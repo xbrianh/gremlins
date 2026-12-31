@@ -39,7 +39,7 @@ fn listing(id: &str, usage: RunUsage) -> RunListing {
         std::sync::Arc::new(gremlins::config::Config::default()),
     )
     .unwrap();
-    let mut view = gremlin.status_view();
+    let mut view = gremlin.status_view().unwrap();
     view.id = id.into();
     view.status = "running".into();
     view.usage = usage;

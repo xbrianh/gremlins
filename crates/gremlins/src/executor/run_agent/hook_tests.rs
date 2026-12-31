@@ -80,7 +80,7 @@ async fn markdown_pre_tool_use_exit_two_blocks_bash_but_run_can_finish() {
     );
     let view = GremlinView::from(&id).unwrap();
     assert!(view.is_finished());
-    assert_eq!(view.exit_code(), Some(0));
+    assert_eq!(view.exit_code().unwrap(), Some(0));
 }
 
 #[tokio::test]
@@ -144,6 +144,6 @@ async fn markdown_broken_hook_in_task_fails_run_without_retry_and_cancels_siblin
     );
     let view = GremlinView::from(&id).unwrap();
     assert!(view.is_finished());
-    assert_eq!(view.exit_code(), Some(1));
+    assert_eq!(view.exit_code().unwrap(), Some(1));
     assert_eq!(view.status_view().status, "stopped");
 }

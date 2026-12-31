@@ -279,7 +279,7 @@ fn task_usage_is_inclusive_and_survives_completion() {
         );
         assert_eq!(
             f.app.watch_tree.as_ref().unwrap().usage.totals[&RowKey::Root],
-            f.gremlin.status_view().usage
+            f.gremlin.status_view().unwrap().usage
         );
         f.tree().finish_usage();
         let record = task_log(&id, "2.cccc", None);
@@ -361,7 +361,7 @@ fn execution_usage_is_exact_and_refresh_preserves_other_invocations() {
         );
         assert_eq!(
             f.app.watch_tree.as_ref().unwrap().usage.totals[&RowKey::Root],
-            f.gremlin.status_view().usage
+            f.gremlin.status_view().unwrap().usage
         );
 
         f.commit_execution(&id, "loop.work", "b", "request-b-next", 50);
@@ -389,7 +389,7 @@ fn execution_usage_is_exact_and_refresh_preserves_other_invocations() {
         );
         assert_eq!(
             f.app.watch_tree.as_ref().unwrap().usage.totals[&RowKey::Root],
-            f.gremlin.status_view().usage
+            f.gremlin.status_view().unwrap().usage
         );
         assert!(f.tree().take_usage_request().is_none());
     });
@@ -698,7 +698,7 @@ fn live_tree_collapsed_watch_and_ls_agree_at_the_same_ledger_commit() {
         let snapshot = f.read();
         let listing = RunListing {
             root_stage: String::new(),
-            view: f.gremlin.status_view(),
+            view: f.gremlin.status_view().unwrap(),
             launch_cmd: String::new(),
         };
         assert_eq!(snapshot.revision, committed.revision);

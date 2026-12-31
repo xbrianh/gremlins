@@ -1304,7 +1304,7 @@ mod tests {
             std::sync::Arc::new(gremlins::config::Config::default()),
         )
         .unwrap();
-        let mut view = gremlin.status_view();
+        let mut view = gremlin.status_view().unwrap();
         view.id = "listed".into();
         view.status.clear();
         view.stage.clear();

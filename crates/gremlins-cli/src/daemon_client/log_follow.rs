@@ -506,7 +506,10 @@ impl LogFollow {
         };
         let end = if done {
             self.ended = true;
-            Some(End::Finished(self.gremlin.exit_code()))
+            Some(match self.gremlin.exit_code() {
+                Ok(code) => End::Finished(code),
+                Err(error) => End::Error(error.to_string()),
+            })
         } else {
             None
         };

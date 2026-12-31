@@ -491,7 +491,9 @@ fn snapshot_has_bail(
     let Some(attempt) = stage_errors::suffix(snapshot) else {
         return Ok(false);
     };
-    stage_errors::read(store, &attempt).map(|error| error.is_some())
+    stage_errors::read(store, &attempt)
+        .map(|error| error.is_some())
+        .map_err(|error| error.to_string())
 }
 
 fn load_definition_snapshot(gremlin: &Gremlin) -> Result<StaticDefinition, String> {
@@ -579,7 +581,7 @@ mod snapshot_tests {
 
         // Bail lookup and all planning fields remain tied to the original attempt.
         assert!(snapshot_has_bail(store.as_ref(), &expected).unwrap());
-        assert!(stage_errors::current(store.as_ref()).is_none());
+        assert!(stage_errors::current(store.as_ref()).unwrap().is_none());
         assert_eq!(stage_errors::suffix(&expected).as_deref(), Some("1"));
         assert_eq!(expected["kind"], "pipeline");
         let fields = serde_json::json!({"status": "running"})

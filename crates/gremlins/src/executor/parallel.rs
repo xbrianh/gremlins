@@ -217,12 +217,12 @@ impl<'a> ParallelGroup<'a> {
                             continue;
                         }
                         PreparedChild::Terminal(child) => {
-                            let message = child.assessment().err().unwrap_or_else(|| {
+                            let message = child.assessment()?.err().unwrap_or_else(|| {
                                 "child terminal publication was not successful".into()
                             });
                             recovered = Some((
                                 None,
-                                ChildOutcome {
+                                Ok(ChildOutcome {
                                     outcome: Err(RunError::StageFailed {
                                         stage: child_name.clone(),
                                         message,
@@ -230,7 +230,7 @@ impl<'a> ParallelGroup<'a> {
                                     }),
                                     child_name,
                                     gremlin: Some(child),
-                                },
+                                }),
                             ));
                             drop(lock);
                             break;
@@ -265,6 +265,7 @@ impl<'a> ParallelGroup<'a> {
                 if let Some(launch_key) = launch_key {
                     active.remove(&launch_key);
                 }
+                let result = result?;
                 if result.outcome.is_ok() {
                     let child = result.gremlin.as_ref().expect("successful child handle");
                     self.publish_child_outputs(gremlin, child, &result.child_name)
@@ -325,10 +326,10 @@ impl<'a> ParallelGroup<'a> {
         child.scripts = gremlin.scripts.clone();
         // Successful terminal runs normally have no cursor. Do not
         // initialize runtime or relaunch during publication recovery.
-        if completed || child.has_published_success() {
+        if completed || child.has_published_success()? {
             return Ok(PreparedChild::Completed(child.into_child_result()));
         }
-        if child.terminal_cursor_done() {
+        if child.terminal_cursor_done()? {
             return Ok(PreparedChild::Terminal(child.into_child_result()));
         }
         if !child.can_resume_parallel_child()? {
@@ -542,11 +543,21 @@ async fn wait_child(
     child_name: String,
     launch_key: usize,
     launched: LaunchResult,
-) -> (Option<usize>, ChildOutcome) {
-    let (terminal, gremlin) = launched.wait().await;
+) -> (Option<usize>, Result<ChildOutcome, RunError>) {
+    let (terminal, gremlin) = match launched.wait().await {
+        Ok(result) => result,
+        Err(error) => return (Some(launch_key), Err(error.into())),
+    };
+    let assessment = match &gremlin {
+        Some(child) => child.assessment(),
+        None => Ok(Ok(())),
+    };
+    let assessment = match assessment {
+        Ok(assessment) => assessment,
+        Err(error) => return (Some(launch_key), Err(error.into())),
+    };
     let outcome = match &gremlin {
-        Some(child) => {
-            let assessment = child.assessment();
+        Some(_) => {
             if terminal.status == "done" && assessment.is_ok() {
                 Ok(())
             } else {
@@ -569,11 +580,11 @@ async fn wait_child(
     };
     (
         Some(launch_key),
-        ChildOutcome {
+        Ok(ChildOutcome {
             child_name,
             outcome,
             gremlin,
-        },
+        }),
     )
 }
 
@@ -736,7 +747,7 @@ mod tests {
         result.unwrap();
         let child = GremlinView::from(&slow_id).unwrap();
         assert!(child.is_finished());
-        assert_eq!(child.exit_code(), Some(0));
+        assert_eq!(child.exit_code().unwrap(), Some(0));
         run_group(&stage, &mut gremlin).await.unwrap();
     }
 
@@ -788,7 +799,7 @@ mod tests {
 
         let failed_child = GremlinView::from(&id).unwrap();
         assert!(failed_child.is_finished());
-        assert_eq!(failed_child.exit_code(), Some(1));
+        assert_eq!(failed_child.exit_code().unwrap(), Some(1));
 
         let ExecutorStage::Parallel { fork, .. } = &mut stage else {
             unreachable!()
@@ -797,7 +808,7 @@ mod tests {
         run_group(&stage, &mut gremlin).await.unwrap();
         let child = GremlinView::from(&id).unwrap();
         assert!(child.is_finished());
-        assert_eq!(child.exit_code(), Some(0));
+        assert_eq!(child.exit_code().unwrap(), Some(0));
     }
 
     #[tokio::test]
@@ -817,7 +828,7 @@ mod tests {
 
         let child = GremlinView::from(&id).unwrap();
         assert!(child.is_finished());
-        assert_eq!(child.exit_code(), Some(1));
+        assert_eq!(child.exit_code().unwrap(), Some(1));
         let workdir = &child.status_view().workdir;
         assert!(!workdir.as_os_str().is_empty());
         assert!(
@@ -970,7 +981,10 @@ mod tests {
         let skipped = child_id(gremlin.id().as_str(), "group", 1, "a");
         assert!(GremlinView::from(&skipped).is_err());
         let completed = child_id(gremlin.id().as_str(), "group", 1, "b");
-        assert_eq!(GremlinView::from(&completed).unwrap().exit_code(), Some(0));
+        assert_eq!(
+            GremlinView::from(&completed).unwrap().exit_code().unwrap(),
+            Some(0)
+        );
     }
 
     #[tokio::test]
@@ -1026,17 +1040,49 @@ mod tests {
             .await
             .unwrap();
         let (launched, _) = registry.launch_child(Arc::new(lock), child).await;
-        let (terminal, _result) = launched.wait().await;
+        let (terminal, _result) = launched.wait().await.unwrap();
         assert_eq!(terminal.status, "done");
         let child = GremlinView::from(&id).unwrap();
         assert!(child.is_finished());
-        assert_eq!(child.exit_code(), Some(0));
+        assert_eq!(child.exit_code().unwrap(), Some(0));
         run_group(&stage, &mut gremlin).await.unwrap();
         run_group(&stage, &mut gremlin).await.unwrap();
         assert_eq!(std::fs::read_to_string(&executions).unwrap(), "run\n");
         gremlin
             .assert_artifact_registered("artifact://writer/out.txt", true)
             .await;
+    }
+
+    #[tokio::test]
+    async fn finished_child_checkpoint_error_bypasses_group_error_policy() {
+        let stages = vec![ParallelBuilder::new("group")
+            .error_policy(ErrorPolicy::All)
+            .stage(exec("finished", "true"))
+            .stage(exec("blocked", "true"))
+            .build()
+            .unwrap()];
+        let (_sandbox, mut gremlin, stage) = fixture(stages).await;
+        let registry = gremlin.runtime_config.registry.clone().unwrap();
+        let finished_id = child_id(gremlin.id().as_str(), "group", 1, "finished");
+        let blocked_id = child_id(gremlin.id().as_str(), "group", 1, "blocked");
+        let lock = registry.lock_inactive(&blocked_id).await.unwrap();
+        let inspect = async {
+            within(10, "first child terminal publication", async {
+                loop {
+                    if GremlinView::from(&finished_id).is_ok_and(|view| view.is_finished()) {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await;
+            let obstruction =
+                crate::executor::gremlin::obstruct(&finished_id, state::StoredObject::Checkpoint);
+            drop(lock);
+            obstruction
+        };
+        let (result, _obstruction) = tokio::join!(run_group(&stage, &mut gremlin), inspect);
+        assert!(matches!(result, Err(RunError::State(_))), "{result:?}");
     }
 
     // --- Artifact merge ---
@@ -1167,7 +1213,9 @@ mod tests {
                 originals.push(event);
             }
         }).await;
-        let (terminal, finished) = within(10, "registry parent completion", launched.wait()).await;
+        let (terminal, finished) = within(10, "registry parent completion", launched.wait())
+            .await
+            .unwrap();
         assert_eq!(terminal.status, "stopped");
         assert!(finished.is_some());
         drop(observer);

@@ -50,7 +50,7 @@ take no lock.
 | `gremlin/snapshot.rs` | The run's definition snapshot: written at creation, replaced only when a retried fork recreates its child, read by workers, views and export. |
 | `gremlin/fork.rs` | Child construction for a destination ID whose lock the caller holds, model/client selection, inherited state and missing-field defaults, and definition snapshot. |
 | `gremlin/workspace.rs` | Workspace copying, fork and clean commands, and workspace removal. |
-| `gremlin/stage_errors.rs` | Private Gremlin-owned stage-error selection, checked first-writer recording, best-effort current status, strict explicit-suffix resume reads, and authorized bail retirement over physical storage primitives. |
+| `gremlin/stage_errors.rs` | Private Gremlin-owned stage-error selection, checked first-writer recording, checked current status, strict explicit-suffix resume reads, and authorized bail retirement over physical storage primitives. |
 | `gremlin/projection.rs` | Pure private cursor interpretation from borrowed checkpoint objects: display-copy projection, root-stage and optional model-path facts. Never reads storage or writes checkpoints. |
 | `gremlin/progress.rs` | Private frame/path builders, compact history entries, occurrence admission, cursor transition, ordered output selection and checkpoint candidate updates in combined publication planning, checked worker publication and exact-path completion predicate. |
 | `state.rs` | Storage module and Namespace interface. Namespace supplies opaque-key physical operations; private Gremlin discovery owns logical identity and backing-key selection. Published artifact keys belong to Gremlin in the checkpoint’s sorted `artifacts` list; state owns only key-addressed payload storage. Gremlin privately retains the selected backing. |
@@ -249,7 +249,8 @@ publication errors. During execution these fail the run, combined with its origi
 error; a bail then becomes a failure rather than a bail completion. Losing to an
 earlier writer remains successful recording. Other runs keep going, and terminal
 publication is still attempted. Already-ending callers log recording failures on
-the run's correlation ID. Status reads are best-effort; resume reads strictly with
+the run's correlation ID. Per-run status reads propagate storage and decode errors;
+listing observations remain best-effort. Resume reads strictly with
 the suffix from its planning snapshot.
 
 ### Active invocations
