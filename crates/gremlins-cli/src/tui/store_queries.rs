@@ -202,7 +202,7 @@ pub(super) fn fetch_watch_boundaries(
     id: String,
     generation: u64,
     mut tree: super::stage_tree::StageTree,
-) {
+) -> tokio::task::AbortHandle {
     let sender = sender.clone();
     tokio::spawn(async move {
         let run = id.clone();
@@ -222,7 +222,8 @@ pub(super) fn fetch_watch_boundaries(
             generation,
             result,
         });
-    });
+    })
+    .abort_handle()
 }
 
 pub(super) fn fetch_watch_tries(
@@ -254,7 +255,7 @@ pub(super) fn fetch_watch_definition(
     sender: &mpsc::UnboundedSender<ResultEvent>,
     subscription: u64,
     id: String,
-) {
+) -> tokio::task::AbortHandle {
     let sender = sender.clone();
     tokio::spawn(async move {
         let read = store_read("watch definition", async {
@@ -280,7 +281,8 @@ pub(super) fn fetch_watch_definition(
             definition,
             history,
         });
-    });
+    })
+    .abort_handle()
 }
 
 #[derive(Default)]

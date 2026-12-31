@@ -272,20 +272,25 @@ impl Gremlin {
             let Some(lock) = registry.lock_inactive(candidate.as_str()).await else {
                 continue;
             };
-            let Some(gremlin) = Self::assemble_launch(
-                &namespace,
-                candidate,
-                definition_path,
-                &definition,
-                stage_inputs,
-                config,
-                settings.clone(),
-                has_native_stage,
+            let lock = Arc::new(lock);
+            let Some(gremlin) = state::contracts::storage_work_scope(
+                lock.clone(),
+                Self::assemble_launch(
+                    &namespace,
+                    candidate,
+                    definition_path,
+                    &definition,
+                    stage_inputs,
+                    config,
+                    settings.clone(),
+                    has_native_stage,
+                ),
             )
             .await?
             else {
                 continue;
             };
+            let lock = Arc::try_unwrap(lock).expect("launch storage work completed");
             return Ok(PreparedPipeline { gremlin, lock });
         }
     }

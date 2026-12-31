@@ -424,8 +424,14 @@ impl RunRegistry {
         let lock = self
             .lock_for_mutation(id, || format!("gremlin {id} is already running"))
             .await?;
+        let lock = Arc::new(lock);
         let (gremlin, resume_stage, definition_name) =
-            Gremlin::prepare_resume(id, requested_stage).await?;
+            crate::executor::state::contracts::storage_work_scope(
+                lock.clone(),
+                Gremlin::prepare_resume(id, requested_stage),
+            )
+            .await?;
+        let lock = Arc::try_unwrap(lock).expect("resume storage work completed");
         self.launch_locked(
             lock,
             gremlin,
@@ -440,13 +446,19 @@ impl RunRegistry {
     }
 
     pub(crate) async fn remove_run(self: &Arc<Self>, id: &str, purge: bool) -> Result<(), String> {
-        let _lock = self
+        let lock = self
             .lock_for_mutation(id, || {
                 format!("gremlin {id} is running — use `gremlins stop {id}` first")
             })
             .await?;
-        Gremlin::remove(id, purge).await?;
+        let lock = Arc::new(lock);
+        crate::executor::state::contracts::storage_work_scope(
+            lock.clone(),
+            Gremlin::remove(id, purge),
+        )
+        .await?;
         emit_corr_event(&CorrId::new().with_run(id), EventKind::RunRemoved {});
+        drop(lock);
         Ok(())
     }
 

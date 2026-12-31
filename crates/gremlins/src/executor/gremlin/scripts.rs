@@ -15,7 +15,7 @@ pub(super) async fn saved_script_names(store: &dyn StateStore) -> Result<Vec<Str
 
 pub(super) async fn save_scripts(path: &Path, store: &dyn StateStore) -> Result<(), RunError> {
     let root = StaticDefinition::overlay_for(path).join("bin");
-    match std::fs::symlink_metadata(&root) {
+    match tokio::fs::symlink_metadata(&root).await {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(path_error(&root, error)),
         Ok(metadata) if metadata.is_dir() => {}
@@ -33,19 +33,28 @@ async fn save_directory(
     directory: &Path,
     store: &dyn StateStore,
 ) -> Result<(), RunError> {
-    for entry in std::fs::read_dir(directory).map_err(|e| path_error(directory, e))? {
-        let entry = entry.map_err(|e| path_error(directory, e))?;
+    let mut entries = tokio::fs::read_dir(directory)
+        .await
+        .map_err(|e| path_error(directory, e))?;
+    while let Some(entry) = entries
+        .next_entry()
+        .await
+        .map_err(|e| path_error(directory, e))?
+    {
         let path = entry.path();
-        let file_type = entry.file_type().map_err(|e| path_error(&path, e))?;
+        let file_type = entry.file_type().await.map_err(|e| path_error(&path, e))?;
         if file_type.is_dir() {
             Box::pin(save_directory(root, &path, store)).await?;
         } else if file_type.is_file()
             || (file_type.is_symlink()
-                && std::fs::metadata(&path)
+                && tokio::fs::metadata(&path)
+                    .await
                     .map_err(|e| path_error(&path, e))?
                     .is_file())
         {
-            let bytes = std::fs::read(&path).map_err(|e| path_error(&path, e))?;
+            let bytes = tokio::fs::read(&path)
+                .await
+                .map_err(|e| path_error(&path, e))?;
             let relative = path.strip_prefix(root).unwrap();
             let relative = relative
                 .to_str()
@@ -106,22 +115,42 @@ where
 }
 
 async fn write_scripts(store: &dyn StateStore) -> Result<Arc<tempfile::TempDir>, RunError> {
-    let root = config::work_root();
-    std::fs::create_dir_all(&root)?;
-    let directory = tempfile::Builder::new()
-        .prefix("gremlins-bin-")
-        .tempdir_in(root)?;
+    let directory = tokio::task::spawn_blocking(|| {
+        let root = config::work_root();
+        std::fs::create_dir_all(&root)?;
+        tempfile::Builder::new()
+            .prefix("gremlins-bin-")
+            .tempdir_in(root)
+            .map(Arc::new)
+    })
+    .await
+    .map_err(|error| RunError::Message(format!("scripts: {error}")))??;
     for entry in saved_script_names(store).await? {
         let relative = relative_script(&entry)
             .map_err(|error| RunError::Message(format!("scripts {error}")))?;
         let path = directory.path().join(relative);
-        std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| path_error(&path, e))?;
-        std::fs::write(&path, store.read_blob(&entry).await?).map_err(|e| path_error(&path, e))?;
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
-            .map_err(|e| path_error(&path, e))?;
+        let retained = directory.clone();
+        let parent_path = path.clone();
+        tokio::task::spawn_blocking(move || {
+            let _directory = retained;
+            std::fs::create_dir_all(parent_path.parent().unwrap())
+                .map_err(|e| path_error(&parent_path, e))
+        })
+        .await
+        .map_err(|error| RunError::Message(format!("scripts: {error}")))??;
+        let bytes = store.read_blob(&entry).await?;
+        let retained = directory.clone();
+        tokio::task::spawn_blocking(move || {
+            let _directory = retained;
+            std::fs::write(&path, bytes).map_err(|e| path_error(&path, e))?;
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+                .map_err(|e| path_error(&path, e))
+        })
+        .await
+        .map_err(|error| RunError::Message(format!("scripts: {error}")))??;
     }
-    Ok(Arc::new(directory))
+    Ok(directory)
 }
 
 fn relative_script(name: &str) -> Result<&Path, String> {

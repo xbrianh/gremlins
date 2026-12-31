@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use serde_json::{Map, Value};
 
-use super::contracts::{StateError, StateStore};
+use super::contracts::{check_writer, BlockingWriters, StateError, StateStore};
 use super::filesystem::FileSystemStateStore;
 
 type Store = Box<dyn StateStore + Send + Sync>;
@@ -33,12 +33,14 @@ impl From<serde_json::Error> for CreateError {
 #[derive(Clone)]
 pub(in crate::executor::ownership) struct Namespace {
     root: PathBuf,
+    deletions: BlockingWriters,
 }
 
 impl Namespace {
     pub(in crate::executor::ownership) fn capture() -> Self {
         Self {
             root: crate::config::state_root(),
+            deletions: Default::default(),
         }
     }
 
@@ -138,16 +140,17 @@ impl Namespace {
         id: &str,
         initial: &Map<String, Value>,
     ) -> Result<Store, CreateError> {
-        let namespace = self.clone();
-        let id = id.to_owned();
+        super::validate_namespace_key(id)?;
+        let store = FileSystemStateStore::selected(self.root.join(id));
+        let writers = store.writers.clone();
         let initial = initial.clone();
-        tokio::task::spawn_blocking(move || {
-            super::validate_namespace_key(&id)?;
-            let path = namespace.root.join(id);
-            Ok(Box::new(FileSystemStateStore::persisted(path, &initial)?) as Store)
-        })
-        .await
-        .map_err(|error| StateError::Other(error.to_string()))?
+        writers
+            .run(move |lease| {
+                Ok(store
+                    .persisted(&initial, lease)
+                    .map(|store| Box::new(store) as Store))
+            })
+            .await?
     }
 
     /// A private backing removed when its last retained owner is dropped.
@@ -156,28 +159,31 @@ impl Namespace {
         id: &str,
         initial: &Map<String, Value>,
     ) -> Result<Store, StateError> {
-        let id = id.to_owned();
+        super::validate_namespace_key(id)?;
         let initial = initial.clone();
-        tokio::task::spawn_blocking(move || {
-            super::validate_namespace_key(&id)?;
-            Ok(Box::new(FileSystemStateStore::ephemeral(&initial)?) as Store)
-        })
-        .await
-        .map_err(|error| StateError::Other(error.to_string()))?
+        let writers = BlockingWriters::default();
+        let backing_writers = writers.clone();
+        writers
+            .run(move |lease| {
+                check_writer(lease)?;
+                Ok(Box::new(FileSystemStateStore::ephemeral(&initial, backing_writers)?) as Store)
+            })
+            .await
     }
 
     /// Remove exactly one literal key.
     pub(in crate::executor::ownership) async fn delete(&self, key: &str) -> Result<(), StateError> {
+        super::validate_namespace_key(key)?;
         let namespace = self.clone();
         let key = key.to_owned();
-        super::contracts::submit_blocking(move || {
-            super::validate_namespace_key(&key)?;
-            std::fs::remove_dir_all(namespace.root.join(key))?;
-            crate::core::durable::sync(&std::fs::File::open(&namespace.root)?)?;
-            Ok(())
-        })
-        .await
-        .map_err(|error| StateError::Other(error.to_string()))?
+        self.deletions
+            .run(move |lease| {
+                check_writer(lease)?;
+                std::fs::remove_dir_all(namespace.root.join(key))?;
+                crate::core::durable::sync(&std::fs::File::open(&namespace.root)?)?;
+                Ok(())
+            })
+            .await
     }
 }
 
@@ -209,6 +215,7 @@ mod tests {
         let temporary = tempfile::tempdir().unwrap();
         let namespace = Namespace {
             root: temporary.path().join("state"),
+            deletions: Default::default(),
         };
         let first = namespace.root.join("a-0001");
         std::fs::create_dir_all(&first).unwrap();
@@ -284,6 +291,7 @@ mod occupied_key_tests {
         let root = tempfile::tempdir().unwrap();
         let namespace = Namespace {
             root: root.path().to_owned(),
+            deletions: Default::default(),
         };
         for name in [
             "chat-0001-0001",
@@ -318,14 +326,18 @@ mod occupied_key_tests {
         let root = tempfile::tempdir().unwrap();
         let namespace = Namespace {
             root: root.path().join("missing"),
+            deletions: Default::default(),
         };
         assert!(namespace.occupied_keys("chat-").await.unwrap().is_empty());
         let file = root.path().join("file");
         std::fs::write(&file, b"").unwrap();
-        assert!(Namespace { root: file }
-            .occupied_keys("chat-")
-            .await
-            .is_err());
+        assert!(Namespace {
+            root: file,
+            deletions: Default::default()
+        }
+        .occupied_keys("chat-")
+        .await
+        .is_err());
     }
 
     #[cfg(unix)]
@@ -335,6 +347,7 @@ mod occupied_key_tests {
         let root = tempfile::tempdir().unwrap();
         let namespace = Namespace {
             root: root.path().to_owned(),
+            deletions: Default::default(),
         };
         symlink("missing", root.path().join("other-0001-0001")).unwrap();
         assert!(namespace.occupied_keys("chat-").await.unwrap().is_empty());

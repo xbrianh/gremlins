@@ -1,6 +1,6 @@
 //! Active invocation records in the checkpoint. Only version conflicts retry.
 
-use super::checkpoint_edit::{edit_checkpoint, Change};
+use super::checkpoint_edit::{edit_checkpoint, try_edit_checkpoint, Change};
 use super::{Gremlin, TerminalOwner, ACTIVE_INVOCATIONS};
 use crate::executor::state::contracts::{StateError, StateStore};
 use serde_json::{Map, Value};
@@ -19,44 +19,62 @@ struct InvocationEntry {
     payload: Value,
 }
 
+struct RegistrationAttempt {
+    registration: Option<InvocationRegistration>,
+}
+
+impl Drop for RegistrationAttempt {
+    fn drop(&mut self) {
+        if let Some(registration) = self.registration.take() {
+            registration.cleanup.enqueue(registration.entry, None);
+        }
+    }
+}
+
 async fn register(
     store: Arc<dyn StateStore + Send + Sync>,
+    cleanup: InvocationCleanup,
     id: &str,
     execution: &str,
     payload: Value,
-) -> Option<InvocationEntry> {
-    // Set once a candidate may have been published; a definitive conflict rereads.
-    let mut attempted = false;
-    let result = edit_checkpoint(store.as_ref(), |tree| {
-        attempted = false;
-        let map = tree
-            .entry(ACTIVE_INVOCATIONS)
-            .or_insert_with(|| Value::Object(Map::new()));
-        if !map.is_object() {
-            *map = Value::Object(Map::new());
-        }
-        let map = map.as_object_mut().expect("object initialized");
-        if map.contains_key(execution) {
-            return Err(StateError::Other(
-                "invocation execution ID is occupied".into(),
-            ));
-        }
-        map.insert(execution.into(), payload.clone());
-        attempted = true;
-        Ok(Change::Write(()))
-    })
-    .await;
-    let registration = InvocationEntry {
-        store,
-        id: id.into(),
-        execution: execution.into(),
-        payload,
-    };
-    match result {
-        Ok(()) => Some(registration),
-        Err(error) => {
-            log::warn!("invocation registration run={id} execution={execution}: {error}");
-            attempted.then_some(registration)
+) -> Option<InvocationRegistration> {
+    loop {
+        let mut attempt = RegistrationAttempt { registration: None };
+        let result = try_edit_checkpoint(store.as_ref(), |tree| {
+            let map = tree
+                .entry(ACTIVE_INVOCATIONS)
+                .or_insert_with(|| Value::Object(Map::new()));
+            if !map.is_object() {
+                *map = Value::Object(Map::new());
+            }
+            let map = map.as_object_mut().expect("object initialized");
+            if map.contains_key(execution) {
+                return Err(StateError::Other(
+                    "invocation execution ID is occupied".into(),
+                ));
+            }
+            map.insert(execution.into(), payload.clone());
+            attempt.registration = Some(InvocationRegistration {
+                entry: InvocationEntry {
+                    store: store.clone(),
+                    id: id.into(),
+                    execution: execution.into(),
+                    payload: payload.clone(),
+                },
+                cleanup: cleanup.clone(),
+            });
+            Ok(Change::Write(()))
+        })
+        .await;
+        match result {
+            Ok(None) => {
+                drop(attempt.registration.take());
+            }
+            Ok(Some(())) => return attempt.registration.take(),
+            Err(error) => {
+                log::warn!("invocation registration run={id} execution={execution}: {error}");
+                return attempt.registration.take();
+            }
         }
     }
 }
@@ -158,15 +176,12 @@ impl Gremlin {
     ) -> Option<InvocationRegistration> {
         register(
             self.state.clone(),
+            self.invocation_cleanup.clone(),
             self.id.as_str(),
             execution,
             serde_json::json!({"stage": stage, "stage_type": stage_type}),
         )
         .await
-        .map(|entry| InvocationRegistration {
-            entry,
-            cleanup: self.invocation_cleanup.clone(),
-        })
     }
 
     pub(in crate::executor) async fn clear_stale_active_invocations(&self) {
@@ -176,11 +191,11 @@ impl Gremlin {
 
 impl InvocationRegistration {
     pub(in crate::executor) fn defer_close(self, callback: impl FnOnce() + Send + 'static) {
-        self.cleanup.enqueue(self.entry, callback);
+        self.cleanup.enqueue(self.entry, Some(Box::new(callback)));
     }
 
     pub(in crate::executor) async fn close(self, callback: impl FnOnce() + Send + 'static) {
-        self.cleanup.enqueue(self.entry, callback);
+        self.cleanup.enqueue(self.entry, Some(Box::new(callback)));
         self.cleanup.drain().await;
     }
 }
@@ -250,14 +265,14 @@ struct PendingRetirement {
 }
 
 impl InvocationCleanup {
-    fn enqueue(&self, entry: InvocationEntry, closed: impl FnOnce() + Send + 'static) {
+    fn enqueue(&self, entry: InvocationEntry, closed: Option<Box<dyn FnOnce() + Send + 'static>>) {
         self.inner
             .pending
             .lock()
             .unwrap()
             .push_back(Arc::new(PendingRetirement {
                 entry,
-                closed: std::sync::Mutex::new(Some(Box::new(closed))),
+                closed: std::sync::Mutex::new(closed),
             }));
     }
 
@@ -266,7 +281,11 @@ impl InvocationCleanup {
         loop {
             let next = self.inner.pending.lock().unwrap().front().cloned();
             let Some(next) = next else { break };
-            // Keep the entry queued across the await so cancellation cannot lose it.
+            // Keep the entry queued across both awaits so cancellation cannot lose it.
+            let interrupted_registration = next.closed.lock().unwrap().is_none();
+            if interrupted_registration {
+                next.entry.store.drain_writers().await;
+            }
             next.entry.retire().await;
             self.inner.pending.lock().unwrap().pop_front();
             let closed = next.closed.lock().unwrap().take();

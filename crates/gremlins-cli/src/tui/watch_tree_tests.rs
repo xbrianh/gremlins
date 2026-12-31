@@ -613,14 +613,12 @@ async fn failed_tries_refresh() {
             "corr_id":format!("r:{run}:s:x:x:inv:y:exec"),
             "event":{"type":"stage_boundary","stage":"x","stage_run_id":"inv","stage_type":"exec","active":true}})
     };
-    let follow = WatchFollow {
-        store_id: Some(7),
-        ..Default::default()
-    };
+    let mut follow = WatchFollow::default();
+    follow.install(7, Target::from_run("run"));
     let tree = app.watch_tree.as_mut().unwrap();
     tree.observe(&boundary("run.fork.3.unknown"));
     let (tx, mut rx) = mpsc::unbounded_channel();
-    dispatch_watch_store_reads(&mut app, &follow, &tx);
+    dispatch_watch_store_reads(&mut app, &mut follow, &tx);
     let (subscription, id, result) = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let event = rx.recv().await.expect("store result channel closed");
@@ -644,7 +642,7 @@ async fn failed_tries_refresh() {
     tree.observe(&boundary("run.fork.2.y"));
     assert!(tree.rows.iter().any(|row| row.path == "run.fork.2.y"));
     tree.observe(&boundary("run.fork.3.unknown"));
-    dispatch_watch_store_reads(&mut app, &follow, &tx);
+    dispatch_watch_store_reads(&mut app, &mut follow, &tx);
     drop(tx);
     while let Some(event) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
         .await

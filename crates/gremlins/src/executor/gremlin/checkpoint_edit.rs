@@ -22,30 +22,38 @@ pub(super) async fn edit_checkpoint<T, E: From<StateError>>(
     mut edit: impl FnMut(&mut Map<String, Value>) -> Result<Change<T>, E>,
 ) -> Result<T, E> {
     loop {
-        let snapshot = store.read_checkpoint().await?;
-        let mut tree = snapshot.decode_object()?;
-        let (value, append) = match edit(&mut tree)? {
-            Change::Keep(value) => return Ok(value),
-            Change::Write(value) => (value, None),
-            Change::Append(value, append) => (value, Some(append)),
-        };
-        let bytes = serde_json::to_vec(&tree).map_err(StateError::from)?;
-        let written = match append {
-            None => {
-                store
-                    .replace_checkpoint(snapshot.version().clone(), bytes)
-                    .await?
-            }
-            Some(append) => {
-                store
-                    .replace_checkpoint_with_append(snapshot.version().clone(), bytes, append)
-                    .await?
-            }
-        };
-        if written == CheckpointWrite::Applied {
+        if let Some(value) = try_edit_checkpoint(store, &mut edit).await? {
             return Ok(value);
         }
     }
+}
+
+/// Attempt one conditional edit; only a definitive version conflict returns `None`.
+pub(super) async fn try_edit_checkpoint<T, E: From<StateError>>(
+    store: &(impl StateStore + ?Sized),
+    edit: impl FnOnce(&mut Map<String, Value>) -> Result<Change<T>, E>,
+) -> Result<Option<T>, E> {
+    let snapshot = store.read_checkpoint().await?;
+    let mut tree = snapshot.decode_object()?;
+    let (value, append) = match edit(&mut tree)? {
+        Change::Keep(value) => return Ok(Some(value)),
+        Change::Write(value) => (value, None),
+        Change::Append(value, append) => (value, Some(append)),
+    };
+    let bytes = serde_json::to_vec(&tree).map_err(StateError::from)?;
+    let written = match append {
+        None => {
+            store
+                .replace_checkpoint(snapshot.version().clone(), bytes)
+                .await?
+        }
+        Some(append) => {
+            store
+                .replace_checkpoint_with_append(snapshot.version().clone(), bytes, append)
+                .await?
+        }
+    };
+    Ok((written == CheckpointWrite::Applied).then_some(value))
 }
 
 #[cfg(test)]

@@ -56,7 +56,7 @@ impl<W> StorageSubmission<W> {
 /// Capture on the submitting task, not the blocking thread. The completion owns
 /// the same hold continuously, but normal delivery unwraps it within state under
 /// the caller's still-active scope. No hold escapes with the returned value.
-pub(in crate::executor::ownership::state) async fn submit_blocking<R: Send + 'static>(
+async fn submit_blocking<R: Send + 'static>(
     work: impl FnOnce() -> R + Send + 'static,
 ) -> Result<R, tokio::task::JoinError> {
     let submission = StorageSubmission {

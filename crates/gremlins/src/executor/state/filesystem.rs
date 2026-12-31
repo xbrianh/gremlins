@@ -121,6 +121,23 @@ fn require_absent_checkpoint(path: &Path) -> Result<(), CreateError> {
     Ok(())
 }
 
+fn read_checkpoint_snapshot(root: &StateRoot) -> Result<CheckpointSnapshot, StateError> {
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(root.path().join("state.json"))?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "nonregular checkpoint: state.json is not a regular file",
+        )
+        .into());
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(CheckpointSnapshot::from_bytes(bytes))
+}
+
 fn checkpoint_matches(
     path: &Path,
     expected: &CheckpointVersion,
@@ -226,19 +243,31 @@ impl FileSystemStateStore {
 
     /// Prepare a persisted backing, publishing its checkpoint last.
     pub(super) fn persisted(
-        path: PathBuf,
+        self,
         initial: &Map<String, Value>,
+        lease: &WriterLease,
     ) -> Result<Self, CreateError> {
         use super::durable::{durable_replace_phased, ReplaceError};
         use crate::core::durable::sync;
         use std::fs::File;
 
         let bytes = serde_json::to_vec(initial)?;
-        let store = Self::selected(path);
+        let store = self;
         let checkpoint = store.state_file();
         require_absent_checkpoint(&checkpoint)?;
-        std::fs::create_dir_all(store.root.path())?;
+        check_writer(lease)?;
+        let parent = store.root.path().parent().expect("attempt has a parent");
+        std::fs::create_dir_all(parent)?;
+        check_writer(lease)?;
+        let created = match std::fs::create_dir(store.root.path()) {
+            Ok(()) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => false,
+            Err(error) => return Err(error.into()),
+        };
         let _lock = acquire_lock(&checkpoint)?;
+        if !created {
+            check_writer(lease)?;
+        }
         require_absent_checkpoint(&checkpoint)?;
         std::fs::create_dir_all(store.root.path().join("artifacts"))?;
         sync(&File::open(store.root.path().join("artifacts"))?)?;
@@ -261,13 +290,13 @@ impl FileSystemStateStore {
     }
 
     /// Seed a private temporary backing, retaining its lifetime with the store.
-    pub(super) fn ephemeral(initial: &Map<String, Value>) -> Result<Self, StateError> {
+    pub(super) fn ephemeral(
+        initial: &Map<String, Value>,
+        writers: BlockingWriters,
+    ) -> Result<Self, StateError> {
         let root = StateRoot::Temp(Arc::new(tempfile::TempDir::new()?));
         std::fs::create_dir(root.path().join("artifacts"))?;
-        let store = Self {
-            writers: Default::default(),
-            root,
-        };
+        let store = Self { writers, root };
         durable_replace(&store.state_file(), &serde_json::to_vec(initial)?)?;
         Ok(store)
     }
@@ -275,7 +304,7 @@ impl FileSystemStateStore {
     /// A private temporary backing seeded with `{}`, removed with its last clone.
     #[cfg(test)]
     pub(super) fn temporary() -> Self {
-        Self::ephemeral(&Map::new()).expect("temporary state store")
+        Self::ephemeral(&Map::new(), Default::default()).expect("temporary state store")
     }
 
     /// Open an explicit backing for internal storage tests.
@@ -368,24 +397,9 @@ impl StateStore for FileSystemStateStore {
 
     async fn read_checkpoint(&self) -> Result<CheckpointSnapshot, StateError> {
         let root = self.root.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut file = std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NONBLOCK)
-                .open(root.path().join("state.json"))?;
-            if !file.metadata()?.is_file() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "nonregular checkpoint: state.json is not a regular file",
-                )
-                .into());
-            }
-            let mut bytes = Vec::new();
-            file.read_to_end(&mut bytes)?;
-            Ok(CheckpointSnapshot::from_bytes(bytes))
-        })
-        .await
-        .map_err(|error| StateError::Other(error.to_string()))?
+        tokio::task::spawn_blocking(move || read_checkpoint_snapshot(&root))
+            .await
+            .map_err(|error| StateError::Other(error.to_string()))?
     }
 
     async fn replace_checkpoint(
@@ -663,30 +677,49 @@ impl StateStore for FileSystemStateStore {
         if self.root.is_temp() {
             return Err("namespace source must be persisted".into());
         }
-        let child_dir = self
-            .root
-            .path()
-            .parent()
-            .ok_or_else(|| {
-                std::io::Error::new(std::io::ErrorKind::InvalidInput, "source has no parent")
-            })?
-            .join(destination_key);
-        reject_source_alias(self.root.path(), &child_dir)?;
-        // Hidden staging cleans up on error or cancellation, and stays on the
-        // same filesystem so promotion is one atomic rename.
-        let child = self.hidden_fork(&child_dir)?;
-        self.stage_successor(&child, keys, checkpoint, copies)
+        let source = self.clone();
+        let destination_key = destination_key.to_owned();
+        let expected = expected.clone();
+        let keys = keys.to_vec();
+        let checkpoint = checkpoint.to_vec();
+        let copies: Vec<String> = copies.iter().map(|name| (*name).to_owned()).collect();
+        let result = self
+            .writers
+            .run(move |lease| {
+                let publication =
+                    || -> Result<SuccessorWrite, Box<dyn std::error::Error + Send + Sync>> {
+                        let child_dir = source
+                            .root
+                            .path()
+                            .parent()
+                            .ok_or_else(|| {
+                                std::io::Error::new(
+                                    std::io::ErrorKind::InvalidInput,
+                                    "source has no parent",
+                                )
+                            })?
+                            .join(destination_key);
+                        reject_source_alias(source.root.path(), &child_dir)?;
+                        check_writer(lease)?;
+                        let child = source.hidden_fork(&child_dir)?;
+                        let copies: Vec<&str> = copies.iter().map(String::as_str).collect();
+                        source.stage_successor(&child, &keys, &checkpoint, &copies)?;
+                        let _lock = acquire_lock(&source.state_file())?;
+                        if read_checkpoint_snapshot(&source.root)?.version() != &expected {
+                            return Ok(SuccessorWrite::Conflict);
+                        }
+                        check_writer(lease)?;
+                        std::fs::rename(child.root.path(), &child_dir)?;
+                        let parent = child_dir.parent().expect("attempt has a parent");
+                        crate::core::durable::sync(&std::fs::File::open(parent)?)?;
+                        Ok(SuccessorWrite::Published(Box::new(Self::selected(
+                            child_dir,
+                        ))))
+                    };
+                Ok(publication())
+            })
             .await?;
-        if !self.read_checkpoint().await?.version().eq(expected) {
-            return Ok(SuccessorWrite::Conflict);
-        }
-        std::fs::rename(child.root.path(), &child_dir)?;
-        let parent = child_dir.parent().expect("attempt has a parent");
-        crate::core::durable::sync(&std::fs::File::open(parent)?)?;
-        Ok(SuccessorWrite::Published(Box::new(FileSystemStateStore {
-            writers: Default::default(),
-            root: StateRoot::Path(child_dir),
-        })))
+        result.map_err(|error| error as Box<dyn std::error::Error>)
     }
 
     fn state_uri_display(&self) -> String {
@@ -731,25 +764,16 @@ impl FileSystemStateStore {
     }
 
     /// Prepare the successor's selected payloads, named blobs and checkpoint.
-    async fn stage_successor(
+    fn stage_successor(
         &self,
         child: &FileSystemStateStore,
         keys: &[String],
         checkpoint: &[u8],
         copies: &[&str],
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let root = child.root.clone();
-        let child_ad = child.artifact_dir();
-        self.writers
-            .run(move |lease| {
-                let _root = root;
-                check_writer(lease)?;
-                std::fs::create_dir_all(&child_ad)?;
-                Ok(())
-            })
-            .await?;
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        std::fs::create_dir_all(child.artifact_dir())?;
         for key in keys {
-            self.copy_retained_payload(child, key).await?;
+            self.copy_retained_payload(child, key)?;
         }
         for name in copies {
             self.copy_successor_blob(child, name)?;
@@ -869,7 +893,7 @@ mod replacement_durability_tests {
 
     async fn probe_case(reverse: bool, failure: Option<(&'static str, ReplaceFault)>) -> ProbeCase {
         tokio::task::spawn_blocking(move || {
-            let store = FileSystemStateStore::ephemeral(&Map::new()).unwrap();
+            let store = FileSystemStateStore::ephemeral(&Map::new(), Default::default()).unwrap();
             std::fs::write(store.state_file(), OLD).unwrap();
             let ordered = names(reverse);
             for name in &ordered[..2] {

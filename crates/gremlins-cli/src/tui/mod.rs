@@ -880,6 +880,8 @@ fn render_execution_frame<B: ratatui::backend::Backend>(
 struct WatchFollow {
     live: Option<(u64, Target)>,
     store_id: Option<u64>,
+    definition_read: Option<tokio::task::AbortHandle>,
+    boundary_read: Option<tokio::task::AbortHandle>,
     terminal: bool,
 }
 
@@ -889,6 +891,7 @@ impl WatchFollow {
     }
 
     fn install(&mut self, id: u64, target: Target) {
+        self.abort_store_reads();
         self.live = Some((id, target));
         self.store_id = Some(id);
         self.terminal = false;
@@ -900,7 +903,16 @@ impl WatchFollow {
         }
     }
 
+    fn abort_store_reads(&mut self) {
+        for read in [&mut self.definition_read, &mut self.boundary_read] {
+            if let Some(handle) = read.take() {
+                handle.abort();
+            }
+        }
+    }
+
     fn close(&mut self, session: &Arc<DaemonSession>) {
+        self.abort_store_reads();
         if let Some((id, _)) = self.live.take() {
             let session = Arc::clone(session);
             tokio::spawn(async move {
@@ -909,6 +921,12 @@ impl WatchFollow {
         }
         self.store_id = None;
         self.terminal = false;
+    }
+}
+
+impl Drop for WatchFollow {
+    fn drop(&mut self) {
+        self.abort_store_reads();
     }
 }
 
@@ -1083,20 +1101,23 @@ fn handle_store_result<B: ratatui::backend::Backend>(
 /// Persisted reads outlive finite transport replay, but never their subscription owner.
 fn dispatch_watch_store_reads(
     app: &mut App,
-    follow: &WatchFollow,
+    follow: &mut WatchFollow,
     store_tx: &mpsc::UnboundedSender<store_queries::ResultEvent>,
 ) {
     let (Some(subscription), Some(tree)) = (follow.store_id, app.watch_tree.as_mut()) else {
         return;
     };
     if let Some(generation) = tree.take_refresh() {
-        store_queries::fetch_watch_boundaries(
+        let read = store_queries::fetch_watch_boundaries(
             store_tx,
             subscription,
             tree.run_id.clone(),
             generation,
             tree.boundary_scanner(),
         );
+        if let Some(previous) = follow.boundary_read.replace(read) {
+            previous.abort();
+        }
     }
     if let Some(scopes) = tree.take_usage_request() {
         store_queries::fetch_watch_usage(store_tx, subscription, tree.run_id.clone(), scopes);
@@ -1172,7 +1193,10 @@ fn subscribe_watch_follow<B: ratatui::backend::Backend>(
     );
     watch_follow.install(subscription, selector);
     watch_follow.terminal = !app.watch_run_is_running(&id);
-    store_queries::fetch_watch_definition(store_tx, subscription, id);
+    let read = store_queries::fetch_watch_definition(store_tx, subscription, id);
+    if let Some(previous) = watch_follow.definition_read.replace(read) {
+        previous.abort();
+    }
 }
 
 fn apply_watch_frame<B: ratatui::backend::Backend>(
@@ -2041,7 +2065,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
         let (cols, _rows) = live_area.size();
         app.width = cols;
         interrupt.disarm_if_stale(&app, Instant::now());
-        dispatch_watch_store_reads(&mut app, &watch_follow, &store_tx);
+        dispatch_watch_store_reads(&mut app, &mut watch_follow, &store_tx);
         // Reconcile before composing so a new selection never renders stale output.
         watch_log.reconcile(&app, &watch_log_tx, live_area);
         let controllable = selected_execution_controllable(&app, &attachment, live_area);
