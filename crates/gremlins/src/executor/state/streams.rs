@@ -37,7 +37,7 @@ pub(super) struct AppendWriter {
     #[cfg(test)]
     hook: Option<WriteHook>,
     #[cfg(test)]
-    close_observation: Option<super::terminal_fixture::CloseObservation>,
+    close_observation: Option<super::probe::CloseObservation>,
 }
 
 impl AppendWriter {
@@ -65,13 +65,22 @@ impl AppendWriter {
             poisoned: false,
             directory: path.parent().unwrap().to_path_buf(),
             #[cfg(test)]
-            close_observation: super::terminal_fixture::command_close(&root, &path),
+            close_observation: None,
             root,
             directory_synced: false,
             owner: None,
             #[cfg(test)]
             hook: None,
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_close_observation(
+        mut self,
+        observation: Option<super::probe::CloseObservation>,
+    ) -> Self {
+        self.close_observation = observation;
+        self
     }
 
     pub(super) fn new_owned(

@@ -105,13 +105,9 @@ mod stream_tests;
 #[cfg(test)]
 pub(in crate::executor) use parallel_fixture::PreparationCopyBarrier;
 #[cfg(test)]
-mod terminal_fixture;
-#[cfg(test)]
-pub(in crate::executor) use terminal_fixture::{
-    gate_command_close, observe_terminal, TerminalObservation,
-};
-#[cfg(test)]
 mod attempt_fixture;
+#[cfg(test)]
+pub(in crate::executor) mod probe;
 #[cfg(test)]
 pub(in crate::executor) use attempt_fixture::{
     copy_attempt, open_attempt, overwrite_checkpoint, seed_attempt,

@@ -215,6 +215,8 @@ pub mod socket;
 pub(crate) mod stage_boundary;
 #[cfg(test)]
 mod stage_invocation_tests;
+#[cfg(test)]
+mod store_fixtures;
 pub mod supervisor;
 pub(crate) mod tool_streams;
 pub mod vars;

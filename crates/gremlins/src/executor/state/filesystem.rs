@@ -358,6 +358,8 @@ impl StateStore for FileSystemStateStore {
 
     async fn append_stream(&self, name: &str) -> Result<Box<dyn StreamWriter>, StateError> {
         validate_blob_write_name(name)?;
+        #[cfg(test)]
+        let observation = super::probe::stream_close(self.root.path(), name);
         let root = self.root.path().to_owned();
         let owner = match &self.root {
             StateRoot::Temp(owner) => Some(owner.clone()),
@@ -373,6 +375,8 @@ impl StateStore for FileSystemStateStore {
                 super::streams::AppendWriter::new_owned(path, root, writers, owner)
             })
             .await?;
+        #[cfg(test)]
+        let writer = writer.with_close_observation(observation);
         Ok(Box::new(writer))
     }
 
@@ -391,7 +395,7 @@ impl StateStore for FileSystemStateStore {
 
     async fn drain_writers(&self) {
         #[cfg(test)]
-        super::terminal_fixture::observe_drain(self.root.path());
+        super::probe::observe_drain(self.root.path());
         self.writers.drain().await;
     }
 
@@ -496,7 +500,7 @@ impl StateStore for FileSystemStateStore {
                 #[cfg(test)]
                 pause_admitted_mutation(root.path());
                 #[cfg(test)]
-                super::terminal_fixture::observe_publication(root.path(), &name);
+                super::probe::observe_publication(root.path(), &name);
                 let path = root.path().join(&name);
                 let parent = path
                     .parent()

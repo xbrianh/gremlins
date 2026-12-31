@@ -8,8 +8,9 @@ use super::{Gremlin, ACTIVE_INVOCATIONS};
 use crate::executor::state::{
     self,
     contracts::{CheckpointWrite, StateStore},
-    TerminalObservation,
 };
+
+use crate::executor::store_fixtures::terminal::{self, TerminalObservation};
 
 const CONVERSATION: &str = "artifacts/turn.json";
 
@@ -307,11 +308,11 @@ impl Attempt {
     }
 
     pub(in crate::executor) fn observe_terminal(&self) -> TerminalObservation {
-        state::observe_terminal(&self.key, super::FINISHED)
+        terminal::observe_terminal(&self.key, super::FINISHED)
     }
 
     pub(in crate::executor) fn gate_command_close(&self) -> TerminalObservation {
-        state::gate_command_close(&self.key, super::FINISHED)
+        terminal::gate_command_close(&self.key, super::FINISHED)
     }
 
     pub(in crate::executor) async fn assert_terminal(&self, status: &str, exit: i64) {
