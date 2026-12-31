@@ -463,7 +463,7 @@ async fn run_turn(
         return;
     }
     // Keep the state.json `model` field in sync.
-    if let Err(error) = gremlin.save_model_label(chat_model.to_string()) {
+    if let Err(error) = gremlin.save_model_label(chat_model.to_string()).await {
         gremlin.restore_turn_checkpoint(definition_checkpoint);
         runner
             .abort(gremlin, &format!("save model label failed: {error}"))
@@ -511,7 +511,8 @@ async fn run_turn(
         &stage,
         runner.turn.as_deref(),
         model,
-    );
+    )
+    .await;
     runner.bind_corr(invocation.corr_id());
     runner
         .write_event(EventKind::TurnStarted {
@@ -524,7 +525,7 @@ async fn run_turn(
         .await
         .map_err(|error| error.to_string())
     {
-        drop(invocation);
+        invocation.close().await;
         gremlin.restore_turn_checkpoint(definition_checkpoint);
         runner
             .abort(gremlin, &format!("clear chat turn failed: {error}"))
@@ -544,7 +545,7 @@ async fn run_turn(
     }
 
     if persistent.is_cancelled() || runner.turn_cancel.is_cancelled() {
-        drop(invocation);
+        invocation.close().await;
         runner
             .stop_before_stage(gremlin, definition_checkpoint)
             .await;
@@ -745,7 +746,8 @@ mod tests {
         assert!(second.cancel.is_cancelled());
         assert!(!registry.contains_run(&second.id).await);
         let mut bytes = Vec::new();
-        std::io::Read::read_to_end(&mut view.open_log().unwrap().unwrap(), &mut bytes).unwrap();
+        std::io::Read::read_to_end(&mut view.open_log().await.unwrap().unwrap(), &mut bytes)
+            .unwrap();
         let records: Vec<crate::log_record::LogRecord> = bytes
             .split(|byte| *byte == b'\n')
             .filter(|line| !line.is_empty())
@@ -770,7 +772,7 @@ mod tests {
                 .count(),
             1
         );
-        let ledger = view.usage_ledger().unwrap();
+        let ledger = view.usage_ledger().await.unwrap();
         assert_eq!(ledger.revision(), 2);
         assert_eq!(
             ledger
@@ -778,7 +780,7 @@ mod tests {
                 .prompt_tokens,
             Some(18)
         );
-        assert_prompt_tokens(18);
+        assert_prompt_tokens(18).await;
     }
 
     #[tokio::test]
@@ -857,25 +859,28 @@ mod tests {
         .unwrap();
         let registration = gremlin
             .register_invocation("stale-execution", "chat-0001", "agent")
+            .await
             .expect("register stale invocation");
         drop(registration);
-        gremlin.assert_active_invocations(
-            serde_json::json!({
-                "stale-execution": {
-                    "stage": "chat-0001",
-                    "stage_type": "agent",
-                }
-            })
-            .as_object()
-            .unwrap(),
-        );
+        gremlin
+            .assert_active_invocations(
+                serde_json::json!({
+                    "stale-execution": {
+                        "stage": "chat-0001",
+                        "stage_type": "agent",
+                    }
+                })
+                .as_object()
+                .unwrap(),
+            )
+            .await;
         let assert_invocations_absent = gremlin.bind_active_invocations_absence_assertion();
 
         let handle = spawn_chat_gremlin(gremlin, lock, registry.clone(), session.clone())
             .await
             .unwrap();
 
-        assert_invocations_absent();
+        assert_invocations_absent().await;
         assert!(registry.contains_run(&handle.id).await);
         assert!(session.get_current_turn().await.is_none());
         let parked = session.take_gremlin(&handle.id).await.unwrap();

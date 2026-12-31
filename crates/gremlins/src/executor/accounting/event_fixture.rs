@@ -46,7 +46,7 @@ impl AccountingEventFixture for Arc<dyn StateStore + Send + Sync> {
             let closed = log.close().await;
             flushed?;
             closed?;
-            let checkpoint = self.read_checkpoint()?.decode_object()?;
+            let checkpoint = self.read_checkpoint().await?.decode_object()?;
             Ok(crate::usage::RunUsage::from_tree(&checkpoint))
         })
     }

@@ -20,8 +20,10 @@ async fn next(gremlin: &mut Gremlin) -> ExecutorStage {
     gremlin.next_stage().await.unwrap()
 }
 
-fn reopen(gremlin: &Gremlin, stages: Vec<StageSpec>, root: &Path) -> Gremlin {
-    GremlinBuilder::new(stages).reconstruct(gremlin, root.to_path_buf())
+async fn reopen(gremlin: &Gremlin, stages: Vec<StageSpec>, root: &Path) -> Gremlin {
+    GremlinBuilder::new(stages)
+        .reconstruct(gremlin, root.to_path_buf())
+        .await
 }
 
 fn count(root: &Path, name: &str) -> usize {
@@ -84,10 +86,10 @@ async fn nested_repeat_resumes_later_iteration_twice_without_replaying_committed
         .build()
         .unwrap();
     let stages = vec![outer, counted(root, "top_after")];
-    let mut gremlin = reopen(&seed, stages.clone(), root);
+    let mut gremlin = reopen(&seed, stages.clone(), root).await;
     let stage = next(&mut gremlin).await;
     interrupt(&stage, &mut gremlin, root, 2).await;
-    let view = GremlinView::from(gremlin.id().as_str()).unwrap();
+    let view = GremlinView::from(gremlin.id().as_str()).await.unwrap();
     let keys_before = view.artifact_keys().await.unwrap();
     assert_eq!(keys_before, vec!["artifact://1~inner~1/result.txt"]);
     assert!(!view
@@ -101,7 +103,7 @@ async fn nested_repeat_resumes_later_iteration_twice_without_replaying_committed
     assert_eq!(count(root, "parent_after"), 0);
     assert_eq!(count(root, "top_after"), 0);
 
-    let mut resumed = reopen(&gremlin, stages.clone(), root);
+    let mut resumed = reopen(&gremlin, stages.clone(), root).await;
     let stage = next(&mut resumed).await;
     interrupt(&stage, &mut resumed, root, 3).await;
     assert_eq!(view.artifact_keys().await.unwrap(), keys_before);
@@ -114,7 +116,7 @@ async fn nested_repeat_resumes_later_iteration_twice_without_replaying_committed
     assert_eq!(count(root, "before"), 1);
 
     std::fs::write(root.join("release"), "").unwrap();
-    let mut final_run = reopen(&resumed, stages.clone(), root);
+    let mut final_run = reopen(&resumed, stages.clone(), root).await;
     let stage = next(&mut final_run).await;
     run_stage(&stage, &mut final_run).await.unwrap();
     let sibling = next(&mut final_run).await;
@@ -156,19 +158,19 @@ async fn reopening_between_top_stages_retains_completed_root_without_replaying_i
             .unwrap(),
         counted(root, "second_root"),
     ];
-    let mut gremlin = reopen(&seed, stages.clone(), root);
+    let mut gremlin = reopen(&seed, stages.clone(), root).await;
     let stage = next(&mut gremlin).await;
     run_stage(&stage, &mut gremlin).await.unwrap();
     assert_eq!(count(root, "first_child"), 1);
     assert_eq!(count(root, "second_root"), 0);
 
-    let resumed = reopen(&gremlin, stages, root);
+    let resumed = reopen(&gremlin, stages, root).await;
     let id = resumed.id().to_string();
     assert_eq!(resumed.run(None).await.into_outcome().unwrap(), 0);
     assert_eq!(count(root, "first_child"), 1);
     assert_eq!(count(root, "second_root"), 1);
-    let terminal = GremlinView::from(&id).unwrap();
-    assert!(terminal.is_finished().unwrap());
+    let terminal = GremlinView::from(&id).await.unwrap();
+    assert!(terminal.is_finished().await.unwrap());
     assert_eq!(terminal.status_view().stage, "second_root");
 }
 
@@ -190,21 +192,23 @@ async fn committed_last_child_boundary_finishes_parent_without_replaying_child()
         .unwrap();
     let stages = vec![parent, counted(root, "sibling")];
     // Execute the real primitive publication, then install its enclosing boundary.
-    let mut child_run = GremlinBuilder::new([child]).reconstruct(&gremlin, root.to_path_buf());
+    let mut child_run = GremlinBuilder::new([child])
+        .reconstruct(&gremlin, root.to_path_buf())
+        .await;
     let child_stage = next(&mut child_run).await;
     run_stage(&child_stage, &mut child_run).await.unwrap();
     let boundary =
         json!({"name":"parent", "type":"sequence", "done":false, "iteration":1, "child_index":1});
-    gremlin.enter_cursor(&[], boundary.clone()).unwrap();
+    gremlin.enter_cursor(&[], boundary.clone()).await.unwrap();
     validate_resume_cursor(&stages, &boundary).unwrap();
-    let mut resumed = reopen(&gremlin, stages, root);
+    let mut resumed = reopen(&gremlin, stages, root).await;
     let parent = next(&mut resumed).await;
     run_stage(&parent, &mut resumed).await.unwrap();
     let sibling = next(&mut resumed).await;
     run_stage(&sibling, &mut resumed).await.unwrap();
     assert_eq!(count(root, "child"), 1);
     assert_eq!(count(root, "sibling"), 1);
-    let view = GremlinView::from(gremlin.id().as_str()).unwrap();
+    let view = GremlinView::from(gremlin.id().as_str()).await.unwrap();
     assert!(view
         .artifact_keys()
         .await
@@ -222,10 +226,13 @@ async fn fresh_sequence_honors_guard_but_saved_position_continues() {
         .stage(counted(root, "child"))
         .build()
         .unwrap()];
-    let mut entered = reopen(&gremlin, stages.clone(), root);
+    let mut entered = reopen(&gremlin, stages.clone(), root).await;
     let stage = next(&mut entered).await;
-    entered.enter_cursor(&[], cursor_frame(&stage)).unwrap();
-    let mut fresh = reopen(&entered, stages.clone(), root);
+    entered
+        .enter_cursor(&[], cursor_frame(&stage))
+        .await
+        .unwrap();
+    let mut fresh = reopen(&entered, stages.clone(), root).await;
     let stage = next(&mut fresh).await;
     run_stage(&stage, &mut fresh).await.unwrap();
     assert_eq!(count(root, "child"), 0);
@@ -239,8 +246,9 @@ async fn fresh_sequence_honors_guard_but_saved_position_continues() {
                 "child":{"name":"child", "type":"exec", "done":false}
             }),
         )
+        .await
         .unwrap();
-    let mut resumed = reopen(&fresh, stages, root);
+    let mut resumed = reopen(&fresh, stages, root).await;
     let stage = next(&mut resumed).await;
     run_stage(&stage, &mut resumed).await.unwrap();
     assert_eq!(count(root, "child"), 1);
@@ -257,12 +265,12 @@ async fn repeat_sequence_fresh_cursor_frame_still_checks_guard() {
         .stage(counted(root, "child"))
         .build()
         .unwrap()];
-    let mut fresh = reopen(&seed, stages.clone(), root);
+    let mut fresh = reopen(&seed, stages.clone(), root).await;
     let stage = next(&mut fresh).await;
     let frame = cursor_frame(&stage);
     // Stop after entry is durable, before the guard has been evaluated.
-    fresh.enter_cursor(&[], frame.clone()).unwrap();
-    let mut resumed = reopen(&fresh, stages.clone(), root);
+    fresh.enter_cursor(&[], frame.clone()).await.unwrap();
+    let mut resumed = reopen(&fresh, stages.clone(), root).await;
     let stage = next(&mut resumed).await;
     run_stage(&stage, &mut resumed).await.unwrap();
     assert_eq!(count(root, "child"), 0);
@@ -271,8 +279,8 @@ async fn repeat_sequence_fresh_cursor_frame_still_checks_guard() {
     pending["admitted"] = true.into();
     pending["child"] = json!({"name":"child", "type":"exec", "done":false});
     validate_resume_cursor(&stages, &pending).unwrap();
-    resumed.enter_cursor(&[], pending).unwrap();
-    let mut resumed = reopen(&resumed, stages, root);
+    resumed.enter_cursor(&[], pending).await.unwrap();
+    let mut resumed = reopen(&resumed, stages, root).await;
     let stage = next(&mut resumed).await;
     run_stage(&stage, &mut resumed).await.unwrap();
     // The pending body runs once; the repeat's post-body guard then stops it.
@@ -292,13 +300,13 @@ async fn admitted_exec_retry_runs_even_after_guard_is_registered() {
         ))
         .build()
         .unwrap()];
-    let mut first = reopen(&seed, stages.clone(), root);
+    let mut first = reopen(&seed, stages.clone(), root).await;
     let stage = next(&mut first).await;
     assert!(run_stage(&stage, &mut first).await.is_err());
     assert_eq!(count(root, "runs"), 1);
     first.arrange_present_dispatch_guard().await;
     std::fs::write(root.join("release"), "").unwrap();
-    let mut resumed = reopen(&first, stages, root);
+    let mut resumed = reopen(&first, stages, root).await;
     let stage = next(&mut resumed).await;
     run_stage(&stage, &mut resumed).await.unwrap();
     assert_eq!(count(root, "runs"), 2);
@@ -361,7 +369,7 @@ async fn rewind_into_guarded_parallel_branch_reaches_target() {
         .unwrap()];
     seed.arrange_present_dispatch_guard().await;
     seed.arrange_guarded_parallel_branch_rewind(&stages).await;
-    let mut resumed = reopen(&seed, stages, root);
+    let mut resumed = reopen(&seed, stages, root).await;
     let stage = next(&mut resumed).await;
     run_stage(&stage, &mut resumed).await.unwrap();
     assert_eq!(count(root, "target"), 1);
@@ -386,19 +394,19 @@ async fn missing_required_input_fails_before_command_and_can_resume_after_bindin
         .stage(counted(root, "after"))
         .build()
         .unwrap()];
-    let mut gremlin = reopen(&seed, stages.clone(), root);
+    let mut gremlin = reopen(&seed, stages.clone(), root).await;
     let stage = next(&mut gremlin).await;
     assert!(run_stage(&stage, &mut gremlin).await.is_err());
     assert_eq!(count(root, "consumer"), 0);
     assert_eq!(count(root, "before"), 1);
     assert_eq!(count(root, "after"), 0);
-    let view = GremlinView::from(gremlin.id().as_str()).unwrap();
+    let view = GremlinView::from(gremlin.id().as_str()).await.unwrap();
     assert!(!view
         .artifact_keys()
         .await
         .unwrap()
         .contains(&"artifact://result.txt".to_string()));
-    let mut still_missing = reopen(&gremlin, stages.clone(), root);
+    let mut still_missing = reopen(&gremlin, stages.clone(), root).await;
     let stage = next(&mut still_missing).await;
     assert!(run_stage(&stage, &mut still_missing).await.is_err());
     assert_eq!(count(root, "before"), 1);
@@ -410,7 +418,7 @@ async fn missing_required_input_fails_before_command_and_can_resume_after_bindin
         .unwrap()
         .contains(&"artifact://result.txt".to_string()));
     still_missing.arrange_provided_required_input().await;
-    let mut resumed = reopen(&still_missing, stages, root);
+    let mut resumed = reopen(&still_missing, stages, root).await;
     let stage = next(&mut resumed).await;
     run_stage(&stage, &mut resumed).await.unwrap();
     assert_eq!(count(root, "before"), 1);

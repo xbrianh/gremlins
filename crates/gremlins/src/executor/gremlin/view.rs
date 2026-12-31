@@ -1,4 +1,4 @@
-//! Read-only access to a selected run backing, without an executor runtime.
+//! Read-only access to a selected run backing, using async storage reads.
 
 use super::{
     validate_gremlin_id, ActiveInvocation, DefinitionSnapshotError, GremlinId, GremlinStatus,
@@ -23,9 +23,9 @@ pub struct GremlinView<S = GremlinStatus> {
 
 impl GremlinView {
     /// Open an existing run through the configured storage backend, without writes.
-    pub fn from(id: &str) -> Result<Self, RunError> {
-        let (id, store, _, tree) = open_run_state(id)?;
-        let status = persisted_status(id.as_str(), store.as_ref(), &tree)?;
+    pub async fn from(id: &str) -> Result<Self, RunError> {
+        let (id, store, _, tree) = open_run_state(id).await?;
+        let status = persisted_status(id.as_str(), store.as_ref(), &tree).await?;
         Ok(Self {
             id,
             store: Arc::from(store),
@@ -47,31 +47,31 @@ impl RegisteredObservation {
     }
 
     /// Project only after releasing the registry membership guard.
-    pub(in crate::executor) fn project(self) -> GremlinView<Result<GremlinStatus, RunError>> {
+    pub(in crate::executor) async fn project(self) -> GremlinView<Result<GremlinStatus, RunError>> {
         let Self { id, store } = self;
-        let status = super::strict_checkpoint(store.as_ref())
-            .map_err(RunError::from)
-            .and_then(|tree| {
-                validate_state_tree(id.as_str(), &tree)?;
-                GremlinStatus::live(id.as_str(), &tree, store.as_ref()).map_err(RunError::from)
-            });
+        let status = async {
+            let tree = super::strict_checkpoint(store.as_ref()).await?;
+            validate_state_tree(id.as_str(), &tree)?;
+            Ok(GremlinStatus::live(id.as_str(), &tree, store.as_ref()).await?)
+        }
+        .await;
         GremlinView { id, store, status }
     }
 }
 
 impl GremlinView<Result<GremlinStatus, RunError>> {
     /// Resolve persisted existence independently of status validity.
-    pub fn persisted(id: &str) -> Result<Option<Self>, RunError> {
+    pub async fn persisted(id: &str) -> Result<Option<Self>, RunError> {
         let id = validate_gremlin_id(id).map_err(RunError::Message)?;
-        let Some(store) = super::discovery::optional(id.as_str())? else {
+        let Some(store) = super::discovery::optional(id.as_str()).await? else {
             return Ok(None);
         };
-        let status = super::strict_checkpoint(store.as_ref())
-            .map_err(RunError::from)
-            .and_then(|tree| {
-                validate_state_tree(id.as_str(), &tree)?;
-                persisted_status(id.as_str(), store.as_ref(), &tree).map_err(RunError::from)
-            });
+        let status = async {
+            let tree = super::strict_checkpoint(store.as_ref()).await?;
+            validate_state_tree(id.as_str(), &tree)?;
+            Ok(persisted_status(id.as_str(), store.as_ref(), &tree).await?)
+        }
+        .await;
         Ok(Some(Self {
             id,
             store: Arc::from(store),
@@ -88,10 +88,16 @@ impl<S> GremlinView<S> {
 
     /// Open the live, seekable run log, or return `None` before its first write.
     /// A removed run returns a run-state error instead.
-    pub fn open_log(&self) -> Result<Option<StreamReader>, StateError> {
-        match StreamReader::new(self.store.clone(), crate::executor::run_log::RUN_LOG) {
+    pub async fn open_log(&self) -> Result<Option<StreamReader>, StateError> {
+        let store = self.store.clone();
+        let probe = tokio::task::spawn_blocking(move || {
+            StreamReader::new(store, crate::executor::run_log::RUN_LOG)
+        })
+        .await
+        .map_err(|error| StateError::Other(format!("run log probe failed: {error}")))?;
+        match probe {
             Err(StateError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-                if state::checkpoint_entry_present(self.store.as_ref())? {
+                if state::checkpoint_entry_present(self.store.as_ref()).await? {
                     Ok(None)
                 } else {
                     Err(StateError::Other("run state no longer exists".into()))
@@ -103,24 +109,24 @@ impl<S> GremlinView<S> {
 
     /// Read the finished marker live, never the open-time status.
     /// Once present, all run-owned streams are complete and the exit code is set.
-    pub fn is_finished(&self) -> Result<bool, StateError> {
-        super::is_finished(self.store.as_ref())
+    pub async fn is_finished(&self) -> Result<bool, StateError> {
+        super::is_finished(self.store.as_ref()).await
     }
 
     /// Read the current persisted exit code, not the open-time status.
-    pub fn exit_code(&self) -> Result<Option<i32>, StateError> {
-        super::exit_code(self.store.as_ref())
+    pub async fn exit_code(&self) -> Result<Option<i32>, StateError> {
+        super::exit_code(self.store.as_ref()).await
     }
 
     /// Read current parallel-group occurrences at their structural stage paths.
-    pub fn parallel_tries(&self) -> Result<Option<Vec<super::ParallelTry>>, RunError> {
+    pub async fn parallel_tries(&self) -> Result<Option<Vec<super::ParallelTry>>, RunError> {
         Ok(super::progress::parallel_tries(
-            &self.validated_checkpoint()?,
+            &self.validated_checkpoint().await?,
         ))
     }
 
-    fn validated_checkpoint(&self) -> Result<Map<String, Value>, RunError> {
-        let tree = super::strict_checkpoint(self.store.as_ref())?;
+    async fn validated_checkpoint(&self) -> Result<Map<String, Value>, RunError> {
+        let tree = super::strict_checkpoint(self.store.as_ref()).await?;
         validate_state_tree(self.id.as_str(), &tree)?;
         Ok(tree)
     }
@@ -162,30 +168,27 @@ impl<S> GremlinView<S> {
     }
 
     /// Read authoritative committed bytes independently of status validity.
-    pub(in crate::executor) fn definition_bytes(
+    pub(in crate::executor) async fn definition_bytes(
         &self,
     ) -> Result<Vec<u8>, crate::executor::state::contracts::StateError> {
-        super::snapshot::read(self.store.as_ref())
+        super::snapshot::read(self.store.as_ref()).await
     }
 
     /// Decode the current authoritative committed definition without runtime setup.
-    pub fn definition_snapshot(&self) -> Result<StaticDefinition, DefinitionSnapshotError> {
-        super::snapshot::load(self.store.as_ref())
+    pub async fn definition_snapshot(&self) -> Result<StaticDefinition, DefinitionSnapshotError> {
+        super::snapshot::load(self.store.as_ref()).await
     }
 
     /// Read current active invocations, preserving checkpoint and marker lookup failures.
-    pub fn active_invocations(&self) -> Result<Vec<ActiveInvocation>, RunError> {
-        let tree = self.validated_checkpoint()?;
-        Ok(super::status::active_invocations(
-            &tree,
-            self.store.as_ref(),
-        )?)
+    pub async fn active_invocations(&self) -> Result<Vec<ActiveInvocation>, RunError> {
+        let tree = self.validated_checkpoint().await?;
+        Ok(super::status::active_invocations(&tree, self.store.as_ref()).await?)
     }
 
     /// Read current native accounting without recovery, writes, or runtime initialization.
     /// Accounting errors retain typed request conflicts and underlying storage failures.
-    pub fn usage_ledger(&self) -> Result<UsageLedger, AccountingError> {
-        super::usage_ledger(self.store.as_ref())
+    pub async fn usage_ledger(&self) -> Result<UsageLedger, AccountingError> {
+        super::usage_ledger(self.store.clone()).await
     }
 
     /// Return the status snapshot taken at open, including display-only locations
@@ -195,12 +198,12 @@ impl<S> GremlinView<S> {
     }
 }
 
-pub(super) fn persisted_status(
+pub(super) async fn persisted_status(
     id: &str,
     store: &dyn StateStore,
     tree: &Map<String, Value>,
 ) -> Result<GremlinStatus, StateError> {
-    GremlinStatus::persisted(id, tree, store)
+    GremlinStatus::persisted(id, tree, store).await
 }
 
 type OpenedRunState = (
@@ -210,10 +213,10 @@ type OpenedRunState = (
     Map<String, Value>,
 );
 
-pub(super) fn open_run_state(id: &str) -> Result<OpenedRunState, RunError> {
+pub(super) async fn open_run_state(id: &str) -> Result<OpenedRunState, RunError> {
     let gremlin_id = validate_gremlin_id(id).map_err(RunError::Message)?;
-    let (store, location) = super::discovery::required_location(gremlin_id.as_str())?;
-    let tree = super::strict_checkpoint(store.as_ref())?;
+    let (store, location) = super::discovery::required_location(gremlin_id.as_str()).await?;
+    let tree = super::strict_checkpoint(store.as_ref()).await?;
     validate_state_tree(gremlin_id.as_str(), &tree)?;
     Ok((gremlin_id, store, location, tree))
 }

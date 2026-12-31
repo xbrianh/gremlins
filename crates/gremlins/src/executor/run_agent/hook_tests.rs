@@ -78,9 +78,9 @@ async fn markdown_pre_tool_use_exit_two_blocks_bash_but_run_can_finish() {
             .any(|result| result.contains("policy says no side effects")),
         "hook rejection reason must reach the next model request"
     );
-    let view = GremlinView::from(&id).unwrap();
-    assert!(view.is_finished().unwrap());
-    assert_eq!(view.exit_code().unwrap(), Some(0));
+    let view = GremlinView::from(&id).await.unwrap();
+    assert!(view.is_finished().await.unwrap());
+    assert_eq!(view.exit_code().await.unwrap(), Some(0));
 }
 
 #[tokio::test]
@@ -142,8 +142,8 @@ async fn markdown_broken_hook_in_task_fails_run_without_retry_and_cancels_siblin
         3,
         "only parent and two workers: no retry or parent follow-up request"
     );
-    let view = GremlinView::from(&id).unwrap();
-    assert!(view.is_finished().unwrap());
-    assert_eq!(view.exit_code().unwrap(), Some(1));
+    let view = GremlinView::from(&id).await.unwrap();
+    assert!(view.is_finished().await.unwrap());
+    assert_eq!(view.exit_code().await.unwrap(), Some(1));
     assert_eq!(view.status_view().status, "stopped");
 }

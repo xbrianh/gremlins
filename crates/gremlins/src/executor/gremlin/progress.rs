@@ -53,7 +53,7 @@ pub(in crate::executor) async fn publish_outputs(
     let targets = publication_outputs(&mut batch);
     loop {
         check_cancelled(&cancellation)?;
-        let snapshot = store.read_checkpoint()?;
+        let snapshot = store.read_checkpoint().await?;
         let mut state = snapshot.decode_object()?;
         if branch && cursor_done(&state, cursor_path) {
             return Ok(());
@@ -172,7 +172,7 @@ impl Gremlin {
 
         let store = self.state.as_ref();
         async {
-            let path = Self::primitive_output_path(store)?;
+            let path = Self::primitive_output_path(store).await?;
             let outputs = Self::resolve_publication_sources(&checkout, produced_keys).await?;
             publish_outputs(
                 store,
@@ -189,8 +189,8 @@ impl Gremlin {
         .map_err(publication_error)
     }
 
-    fn primitive_output_path(store: &dyn StateStore) -> Result<Vec<String>, StateError> {
-        let state = super::strict_checkpoint(store)?;
+    async fn primitive_output_path(store: &dyn StateStore) -> Result<Vec<String>, StateError> {
+        let state = super::strict_checkpoint(store).await?;
         let mut frame = state.get("cursor");
         let mut path = Vec::new();
         while let Some(sequence) =
@@ -220,20 +220,25 @@ impl Gremlin {
         Ok(outputs)
     }
 
-    pub(in crate::executor) fn complete_cursor(&self, path: &[String]) -> Result<(), StateError> {
+    pub(in crate::executor) async fn complete_cursor(
+        &self,
+        path: &[String],
+    ) -> Result<(), StateError> {
         self.commit_cursor_change(|current| Ok(((), plan_completion(current, path, Vec::new())?)))
+            .await
     }
 
-    pub(in crate::executor) fn enter_cursor(
+    pub(in crate::executor) async fn enter_cursor(
         &self,
         path: &[String],
         frame: Value,
     ) -> Result<(), StateError> {
         self.commit_cursor_change(|current| Ok(((), plan_entry(current, path, frame.clone())?)))
+            .await
     }
 
     #[allow(clippy::type_complexity)]
-    pub(in crate::executor) fn prepare_parallel_branches<'a>(
+    pub(in crate::executor) async fn prepare_parallel_branches<'a>(
         &self,
         path: &[String],
         children: &'a [Box<dyn GremlinDefinition>],
@@ -251,6 +256,7 @@ impl Gremlin {
             .state
             .as_ref()
             .read_checkpoint()
+            .await
             .and_then(|snapshot| snapshot.decode_object())
             .ok();
         let frame = path.iter().fold(
@@ -286,7 +292,8 @@ impl Gremlin {
                 self.initialize_parallel_branch(
                     &branch_cursor_path(path, name),
                     branch_cursor_frame(name, None),
-                )?;
+                )
+                .await?;
             }
             let completed = previous
                 .and_then(|frame| frame.get("done"))
@@ -311,8 +318,8 @@ impl Gremlin {
         Ok(Some((done.len(), pending)))
     }
 
-    pub(in crate::executor) fn can_resume_parallel_child(&self) -> Result<bool, StateError> {
-        let state = history::materialize(self.state.as_ref())?;
+    pub(in crate::executor) async fn can_resume_parallel_child(&self) -> Result<bool, StateError> {
+        let state = history::materialize(self.state.as_ref()).await?;
         if state.get("cursor").is_some_and(|cursor| !cursor.is_null()) {
             return Ok(true);
         }
@@ -331,7 +338,11 @@ impl Gremlin {
         )
     }
 
-    fn initialize_parallel_branch(&self, path: &[String], frame: Value) -> Result<(), StateError> {
+    async fn initialize_parallel_branch(
+        &self,
+        path: &[String],
+        frame: Value,
+    ) -> Result<(), StateError> {
         self.commit_cursor_change(|current| {
             let target = path.iter().fold(current.get("cursor"), |frame, key| {
                 frame.and_then(|frame| frame.get(key))
@@ -341,11 +352,12 @@ impl Gremlin {
             }
             Ok(((), plan_entry(current, path, frame.clone())?))
         })
+        .await
     }
 
     /// Plan a cursor transition on a fresh checkpoint and publish it with its
     /// history entry; a version conflict replans from the current checkpoint.
-    fn commit_cursor_change<T, E: From<StateError>>(
+    async fn commit_cursor_change<T, E: From<StateError>>(
         &self,
         plan: impl Fn(&mut Map<String, Value>) -> Result<(T, CheckpointAppend), E>,
     ) -> Result<T, E> {
@@ -353,9 +365,10 @@ impl Gremlin {
             let (result, append) = plan(current)?;
             Ok(Change::Append(result, append))
         })
+        .await
     }
 
-    pub(in crate::executor) fn finalize_parallel_group(
+    pub(in crate::executor) async fn finalize_parallel_group(
         &self,
         path: &[String],
     ) -> Result<(), StateError> {
@@ -373,9 +386,10 @@ impl Gremlin {
                 .insert("finalized".into(), Value::Bool(true));
             Ok(((), plan_entry(current, path, frame)?))
         })
+        .await
     }
 
-    pub(in crate::executor) fn resolve_parallel_try(
+    pub(in crate::executor) async fn resolve_parallel_try(
         &self,
         usage_scope: &str,
         path: &[String],
@@ -446,6 +460,7 @@ impl Gremlin {
                 .insert(usage_scope.into(), record);
             Ok((ordinal, plan_entry(current, path, frame)?))
         })
+        .await
     }
 }
 
@@ -604,12 +619,12 @@ fn plan_completion(
 
 /// Seed a fixture through the same checked entry publication used by workers.
 #[cfg(test)]
-pub(in crate::executor) fn commit_entry(
+pub(in crate::executor) async fn commit_entry(
     store: &dyn StateStore,
     path: &[String],
     frame: Value,
 ) -> Result<(), StateError> {
-    let snapshot = store.read_checkpoint()?;
+    let snapshot = store.read_checkpoint().await?;
     let mut state = snapshot.decode_object()?;
     let append = plan_entry(&mut state, path, frame)?;
     assert!(matches!(
@@ -624,11 +639,11 @@ pub(in crate::executor) fn commit_entry(
 }
 
 #[cfg(test)]
-pub(in crate::executor) fn commit_completion(
+pub(in crate::executor) async fn commit_completion(
     store: &dyn StateStore,
     path: &[String],
 ) -> Result<(), StateError> {
-    let snapshot = store.read_checkpoint()?;
+    let snapshot = store.read_checkpoint().await?;
     let mut state = snapshot.decode_object()?;
     let append = plan_completion(&mut state, path, Vec::new())?;
     assert!(matches!(
@@ -661,9 +676,9 @@ mod tests {
     }
 
     // Preserve the fixture worker identity while replacing only its test payload.
-    fn seed_cursor_snapshot(gremlin: &Gremlin, payload: Value) {
+    async fn seed_cursor_snapshot(gremlin: &Gremlin, payload: Value) {
         let store = gremlin.state.as_ref();
-        let snapshot = store.read_checkpoint().unwrap();
+        let snapshot = store.read_checkpoint().await.unwrap();
         let original = snapshot.decode_object().unwrap();
         let mut tree = payload.as_object().unwrap().clone();
         for key in ["id", "attempt"] {
@@ -679,8 +694,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn branch_initialization_preserves_recorded_progress() {
+    #[tokio::test]
+    async fn branch_initialization_preserves_recorded_progress() {
         use serde_json::json;
 
         let (_sandbox, gremlin) = GremlinBuilder::new([]).build();
@@ -698,19 +713,25 @@ mod tests {
                 &gremlin,
                 json!({"cursor": {"name": "group", "type": "parallel",
                     "branches": {"child": recorded}}}),
-            );
-            let before = store.read_checkpoint().unwrap();
+            )
+            .await;
+            let before = store.read_checkpoint().await.unwrap();
             let history = history::materialize(store)
+                .await
                 .unwrap()
                 .get("progress_history")
                 .cloned();
             assert!(matches!(
-                gremlin.initialize_parallel_branch(&path, frame.clone()),
+                gremlin.initialize_parallel_branch(&path, frame.clone()).await,
                 Err(StateError::Other(message)) if message == "cursor entry occurrence changed"
             ));
-            assert_eq!(store.read_checkpoint().unwrap().bytes(), before.bytes());
+            assert_eq!(
+                store.read_checkpoint().await.unwrap().bytes(),
+                before.bytes()
+            );
             assert_eq!(
                 history::materialize(store)
+                    .await
                     .unwrap()
                     .get("progress_history")
                     .cloned(),
@@ -723,17 +744,24 @@ mod tests {
             json!({"cursor": {"name": "group", "type": "parallel", "branches": {
                 "sibling": {"name": "sibling", "type": "branch", "done": true}
             }}}),
-        );
+        )
+        .await;
         gremlin
             .initialize_parallel_branch(&path, frame.clone())
+            .await
             .unwrap();
-        let committed = store.read_checkpoint().unwrap().decode_object().unwrap();
+        let committed = store
+            .read_checkpoint()
+            .await
+            .unwrap()
+            .decode_object()
+            .unwrap();
         assert_eq!(committed["cursor"]["branches"]["child"], frame);
         assert_eq!(committed["cursor"]["branches"]["sibling"]["done"], true);
     }
 
-    #[test]
-    fn structural_ordinal_is_reused_and_frame_fields_are_preserved() {
+    #[tokio::test]
+    async fn structural_ordinal_is_reused_and_frame_fields_are_preserved() {
         use serde_json::json;
 
         let (_sandbox, gremlin) = GremlinBuilder::new([]).build();
@@ -748,16 +776,23 @@ mod tests {
                 "cursor": {"type": "sequence", "child": frame},
                 "parallel_tries": {"old": {"group": "group", "ordinal": 20}}
             }),
-        );
+        )
+        .await;
         let path = vec!["child".to_owned()];
 
         assert_eq!(
             gremlin
                 .resolve_parallel_try("new-scope", &path, "group")
+                .await
                 .unwrap(),
             7
         );
-        let committed = state.read_checkpoint().unwrap().decode_object().unwrap();
+        let committed = state
+            .read_checkpoint()
+            .await
+            .unwrap()
+            .decode_object()
+            .unwrap();
         assert_eq!(committed["cursor"]["child"], frame);
         assert_eq!(
             committed["parallel_tries"]["new-scope"],
@@ -766,13 +801,14 @@ mod tests {
         assert_eq!(
             gremlin
                 .resolve_parallel_try("another-scope", &path, "group")
+                .await
                 .unwrap(),
             7
         );
     }
 
-    #[test]
-    fn missing_or_malformed_frame_is_rejected_without_mutation() {
+    #[tokio::test]
+    async fn missing_or_malformed_frame_is_rejected_without_mutation() {
         use serde_json::json;
 
         let (_sandbox, gremlin) = GremlinBuilder::new([]).build();
@@ -787,18 +823,21 @@ mod tests {
             json!({"cursor": {"type": "parallel", "name": "group", "branches": {}, "ordinal": "1"}}),
             json!({"cursor": {"type": "parallel", "name": "group", "branches": {}, "ordinal": null}}),
         ] {
-            seed_cursor_snapshot(&gremlin, snapshot);
-            let before = state.read_checkpoint().unwrap();
+            seed_cursor_snapshot(&gremlin, snapshot).await;
+            let before = state.read_checkpoint().await.unwrap();
             assert!(matches!(
-                gremlin.resolve_parallel_try("scope", &[], "group"),
+                gremlin.resolve_parallel_try("scope", &[], "group").await,
                 Err(RunError::Message(_))
             ));
-            assert_eq!(state.read_checkpoint().unwrap().bytes(), before.bytes());
+            assert_eq!(
+                state.read_checkpoint().await.unwrap().bytes(),
+                before.bytes()
+            );
         }
     }
 
-    #[test]
-    fn new_occurrence_allocates_from_group_maximum_not_accounting_scope() {
+    #[tokio::test]
+    async fn new_occurrence_allocates_from_group_maximum_not_accounting_scope() {
         use serde_json::json;
 
         let (_sandbox, gremlin) = GremlinBuilder::new([]).build();
@@ -815,14 +854,21 @@ mod tests {
                     "competing": {"group": "group", "ordinal": 12}
                 }
             }),
-        );
+        )
+        .await;
         assert_eq!(
             gremlin
                 .resolve_parallel_try("same-scope", &[], "group")
+                .await
                 .unwrap(),
             13
         );
-        let committed = state.read_checkpoint().unwrap().decode_object().unwrap();
+        let committed = state
+            .read_checkpoint()
+            .await
+            .unwrap()
+            .decode_object()
+            .unwrap();
         assert_eq!(committed["cursor"]["type"], "parallel");
         assert_eq!(committed["cursor"]["name"], "group");
         assert_eq!(committed["cursor"]["branches"], json!({}));
@@ -842,10 +888,12 @@ mod tests {
                 &[],
                 json!({"type": "parallel", "name": "group", "branches": {}}),
             )
+            .await
             .unwrap();
         assert_eq!(
             gremlin
                 .resolve_parallel_try("same-scope", &[], "group")
+                .await
                 .unwrap(),
             14
         );

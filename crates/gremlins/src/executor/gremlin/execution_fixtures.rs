@@ -6,29 +6,31 @@ use crate::definition::StageSpec;
 use serde_json::json;
 
 impl Gremlin {
-    pub(in crate::executor) fn arrange_unfinished_agent_cursor(&self, name: &str) {
+    pub(in crate::executor) async fn arrange_unfinished_agent_cursor(&self, name: &str) {
         self.edit_fixture_checkpoint(
             &[(
                 "cursor",
                 json!({"name": name, "type": "agent", "done": false}),
             )],
             &[],
-        );
+        )
+        .await;
     }
 
-    pub(in crate::executor) fn arrange_guard_pipeline_cursor(&self) {
+    pub(in crate::executor) async fn arrange_guard_pipeline_cursor(&self) {
         self.edit_fixture_checkpoint(
             &[(
                 "cursor",
                 json!({"name": "pipeline", "type": "sequence", "done": false}),
             )],
             &[],
-        );
+        )
+        .await;
     }
 
-    pub(in crate::executor) fn assert_guard_pipeline_stage(&self) {
+    pub(in crate::executor) async fn assert_guard_pipeline_stage(&self) {
         assert_eq!(
-            projection::root_stage(&strict_checkpoint(self.state.as_ref()).unwrap()),
+            projection::root_stage(&strict_checkpoint(self.state.as_ref()).await.unwrap()),
             Some("pipeline"),
         );
     }
@@ -97,6 +99,6 @@ impl Gremlin {
         .await
         .unwrap();
         assert_eq!(rewind.cursor["admitted"], true);
-        self.enter_cursor(&[], rewind.cursor).unwrap();
+        self.enter_cursor(&[], rewind.cursor).await.unwrap();
     }
 }

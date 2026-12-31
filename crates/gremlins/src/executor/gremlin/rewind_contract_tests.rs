@@ -23,7 +23,7 @@ async fn recorded_rewind_retains_published_child_artifact() {
     )
     .await
     .unwrap();
-    let predecessor = child.read_checkpoint().unwrap();
+    let predecessor = child.read_checkpoint().await.unwrap();
     let prefix = json!({"name":"branch", "type":"sequence", "done":false,
         "iteration":1, "child_index":0,
         "child":{"name":"prefix", "type":"exec", "done":true}});

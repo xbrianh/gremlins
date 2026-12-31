@@ -20,6 +20,7 @@ pub(crate) async fn resolve_view_for_id(
         return Ok(view);
     }
     GremlinView::persisted(id)
+        .await
         .map_err(|e| error_response(&format!("gremlin {id}: {e}")))?
         .ok_or_else(|| error_response(&format!("unknown gremlin {id:?}")))
 }
@@ -29,9 +30,12 @@ pub(super) async fn read_definition(
     registry: &Arc<RunRegistry>,
 ) -> Result<StaticDefinition, Value> {
     let view = resolve_view_for_id(id, registry).await?;
+    let bytes = view
+        .definition_bytes()
+        .await
+        .map_err(|error| error_response(&error.to_string()))?;
     // Parse authoritative committed bytes away from the async executor.
     tokio::task::spawn_blocking(move || -> Result<StaticDefinition, String> {
-        let bytes = view.definition_bytes().map_err(|error| error.to_string())?;
         StaticDefinition::from_expanded_bytes(&bytes)
             .map_err(|e| format!("failed to parse definition: {e}"))
     })

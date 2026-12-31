@@ -9,8 +9,8 @@ use crate::executor::RunError;
 
 const SAVED_PREFIX: &str = "bin/";
 
-pub(super) fn saved_script_names(store: &dyn StateStore) -> Result<Vec<String>, StateError> {
-    store.list_blobs(SAVED_PREFIX)
+pub(super) async fn saved_script_names(store: &dyn StateStore) -> Result<Vec<String>, StateError> {
+    store.list_blobs(SAVED_PREFIX).await
 }
 
 pub(super) fn save_scripts(path: &Path, store: &dyn StateStore) -> Result<(), RunError> {
@@ -61,50 +61,57 @@ fn save_directory(root: &Path, directory: &Path, store: &dyn StateStore) -> Resu
 
 impl Gremlin {
     /// Materialize this run's saved scripts, retaining them until the last owner drops.
-    pub fn materialize_scripts(&self) -> Result<Arc<tempfile::TempDir>, RunError> {
+    pub async fn materialize_scripts(&self) -> Result<Arc<tempfile::TempDir>, RunError> {
         if let Some(scripts) = &self.scripts {
             return Ok(scripts.clone());
         }
-        materialize_scripts(self.state.as_ref())
+        materialize_scripts(self.state.as_ref()).await
     }
 }
 
-pub(super) fn materialize_scripts(
+pub(super) async fn materialize_scripts(
     state: &dyn StateStore,
 ) -> Result<Arc<tempfile::TempDir>, RunError> {
-    materialize_scripts_with(state, super::discovery::required)
+    materialize_scripts_with(
+        state,
+        |id| async move { super::discovery::required(&id).await },
+    )
+    .await
 }
 
-pub(super) fn materialize_scripts_with(
+pub(super) async fn materialize_scripts_with<F>(
     state: &dyn StateStore,
-    open: impl Fn(&str) -> Result<Box<dyn StateStore + Send + Sync>, RunError>,
-) -> Result<Arc<tempfile::TempDir>, RunError> {
+    open: impl Fn(String) -> F,
+) -> Result<Arc<tempfile::TempDir>, RunError>
+where
+    F: std::future::Future<Output = Result<Box<dyn StateStore + Send + Sync>, RunError>>,
+{
     let mut ancestor = None;
-    let mut parent = super::recorded_parent_id(state)?;
+    let mut parent = super::recorded_parent_id(state).await?;
     let mut seen = std::collections::HashSet::new();
     while !parent.is_empty() {
         if !seen.insert(parent.clone()) {
             return Err(RunError::Message("cyclic script ancestry".into()));
         }
-        let store = open(&parent)?;
-        parent = super::recorded_parent_id(store.as_ref())?;
+        let store = open(parent).await?;
+        parent = super::recorded_parent_id(store.as_ref()).await?;
         ancestor = Some(store);
     }
-    write_scripts(ancestor.as_ref().map_or(state, |store| store.as_ref()))
+    write_scripts(ancestor.as_ref().map_or(state, |store| store.as_ref())).await
 }
 
-fn write_scripts(store: &dyn StateStore) -> Result<Arc<tempfile::TempDir>, RunError> {
+async fn write_scripts(store: &dyn StateStore) -> Result<Arc<tempfile::TempDir>, RunError> {
     let root = config::work_root();
     std::fs::create_dir_all(&root)?;
     let directory = tempfile::Builder::new()
         .prefix("gremlins-bin-")
         .tempdir_in(root)?;
-    for entry in saved_script_names(store)? {
+    for entry in saved_script_names(store).await? {
         let relative = relative_script(&entry)
             .map_err(|error| RunError::Message(format!("scripts {error}")))?;
         let path = directory.path().join(relative);
         std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| path_error(&path, e))?;
-        std::fs::write(&path, store.read_blob(&entry)?).map_err(|e| path_error(&path, e))?;
+        std::fs::write(&path, store.read_blob(&entry).await?).map_err(|e| path_error(&path, e))?;
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
             .map_err(|e| path_error(&path, e))?;

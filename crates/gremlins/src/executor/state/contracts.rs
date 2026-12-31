@@ -343,7 +343,7 @@ pub trait StateStore: Send + Sync + Debug {
     /// Read owned, unprojected checkpoint bytes and their version in one observation.
     /// Reads this exact backing without reselection, journal replay or field interpretation.
     /// Missing or unreadable checkpoints are errors.
-    fn read_checkpoint(&self) -> Result<CheckpointSnapshot, StateError>;
+    async fn read_checkpoint(&self) -> Result<CheckpointSnapshot, StateError>;
 
     /// Validate and atomically replace the object checkpoint.
     /// A stale version returns Conflict without writing; errors are not conflicts.
@@ -375,18 +375,18 @@ pub trait StateStore: Send + Sync + Debug {
     /// The bytes must encode a JSON object. Success is durable.
     fn create_checkpoint(&self, bytes: &[u8]) -> Result<CheckpointWrite, StateError>;
 
-    /// Block and read a whole blob without mutating the store.
+    /// Read a whole blob without mutating the store.
     /// A missing blob is an `Io` error of kind `NotFound`.
-    fn read_blob(&self, name: &str) -> Result<Vec<u8>, StateError>;
+    async fn read_blob(&self, name: &str) -> Result<Vec<u8>, StateError>;
 
     /// List store-relative blob names starting with `prefix`, sorted lexicographically.
     /// Includes nested blobs but not unpublished entries, and returns an empty list
     /// when nothing matches. An empty prefix lists all blobs.
-    fn list_blobs(&self, prefix: &str) -> Result<Vec<String>, StateError>;
+    async fn list_blobs(&self, prefix: &str) -> Result<Vec<String>, StateError>;
 
     /// Check presence of a named entry without opening or reading it.
     /// `Ok(false)` confirms absence; lookup and name-validation errors remain errors.
-    fn exists(&self, name: &str) -> Result<bool, StateError>;
+    async fn exists(&self, name: &str) -> Result<bool, StateError>;
 
     /// Validate the name and atomically publish a complete blob without replacing a winner.
     /// On a persistent backing, `Ok(true)` means the complete bytes are durably

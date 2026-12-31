@@ -1401,7 +1401,8 @@ async fn cancelled_turn_discard_failure_emits_failed_terminal() {
         .cancel_chat_turn(Some("discard".into()), CancelMode::Hard)
         .await;
     let invocation =
-        StageInvocation::new_with_model(&gremlin, stage.name(), &stage, Some("discard"), None);
+        StageInvocation::new_with_model(&gremlin, stage.name(), &stage, Some("discard"), None)
+            .await;
     let client = gremlin.resolve_agent_client(&stage).await;
     let mut runner = TurnRunner::new(TurnRunnerCfg {
         id: id.clone(),
@@ -1419,11 +1420,14 @@ async fn cancelled_turn_discard_failure_emits_failed_terminal() {
     let blocked = obstruction.clone();
     let obstructed_id = id.clone();
     runner.before_accounting_flush = Some(Box::new(move || {
-        let uri = crate::artifacts::uri::Uri::parse(
-            &crate::executor::chat_conversation::conversation_uri(1),
-        )
-        .unwrap();
-        *blocked.lock().unwrap() = Some(obstruct(&obstructed_id, StoredObject::Artifact(&uri)));
+        Box::pin(async move {
+            let uri = crate::artifacts::uri::Uri::parse(
+                &crate::executor::chat_conversation::conversation_uri(1),
+            )
+            .unwrap();
+            let guard = obstruct(&obstructed_id, StoredObject::Artifact(&uri)).await;
+            *blocked.lock().unwrap() = Some(guard);
+        })
     }));
     let (_subscription, mut events) = subscribe_run(&id);
     tokio::time::timeout(
@@ -1523,7 +1527,8 @@ async fn accounting_failure_after_done_keeps_completed_turn() {
         .unwrap();
     let (done, finished) = watch::channel(false);
     let invocation =
-        StageInvocation::new_with_model(&gremlin, stage.name(), &stage, Some("delivered"), None);
+        StageInvocation::new_with_model(&gremlin, stage.name(), &stage, Some("delivered"), None)
+            .await;
     let client = gremlin.resolve_agent_client(&stage).await;
     let mut runner = TurnRunner::new(TurnRunnerCfg {
         id: id.clone(),
@@ -1541,10 +1546,14 @@ async fn accounting_failure_after_done_keeps_completed_turn() {
     let blocked = obstruction.clone();
     let obstructed_id = id.clone();
     runner.before_accounting_flush = Some(Box::new(move || {
-        *blocked.lock().unwrap() = Some(obstruct(
-            &obstructed_id,
-            StoredObject::Blob(crate::executor::accounting::USAGE_CHECKPOINT),
-        ));
+        Box::pin(async move {
+            let guard = obstruct(
+                &obstructed_id,
+                StoredObject::Blob(crate::executor::accounting::USAGE_CHECKPOINT),
+            )
+            .await;
+            *blocked.lock().unwrap() = Some(guard);
+        })
     }));
     let (_subscription, mut events) = subscribe_run(&id);
     tokio::time::timeout(

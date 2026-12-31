@@ -39,7 +39,7 @@ impl Fixture {
         .unwrap();
         let run_id = gremlin.id().to_string();
         if kind == "pipeline" {
-            gremlin.arrange_pipeline_input_owner();
+            gremlin.arrange_pipeline_input_owner().await;
         }
         let mut session = None;
         let gremlin = if kind == "pipeline" {

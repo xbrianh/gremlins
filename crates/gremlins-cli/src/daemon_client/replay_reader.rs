@@ -21,7 +21,8 @@ type Batch = Result<(Vec<LogRecord>, bool), String>;
 type Snapshot = Result<(Vec<LogRecord>, HashSet<Key>), String>;
 
 pub(super) struct Reader {
-    requests: mpsc::Sender<oneshot::Sender<Batch>>,
+    requests: mpsc::Sender<(oneshot::Sender<Batch>, Option<StreamReader>)>,
+    gremlin: Option<GremlinView>,
     cancelled: Arc<AtomicBool>,
     keys: HashSet<Key>,
     _worker: tokio::task::JoinHandle<()>,
@@ -47,11 +48,15 @@ impl Reader {
         let (ready, snapshot) = oneshot::channel();
         let cancelled = Arc::new(AtomicBool::new(false));
         let stop = cancelled.clone();
+        let blob = gremlin
+            .open_log()
+            .await
+            .map_err(|error| error.to_string())?;
+        let gremlin = blob.is_none().then_some(gremlin);
         let worker = tokio::task::spawn_blocking(move || {
             Worker {
-                gremlin,
                 corr,
-                follower: None,
+                follower: blob.map(LineFollower::new),
                 cut: None,
                 cancelled: stop,
             }
@@ -60,6 +65,7 @@ impl Reader {
         // Construct before awaiting so cancellation of open also stops the scan.
         let mut reader = Reader {
             requests,
+            gremlin,
             cancelled,
             keys: HashSet::new(),
             _worker: worker,
@@ -73,10 +79,18 @@ impl Reader {
 
     pub(super) async fn read(&mut self) -> Batch {
         let (reply, result) = oneshot::channel();
+        let blob = match &self.gremlin {
+            Some(view) => view.open_log().await.map_err(|error| error.to_string())?,
+            None => None,
+        };
+        let opened = blob.is_some();
         self.requests
-            .send(reply)
+            .send((reply, blob))
             .await
             .map_err(|_| "log reader stopped".to_owned())?;
+        if opened {
+            self.gremlin = None;
+        }
         let (records, eof) = result
             .await
             .map_err(|_| "log reader stopped".to_owned())??;
@@ -93,7 +107,6 @@ impl Reader {
 }
 
 struct Worker {
-    gremlin: GremlinView,
     corr: CorrId,
     follower: Option<LineFollower<StreamReader>>,
     cancelled: Arc<AtomicBool>,
@@ -105,14 +118,17 @@ impl Worker {
         mut self,
         n: usize,
         ready: oneshot::Sender<Snapshot>,
-        mut requests: mpsc::Receiver<oneshot::Sender<Batch>>,
+        mut requests: mpsc::Receiver<(oneshot::Sender<Batch>, Option<StreamReader>)>,
     ) {
         let snapshot = self.snapshot(n);
         let failed = snapshot.is_err();
         if ready.send(snapshot).is_err() || failed {
             return;
         }
-        while let Some(reply) = requests.blocking_recv() {
+        while let Some((reply, blob)) = requests.blocking_recv() {
+            if self.follower.is_none() {
+                self.follower = blob.map(LineFollower::new);
+            }
             if self.cancelled.load(Ordering::Relaxed) {
                 return;
             }
@@ -120,18 +136,7 @@ impl Worker {
         }
     }
 
-    fn ensure_open(&mut self) -> Result<(), String> {
-        if self.follower.is_none() {
-            match self.gremlin.open_log() {
-                Ok(blob) => self.follower = blob.map(LineFollower::new),
-                Err(e) => return Err(e.to_string()),
-            }
-        }
-        Ok(())
-    }
-
     fn snapshot(&mut self, n: usize) -> Snapshot {
-        self.ensure_open()?;
         let mut keys = HashSet::new();
         let mut tail = VecDeque::new();
         let Some(follower) = self.follower.as_mut() else {
@@ -161,7 +166,6 @@ impl Worker {
     }
 
     fn read(&mut self) -> Batch {
-        self.ensure_open()?;
         let Some(follower) = self.follower.as_mut() else {
             return Ok((Vec::new(), true));
         };
@@ -197,11 +201,21 @@ pub(super) fn scripted_reader(
     let (requests, receiver) = mpsc::channel(1);
     let reader = Reader {
         requests,
+        gremlin: None,
         cancelled: Arc::new(AtomicBool::new(false)),
         keys: tail.iter().map(key).collect(),
         _worker: tokio::spawn(std::future::pending()),
     };
-    (reader, receiver)
+    let (sender, replies) = mpsc::channel(1);
+    let mut receiver = receiver;
+    tokio::spawn(async move {
+        while let Some((reply, _)) = receiver.recv().await {
+            if sender.send(reply).await.is_err() {
+                break;
+            }
+        }
+    });
+    (reader, replies)
 }
 
 /// Scope a deterministic disk reader to a single production replay task.
@@ -211,11 +225,12 @@ pub(super) async fn with_scripted<T>(
     reads: Vec<Batch>,
     work: impl std::future::Future<Output = T>,
 ) -> T {
-    let (requests, mut receiver) = mpsc::channel::<oneshot::Sender<Batch>>(1);
+    let (requests, mut receiver) =
+        mpsc::channel::<(oneshot::Sender<Batch>, Option<StreamReader>)>(1);
     let keys = tail.iter().map(key).collect();
     let worker = tokio::spawn(async move {
         for batch in reads {
-            let Some(reply) = receiver.recv().await else {
+            let Some((reply, _)) = receiver.recv().await else {
                 return;
             };
             let _ = reply.send(batch);
@@ -223,6 +238,7 @@ pub(super) async fn with_scripted<T>(
     });
     let reader = Reader {
         requests,
+        gremlin: None,
         cancelled: Arc::new(AtomicBool::new(false)),
         keys,
         _worker: worker,

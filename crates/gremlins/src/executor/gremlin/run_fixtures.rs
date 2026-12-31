@@ -6,9 +6,12 @@ use crate::executor::state::contracts::CheckpointWrite;
 use serde_json::Value;
 
 impl Gremlin {
-    pub(in crate::executor) fn arrange_run_parent(&self, parent_id: &str) {
+    pub(in crate::executor) async fn arrange_run_parent(&self, parent_id: &str) {
         let store = self.state.as_ref();
-        let snapshot = store.read_checkpoint().expect("read fixture checkpoint");
+        let snapshot = store
+            .read_checkpoint()
+            .await
+            .expect("read fixture checkpoint");
         let mut candidate = snapshot.decode_object().expect("decode fixture checkpoint");
         assert_eq!(
             candidate.get("id").and_then(Value::as_str),
@@ -24,9 +27,12 @@ impl Gremlin {
         );
     }
 
-    pub(in crate::executor) fn arrange_run_stale_active_invocation(&self) {
+    pub(in crate::executor) async fn arrange_run_stale_active_invocation(&self) {
         let store = self.state.as_ref();
-        let snapshot = store.read_checkpoint().expect("read fixture checkpoint");
+        let snapshot = store
+            .read_checkpoint()
+            .await
+            .expect("read fixture checkpoint");
         let mut candidate = snapshot.decode_object().expect("decode fixture checkpoint");
         candidate.insert(
             ACTIVE_INVOCATIONS.into(),
@@ -63,29 +69,33 @@ impl Gremlin {
         .unwrap();
     }
 
-    pub(in crate::executor) fn arrange_feedback_resume_paths(&self) {
+    pub(in crate::executor) async fn arrange_feedback_resume_paths(&self) {
         self.edit_fixture_checkpoint(
             &[
                 ("project_root", serde_json::json!(self.project_root)),
                 ("definition_path", serde_json::json!(self.definition_path)),
             ],
             &[],
-        );
+        )
+        .await;
     }
 
-    pub(in crate::executor) fn arrange_parallel_retry_project_root(&self) {
+    pub(in crate::executor) async fn arrange_parallel_retry_project_root(&self) {
         self.edit_fixture_checkpoint(
             &[("project_root", serde_json::json!(self.project_root))],
             &[],
-        );
+        )
+        .await;
     }
 
-    pub(in crate::executor) fn arrange_parallel_retry_running(&self) {
-        self.edit_fixture_checkpoint(&[("status", Value::from("running"))], &["exit_code"]);
+    pub(in crate::executor) async fn arrange_parallel_retry_running(&self) {
+        self.edit_fixture_checkpoint(&[("status", Value::from("running"))], &["exit_code"])
+            .await;
     }
 
-    pub(in crate::executor) fn arrange_parallel_retry_fresh_attempt(&self) {
-        self.edit_fixture_checkpoint(&[("attempt", serde_json::json!(""))], &[]);
+    pub(in crate::executor) async fn arrange_parallel_retry_fresh_attempt(&self) {
+        self.edit_fixture_checkpoint(&[("attempt", serde_json::json!(""))], &[])
+            .await;
     }
 
     /// Abandon a binding-namespace copy paused inside the store's writer group.

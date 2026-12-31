@@ -12,10 +12,11 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;
 
-fn log_text(id: &str) -> String {
-    let view = GremlinView::from(id).unwrap();
+async fn log_text(id: &str) -> String {
+    let view = GremlinView::from(id).await.unwrap();
     let mut text = String::new();
     view.open_log()
+        .await
         .unwrap()
         .unwrap()
         .read_to_string(&mut text)
@@ -23,21 +24,21 @@ fn log_text(id: &str) -> String {
     text
 }
 
-fn assert_done(id: &str) {
+async fn assert_done(id: &str) {
     assert_eq!(
-        GremlinView::from(id).unwrap().status_view().status,
+        GremlinView::from(id).await.unwrap().status_view().status,
         "done",
         "{}",
-        log_text(id)
+        log_text(id).await
     );
 }
 
-fn assert_not_done(id: &str) {
+async fn assert_not_done(id: &str) {
     assert_ne!(
-        GremlinView::from(id).unwrap().status_view().status,
+        GremlinView::from(id).await.unwrap().status_view().status,
         "done",
         "{}",
-        log_text(id)
+        log_text(id).await
     );
 }
 
@@ -46,7 +47,7 @@ async fn run(id: &str) {
     let response = handle_resume(&json!({"id": id}), &registry).await;
     assert_eq!(response["type"], "ok", "{response}");
     drained(&registry, id).await;
-    assert_done(id);
+    assert_done(id).await;
 }
 
 fn recorded_exec(sandbox: &Sandbox, name: &str, guarded: bool) -> Value {
@@ -64,7 +65,7 @@ fn recorded_exec(sandbox: &Sandbox, name: &str, guarded: bool) -> Value {
 }
 
 async fn artifact_snapshot(id: &str) -> BTreeMap<String, String> {
-    let view = GremlinView::from(id).unwrap();
+    let view = GremlinView::from(id).await.unwrap();
     let mut result = BTreeMap::new();
     for key in view.artifact_keys().await.unwrap() {
         result.insert(key.clone(), view.content(&key, None).await.unwrap());
@@ -103,9 +104,9 @@ async fn composite_target_restarts_body_then_ordinary_resume_continues_it() {
     let (registry, shutdown) = test_registry().await;
     let id = launch(&registry, &path, None).await;
     drop(shutdown);
-    let parent = Attempt::select(&id);
-    assert_done(&id);
-    let parent_before = parent.tree_snapshot();
+    let parent = Attempt::select(&id).await;
+    assert_done(&id).await;
+    let parent_before = parent.tree_snapshot().await;
     let initial_log = fs::read_to_string(sandbox.join("executed")).unwrap();
     fs::remove_file(sandbox.join("ready")).unwrap();
     fs::write(sandbox.join("generation"), "regenerated").unwrap();
@@ -115,10 +116,10 @@ async fn composite_target_restarts_body_then_ordinary_resume_continues_it() {
     assert_eq!(response["type"], "ok", "{response}");
     drained(&registry, &id).await;
     drop(shutdown);
-    let fork = Attempt::select(&id);
+    let fork = Attempt::select(&id).await;
     assert_ne!(fork, parent);
-    assert_not_done(&id);
-    assert_eq!(parent.tree_snapshot(), parent_before);
+    assert_not_done(&id).await;
+    assert_eq!(parent.tree_snapshot().await, parent_before);
     assert_eq!(fs::read(&path).unwrap(), source_before);
     assert_eq!(
         fs::read_to_string(sandbox.join("executed")).unwrap(),
@@ -135,7 +136,7 @@ async fn composite_target_restarts_body_then_ordinary_resume_continues_it() {
 
     fs::write(sandbox.join("ready"), "ready").unwrap();
     run(&id).await;
-    assert_eq!(Attempt::select(&id), fork);
+    assert_eq!(Attempt::select(&id).await, fork);
     assert_eq!(
         fs::read_to_string(sandbox.join("executed")).unwrap(),
         format!("{initial_log}first\ngate\nlast\nafter\noutside\n")
@@ -150,7 +151,7 @@ async fn composite_target_restarts_body_then_ordinary_resume_continues_it() {
             "regenerated"
         );
     }
-    assert_eq!(parent.tree_snapshot(), parent_before);
+    assert_eq!(parent.tree_snapshot().await, parent_before);
     assert_eq!(fs::read(&path).unwrap(), source_before);
 }
 
@@ -171,9 +172,9 @@ async fn rewind_rejects_invalid_existing_cursor_and_slash_target_without_side_ef
     let (registry, shutdown) = test_registry().await;
     let id = launch(&registry, &path, None).await;
     drop(shutdown);
-    let original = Attempt::select(&id);
-    let cases = original.rejection_fixture();
-    assert_done(&id);
+    let original = Attempt::select(&id).await;
+    let cases = original.rejection_fixture().await;
+    assert_done(&id).await;
     assert_eq!(
         fs::read_to_string(sandbox.join("executed")).unwrap(),
         "target\n"
@@ -185,12 +186,12 @@ async fn rewind_rejects_invalid_existing_cursor_and_slash_target_without_side_ef
         (2, "outer/inner/target"),
     ] {
         match case {
-            0 => cases.missing_cursor(),
-            1 => cases.malformed_cursor(),
-            2 => cases.original_cursor(),
+            0 => cases.missing_cursor().await,
+            1 => cases.malformed_cursor().await,
+            2 => cases.original_cursor().await,
             _ => unreachable!(),
         }
-        let before = original.root_snapshot();
+        let before = original.root_snapshot().await;
         let executed = fs::read(sandbox.join("executed")).unwrap();
         let (registry, shutdown) = test_registry().await;
         let response = handle_resume(&json!({"id": id, "stage": target}), &registry).await;
@@ -199,8 +200,8 @@ async fn rewind_rejects_invalid_existing_cursor_and_slash_target_without_side_ef
             !registry.contains_run(&id).await,
             "rejected rewind launched a worker"
         );
-        assert_eq!(Attempt::select(&id), original);
-        assert_eq!(original.root_snapshot(), before);
+        assert_eq!(Attempt::select(&id).await, original);
+        assert_eq!(original.root_snapshot().await, before);
         assert_eq!(fs::read(sandbox.join("executed")).unwrap(), executed);
         drop(shutdown);
     }
@@ -232,13 +233,19 @@ async fn nested_rewind(repeat: bool, parallel: bool) {
     let (registry, shutdown) = test_registry().await;
     let id = launch(&registry, &path, None).await;
     drop(shutdown);
-    let parent = Attempt::select(&id);
-    assert_done(&id);
+    let parent = Attempt::select(&id).await;
+    assert_done(&id).await;
     let original = artifact_snapshot(&id).await;
     let source_child = parallel.then(|| format!("{id}.fanout.1.branch"));
-    let source_pin = source_child.as_deref().map(Attempt::select);
-    let child_before = source_pin.as_ref().map(Attempt::tree_snapshot);
-    let parent_before = parent.tree_snapshot();
+    let source_pin = match source_child.as_deref() {
+        Some(child) => Some(Attempt::select(child).await),
+        None => None,
+    };
+    let child_before = match source_pin.as_ref() {
+        Some(pin) => Some(pin.tree_snapshot().await),
+        None => None,
+    };
+    let parent_before = parent.tree_snapshot().await;
     let source_before = fs::read(&path).unwrap();
     let first_log = fs::read_to_string(sandbox.join("executed")).unwrap();
     fs::remove_file(sandbox.join("ready")).unwrap();
@@ -253,17 +260,17 @@ async fn nested_rewind(repeat: bool, parallel: bool) {
     assert_eq!(response["type"], "ok", "{response}");
     drained(&registry, &id).await;
     drop(shutdown);
-    let fork = Attempt::select(&id);
+    let fork = Attempt::select(&id).await;
     assert_ne!(fork, parent);
-    assert_eq!(parent.tree_snapshot(), parent_before);
-    assert_not_done(&id);
+    assert_eq!(parent.tree_snapshot().await, parent_before);
+    assert_not_done(&id).await;
     assert_eq!(fs::read(&path).unwrap(), source_before);
     if let Some(child) = &source_child {
         let pin = source_pin.as_ref().unwrap();
-        assert_eq!(&Attempt::select(child), pin);
-        assert_eq!(&pin.tree_snapshot(), child_before.as_ref().unwrap());
+        assert_eq!(&Attempt::select(child).await, pin);
+        assert_eq!(&pin.tree_snapshot().await, child_before.as_ref().unwrap());
     }
-    let fork_log = log_text(&id);
+    let fork_log = log_text(&id).await;
     assert!(
         !fork_log.contains("duplicate producer"),
         "nested rewind replayed retained work instead of reaching {target}"
@@ -271,7 +278,7 @@ async fn nested_rewind(repeat: bool, parallel: bool) {
     let retained = artifact_snapshot(&id).await;
     assert!(retained.keys().any(|key| key.ends_with("/before.txt")));
     if parallel {
-        let child_id = fork.recorded_branch_child_id();
+        let child_id = fork.recorded_branch_child_id().await;
         assert_ne!(Some(child_id.as_str()), source_child.as_deref());
         let child_outputs = artifact_snapshot(&child_id).await;
         assert_eq!(
@@ -308,7 +315,7 @@ async fn nested_rewind(repeat: bool, parallel: bool) {
     }
     fs::write(sandbox.join("ready"), "ready").unwrap();
     run(&id).await;
-    assert_eq!(Attempt::select(&id), fork);
+    assert_eq!(Attempt::select(&id).await, fork);
     let final_log = fs::read_to_string(sandbox.join("executed")).unwrap();
     let suffix = final_log.strip_prefix(&first_log).unwrap();
     let rerun: Vec<_> = suffix.lines().filter(|name| *name != "sibling").collect();
@@ -323,11 +330,11 @@ async fn nested_rewind(repeat: bool, parallel: bool) {
     assert!(regenerated
         .iter()
         .any(|(key, value)| key.ends_with("/later.txt") && value == "regenerated"));
-    assert_eq!(parent.tree_snapshot(), parent_before);
+    assert_eq!(parent.tree_snapshot().await, parent_before);
     assert_eq!(fs::read(&path).unwrap(), source_before);
     if let Some(child) = source_child {
         let pin = source_pin.unwrap();
-        assert_eq!(Attempt::select(&child), pin);
-        assert_eq!(pin.tree_snapshot(), child_before.unwrap());
+        assert_eq!(Attempt::select(&child).await, pin);
+        assert_eq!(pin.tree_snapshot().await, child_before.unwrap());
     }
 }

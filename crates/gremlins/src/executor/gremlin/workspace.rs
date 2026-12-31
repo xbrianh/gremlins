@@ -72,21 +72,21 @@ struct WorkspaceTeardown {
 }
 
 impl Gremlin {
-    pub(in crate::executor) fn terminal_cursor_done(&self) -> Result<bool, StateError> {
-        let checkpoint = super::strict_checkpoint(self.state.as_ref())?;
+    pub(in crate::executor) async fn terminal_cursor_done(&self) -> Result<bool, StateError> {
+        let checkpoint = super::strict_checkpoint(self.state.as_ref()).await?;
         Ok(super::progress::cursor_done(&checkpoint, &[]))
     }
 }
 
 impl ChildResult {
-    pub(in crate::executor) fn assessment(&self) -> Result<Result<(), String>, StateError> {
+    pub(in crate::executor) async fn assessment(&self) -> Result<Result<(), String>, StateError> {
         let store = self.teardown.store.as_ref();
-        let checkpoint = super::strict_checkpoint(store)?;
+        let checkpoint = super::strict_checkpoint(store).await?;
         let code = super::checkpoint_exit_code(&checkpoint).unwrap_or(1);
         if code == 0 {
             return Ok(Ok(()));
         }
-        let bail = super::stage_errors::current(store)?;
+        let bail = super::stage_errors::current(store).await?;
         Ok(Err(child_failure_reason(&checkpoint, bail.as_ref(), code)))
     }
 
@@ -249,7 +249,7 @@ impl Gremlin {
     ) -> Result<(), RunError> {
         self.flush_accounting().await?;
         if super::progress::cursor_done(
-            &super::strict_checkpoint(self.state.as_ref())?,
+            &super::strict_checkpoint(self.state.as_ref()).await?,
             branch_path,
         ) {
             return Ok(());
@@ -282,13 +282,13 @@ impl Gremlin {
     /// Loading cleanup commands does not initialize the execution runtime.
     pub(in crate::executor) async fn remove(id: &str, purge: bool) -> Result<(), String> {
         let mut gremlin = if purge {
-            Self::open_confirmed(id)
+            Self::open_confirmed(id).await
         } else {
-            Self::open(id)
+            Self::open(id).await
         }
         .map_err(|error| format!("gremlin {id}: {error}"))?;
         if !purge {
-            if let Err(e) = gremlin.attach_clean_cmds() {
+            if let Err(e) = gremlin.attach_clean_cmds().await {
                 log::warn!("gremlin {id}: could not load definition for clean commands: {e}");
             }
         }
@@ -522,7 +522,7 @@ impl WorkspaceTeardown {
 
         if remove_state_dir {
             if let Some((namespace, _)) = &self.location {
-                super::discovery::purge(namespace, &self.id);
+                super::discovery::purge(namespace, &self.id).await;
             }
         }
     }
@@ -532,14 +532,21 @@ impl WorkspaceTeardown {
     async fn run_clean_cmds(&self, cmds: &[String]) {
         let subst_vars = self.resolve_clean_artifacts(cmds).await;
         let (substituted, substitution_env) = Self::substitute_clean_commands(cmds, &subst_vars);
-        let scripts = match self.scripts.clone().map(Ok).unwrap_or_else(|| {
-            super::scripts::materialize_scripts_with(self.store.as_ref(), |parent| {
-                let (namespace, _) = self.location.as_ref().ok_or_else(|| {
-                    RunError::Message("private cleanup has no persisted ancestry".into())
-                })?;
-                super::discovery::required_in(namespace, parent).map(|(store, _)| store)
-            })
-        }) {
+        let materialized = match &self.scripts {
+            Some(scripts) => Ok(scripts.clone()),
+            None => {
+                super::scripts::materialize_scripts_with(self.store.as_ref(), |parent| async move {
+                    let (namespace, _) = self.location.as_ref().ok_or_else(|| {
+                        RunError::Message("private cleanup has no persisted ancestry".into())
+                    })?;
+                    super::discovery::required_in(namespace, &parent)
+                        .await
+                        .map(|(store, _)| store)
+                })
+                .await
+            }
+        };
+        let scripts = match materialized {
             Ok(scripts) => scripts,
             Err(error) => {
                 log::warn!("clean: could not write scripts (continuing teardown): {error}");
@@ -765,14 +772,14 @@ mod shell_tests {
         let (sandbox, gremlin) = GremlinBuilder::new([stage]).random_id().build();
         let id = gremlin.id().to_string();
         let name = super::labeled_log("exec", "logged");
-        let _obstruction = crate::executor::gremlin::obstruct(&id, StoredObject::Blob(&name));
+        let _obstruction = crate::executor::gremlin::obstruct(&id, StoredObject::Blob(&name)).await;
 
         let error = gremlin.run(None).await.into_outcome().unwrap_err();
 
         assert!(matches!(error, RunError::State(_)));
-        let view = GremlinView::from(&id).unwrap();
-        assert!(view.is_finished().unwrap());
-        assert_eq!(view.exit_code().unwrap(), Some(1));
+        let view = GremlinView::from(&id).await.unwrap();
+        assert!(view.is_finished().await.unwrap());
+        assert_eq!(view.exit_code().await.unwrap(), Some(1));
         assert!(!sandbox.path().join("command-started").exists());
     }
 
@@ -838,7 +845,7 @@ mod shell_tests {
         use crate::events::{subscribe_run, EventKind};
 
         let (_sandbox, worker) = GremlinBuilder::new([]).random_id().build();
-        let pin = Attempt::select(worker.id().as_str());
+        let pin = Attempt::select(worker.id().as_str()).await;
         let id = worker.id().to_string();
         let (_subscription, mut rx) = subscribe_run(&id);
         let command = format!(
@@ -874,7 +881,7 @@ mod shell_tests {
         );
         emit_corr_event(&run_corr_id, EventKind::RunCompleted { exit_code: rc });
 
-        let raw = pin.exec_log_text("drain");
+        let raw = pin.exec_log_text("drain").await;
         assert!(raw.contains("out-4095"));
         assert!(raw.contains("stderr-tail"));
         let mut stdout_lines = Vec::new();
@@ -917,7 +924,7 @@ mod shell_tests {
     #[tokio::test]
     async fn test_run_shell_resolves_env_vars_in_command_line() {
         let (_sandbox, worker) = GremlinBuilder::new([]).random_id().build();
-        let pin = Attempt::select(worker.id().as_str());
+        let pin = Attempt::select(worker.id().as_str()).await;
 
         let mut substitution_env = HashMap::new();
         substitution_env.insert("GREMLINS_INPUT".to_string(), "/tmp/input.md".to_string());
@@ -931,7 +938,7 @@ mod shell_tests {
         let result = run_shell(&prepared, Some(writer)).await.unwrap();
         assert!(result.output.contains("/tmp/input.md"));
 
-        let log = pin.exec_log_text("resolved");
+        let log = pin.exec_log_text("resolved").await;
         assert!(
             log.contains("resolved: echo \"/tmp/input.md\""),
             "log should contain resolved command, got: {log}"
@@ -941,7 +948,7 @@ mod shell_tests {
     #[tokio::test]
     async fn test_run_shell_repeated_invocations_append() {
         let (_sandbox, worker) = GremlinBuilder::new([]).random_id().build();
-        let pin = Attempt::select(worker.id().as_str());
+        let pin = Attempt::select(worker.id().as_str()).await;
 
         let prepared1 = make_prepared("repeat", vec!["echo RUN_ONE"]);
         let prepared2 = make_prepared("repeat", vec!["echo RUN_TWO"]);
@@ -950,7 +957,7 @@ mod shell_tests {
         let writer = worker.exec_log_writer(&prepared2.name).await.unwrap();
         run_shell(&prepared2, Some(writer)).await.unwrap();
 
-        let log = pin.exec_log_text("repeat");
+        let log = pin.exec_log_text("repeat").await;
         // Both runs appear.
         let first_header = log.find("=== exec-repeat ===");
         let second_header = log.rfind("=== exec-repeat ===");
@@ -971,13 +978,16 @@ mod shell_tests {
     #[tokio::test]
     async fn test_run_shell_sanitizes_dangerous_stage_name() {
         let (_sandbox, worker) = GremlinBuilder::new([]).random_id().build();
-        let pin = Attempt::select(worker.id().as_str());
+        let pin = Attempt::select(worker.id().as_str()).await;
 
         let prepared = make_prepared("../../../etc/passwd", vec!["echo ok"]);
         let writer = worker.exec_log_writer(&prepared.name).await.unwrap();
         let result = run_shell(&prepared, Some(writer)).await.unwrap();
         assert!(result.output.contains("ok"));
 
-        assert!(pin.has_exec_log("exec-%2E%2E%2F%2E%2E%2F%2E%2E%2Fetc%2Fpasswd.log"));
+        assert!(
+            pin.has_exec_log("exec-%2E%2E%2F%2E%2E%2F%2E%2E%2Fetc%2Fpasswd.log")
+                .await
+        );
     }
 }

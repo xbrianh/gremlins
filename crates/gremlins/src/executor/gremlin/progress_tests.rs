@@ -11,17 +11,18 @@ use crate::executor::state::temporary_store;
 use serde_json::{json, Map};
 use std::sync::Arc;
 
-#[test]
-fn cursor_stage_changes_persist_timestamps() {
+#[tokio::test]
+async fn cursor_stage_changes_persist_timestamps() {
     let main: Box<dyn StateStore> = Box::new(temporary_store());
     commit_entry(
         main.as_ref(),
         &[],
         json!({"name":"pipeline","type":"sequence","done":false}),
     )
+    .await
     .unwrap();
     assert!(
-        !materialize_history(main.as_ref()).unwrap()["stage_updated_at"]
+        !materialize_history(main.as_ref()).await.unwrap()["stage_updated_at"]
             .as_str()
             .unwrap()
             .is_empty()
@@ -29,8 +30,8 @@ fn cursor_stage_changes_persist_timestamps() {
 
     let child_path = ["child".into()];
     let child = json!({"name":"work","type":"exec","done":false});
-    let predecessor = main.read_checkpoint().unwrap();
-    let mut snapshot = materialize_history(main.as_ref()).unwrap();
+    let predecessor = main.read_checkpoint().await.unwrap();
+    let mut snapshot = materialize_history(main.as_ref()).await.unwrap();
     snapshot.insert("stage_updated_at".into(), json!("previous"));
     assert_eq!(
         main.replace_checkpoint(
@@ -40,13 +41,15 @@ fn cursor_stage_changes_persist_timestamps() {
         .unwrap(),
         crate::executor::state::contracts::CheckpointWrite::Applied
     );
-    commit_entry(main.as_ref(), &child_path, child.clone()).unwrap();
-    let timestamp = materialize_history(main.as_ref()).unwrap()["stage_updated_at"].clone();
+    commit_entry(main.as_ref(), &child_path, child.clone())
+        .await
+        .unwrap();
+    let timestamp = materialize_history(main.as_ref()).await.unwrap()["stage_updated_at"].clone();
     assert_ne!(timestamp, "previous");
     assert!(!timestamp.as_str().unwrap().is_empty());
 
-    let predecessor = main.read_checkpoint().unwrap();
-    let mut snapshot = materialize_history(main.as_ref()).unwrap();
+    let predecessor = main.read_checkpoint().await.unwrap();
+    let mut snapshot = materialize_history(main.as_ref()).await.unwrap();
     snapshot.insert("stage_updated_at".into(), json!("unchanged"));
     assert_eq!(
         main.replace_checkpoint(
@@ -56,19 +59,21 @@ fn cursor_stage_changes_persist_timestamps() {
         .unwrap(),
         crate::executor::state::contracts::CheckpointWrite::Applied
     );
-    commit_entry(main.as_ref(), &child_path, child).unwrap();
+    commit_entry(main.as_ref(), &child_path, child)
+        .await
+        .unwrap();
     assert_eq!(
-        materialize_history(main.as_ref()).unwrap()["stage_updated_at"],
+        materialize_history(main.as_ref()).await.unwrap()["stage_updated_at"],
         "unchanged"
     );
-    commit_completion(main.as_ref(), &child_path).unwrap();
+    commit_completion(main.as_ref(), &child_path).await.unwrap();
     assert_ne!(
-        materialize_history(main.as_ref()).unwrap()["stage_updated_at"],
+        materialize_history(main.as_ref()).await.unwrap()["stage_updated_at"],
         "unchanged"
     );
 
-    let predecessor = main.read_checkpoint().unwrap();
-    let mut snapshot = materialize_history(main.as_ref()).unwrap();
+    let predecessor = main.read_checkpoint().await.unwrap();
+    let mut snapshot = materialize_history(main.as_ref()).await.unwrap();
     snapshot.insert("stage_updated_at".into(), json!("completed"));
     assert_eq!(
         main.replace_checkpoint(
@@ -78,18 +83,18 @@ fn cursor_stage_changes_persist_timestamps() {
         .unwrap(),
         crate::executor::state::contracts::CheckpointWrite::Applied
     );
-    commit_completion(main.as_ref(), &[]).unwrap();
+    commit_completion(main.as_ref(), &[]).await.unwrap();
     assert_eq!(
-        materialize_history(main.as_ref()).unwrap()["stage_updated_at"],
+        materialize_history(main.as_ref()).await.unwrap()["stage_updated_at"],
         "completed"
     );
 }
 
-#[test]
-fn history_retains_completed_nested_iteration_and_repeat_enters() {
+#[tokio::test]
+async fn history_retains_completed_nested_iteration_and_repeat_enters() {
     let main: Box<dyn StateStore> = Box::new(temporary_store());
     let prior = json!({"cursor":{"name":"prior"},"outputs":[]});
-    let predecessor = main.read_checkpoint().unwrap();
+    let predecessor = main.read_checkpoint().await.unwrap();
     let mut state = Map::new();
     state.insert("progress_history".into(), json!([prior.clone()]));
     assert_eq!(
@@ -101,16 +106,24 @@ fn history_retains_completed_nested_iteration_and_repeat_enters() {
         "child_index":0,"scope":"outer~3","child":{
             "name":"inner","type":"sequence","iteration":7,
             "child_index":2,"scope":"outer~3/inner~7","done":false}});
-    commit_entry(main.as_ref(), &[], root.clone()).unwrap();
+    commit_entry(main.as_ref(), &[], root.clone())
+        .await
+        .unwrap();
     let mut updated = root["child"].clone();
     updated["iteration"] = json!(8);
     updated["scope"] = json!("outer~3/inner~8");
-    commit_entry(main.as_ref(), &["child".into()], updated.clone()).unwrap();
-    commit_entry(main.as_ref(), &["child".into()], updated).unwrap();
-    commit_completion(main.as_ref(), &["child".into()]).unwrap();
-    commit_completion(main.as_ref(), &[]).unwrap();
+    commit_entry(main.as_ref(), &["child".into()], updated.clone())
+        .await
+        .unwrap();
+    commit_entry(main.as_ref(), &["child".into()], updated)
+        .await
+        .unwrap();
+    commit_completion(main.as_ref(), &["child".into()])
+        .await
+        .unwrap();
+    commit_completion(main.as_ref(), &[]).await.unwrap();
 
-    let snapshot = materialize_history(main.as_ref()).unwrap();
+    let snapshot = materialize_history(main.as_ref()).await.unwrap();
     let history = snapshot["progress_history"].as_array().unwrap();
     assert_eq!(history.len(), 3);
     assert_eq!(history[0], prior);
@@ -142,6 +155,7 @@ async fn branch_publication_handles_primary_and_alias_collisions_and_is_idempote
             "child":{"type":"branch","done":false}
         }}),
     )
+    .await
     .unwrap();
     publish_bytes(
         main.as_ref(),
@@ -187,7 +201,7 @@ async fn branch_publication_handles_primary_and_alias_collisions_and_is_idempote
     )
     .await
     .unwrap();
-    let snapshot = materialize_history(main.as_ref()).unwrap();
+    let snapshot = materialize_history(main.as_ref()).await.unwrap();
     assert_eq!(snapshot["cursor"]["branches"]["child"]["done"], true);
     assert_eq!(snapshot[ARTIFACTS].as_array().unwrap().len(), 5);
     let history = snapshot["progress_history"].as_array().unwrap();
@@ -254,7 +268,7 @@ async fn branch_publication_handles_primary_and_alias_collisions_and_is_idempote
     publish_outputs(main.as_ref(), PublicationBatch::Branch(vec![]), &path, None)
         .await
         .unwrap();
-    assert_eq!(materialize_history(main.as_ref()).unwrap(), snapshot);
+    assert_eq!(materialize_history(main.as_ref()).await.unwrap(), snapshot);
     assert_eq!(
         ArtifactRead::content(
             &ArtifactReader::new(main.as_ref()),
@@ -276,6 +290,7 @@ async fn duplicate_rejects_entire_publication_and_preserves_cursor() {
             &[],
             json!({"name":"leaf", "type":"exec", "done":false}),
         )
+        .await
         .unwrap();
         publish_bytes(
             main.as_ref(),
@@ -298,7 +313,7 @@ async fn duplicate_rejects_entire_publication_and_preserves_cursor() {
             checkout.commit(key, &path).await.unwrap();
             outputs.push((key.clone(), checkout.localized_file(key).await.unwrap()));
         }
-        let before = materialize_history(main.as_ref()).unwrap();
+        let before = materialize_history(main.as_ref()).await.unwrap();
         let error = publish_outputs(
             main.as_ref(),
             PublicationBatch::Primitive {
@@ -318,7 +333,7 @@ async fn duplicate_rejects_entire_publication_and_preserves_cursor() {
             .contains("artifact://fresh")
             .await
             .unwrap());
-        assert_eq!(materialize_history(main.as_ref()).unwrap(), before);
+        assert_eq!(materialize_history(main.as_ref()).await.unwrap(), before);
     }
 }
 
@@ -330,6 +345,7 @@ async fn publication_ignores_permitted_but_unproduced_checkout_keys() {
         &[],
         json!({"name":"leaf", "type":"agent", "done":false}),
     )
+    .await
     .unwrap();
     let keys = vec!["artifact://produced".into(), "artifact://optional".into()];
     let mut checkout = Checkout::new(&ArtifactReader::new(main.as_ref()), &keys)
@@ -369,7 +385,7 @@ async fn publication_ignores_permitted_but_unproduced_checkout_keys() {
         .await
         .unwrap());
     assert_eq!(
-        materialize_history(main.as_ref()).unwrap()["cursor"]["done"],
+        materialize_history(main.as_ref()).await.unwrap()["cursor"]["done"],
         true
     );
 }
@@ -383,6 +399,7 @@ async fn all_outputs_and_sequence_advance_share_a_snapshot() {
         json!({"name":"repeat", "type":"sequence", "iteration":2,
         "child_index":1,"child":{"name":"leaf","type":"agent","done":false}}),
     )
+    .await
     .unwrap();
     let keys = vec!["artifact://one".into(), "artifact://two".into()];
     let mut checkout = Checkout::new(&ArtifactReader::new(main.as_ref()), &keys)
@@ -399,7 +416,7 @@ async fn all_outputs_and_sequence_advance_share_a_snapshot() {
         outputs.push((key.clone(), checkout.localized_file(key).await.unwrap()));
     }
 
-    let publishing_cursor = materialize_history(main.as_ref()).unwrap()["cursor"].clone();
+    let publishing_cursor = materialize_history(main.as_ref()).await.unwrap()["cursor"].clone();
     publish_outputs(
         main.as_ref(),
         PublicationBatch::Primitive {
@@ -411,7 +428,7 @@ async fn all_outputs_and_sequence_advance_share_a_snapshot() {
     )
     .await
     .unwrap();
-    let snapshot = materialize_history(main.as_ref()).unwrap();
+    let snapshot = materialize_history(main.as_ref()).await.unwrap();
     assert_eq!(snapshot["cursor"]["child_index"], 2);
     assert_eq!(snapshot["cursor"]["iteration"], 2);
     assert!(snapshot["cursor"].get("child").is_none());
@@ -442,7 +459,7 @@ async fn all_outputs_and_sequence_advance_share_a_snapshot() {
     )
     .await
     .unwrap();
-    let completed = materialize_history(main.as_ref()).unwrap();
+    let completed = materialize_history(main.as_ref()).await.unwrap();
     assert_eq!(completed["cursor"]["done"], true);
     assert_eq!(
         completed["progress_history"][2]["cursor"],
@@ -462,6 +479,7 @@ async fn independent_branches_complete_without_lost_updates() {
         "left":{"name":"left","type":"exec","done":false},
         "right":{"name":"right","type":"agent","done":false}}}),
         )
+        .await
         .unwrap();
         let mut tasks = Vec::new();
         for name in ["left", "right"] {
@@ -497,7 +515,7 @@ async fn independent_branches_complete_without_lost_updates() {
         for task in tasks {
             task.await.unwrap();
         }
-        let snapshot = materialize_history(main.as_ref()).unwrap();
+        let snapshot = materialize_history(main.as_ref()).await.unwrap();
         assert_eq!(snapshot["cursor"]["branches"]["left"]["done"], true);
         assert_eq!(snapshot["cursor"]["branches"]["right"]["done"], true);
         assert_eq!(

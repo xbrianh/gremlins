@@ -114,14 +114,12 @@ impl NativeJournal {
     }
 
     pub(crate) async fn load(store: Store) -> Result<Self, AccountingError> {
-        tokio::task::spawn_blocking(move || Self::snapshot(store.as_ref()))
-            .await
-            .map_err(join_error)?
+        Self::snapshot(store).await
     }
 
     /// Read checkpoint and complete log records without updating projections.
-    pub(crate) fn snapshot(store: &dyn StateStore) -> Result<Self, AccountingError> {
-        let bytes = match store.read_blob(USAGE_CHECKPOINT) {
+    pub(crate) async fn snapshot(store: Store) -> Result<Self, AccountingError> {
+        let bytes = match store.read_blob(USAGE_CHECKPOINT).await {
             Ok(bytes) => Some(bytes),
             Err(StateError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(error.into()),
@@ -137,8 +135,12 @@ impl NativeJournal {
         for record in records {
             journal.index_record(&record)?;
         }
-        journal.fold_log_sync(store, None)?;
-        Ok(journal)
+        tokio::task::spawn_blocking(move || {
+            journal.fold_log_sync(store.as_ref(), None)?;
+            Ok(journal)
+        })
+        .await
+        .map_err(join_error)?
     }
 
     fn fold_log_sync(
@@ -284,11 +286,7 @@ impl NativeJournal {
     }
 
     async fn read_checkpoint(store: &Store) -> Result<CheckpointSnapshot, AccountingError> {
-        let store = store.clone();
-        tokio::task::spawn_blocking(move || store.read_checkpoint())
-            .await
-            .map_err(join_error)?
-            .map_err(AccountingError::from)
+        store.read_checkpoint().await.map_err(AccountingError::from)
     }
 
     fn project_sync(&self, checkpoint: bool) -> Result<PreparedProjection, AccountingError> {

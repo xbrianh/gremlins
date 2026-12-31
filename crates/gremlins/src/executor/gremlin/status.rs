@@ -28,8 +28,8 @@ fn persisted_status(tree: &Map<String, Value>, finished_marker_absent: bool) -> 
 
 /// Classify recorded status using only confirmed absence on the selected backing.
 /// Marker presence suppresses PID checks; lookup failures are returned.
-fn classify(tree: &Map<String, Value>, store: &dyn StateStore) -> Result<String, StateError> {
-    let absent = str_field(tree, "status") == "running" && !super::is_finished(store)?;
+async fn classify(tree: &Map<String, Value>, store: &dyn StateStore) -> Result<String, StateError> {
+    let absent = str_field(tree, "status") == "running" && !super::is_finished(store).await?;
     Ok(persisted_status(tree, absent))
 }
 
@@ -41,14 +41,14 @@ pub struct ActiveInvocation {
     pub stage_type: String,
 }
 
-pub(super) fn active_invocations(
+pub(super) async fn active_invocations(
     tree: &Map<String, Value>,
     store: &dyn StateStore,
 ) -> Result<Vec<ActiveInvocation>, StateError> {
     // Reuse status semantics, including the marker's suppression of orphan detection.
     // Terminal writes atomically set status and remove active_invocations before
     // writing the marker, so a separate marker filter is unnecessary.
-    if classify(tree, store)? != "running" {
+    if classify(tree, store).await? != "running" {
         return Ok(Vec::new());
     }
     let Some(entries) = tree.get(ACTIVE_INVOCATIONS).and_then(Value::as_object) else {
@@ -140,7 +140,7 @@ pub(super) fn project_root(tree: &Map<String, Value>) -> PathBuf {
 }
 
 impl GremlinStatus {
-    pub(super) fn persisted(
+    pub(super) async fn persisted(
         id: &str,
         tree: &Map<String, Value>,
         store: &dyn StateStore,
@@ -153,8 +153,8 @@ impl GremlinStatus {
             store
                 .blob_uri_display(crate::executor::run_log::RUN_LOG)
                 .into(),
-            classify(tree, store)?,
-            super::stage_errors::current(store)?,
+            classify(tree, store).await?,
+            super::stage_errors::current(store).await?,
         ))
     }
 
@@ -204,7 +204,7 @@ impl GremlinStatus {
         }
     }
 
-    pub(super) fn live(
+    pub(super) async fn live(
         id: &str,
         tree: &Map<String, Value>,
         store: &dyn StateStore,
@@ -218,7 +218,7 @@ impl GremlinStatus {
                 .blob_uri_display(crate::executor::run_log::RUN_LOG)
                 .into(),
             "running".into(),
-            super::stage_errors::current(store)?,
+            super::stage_errors::current(store).await?,
         ))
     }
 
@@ -321,9 +321,9 @@ pub struct RunListingStatus {
 /// List the latest attempt of each open persisted run, oldest first.
 /// Closed and empty-object checkpoints are omitted; unreadable runs carry their errors.
 /// Only a failure to enumerate the store fails the listing. Errored runs sort last by ID.
-pub fn list_runs() -> Result<Vec<RunListing>, StateError> {
+pub async fn list_runs() -> Result<Vec<RunListing>, StateError> {
     let mut runs = Vec::new();
-    for attempt in super::discovery::catalogue()? {
+    for attempt in super::discovery::catalogue().await? {
         runs.push(match attempt.status {
             Ok(status) => RunListing::Readable(Box::new(listing_status(&attempt.id, status))),
             Err(error) => RunListing::Unreadable {

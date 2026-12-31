@@ -2,8 +2,8 @@ use serde_json::{Map, Value};
 
 use crate::executor::state::contracts::{StateError, StateStore};
 
-fn current_suffix(store: &dyn StateStore) -> Result<Option<String>, StateError> {
-    let checkpoint = store.read_checkpoint()?.decode_object()?;
+async fn current_suffix(store: &dyn StateStore) -> Result<Option<String>, StateError> {
+    let checkpoint = store.read_checkpoint().await?.decode_object()?;
     checked_suffix(&checkpoint)
 }
 
@@ -21,11 +21,11 @@ pub(super) fn checked_suffix(
     }
 }
 
-pub(super) fn observe_detail(
+pub(super) async fn observe_detail(
     checkpoint: &Map<String, Value>,
-    diagnostic: impl FnOnce(&str) -> Result<Vec<u8>, StateError>,
+    store: &dyn StateStore,
 ) -> Result<Option<String>, StateError> {
-    Ok(observe(checkpoint, diagnostic)?.and_then(|record| {
+    Ok(observe(checkpoint, store).await?.and_then(|record| {
         record
             .get("detail")
             .and_then(Value::as_str)
@@ -33,14 +33,14 @@ pub(super) fn observe_detail(
     }))
 }
 
-pub(super) fn observe(
+pub(super) async fn observe(
     checkpoint: &Map<String, Value>,
-    diagnostic: impl FnOnce(&str) -> Result<Vec<u8>, StateError>,
+    store: &dyn StateStore,
 ) -> Result<Option<Map<String, Value>>, StateError> {
     let Some(suffix) = checked_suffix(checkpoint)? else {
         return Ok(None);
     };
-    decode_record(diagnostic(&name(&suffix)))
+    decode_record(store.read_blob(&name(&suffix)).await)
 }
 
 fn decode_record(
@@ -57,23 +57,23 @@ fn decode(bytes: &[u8]) -> Result<Map<String, Value>, StateError> {
     serde_json::from_slice(bytes).map_err(StateError::from)
 }
 
-pub(in crate::executor) fn current(
+pub(in crate::executor) async fn current(
     store: &dyn StateStore,
 ) -> Result<Option<Map<String, Value>>, StateError> {
-    let Some(suffix) = current_suffix(store)? else {
+    let Some(suffix) = current_suffix(store).await? else {
         return Ok(None);
     };
-    read(store, &suffix)
+    read(store, &suffix).await
 }
 
-pub(in crate::executor) fn read(
+pub(in crate::executor) async fn read(
     store: &dyn StateStore,
     suffix: &str,
 ) -> Result<Option<Map<String, Value>>, StateError> {
-    decode_record(store.read_blob(&name(suffix)))
+    decode_record(store.read_blob(&name(suffix)).await)
 }
 
-pub(in crate::executor) fn record(
+pub(in crate::executor) async fn record(
     store: &dyn StateStore,
     class: &str,
     detail: &str,
@@ -81,7 +81,7 @@ pub(in crate::executor) fn record(
     if class.is_empty() {
         return Ok(());
     }
-    let Some(suffix) = current_suffix(store)? else {
+    let Some(suffix) = current_suffix(store).await? else {
         return Ok(());
     };
     let payload =

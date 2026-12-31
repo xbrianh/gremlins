@@ -299,7 +299,7 @@ mod tests {
         let first = gremlin.saved_chat_conversation(1).await;
         let second = gremlin.saved_chat_conversation(2).await;
 
-        let obstruction = obstruct(gremlin.id().as_str(), state::StoredObject::Checkpoint);
+        let obstruction = obstruct(gremlin.id().as_str(), state::StoredObject::Checkpoint).await;
         let error = gremlin
             .compact_chat(CompactionState::default(), "test system")
             .await
@@ -318,7 +318,8 @@ mod tests {
             .random_id()
             .build();
         let evidence =
-            crate::executor::accounting_test_support::PinnedAccounting::open(gremlin.id().as_str());
+            crate::executor::accounting_test_support::PinnedAccounting::open(gremlin.id().as_str())
+                .await;
         // A prior chat turn left the collector live.
         let collector = gremlin.ensure_accounting().unwrap();
         let corr = register_compaction_route(&mut gremlin).unwrap();
@@ -332,7 +333,7 @@ mod tests {
         usage.mark_compaction();
         drop(usage);
         collector.flush().await.unwrap();
-        let rows = evidence.rows();
+        let rows = evidence.rows().await;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["stage"], "compact");
         let records = evidence.records();

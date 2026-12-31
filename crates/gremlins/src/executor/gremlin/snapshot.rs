@@ -41,8 +41,8 @@ pub(in crate::executor) fn save(store: &dyn StateStore, bytes: &[u8]) -> Result<
     }
 }
 
-pub(crate) fn read(store: &dyn StateStore) -> Result<Vec<u8>, StateError> {
-    store.read_blob(DEFINITION)
+pub(crate) async fn read(store: &dyn StateStore) -> Result<Vec<u8>, StateError> {
+    store.read_blob(DEFINITION).await
 }
 
 /// Replace the snapshot of a child that a retried fork creates again.
@@ -55,15 +55,17 @@ pub(in crate::executor) fn recreate(
 }
 
 impl super::Gremlin {
-    pub(super) fn read_snapshot(&self) -> Result<Vec<u8>, super::RunError> {
-        read(self.state.as_ref()).map_err(|error| {
+    pub(super) async fn read_snapshot(&self) -> Result<Vec<u8>, super::RunError> {
+        read(self.state.as_ref()).await.map_err(|error| {
             super::RunError::Message(format!("failed to read definition snapshot: {error}"))
         })
     }
 }
 
-pub(super) fn load(store: &dyn StateStore) -> Result<StaticDefinition, DefinitionSnapshotError> {
-    let bytes = read(store).map_err(DefinitionSnapshotError::Read)?;
+pub(super) async fn load(
+    store: &dyn StateStore,
+) -> Result<StaticDefinition, DefinitionSnapshotError> {
+    let bytes = read(store).await.map_err(DefinitionSnapshotError::Read)?;
     StaticDefinition::from_expanded_bytes(&bytes).map_err(|error| {
         DefinitionSnapshotError::Parse(DefinitionError::Message(error.to_string()))
     })

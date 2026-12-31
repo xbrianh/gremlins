@@ -45,16 +45,15 @@ impl fmt::Debug for BlobImage {
     }
 }
 
-fn blob_image(prefix: &str, store: &dyn StateStore) -> Vec<(String, Vec<u8>)> {
-    let mut names = store.list_blobs("").expect("list attempt blobs");
+async fn blob_image(prefix: &str, store: &dyn StateStore) -> Vec<(String, Vec<u8>)> {
+    let mut names = store.list_blobs("").await.expect("list attempt blobs");
     names.sort();
-    names
-        .into_iter()
-        .map(|name| {
-            let bytes = store.read_blob(&name).expect("read attempt blob");
-            (format!("{prefix}{name}"), bytes)
-        })
-        .collect()
+    let mut image = Vec::new();
+    for name in names {
+        let bytes = store.read_blob(&name).await.expect("read attempt blob");
+        image.push((format!("{prefix}{name}"), bytes));
+    }
+    image
 }
 
 fn exec_log(stem: &str) -> String {
@@ -72,53 +71,57 @@ pub(in crate::executor) struct RejectionFixture<'a> {
 }
 
 impl RejectionFixture<'_> {
-    pub(in crate::executor) fn missing_cursor(&self) {
+    pub(in crate::executor) async fn missing_cursor(&self) {
         let mut record = self.original.clone();
         record.remove("cursor");
-        self.pin.write_checkpoint_object(&record);
+        self.pin.write_checkpoint_object(&record).await;
     }
 
-    pub(in crate::executor) fn malformed_cursor(&self) {
+    pub(in crate::executor) async fn malformed_cursor(&self) {
         let mut record = self.original.clone();
         record.insert("cursor".into(), json!({"malformed": true}));
-        self.pin.write_checkpoint_object(&record);
+        self.pin.write_checkpoint_object(&record).await;
     }
 
-    pub(in crate::executor) fn original_cursor(&self) {
-        self.pin.write_checkpoint_object(&self.original);
+    pub(in crate::executor) async fn original_cursor(&self) {
+        self.pin.write_checkpoint_object(&self.original).await;
     }
 }
 
-fn project(attempt: &Attempt) -> Map<String, Value> {
-    super::history::materialize(attempt.store.as_ref()).unwrap()
+async fn project(attempt: &Attempt) -> Map<String, Value> {
+    super::history::materialize(attempt.store.as_ref())
+        .await
+        .unwrap()
 }
 
 impl Attempt {
     /// The attempt the run currently selects.
-    pub(in crate::executor) fn select(id: &str) -> Self {
-        let key = super::discovery::fixture_attempt_key(id);
+    pub(in crate::executor) async fn select(id: &str) -> Self {
+        let key = super::discovery::fixture_attempt_key(id).await;
         let attempt = Self {
             id: id.to_owned(),
-            store: state::open_attempt(&key),
+            store: state::open_attempt(&key).await,
             key,
         };
-        let record = attempt.strict_checkpoint_object();
+        let record = attempt.strict_checkpoint_object().await;
         assert_eq!(record.get("id").and_then(Value::as_str), Some(id));
         attempt
     }
 
-    pub(in crate::executor) fn strict_checkpoint_object(&self) -> Map<String, Value> {
+    pub(in crate::executor) async fn strict_checkpoint_object(&self) -> Map<String, Value> {
         self.store
             .read_checkpoint()
+            .await
             .expect("read attempt checkpoint")
             .decode_object()
             .expect("attempt checkpoint is a JSON object")
     }
 
-    pub(in crate::executor) fn write_checkpoint_object(&self, record: &Map<String, Value>) {
+    pub(in crate::executor) async fn write_checkpoint_object(&self, record: &Map<String, Value>) {
         let snapshot = self
             .store
             .read_checkpoint()
+            .await
             .expect("read attempt checkpoint");
         let bytes = serde_json::to_vec(record).expect("encode attempt checkpoint");
         assert_eq!(
@@ -146,69 +149,76 @@ impl Attempt {
         state::copy_attempt(&self.key, child, checkpoint);
     }
 
-    pub(in crate::executor) fn assert_first_attempt(&self) {
+    pub(in crate::executor) async fn assert_first_attempt(&self) {
         assert_eq!(
             super::discovery::attempt_keys(&state::Namespace::capture(), &self.id)
+                .await
                 .expect("enumerate persisted fixture attempts")
                 .first(),
             Some(&self.key)
         );
     }
 
-    pub(in crate::executor) fn assert_removed(self) {
+    pub(in crate::executor) async fn assert_removed(self) {
         assert!(
             !super::discovery::attempt_keys(&state::Namespace::capture(), &self.id)
+                .await
                 .expect("enumerate persisted fixture attempts")
                 .contains(&self.key)
         );
     }
 
-    pub(in crate::executor) fn assert_worker_backing(&self, worker: &dyn StateStore) {
+    pub(in crate::executor) async fn assert_worker_backing(&self, worker: &dyn StateStore) {
         let probe = format!(
             "attempt-probe-{}",
             crate::core::entropy::secure_token_hex(8).unwrap()
         );
         let payload = b"claimed attempt backing\n";
         assert!(self.store.publish_blob_if_absent(&probe, payload).unwrap());
-        let read = worker.read_blob(&probe);
+        let read = worker.read_blob(&probe).await;
         self.store.delete_blob(&probe).unwrap();
         assert_eq!(read.expect("read worker backing probe"), payload);
     }
 
-    pub(in crate::executor) fn read_definition(&self) -> Vec<u8> {
+    pub(in crate::executor) async fn read_definition(&self) -> Vec<u8> {
         self.store
             .read_blob(super::snapshot::DEFINITION)
+            .await
             .expect("read definition")
     }
 
-    pub(in crate::executor) fn tree_snapshot(&self) -> BlobImage {
-        BlobImage(blob_image("", self.store.as_ref()))
+    pub(in crate::executor) async fn tree_snapshot(&self) -> BlobImage {
+        BlobImage(blob_image("", self.store.as_ref()).await)
     }
 
     /// Every attempt of the run, so a rejected request can be shown to add none.
-    pub(in crate::executor) fn root_snapshot(&self) -> BlobImage {
-        BlobImage(
-            super::discovery::attempt_keys(&state::Namespace::capture(), &self.id)
-                .expect("enumerate persisted fixture attempts")
-                .into_iter()
-                .flat_map(|key| {
-                    let store = state::open_attempt(&key);
-                    blob_image(&format!("{key}/"), store.as_ref())
-                })
-                .collect(),
-        )
+    pub(in crate::executor) async fn root_snapshot(&self) -> BlobImage {
+        let keys = super::discovery::attempt_keys(&state::Namespace::capture(), &self.id)
+            .await
+            .expect("enumerate persisted fixture attempts");
+        let mut image = Vec::new();
+        for key in keys {
+            let store = state::open_attempt(&key).await;
+            image.extend(blob_image(&format!("{key}/"), store.as_ref()).await);
+        }
+        BlobImage(image)
     }
 
-    pub(in crate::executor) fn record_bytes(&self) -> Vec<u8> {
+    pub(in crate::executor) async fn record_bytes(&self) -> Vec<u8> {
         self.store
             .read_checkpoint()
+            .await
             .expect("read state record")
             .bytes()
             .to_vec()
     }
 
-    pub(in crate::executor) fn record_snapshot(&self) -> BlobImage {
-        let snapshot = self.store.read_checkpoint().expect("read state record");
+    pub(in crate::executor) async fn record_snapshot(&self) -> BlobImage {
+        let snapshot = self
+            .store
+            .read_checkpoint()
+            .await
+            .expect("read state record");
         snapshot
             .decode_object()
             .expect("state record is a JSON object");
@@ -219,7 +229,7 @@ impl Attempt {
         self.replace_blob(CONVERSATION, bytes);
     }
 
-    pub(in crate::executor) fn assert_chat_bytes(&self, log: &[u8], conversation: &[u8]) {
+    pub(in crate::executor) async fn assert_chat_bytes(&self, log: &[u8], conversation: &[u8]) {
         assert_eq!(
             self.store
                 .as_ref()
@@ -228,7 +238,10 @@ impl Attempt {
                 .bytes,
             log
         );
-        assert_eq!(self.store.read_blob(CONVERSATION).unwrap(), conversation);
+        assert_eq!(
+            self.store.read_blob(CONVERSATION).await.unwrap(),
+            conversation
+        );
     }
 
     pub(in crate::executor) fn edit_saved_script_helper(&self) {
@@ -242,38 +255,42 @@ impl Attempt {
             .expect("publish final blob"));
     }
 
-    pub(in crate::executor) fn assert_final(&self) {
-        assert_eq!(self.store.read_blob("final").unwrap(), b"complete");
+    pub(in crate::executor) async fn assert_final(&self) {
+        assert_eq!(self.store.read_blob("final").await.unwrap(), b"complete");
     }
 
-    pub(in crate::executor) fn has_finished_marker(&self) -> bool {
+    pub(in crate::executor) async fn has_finished_marker(&self) -> bool {
         self.store
             .as_ref()
             .exists(crate::executor::gremlin::FINISHED)
+            .await
             .expect("look up finished marker")
     }
 
-    pub(in crate::executor) fn assert_closed_checkpoint(&self) {
-        self.strict_checkpoint_object();
+    pub(in crate::executor) async fn assert_closed_checkpoint(&self) {
+        self.strict_checkpoint_object().await;
         assert!(self
             .store
             .as_ref()
             .exists(crate::executor::gremlin::CLOSED)
+            .await
             .expect("look up closed marker"));
     }
 
-    pub(in crate::executor) fn exec_log_text(&self, stem: &str) -> String {
+    pub(in crate::executor) async fn exec_log_text(&self, stem: &str) -> String {
         String::from_utf8(
             self.store
                 .read_blob(&exec_log(stem))
+                .await
                 .expect("read exec log"),
         )
         .expect("exec log is UTF-8")
     }
 
-    pub(in crate::executor) fn has_exec_log(&self, name: &str) -> bool {
+    pub(in crate::executor) async fn has_exec_log(&self, name: &str) -> bool {
         self.store
             .exists(&format!("command_logs/{name}"))
+            .await
             .expect("look up exec log")
     }
 
@@ -285,35 +302,35 @@ impl Attempt {
         state::gate_command_close(&self.key, super::FINISHED)
     }
 
-    pub(in crate::executor) fn assert_terminal(&self, status: &str, exit: i64) {
-        let record = self.strict_checkpoint_object();
+    pub(in crate::executor) async fn assert_terminal(&self, status: &str, exit: i64) {
+        let record = self.strict_checkpoint_object().await;
         assert_eq!(record.get("status").and_then(Value::as_str), Some(status));
         assert_eq!(record.get("exit_code").and_then(Value::as_i64), Some(exit));
         assert!(!record.contains_key(ACTIVE_INVOCATIONS));
     }
 
-    pub(in crate::executor) fn assert_recorded_project_root(&self, expected: &str) {
-        let record = self.strict_checkpoint_object();
+    pub(in crate::executor) async fn assert_recorded_project_root(&self, expected: &str) {
+        let record = self.strict_checkpoint_object().await;
         assert_eq!(record.get("project_root"), Some(&json!(expected)));
     }
 
-    pub(in crate::executor) fn assert_recorded_running(&self) {
-        let record = self.strict_checkpoint_object();
+    pub(in crate::executor) async fn assert_recorded_running(&self) {
+        let record = self.strict_checkpoint_object().await;
         assert_eq!(record.get("status"), Some(&json!("running")));
     }
 
-    pub(in crate::executor) fn assert_recorded_log_level(&self, expected: &str) {
-        let record = self.strict_checkpoint_object();
+    pub(in crate::executor) async fn assert_recorded_log_level(&self, expected: &str) {
+        let record = self.strict_checkpoint_object().await;
         assert_eq!(record.get("log_level"), Some(&json!(expected)));
     }
 
-    pub(in crate::executor) fn assert_recorded_stopped(&self) {
-        let record = self.strict_checkpoint_object();
+    pub(in crate::executor) async fn assert_recorded_stopped(&self) {
+        let record = self.strict_checkpoint_object().await;
         assert_eq!(record.get("status"), Some(&json!("stopped")));
     }
 
-    pub(in crate::executor) fn assert_nonempty_materialized_history(&self) {
-        let tree = project(self);
+    pub(in crate::executor) async fn assert_nonempty_materialized_history(&self) {
+        let tree = project(self).await;
         let history = tree
             .get("progress_history")
             .and_then(Value::as_array)
@@ -324,21 +341,28 @@ impl Attempt {
         );
     }
 
-    pub(in crate::executor) fn bind_rejected_log_level_assertion(&self) -> impl Fn() + '_ {
-        let baseline = project(self);
-        move || assert_eq!(project(self), baseline)
+    pub(in crate::executor) async fn bind_rejected_log_level_assertion<'a>(
+        &'a self,
+    ) -> impl Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> + 'a
+    {
+        let baseline = project(self).await;
+        move || {
+            let baseline = baseline.clone();
+            Box::pin(async move { assert_eq!(project(self).await, baseline) })
+        }
     }
 
-    pub(in crate::executor) fn recorded_root_branch_child_id(&self) -> String {
-        Value::Object(self.strict_checkpoint_object())
+    pub(in crate::executor) async fn recorded_root_branch_child_id(&self) -> String {
+        Value::Object(self.strict_checkpoint_object().await)
             .pointer("/cursor/branches/branch/cursor_run_id")
             .and_then(Value::as_str)
             .expect("recorded root branch child ID is a string")
             .to_owned()
     }
 
-    pub(in crate::executor) fn recorded_branch_child_id(&self) -> String {
+    pub(in crate::executor) async fn recorded_branch_child_id(&self) -> String {
         self.strict_checkpoint_object()
+            .await
             .get("cursor")
             .and_then(|cursor| cursor.pointer("/child/branches/branch/cursor_run_id"))
             .and_then(Value::as_str)
@@ -346,14 +370,14 @@ impl Attempt {
             .to_owned()
     }
 
-    pub(in crate::executor) fn set_stopped(&self) {
-        let mut record = self.strict_checkpoint_object();
+    pub(in crate::executor) async fn set_stopped(&self) {
+        let mut record = self.strict_checkpoint_object().await;
         record.insert("status".into(), json!("stopped"));
-        self.write_checkpoint_object(&record);
+        self.write_checkpoint_object(&record).await;
     }
 
-    pub(in crate::executor) fn arrange_branch_resume_ready(&self) {
-        let record = self.strict_checkpoint_object();
+    pub(in crate::executor) async fn arrange_branch_resume_ready(&self) {
+        let record = self.strict_checkpoint_object().await;
         let workspace = record
             .get("workdir")
             .and_then(Value::as_str)
@@ -362,19 +386,19 @@ impl Attempt {
         fs::create_dir_all(workspace).expect("recreate branch workspace");
         fs::write(Path::new(workspace).join("resume-ready"), "ready")
             .expect("write branch resume prerequisite");
-        self.set_stopped();
+        self.set_stopped().await;
     }
 
-    pub(in crate::executor) fn rejection_fixture(&self) -> RejectionFixture<'_> {
+    pub(in crate::executor) async fn rejection_fixture(&self) -> RejectionFixture<'_> {
         RejectionFixture {
             pin: self,
-            original: self.strict_checkpoint_object(),
+            original: self.strict_checkpoint_object().await,
         }
     }
 }
 
 impl Gremlin {
-    pub(in crate::executor) fn assert_attempt(&self, attempt: &Attempt) {
-        attempt.assert_worker_backing(self.state.as_ref());
+    pub(in crate::executor) async fn assert_attempt(&self, attempt: &Attempt) {
+        attempt.assert_worker_backing(self.state.as_ref()).await;
     }
 }

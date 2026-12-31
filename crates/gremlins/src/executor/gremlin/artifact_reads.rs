@@ -43,7 +43,7 @@ impl<'a> ArtifactReader<'a> {
 
     pub(in crate::executor) async fn keys(&self) -> Result<Vec<String>, StateError> {
         Ok(
-            listed_keys(&self.store.read_checkpoint()?.decode_object()?)?
+            listed_keys(&self.store.read_checkpoint().await?.decode_object()?)?
                 .into_iter()
                 .collect(),
         )

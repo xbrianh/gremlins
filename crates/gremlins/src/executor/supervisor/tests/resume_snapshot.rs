@@ -24,7 +24,7 @@ const SOURCE: &str = r#"{
   ]
 }"#;
 
-fn seed(sandbox: &Sandbox) -> ResumeFixture {
+async fn seed(sandbox: &Sandbox) -> ResumeFixture {
     let project = sandbox.join("project");
     fs::create_dir_all(project.join(".gremlins")).unwrap();
     let source = project.join(".gremlins/demo.json");
@@ -40,26 +40,28 @@ fn seed(sandbox: &Sandbox) -> ResumeFixture {
             "id": ID, "kind": "demo", "project_root": project,
             "definition_path": source, "workdir": "", "status": "stopped",
             "stage": "run", "attempt": "original",
-            "cursor": super::resume_context::initial_cursor(&dir, "run"),
+            "cursor": super::resume_context::initial_cursor(&dir, "run").await,
             "progress_history_complete": true,
             "stage_inputs": {}, "metadata": { "acceptance": "keep" }
         })
         .as_object()
         .unwrap(),
     )
+    .await
     .unwrap();
     crate::executor::gremlin::Gremlin::commit_fixture_entry(
         ID,
-        super::resume_context::initial_cursor(&dir, "run"),
+        super::resume_context::initial_cursor(&dir, "run").await,
     )
+    .await
     .unwrap();
     dir.write_finished(b"original").unwrap();
     dir
 }
 
-fn seeded_attempt() -> (Sandbox, ResumeFixture) {
+async fn seeded_attempt() -> (Sandbox, ResumeFixture) {
     let sandbox = Sandbox::new();
-    let dir = seed(&sandbox);
+    let dir = seed(&sandbox).await;
     (sandbox, dir)
 }
 
@@ -79,15 +81,15 @@ struct AttemptBytes {
 }
 
 impl AttemptBytes {
-    fn read(dir: &ResumeFixture) -> Self {
+    async fn read(dir: &ResumeFixture) -> Self {
         Self {
-            state: dir.read_checkpoint(),
-            definition: dir.read_definition().unwrap(),
+            state: dir.read_checkpoint().await,
+            definition: dir.read_definition().await.unwrap(),
         }
     }
-    fn assert_unchanged(&self, dir: &ResumeFixture) {
-        assert_eq!(dir.read_checkpoint(), self.state);
-        assert_eq!(dir.read_definition().unwrap(), self.definition);
+    async fn assert_unchanged(&self, dir: &ResumeFixture) {
+        assert_eq!(dir.read_checkpoint().await, self.state);
+        assert_eq!(dir.read_definition().await.unwrap(), self.definition);
     }
 }
 
@@ -113,13 +115,13 @@ fn write_json(path: impl AsRef<Path>, value: &impl serde::Serialize) {
     fs::write(path, serde_json::to_vec(value).unwrap()).unwrap();
 }
 
-fn definition(dir: &ResumeFixture) -> Value {
-    serde_json::from_slice(&dir.read_definition().unwrap()).unwrap()
+async fn definition(dir: &ResumeFixture) -> Value {
+    serde_json::from_slice(&dir.read_definition().await.unwrap()).unwrap()
 }
 
 #[tokio::test]
 async fn handle_resume_waits_for_id_lock() {
-    let (_sandbox, _dir) = seeded_attempt();
+    let (_sandbox, _dir) = seeded_attempt().await;
     let (registry, _shutdown) = test_registry().await;
     let request = json!({"id": ID});
     let lock = registry.acquire_id_lock(ID).await;
@@ -135,31 +137,31 @@ async fn handle_resume_waits_for_id_lock() {
 
 #[tokio::test]
 async fn stage_resume_validates_the_snapshot() {
-    let (_sandbox, dir) = seeded_attempt();
-    let mut snapshot = definition(&dir);
+    let (_sandbox, dir) = seeded_attempt().await;
+    let mut snapshot = definition(&dir).await;
     snapshot.as_object_mut().unwrap().remove("default_model");
     dir.write_definition(&serde_json::to_vec(&snapshot).unwrap())
         .unwrap();
-    let before = AttemptBytes::read(&dir);
-    let attempts = dir.attempts();
+    let before = AttemptBytes::read(&dir).await;
+    let attempts = dir.attempts().await;
     let (registry, _shutdown) = test_registry().await;
     rejected_response(&registry, &json!({"id": ID, "stage": "run"})).await;
-    before.assert_unchanged(&dir);
-    assert_eq!(dir.attempts(), attempts);
-    assert_eq!(dir.read_finished().unwrap(), b"original");
+    before.assert_unchanged(&dir).await;
+    assert_eq!(dir.attempts().await, attempts);
+    assert_eq!(dir.read_finished().await.unwrap(), b"original");
 }
 
 #[tokio::test]
 async fn resume_corrupt_bail_record_does_not_publish_or_dispatch() {
-    let (_sandbox, dir) = seeded_attempt();
-    let before: Value = serde_json::from_slice(&dir.read_checkpoint()).unwrap();
+    let (_sandbox, dir) = seeded_attempt().await;
+    let before: Value = serde_json::from_slice(&dir.read_checkpoint().await).unwrap();
     let attempt = before["attempt"].as_str().unwrap();
     dir.write_diagnostic(attempt, b"corrupt").unwrap();
     let (registry, _shutdown) = test_registry().await;
     let response = rejected_response(&registry, &json!({"id": ID})).await;
     assert!(response.to_string().contains("failed to read bail record"));
     assert_eq!(
-        serde_json::from_slice::<Value>(&dir.read_checkpoint()).unwrap(),
+        serde_json::from_slice::<Value>(&dir.read_checkpoint().await).unwrap(),
         before
     );
 }
@@ -221,10 +223,10 @@ async fn resume_parallel_branch_preserves_actual_inherited_artifact_inputs() {
     let sandbox = Sandbox::new();
     let (registry, child_id) = launched_inherited_branch(&sandbox).await;
     let lock = registry.lock_inactive(&child_id).await.unwrap();
-    let mut child = Gremlin::open(&child_id).unwrap();
-    let original = Attempt::select(&child_id);
-    child.assert_attempt(&original);
-    let snapshot: Value = serde_json::from_slice(&original.read_definition()).unwrap();
+    let mut child = Gremlin::open(&child_id).await.unwrap();
+    let original = Attempt::select(&child_id).await;
+    child.assert_attempt(&original).await;
+    let snapshot: Value = serde_json::from_slice(&original.read_definition().await).unwrap();
     assert_eq!(snapshot["stages"].as_array().unwrap().len(), 1);
     assert_eq!(snapshot["stages"][0]["name"], "branch");
     let inputs = snapshot["inherited_artifact_inputs"]
@@ -242,14 +244,14 @@ async fn resume_parallel_branch_preserves_actual_inherited_artifact_inputs() {
     drop(child);
     drop(lock);
 
-    original.arrange_branch_resume_ready();
+    original.arrange_branch_resume_ready().await;
     resume_with(&registry, json!({"id": child_id})).await;
     let _lock = registry.lock_inactive(&child_id).await.unwrap();
-    let reopened = Gremlin::open(&child_id).unwrap();
-    let selected = Attempt::select(&child_id);
+    let reopened = Gremlin::open(&child_id).await.unwrap();
+    let selected = Attempt::select(&child_id).await;
     assert_eq!(selected, original);
-    reopened.assert_attempt(&selected);
-    assert_eq!(reopened.status_view().unwrap().status, "done");
+    reopened.assert_attempt(&selected).await;
+    assert_eq!(reopened.status_view().await.unwrap().status, "done");
     reopened
         .assert_artifact_text("artifact://diff.txt", "prior diff")
         .await;
@@ -257,31 +259,37 @@ async fn resume_parallel_branch_preserves_actual_inherited_artifact_inputs() {
 
 #[tokio::test]
 async fn ordinary_resume_cannot_certify_incomplete_publication_history_for_rewind() {
-    let (_sandbox, dir) = seeded_attempt();
-    let mut recorded: Value = serde_json::from_slice(&dir.read_checkpoint()).unwrap();
+    let (_sandbox, dir) = seeded_attempt().await;
+    let mut recorded: Value = serde_json::from_slice(&dir.read_checkpoint().await).unwrap();
     recorded
         .as_object_mut()
         .unwrap()
         .remove("progress_history_complete");
     dir.overwrite_checkpoint(&serde_json::to_vec(&recorded).unwrap())
+        .await
         .unwrap();
 
     let (registry, _shutdown) = test_registry().await;
     resume_with(&registry, json!({"id": ID})).await;
-    assert_eq!(dir.attempts().len(), 1);
-    assert!(serde_json::from_slice::<Value>(&dir.read_checkpoint())
-        .unwrap()
-        .get("progress_history_complete")
-        .is_none());
-    Attempt::select(ID).assert_nonempty_materialized_history();
+    assert_eq!(dir.attempts().await.len(), 1);
+    assert!(
+        serde_json::from_slice::<Value>(&dir.read_checkpoint().await)
+            .unwrap()
+            .get("progress_history_complete")
+            .is_none()
+    );
+    Attempt::select(ID)
+        .await
+        .assert_nonempty_materialized_history()
+        .await;
 
-    let before = AttemptBytes::read(&dir);
-    let attempts = dir.attempts();
+    let before = AttemptBytes::read(&dir).await;
+    let attempts = dir.attempts().await;
     let response = rejected_response(&registry, &json!({"id": ID, "stage": "run"})).await;
     assert!(response["message"]
         .as_str()
         .unwrap()
         .contains("publication provenance"));
-    before.assert_unchanged(&dir);
-    assert_eq!(dir.attempts(), attempts);
+    before.assert_unchanged(&dir).await;
+    assert_eq!(dir.attempts().await, attempts);
 }

@@ -403,6 +403,7 @@ async fn run_producer(
         },
         Arc::new(crate::config::Config::default()),
     )
+    .await
     .unwrap();
     // A same-named file outside the producer's artifact checkout must not satisfy Done.
     let expected_cwd = gremlin.cwd().to_path_buf();
@@ -506,7 +507,7 @@ fn reload(definition: &crate::definition::StaticDefinition) -> crate::definition
     StaticDefinition::from_expanded_bytes(&definition.serialize().unwrap()).unwrap()
 }
 
-fn init_gremlin(
+async fn init_gremlin(
     fx: &crate::test_support::GitSandbox,
     id: &str,
     definition: &crate::definition::StaticDefinition,
@@ -524,6 +525,7 @@ fn init_gremlin(
         },
         Arc::new(crate::config::Config::default()),
     )
+    .await
     .unwrap();
     // A same-named file outside the producer's artifact checkout must not satisfy Done.
     fs::write(gremlin.cwd().join("report.txt"), "decoy").unwrap();
@@ -585,7 +587,7 @@ async fn no_outputs_and_no_command_complete_without_executables() {
             .build()
             .unwrap(),
     );
-    let gremlin = init_gremlin(&fx, "gr-bare", &definition);
+    let gremlin = init_gremlin(&fx, "gr-bare", &definition).await;
     let http = SequencedHttpClient::new([proposed_done("finished", 1)]);
     let (result, completions) = drive(gremlin, model, DynHttpClient::new(http.clone())).await;
     assert_eq!(result, Ok(0));

@@ -44,9 +44,9 @@ pub(super) async fn launch(registry: &TestRegistry, path: &Path, model: Option<&
     id
 }
 
-pub(super) fn initial_cursor(fixture: &ResumeFixture, name: &str) -> Value {
+pub(super) async fn initial_cursor(fixture: &ResumeFixture, name: &str) -> Value {
     let definition = crate::definition::StaticDefinition::from_expanded_bytes(
-        &fixture.read_definition().unwrap(),
+        &fixture.read_definition().await.unwrap(),
     )
     .unwrap();
     let stage = definition
@@ -101,7 +101,7 @@ async fn resume_reloads_project_settings_but_keeps_launch_models() {
         let user_config = crate::config::global_config().unwrap();
         assert_eq!(user_config.default_model(), Some("openai/true"));
         assert_eq!(user_config.stage_models(None).lookup("run"), None);
-        let pin = Attempt::select(&id);
+        let pin = Attempt::select(&id).await;
         runs.push((id, pin, overlay));
     }
     assert_eq!(scripts[0].requests().len(), 1);
@@ -116,13 +116,13 @@ async fn resume_reloads_project_settings_but_keeps_launch_models() {
     assert_eq!(response["type"], "ok", "{response}");
     drained(&registry, id).await;
     assert_eq!(scripts[0].requests().len(), 2);
-    let current_pin = Attempt::select(id);
+    let current_pin = Attempt::select(id).await;
     fs::write(overlay.join("settings.yaml"), "paths: {}\n").unwrap();
-    let launch_before = launch_pin.record_snapshot();
-    let current_before = current_pin.record_snapshot();
+    let launch_before = launch_pin.record_snapshot().await;
+    let current_before = current_pin.record_snapshot().await;
     let response = handle_resume(&json!({"id": id, "stage": "run"}), &registry).await;
     assert_eq!(response["type"], "error", "{response}");
-    assert_eq!(Attempt::select(id), current_pin);
-    assert_eq!(launch_pin.record_snapshot(), launch_before);
-    assert_eq!(current_pin.record_snapshot(), current_before);
+    assert_eq!(Attempt::select(id).await, current_pin);
+    assert_eq!(launch_pin.record_snapshot().await, launch_before);
+    assert_eq!(current_pin.record_snapshot().await, current_before);
 }

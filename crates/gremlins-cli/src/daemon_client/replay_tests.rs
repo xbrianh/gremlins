@@ -407,8 +407,10 @@ scenario!(ack_gates_snapshot_and_burst, async {
         events,
         false,
     ));
-    pending(run.as_mut()).await;
-    let (wire, _) = f.accept().await;
+    let (wire, _) = tokio::select! {
+        wire = f.accept() => wire,
+        _ = run.as_mut() => panic!("replay completed before opening its subscription"),
+    };
     pending(run.as_mut()).await;
     f.append(&[line(10)]); // Snapshot must wait for ack capacity.
     send(&wire, &lines(1..=10)).await;
@@ -468,8 +470,10 @@ scenario!(
             reads,
             replay,
         ));
-        pending(run.as_mut()).await;
-        let (wire, _) = f.accept().await;
+        let (wire, _) = tokio::select! {
+            wire = f.accept() => wire,
+            _ = run.as_mut() => panic!("replay completed before opening its subscription"),
+        };
         pending(run.as_mut()).await;
         // Queue the boundary while acknowledgement backpressure prevents disk work.
         send(&wire, &[line(121)]).await;

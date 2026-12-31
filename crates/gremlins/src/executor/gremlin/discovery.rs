@@ -30,17 +30,16 @@ impl ChatPrefetchReader {
     }
 
     /// Read the latest exact recorded identity, then observe its facts afresh.
-    pub fn summary(&self, id: &str) -> Result<Option<ChatAttemptSummary>, StateError> {
+    pub async fn summary(&self, id: &str) -> Result<Option<ChatAttemptSummary>, StateError> {
         super::check_gremlin_id(id)?;
-        let Some((_, store)) = scan(&self.namespace, id, Err)? else {
+        let Some((_, store)) = scan(&self.namespace, id, Err).await? else {
             return Ok(None);
         };
-        let value = decode_object(store.read_checkpoint()?.bytes())?;
+        let value = decode_object(store.read_checkpoint().await?.bytes())?;
         if !identifies(&value, id) {
             return Ok(None);
         }
-        let bail_detail =
-            super::stage_errors::observe_detail(&value, |name| store.read_blob(name))?;
+        let bail_detail = super::stage_errors::observe_detail(&value, store.as_ref()).await?;
         let string = |key| value.get(key).and_then(Value::as_str).map(str::to_owned);
         Ok(Some(ChatAttemptSummary {
             status: string("status"),
@@ -87,23 +86,27 @@ fn attempt_base(key: &str) -> Option<&str> {
     split_attempt(key).map(|(base, _)| base)
 }
 
-pub(super) fn attempt_keys(
+pub(super) async fn attempt_keys(
     namespace: &state::Namespace,
     id: &str,
 ) -> Result<Vec<String>, StateError> {
     super::check_gremlin_id(id)?;
     Ok(namespace
-        .list(&format!("{id}-"))?
+        .list(&format!("{id}-"))
+        .await?
         .into_iter()
         .filter(|key| attempt_base(key) == Some(id))
         .collect())
 }
 
-fn select(namespace: &state::Namespace, id: &str) -> Result<Option<(String, Store)>, StateError> {
-    scan(namespace, id, Err)
+async fn select(
+    namespace: &state::Namespace,
+    id: &str,
+) -> Result<Option<(String, Store)>, StateError> {
+    scan(namespace, id, Err).await
 }
 
-fn select_for_purge(
+async fn select_for_purge(
     namespace: &state::Namespace,
     id: &str,
 ) -> Result<Option<(String, Store)>, StateError> {
@@ -111,24 +114,26 @@ fn select_for_purge(
     let selected = scan(namespace, id, |error| {
         first_error.get_or_insert(error);
         Ok(())
-    })?;
+    })
+    .await?;
     match selected {
         Some(selected) => Ok(Some(selected)),
         None => first_error.map_or(Ok(None), Err),
     }
 }
 
-fn scan(
+async fn scan(
     namespace: &state::Namespace,
     id: &str,
     mut checkpoint_error: impl FnMut(StateError) -> Result<(), StateError>,
 ) -> Result<Option<(String, Store)>, StateError> {
-    let mut keys = attempt_keys(namespace, id)?;
+    let mut keys = attempt_keys(namespace, id).await?;
     keys.sort_unstable_by(|left, right| right.cmp(left));
     for key in keys {
-        let store = namespace.open(&key)?;
+        let store = namespace.open(&key).await?;
         let checkpoint = store
             .read_checkpoint()
+            .await
             .and_then(|snapshot| decode_object(snapshot.bytes()).map_err(StateError::from));
         let checkpoint = match checkpoint {
             Ok(checkpoint) => checkpoint,
@@ -202,81 +207,89 @@ pub(super) fn next_key(key: &str) -> Result<String, String> {
     Ok(format!("{base}-{next:04}"))
 }
 
-pub(super) fn occupied_ids(prefix: &str) -> std::io::Result<HashSet<String>> {
+pub(super) async fn occupied_ids(prefix: &str) -> std::io::Result<HashSet<String>> {
     Ok(state::Namespace::capture()
-        .occupied_keys(prefix)?
+        .occupied_keys(prefix)
+        .await?
         .into_iter()
         .filter_map(|key| attempt_base(&key).map(str::to_owned))
         .collect())
 }
 
-pub(super) fn remove_exact(
+pub(super) async fn remove_exact(
     namespace: &state::Namespace,
     key: &str,
     id: &super::GremlinId,
     proposed: Option<&Map<String, Value>>,
 ) {
-    let result = (|| -> Result<(), String> {
-        let snapshot = namespace
-            .open(key)
-            .and_then(|store| store.read_checkpoint())
-            .map_err(|e| e.to_string())?;
+    let result = async {
+        let store = namespace.open(key).await.map_err(|e| e.to_string())?;
+        let snapshot = store.read_checkpoint().await.map_err(|e| e.to_string())?;
         let checkpoint = confirmed_checkpoint(id, &snapshot)?;
         if proposed.is_some_and(|proposed| proposed != &checkpoint) {
             return Ok(());
         }
         namespace.delete(key).map_err(|e| e.to_string())
-    })();
+    }
+    .await;
     if let Err(error) = result {
         log::warn!("gremlin {id}: retained namespace {key:?}: {error}");
     }
 }
 
-pub(super) fn purge(namespace: &state::Namespace, id: &super::GremlinId) {
-    match attempt_keys(namespace, id.as_str()) {
+pub(super) async fn purge(namespace: &state::Namespace, id: &super::GremlinId) {
+    match attempt_keys(namespace, id.as_str()).await {
         Ok(keys) => {
             for key in keys {
-                remove_exact(namespace, &key, id, None);
+                remove_exact(namespace, &key, id, None).await;
             }
         }
         Err(error) => log::warn!("gremlin {id}: could not list purge namespace: {error}"),
     }
 }
 
-pub(super) fn required_location(id: &str) -> Result<(Store, (state::Namespace, String)), RunError> {
+pub(super) async fn required_location(
+    id: &str,
+) -> Result<(Store, (state::Namespace, String)), RunError> {
     let namespace = state::Namespace::capture();
-    required_in(&namespace, id).map(|(store, key)| (store, (namespace, key)))
+    required_in(&namespace, id)
+        .await
+        .map(|(store, key)| (store, (namespace, key)))
 }
 
-pub(super) fn required_in(
+pub(super) async fn required_in(
     namespace: &state::Namespace,
     id: &str,
 ) -> Result<(Store, String), RunError> {
     super::check_gremlin_id(id)?;
-    select(namespace, id)?
+    select(namespace, id)
+        .await?
         .map(|(key, store)| (store, key))
         .ok_or_else(|| RunError::NotFound(id.to_owned()))
 }
 
-pub(super) fn confirmed_store(
+pub(super) async fn confirmed_store(
     id: &super::GremlinId,
 ) -> Result<ConfirmedStore, crate::executor::RunError> {
     let namespace = state::Namespace::capture();
-    let (key, store) = select_for_purge(&namespace, id.as_str())?
+    let (key, store) = select_for_purge(&namespace, id.as_str())
+        .await?
         .ok_or_else(|| RunError::NotFound(id.to_string()))?;
     let location = (namespace, key);
-    let checkpoint = confirmed_checkpoint(id, &store.read_checkpoint()?)
+    let checkpoint = confirmed_checkpoint(id, &store.read_checkpoint().await?)
         .map_err(crate::executor::RunError::Message)?;
     Ok((store, location, checkpoint))
 }
 
-pub(super) fn required(id: &str) -> Result<Store, RunError> {
-    required_location(id).map(|(store, _)| store)
+pub(super) async fn required(id: &str) -> Result<Store, RunError> {
+    required_location(id).await.map(|(store, _)| store)
 }
 
-pub(super) fn optional(id: &str) -> Result<Option<Store>, StateError> {
+pub(super) async fn optional(id: &str) -> Result<Option<Store>, StateError> {
     super::check_gremlin_id(id)?;
-    select(&state::Namespace::capture(), id).map(|selected| selected.map(|(_, store)| store))
+    select(&state::Namespace::capture(), id)
+        .await
+        .map(|selected| selected.map(|(_, store)| store))
 }
 
 pub(super) struct CatalogueEntry {
@@ -293,17 +306,21 @@ pub(super) struct CatalogueStatus {
     pub(super) bail_info: Option<Map<String, Value>>,
 }
 
-pub(super) fn catalogue() -> Result<Vec<CatalogueEntry>, StateError> {
+pub(super) async fn catalogue() -> Result<Vec<CatalogueEntry>, StateError> {
     let namespace = state::Namespace::capture();
-    let keys = namespace.list("")?;
+    let keys = namespace.list("").await?;
     let mut latest = HashMap::new();
     for key in keys {
-        let checkpoint = namespace.open(&key).map(|store| {
-            let snapshot = store
-                .read_checkpoint()
-                .and_then(|snapshot| decode_object(snapshot.bytes()).map_err(StateError::from));
-            (snapshot, store)
-        });
+        let checkpoint = match namespace.open(&key).await {
+            Ok(store) => {
+                let snapshot = store
+                    .read_checkpoint()
+                    .await
+                    .and_then(|snapshot| decode_object(snapshot.bytes()).map_err(StateError::from));
+                Ok((snapshot, store))
+            }
+            Err(error) => Err(error),
+        };
         let id = match &checkpoint {
             Ok((Ok(raw), _)) => raw.get("id"),
             _ => None,
@@ -317,39 +334,40 @@ pub(super) fn catalogue() -> Result<Vec<CatalogueEntry>, StateError> {
             latest.insert(id, (key, checkpoint));
         }
     }
-    Ok(latest
-        .into_iter()
-        .filter_map(|(id, (_, checkpoint))| {
-            let status =
-                checkpoint.and_then(|(snapshot, store)| catalogue_status(snapshot, store.as_ref()));
-            match status {
-                Ok(None) => None,
-                Ok(Some(status)) => Some(CatalogueEntry {
-                    id,
-                    status: Ok(status),
-                }),
-                Err(error) => Some(CatalogueEntry {
-                    id,
-                    status: Err(error),
-                }),
-            }
-        })
-        .collect())
+    let mut entries = Vec::new();
+    for (id, (_, checkpoint)) in latest {
+        let status = match checkpoint {
+            Ok((snapshot, store)) => catalogue_status(snapshot, store.as_ref()).await,
+            Err(error) => Err(error),
+        };
+        match status {
+            Ok(None) => {}
+            Ok(Some(status)) => entries.push(CatalogueEntry {
+                id,
+                status: Ok(status),
+            }),
+            Err(error) => entries.push(CatalogueEntry {
+                id,
+                status: Err(error),
+            }),
+        }
+    }
+    Ok(entries)
 }
 
-fn catalogue_status(
+async fn catalogue_status(
     snapshot: Result<Map<String, Value>, StateError>,
     store: &dyn StateStore,
 ) -> Result<Option<CatalogueStatus>, StateError> {
-    if store.exists(super::CLOSED)? {
+    if store.exists(super::CLOSED).await? {
         return Ok(None);
     }
     let snapshot = snapshot?;
     if snapshot.is_empty() {
         return Ok(None);
     }
-    let finished_marker_absent = !store.exists(super::FINISHED)?;
-    let bail_info = super::stage_errors::observe(&snapshot, |name| store.read_blob(name))?;
+    let finished_marker_absent = !store.exists(super::FINISHED).await?;
+    let bail_info = super::stage_errors::observe(&snapshot, store).await?;
     Ok(Some(CatalogueStatus {
         snapshot,
         display_state_dir: store.state_uri_display(),
@@ -361,9 +379,10 @@ fn catalogue_status(
 }
 
 #[cfg(test)]
-pub(super) fn fixture_attempt_key(id: &str) -> String {
+pub(super) async fn fixture_attempt_key(id: &str) -> String {
     super::check_gremlin_id(id).expect("valid fixture ID");
     select(&state::Namespace::capture(), id)
+        .await
         .expect("enumerate persisted fixture attempts")
         .expect("select persisted fixture attempt")
         .0

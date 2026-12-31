@@ -17,12 +17,12 @@ pub(super) enum Change<T> {
 
 /// Apply `edit` to the current checkpoint and publish the result conditionally.
 /// A version conflict rereads and applies `edit` again; every other error returns.
-pub(super) fn edit_checkpoint<T, E: From<StateError>>(
+pub(super) async fn edit_checkpoint<T, E: From<StateError>>(
     store: &(impl StateStore + ?Sized),
     mut edit: impl FnMut(&mut Map<String, Value>) -> Result<Change<T>, E>,
 ) -> Result<T, E> {
     loop {
-        let snapshot = store.read_checkpoint()?;
+        let snapshot = store.read_checkpoint().await?;
         let mut tree = snapshot.decode_object()?;
         let (value, append) = match edit(&mut tree)? {
             Change::Keep(value) => return Ok(value),
@@ -47,15 +47,15 @@ mod tests {
     use super::*;
     use crate::executor::test_harness::GremlinBuilder;
 
-    #[test]
-    fn a_conflict_reapplies_the_edit_to_the_current_checkpoint() {
+    #[tokio::test]
+    async fn a_conflict_reapplies_the_edit_to_the_current_checkpoint() {
         let (_sandbox, worker) = GremlinBuilder::new([]).build();
         let store = worker.state.as_ref();
+        let snapshot = store.read_checkpoint().await.unwrap();
         let mut calls = 0;
         edit_checkpoint(store, |tree| {
             calls += 1;
             if calls == 1 {
-                let snapshot = store.read_checkpoint()?;
                 let mut sibling = snapshot.decode_object()?;
                 sibling.insert("sibling".into(), true.into());
                 let bytes = serde_json::to_vec(&sibling)?;
@@ -64,8 +64,14 @@ mod tests {
             tree.insert("edited".into(), calls.into());
             Ok::<_, StateError>(Change::Write(()))
         })
+        .await
         .unwrap();
-        let saved = store.read_checkpoint().unwrap().decode_object().unwrap();
+        let saved = store
+            .read_checkpoint()
+            .await
+            .unwrap()
+            .decode_object()
+            .unwrap();
         assert_eq!(
             (saved["sibling"].clone(), saved["edited"].clone()),
             (true.into(), 2.into())

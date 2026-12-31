@@ -13,11 +13,11 @@ use crate::executor::RunError;
 
 impl Gremlin {
     /// Compute the complete child model scope before fork commands can run.
-    pub(in crate::executor) fn parallel_child_scope(
+    pub(in crate::executor) async fn parallel_child_scope(
         &self,
         usage_scope: &str,
     ) -> Result<String, RunError> {
-        let checkpoint = super::strict_checkpoint(self.state.as_ref())?;
+        let checkpoint = super::strict_checkpoint(self.state.as_ref()).await?;
         let prefix = super::scalar_string(checkpoint.get("model_stage_prefix"));
         Ok(crate::executor::stage_boundary::stage_key(
             &prefix,
@@ -57,7 +57,7 @@ impl Gremlin {
     }
 
     /// Admit a fresh, unregistered child on its retained backing.
-    pub(in crate::executor) fn admit_fresh_child(
+    pub(in crate::executor) async fn admit_fresh_child(
         &mut self,
         model_stage_prefix: &str,
         seed: Option<&RewindSeed>,
@@ -70,6 +70,7 @@ impl Gremlin {
             );
             Ok::<_, RunError>(Change::Write(()))
         })
+        .await
     }
 
     /// Construct child `child_id`: copy artifacts, create a workspace, and seed
@@ -128,7 +129,8 @@ impl Gremlin {
                     &destination_key,
                     &child_workdir,
                     failure.backing,
-                );
+                )
+                .await;
                 return Err(failure.error);
             }
         };
@@ -167,12 +169,13 @@ impl Gremlin {
             native_definition: None,
             accounting: Default::default(),
             run_log: None,
+            invocation_cleanup: Default::default(),
             resume_cursor: None,
         };
         Ok(child)
     }
 
-    fn cleanup_failed_fork(
+    async fn cleanup_failed_fork(
         &self,
         id: &GremlinId,
         destination_key: &str,
@@ -181,7 +184,7 @@ impl Gremlin {
     ) {
         workdir.remove_workspace();
         if let (Some((namespace, _)), Some(proposed)) = (&self.location, backing) {
-            super::discovery::remove_exact(namespace, destination_key, id, Some(&proposed));
+            super::discovery::remove_exact(namespace, destination_key, id, Some(&proposed)).await;
         }
     }
 
@@ -247,6 +250,7 @@ impl Gremlin {
         let parent = self
             .state
             .read_checkpoint()
+            .await
             .and_then(|snapshot| snapshot.decode_object())
             .map_err(|error| {
                 RunError::Message(format!("failed to read parent state for fork: {error}"))
@@ -327,7 +331,7 @@ impl Gremlin {
         )
         .await
         .map_err(|error| RunError::Message(error.to_string()))?;
-        let existing = match forked_store.read_checkpoint() {
+        let existing = match forked_store.read_checkpoint().await {
             Ok(snapshot) => Some(snapshot),
             Err(super::StateError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
                 None

@@ -139,7 +139,7 @@ async fn real_driver_race(panic: bool) {
         Arc::new(crate::config::Config::default()),
     )
     .unwrap();
-    let view = GremlinView::from(&id).unwrap();
+    let view = GremlinView::from(&id).await.unwrap();
     let (_subscriber, mut events) = subscribe_run(&id);
     let handle = within(
         10,
@@ -175,7 +175,7 @@ async fn real_driver_race(panic: bool) {
         .await
         .unwrap();
     assert!(!*done.borrow());
-    assert!(!view.is_finished().unwrap());
+    assert!(!view.is_finished().await.unwrap());
     release.send(()).unwrap();
 
     if !panic {
@@ -192,7 +192,7 @@ async fn real_driver_race(panic: bool) {
         })
         .await;
         assert!(!registry.contains_run(&id).await);
-        assert!(!view.is_finished().unwrap());
+        assert!(!view.is_finished().await.unwrap());
         assert!(!*done.borrow());
         let SessionTaskMsg::ReinsertGremlin {
             id: parked_id,
@@ -223,7 +223,7 @@ async fn real_driver_race(panic: bool) {
     assert!(Arc::ptr_eq(&cancel, &cleared));
     assert!(actual.get_current_turn().await.is_none());
     assert!(!registry.contains_run(&id).await);
-    assert!(view.is_finished().unwrap());
+    assert!(view.is_finished().await.unwrap());
     assert!(actual.get_chat_gremlin_keys().await.is_empty());
     if panic {
         let mut failure = false;
@@ -285,13 +285,13 @@ async fn teardown_releases_resources_waits_for_turn_and_reaps_owned_run() {
             std::sync::Arc::new(crate::config::Config::default()),
         )
         .unwrap();
-        let pin = Attempt::select(&id);
-        gremlin.assert_attempt(&pin);
+        let pin = Attempt::select(&id).await;
+        gremlin.assert_attempt(&pin).await;
         let cancel = CancelToken::new();
         let gremlin = registry
             .register_chat_for_test(gremlin, cancel.clone())
             .await;
-        gremlin.assert_attempt(&pin);
+        gremlin.assert_attempt(&pin).await;
         let mut state = SessionState::new("sess-teardown-owner".into());
         state.state_root = dir.path().into();
         state.chat_ids.insert(id.clone());
@@ -360,7 +360,7 @@ async fn teardown_releases_resources_waits_for_turn_and_reaps_owned_run() {
             .unwrap();
         assert!(cancel.is_cancelled());
         assert!(!registry.contains_run(&id).await);
-        pin.assert_recorded_stopped();
+        pin.assert_recorded_stopped().await;
     }
 }
 
@@ -520,7 +520,7 @@ async fn chat_model_prefers_seeded_parked_model_then_live_fallback() {
         std::sync::Arc::new(crate::config::Config::default()),
     )
     .unwrap();
-    live.save_model_label("openai/live".into()).unwrap();
+    live.save_model_label("openai/live".into()).await.unwrap();
     let live = registry
         .register_chat_for_test(live, CancelToken::new())
         .await;
@@ -534,7 +534,10 @@ async fn chat_model_prefers_seeded_parked_model_then_live_fallback() {
         std::sync::Arc::new(crate::config::Config::default()),
     )
     .unwrap();
-    parked.save_model_label("openai/parked".into()).unwrap();
+    parked
+        .save_model_label("openai/parked".into())
+        .await
+        .unwrap();
     state.chat_gremlins.insert(id.clone(), parked);
     assert_eq!(
         state
@@ -546,6 +549,7 @@ async fn chat_model_prefers_seeded_parked_model_then_live_fallback() {
     );
     state.chat_gremlins[&id]
         .save_model_label(String::new())
+        .await
         .unwrap();
     assert_eq!(
         state
@@ -571,7 +575,7 @@ async fn chat_model_prefers_seeded_parked_model_then_live_fallback() {
             .as_deref(),
         Some("openai/live")
     );
-    live.save_model_label(String::new()).unwrap();
+    live.save_model_label(String::new()).await.unwrap();
     assert_eq!(state.session_chat_model(&registry).await.unwrap(), None);
     registry.stop_run(&id).await;
     assert_eq!(state.session_chat_model(&registry).await.unwrap(), None);

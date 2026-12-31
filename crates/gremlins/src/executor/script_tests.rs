@@ -38,7 +38,7 @@ fn scripts(fixture: &GitSandbox, value: &str) {
     fs::set_permissions(bin.join("report"), fs::Permissions::from_mode(0o644)).unwrap();
 }
 
-fn init(fixture: &GitSandbox) -> Gremlin {
+async fn init(fixture: &GitSandbox) -> Gremlin {
     let settings = Arc::new(config::Config::default());
     let definition =
         StaticDefinition::from_source_file(fixture.definition_path(), None, &settings).unwrap();
@@ -51,6 +51,7 @@ fn init(fixture: &GitSandbox) -> Gremlin {
         &GremlinConfig::default(),
         settings,
     )
+    .await
     .unwrap()
 }
 
@@ -73,9 +74,9 @@ async fn resume(registry: &Arc<RunRegistry>, id: &str, stage: Option<&str>) -> G
     })
     .await
     .expect("resumed run did not finish");
-    let run = GremlinView::from(id).unwrap();
-    assert!(run.is_finished().unwrap());
-    assert_eq!(run.exit_code().unwrap(), Some(0));
+    let run = GremlinView::from(id).await.unwrap();
+    assert!(run.is_finished().await.unwrap());
+    assert_eq!(run.exit_code().await.unwrap(), Some(0));
     run
 }
 
@@ -100,12 +101,17 @@ async fn saved_scripts_init_to_completion_uses_snapshot_and_makes_nonexec_runnab
         return;
     }
     scripts(&fixture, "original");
-    let run = init(&fixture);
+    let run = init(&fixture).await;
     let id = run.id().to_string();
     scripts(&fixture, "project-edited");
     let result = run.run(None).await.into_outcome();
     assert_eq!(result.unwrap(), 0);
-    assert!(GremlinView::from(&id).unwrap().is_finished().unwrap());
+    assert!(GremlinView::from(&id)
+        .await
+        .unwrap()
+        .is_finished()
+        .await
+        .unwrap());
     assert_output(fixture.repo_path().join("result"), "original");
 }
 
@@ -116,26 +122,31 @@ async fn saved_scripts_failed_run_plain_resume_and_stage_fork_use_edited_blob() 
         return;
     }
     scripts(&fixture, "original");
-    let run = init(&fixture);
+    let run = init(&fixture).await;
     let id = run.id().to_string();
     let result = run.run(None).await.into_outcome();
     assert!(result.is_err());
-    assert!(GremlinView::from(&id).unwrap().is_finished().unwrap());
+    assert!(GremlinView::from(&id)
+        .await
+        .unwrap()
+        .is_finished()
+        .await
+        .unwrap());
     assert_output(fixture.repo_path().join("result"), "original");
     let (registry, _shutdown) = registry();
     let lock = registry.lock_inactive(&id).await.unwrap();
-    let original = Attempt::select(&id);
+    let original = Attempt::select(&id).await;
     original.edit_saved_script_helper();
     drop(lock);
     scripts(&fixture, "project-edited");
     fs::write(fixture.repo_path().join("release"), "").unwrap();
     resume(&registry, &id, None).await;
-    assert_eq!(Attempt::select(&id), original);
+    assert_eq!(Attempt::select(&id).await, original);
     assert_output(fixture.repo_path().join("result"), "saved-edited");
     fs::remove_file(fixture.repo_path().join("result")).unwrap();
     resume(&registry, &id, Some("report")).await;
     assert_ne!(
-        Attempt::select(&id),
+        Attempt::select(&id).await,
         original,
         "stage resume must fork an attempt"
     );
@@ -158,23 +169,23 @@ async fn saved_scripts_parallel_child_own_id_resume_and_cleanup_use_parent_scrip
         return;
     }
     scripts(&fixture, "parent-saved");
-    let mut parent = init(&fixture);
+    let mut parent = init(&fixture).await;
     let id = parent.id().to_string();
     let (registry, _shutdown) = registry();
     parent.runtime_config.registry = Some(registry.clone());
     scripts(&fixture, "project-edited");
     let result = parent.run(None).await.into_outcome();
     assert!(result.is_err());
-    let parent = Attempt::select(&id);
-    let child_id = parent.recorded_root_branch_child_id();
-    let child = GremlinView::from(&child_id).unwrap();
+    let parent = Attempt::select(&id).await;
+    let child_id = parent.recorded_root_branch_child_id().await;
+    let child = GremlinView::from(&child_id).await.unwrap();
     let output = fixture.repo_path().join("run-branch");
-    assert!(child.is_finished().unwrap());
-    assert_eq!(child.exit_code().unwrap(), Some(1));
+    assert!(child.is_finished().await.unwrap());
+    assert_eq!(child.exit_code().await.unwrap(), Some(1));
     assert_output(&output, "parent-saved");
     drop(child);
-    let land = LandPreparation::open(&child_id).unwrap();
-    let saved_scripts = land.materialize_scripts().unwrap();
+    let land = LandPreparation::open(&child_id).await.unwrap();
+    let saved_scripts = land.materialize_scripts().await.unwrap();
     let scripts_path = saved_scripts.path().to_path_buf();
     let result = std::process::Command::new(scripts_path.join("report"))
         .output()

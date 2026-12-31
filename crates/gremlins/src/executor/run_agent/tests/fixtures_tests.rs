@@ -9,8 +9,8 @@ use rig_core::test_utils::MockStreamEvent as E;
 
 #[tokio::test]
 async fn chat_turn_fails_when_conversation_cannot_be_published() {
-    let fixture = RunFixture::new(chat_gremlin());
-    fixture.gremlin.arrange_agent_chat();
+    let fixture = RunFixture::new(chat_gremlin().await);
+    fixture.gremlin.arrange_agent_chat().await;
     let stage = "chat-0001";
     let scope = fixture
         .gremlin
@@ -26,7 +26,7 @@ async fn chat_turn_fails_when_conversation_cannot_be_published() {
         None,
     );
 
-    let block = crate::executor::gremlin::block_checkpoint_writes(fixture.gremlin.id());
+    let block = crate::executor::gremlin::block_checkpoint_writes(fixture.gremlin.id()).await;
     let result = fixture
         .gremlin
         .persist_agent_conversation(&scope, conversation.as_ref(), stage)
@@ -91,7 +91,8 @@ pub(super) fn request_backend(turns: usize) -> Arc<RequestBackend> {
 }
 
 pub(super) async fn execute_node(fixture: &mut RunFixture, node: &ExecutorStage) {
-    let invocation = StageInvocation::enter(fixture.gremlin.id().as_str(), node.name(), "agent");
+    let invocation =
+        StageInvocation::enter(fixture.gremlin.id().as_str(), node.name(), "agent").await;
     fixture.execute(node, &invocation).await.unwrap();
 }
 

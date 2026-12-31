@@ -38,6 +38,7 @@ async fn prompt_tokens(session: &SessionTaskHandle, id: &str) -> u64 {
     gremlin.flush_accounting().await.unwrap();
     let tokens = gremlin
         .usage_ledger()
+        .await
         .unwrap()
         .totals(&[CorrId::new().with_run(id)])
         .prompt_tokens
@@ -303,7 +304,7 @@ async fn chat_background_tasks_outlive_done_and_soft_interrupt_until_run_stop() 
     assert!(!registry.contains_run(&id).await);
     assert!(!jobs.list().iter().any(|row| row["state"] == "running"));
     assert!(jobs.list().iter().any(|row| row["state"] == "stopped"));
-    persisted_tokens(800);
+    persisted_tokens(800).await;
     assert_eq!(child.requests().len(), 2);
     assert_eq!(parent.requests().len(), 5);
     session.teardown(true).await;

@@ -60,7 +60,7 @@ async fn nested_seeds_skip_prefixes_and_done_branches_but_rerun_fresh_siblings()
                 }}}
         }
     }}}}});
-    parent.enter_cursor(&[], frame).unwrap();
+    parent.enter_cursor(&[], frame).await.unwrap();
     run_parallel(&stage, &mut parent, "", &[]).await.unwrap();
 }
 
@@ -94,7 +94,10 @@ async fn nonhistorical_rewind_retains_only_selected_binary_artifact() {
         },
     });
     let seed = RewindSeed::parse(Some(&frame), "target").unwrap().unwrap();
-    child.admit_fresh_child("outer/group", Some(&seed)).unwrap();
+    child
+        .admit_fresh_child("outer/group", Some(&seed))
+        .await
+        .unwrap();
     let child = child
         .prepare_rewind_child(seed)
         .await
@@ -103,7 +106,11 @@ async fn nonhistorical_rewind_retains_only_selected_binary_artifact() {
     child.assert_registered_inputs(&[keep]).await;
     child.assert_rewind_binary_checkout_retained().await;
     assert_eq!(
-        GremlinView::from(&child_id).unwrap().status_view().stage,
+        GremlinView::from(&child_id)
+            .await
+            .unwrap()
+            .status_view()
+            .stage,
         "target"
     );
     drop(child);
@@ -143,7 +150,7 @@ async fn retains_only_selected_source_artifacts_without_mutating_source() {
         )
         .await
         .unwrap();
-    let child_attempt = Attempt::select(&child_id);
+    let child_attempt = Attempt::select(&child_id).await;
     let mut definition = child.clone_definition();
     let stage = definition.next_stage().await.unwrap();
     let seeded_cursor = cursor_frame(&stage);
@@ -160,25 +167,32 @@ async fn retains_only_selected_source_artifacts_without_mutating_source() {
         },
     });
     let seed = RewindSeed::parse(Some(&frame), "target").unwrap().unwrap();
-    let (_, assert_admitted) = child.assert_rewind_admission_checkpoint();
-    child.admit_fresh_child("outer/group", Some(&seed)).unwrap();
-    assert_admitted(&child);
+    let (_, assert_admitted) = child.assert_rewind_admission_checkpoint().await;
+    child
+        .admit_fresh_child("outer/group", Some(&seed))
+        .await
+        .unwrap();
+    assert_admitted(&child).await;
     let child = child
         .prepare_rewind_child(seed)
         .await
         .unwrap_or_else(|(_, error)| panic!("{error}"));
-    assert_ne!(Attempt::select(&child_id), child_attempt);
+    assert_ne!(Attempt::select(&child_id).await, child_attempt);
     child.assert_registered_inputs(&[inline, keep]).await;
     child
         .assert_rewind_inline_successor_retained(&child_id)
         .await;
     child.assert_artifact_text(keep, "source").await;
     assert_eq!(
-        GremlinView::from(&child_id).unwrap().status_view().stage,
+        GremlinView::from(&child_id)
+            .await
+            .unwrap()
+            .status_view()
+            .stage,
         "target"
     );
     child.mutate_selected_rewind_child().await;
-    let selected = GremlinView::from(&child_id).unwrap();
+    let selected = GremlinView::from(&child_id).await.unwrap();
     assert_eq!(selected.content(keep, None).await.unwrap(), "changed");
     source.assert_artifact_text(keep, "source").await;
     drop(child);
@@ -204,7 +218,10 @@ async fn cancelled_preparation_excludes_child_until_physical_copy_finishes() {
         let ExecutorStage::Parallel { children, .. } = &stage else {
             unreachable!()
         };
-        parent.enter_cursor(&[], cursor_frame(&stage)).unwrap();
+        parent
+            .enter_cursor(&[], cursor_frame(&stage))
+            .await
+            .unwrap();
         let seed = if retained {
             let mut definition = children[0].clone_box();
             let target = definition.next_stage().await.unwrap();

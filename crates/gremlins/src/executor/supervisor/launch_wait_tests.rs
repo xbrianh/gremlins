@@ -29,6 +29,7 @@ async fn launch_wait_immediate_executor_result_is_retained() {
         },
         std::sync::Arc::new(crate::config::Config::default()),
     )
+    .await
     .unwrap();
     let (shutdown, _) = watch::channel(false);
     let registry = Arc::new(RunRegistry::new(shutdown));

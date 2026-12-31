@@ -1,4 +1,4 @@
-use super::event_fixture::{fixture_block_on, log_line, AccountingEventFixture};
+use super::event_fixture::{log_line, AccountingEventFixture};
 use super::*;
 use crate::events::emit_corr_event;
 use crate::executor::accounting::journal::NativeJournal;
@@ -9,19 +9,19 @@ use crate::executor::run_log::RunLog;
 use crate::executor::run_log::RUN_LOG;
 use serde_json::{json, Value};
 
-fn totals(dir: &SeededLedger) -> Value {
-    read_summary(dir.store())["token_usage"].clone()
+async fn totals(dir: &SeededLedger) -> Value {
+    read_summary(dir.store()).await["token_usage"].clone()
 }
 
-fn checkpoint_records(dir: &SeededLedger) -> usize {
-    serde_json::from_slice::<Value>(&dir.journal().unwrap()).unwrap()["records"]
+async fn checkpoint_records(dir: &SeededLedger) -> usize {
+    serde_json::from_slice::<Value>(&dir.journal().await.unwrap()).unwrap()["records"]
         .as_array()
         .unwrap()
         .len()
 }
 
-fn rows(dir: &SeededLedger) -> Vec<Value> {
-    String::from_utf8(dir.rows_bytes().unwrap())
+async fn rows(dir: &SeededLedger) -> Vec<Value> {
+    String::from_utf8(dir.rows_bytes().await.unwrap())
         .unwrap()
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
@@ -45,51 +45,55 @@ fn record(run: &str, execution: &str, request: &str, tokens: u64) -> UsageRecord
     }
 }
 
-#[test]
-fn usage_ledger_reads_checkpoint_and_log_tail_without_writes() {
-    with_ledger_seed(json!({"token_usage":{"prompt_tokens":9999}}), |fixture| {
-        let view = fixture.view();
-        let root = view.id().as_str();
-        let first = record(root, "one", "first", 7);
-        fixture.account_event(&first);
-        fixture.recover_usage();
-        let second = record(root, "two", "second", 11);
-        let skipped = record(root, "pre-offset", "not-in-checkpoint", 1000);
-        let mut bytes = log_line(&skipped);
-        bytes.extend(log_line(&first));
-        bytes.extend(log_line(&second));
-        bytes.extend(log_line(&second));
-        bytes.extend(b"not json\n{\"event\":{\"type\":\"unrelated\"}}\n");
-        let tail = record(root, "three", "tail", 100);
-        let tail_line = log_line(&tail);
-        bytes.extend(&tail_line[..tail_line.len() - 1]);
-        fixture.overwrite_log(&bytes);
-        // The distinct pre-offset record is absent from the checkpoint: replaying from zero
-        // would incorrectly add 1000 tokens, even with request deduplication.
-        let mut checkpoint = fixture.journal_checkpoint();
-        assert_eq!(checkpoint["records"].as_array().unwrap().len(), 1);
-        assert_eq!(checkpoint["records"][0]["usage"]["request_id"], "first");
-        checkpoint["log_offset"] = json!(log_line(&skipped).len() + log_line(&first).len());
-        fixture.overwrite_journal_checkpoint(checkpoint.to_string().as_bytes());
-        fixture.overwrite_rows(b"invalid projection");
-        fixture.arrange_invalid_usage_summary();
-        let before = fixture.tree_snapshot();
-        let ledger = view.usage_ledger().unwrap();
-        assert_eq!(ledger.revision(), 2);
-        let total = ledger.totals(&[CorrId::new().with_run(root)]);
-        assert_eq!(total.prompt_tokens, Some(18));
-        assert_eq!(total.turns, Some(2));
-        assert_eq!(fixture.tree_snapshot(), before);
-        fixture.overwrite_log(&[bytes, b"\n".to_vec()].concat());
-        assert_eq!(view.usage_ledger().unwrap().revision(), 3);
-        assert_eq!(ledger.revision(), 2, "snapshot is immutable");
-    });
+#[tokio::test]
+async fn usage_ledger_reads_checkpoint_and_log_tail_without_writes() {
+    with_ledger_seed(
+        json!({"token_usage":{"prompt_tokens":9999}}),
+        |fixture| async move {
+            let view = fixture.view().await;
+            let root = view.id().as_str();
+            let first = record(root, "one", "first", 7);
+            fixture.account_event(&first);
+            fixture.recover_usage();
+            let second = record(root, "two", "second", 11);
+            let skipped = record(root, "pre-offset", "not-in-checkpoint", 1000);
+            let mut bytes = log_line(&skipped);
+            bytes.extend(log_line(&first));
+            bytes.extend(log_line(&second));
+            bytes.extend(log_line(&second));
+            bytes.extend(b"not json\n{\"event\":{\"type\":\"unrelated\"}}\n");
+            let tail = record(root, "three", "tail", 100);
+            let tail_line = log_line(&tail);
+            bytes.extend(&tail_line[..tail_line.len() - 1]);
+            fixture.overwrite_log(&bytes);
+            // The distinct pre-offset record is absent from the checkpoint: replaying from zero
+            // would incorrectly add 1000 tokens, even with request deduplication.
+            let mut checkpoint = fixture.journal_checkpoint().await;
+            assert_eq!(checkpoint["records"].as_array().unwrap().len(), 1);
+            assert_eq!(checkpoint["records"][0]["usage"]["request_id"], "first");
+            checkpoint["log_offset"] = json!(log_line(&skipped).len() + log_line(&first).len());
+            fixture.overwrite_journal_checkpoint(checkpoint.to_string().as_bytes());
+            fixture.overwrite_rows(b"invalid projection");
+            fixture.arrange_invalid_usage_summary().await;
+            let before = fixture.tree_snapshot().await;
+            let ledger = view.usage_ledger().await.unwrap();
+            assert_eq!(ledger.revision(), 2);
+            let total = ledger.totals(&[CorrId::new().with_run(root)]);
+            assert_eq!(total.prompt_tokens, Some(18));
+            assert_eq!(total.turns, Some(2));
+            assert_eq!(fixture.tree_snapshot().await, before);
+            fixture.overwrite_log(&[bytes, b"\n".to_vec()].concat());
+            assert_eq!(view.usage_ledger().await.unwrap().revision(), 3);
+            assert_eq!(ledger.revision(), 2, "snapshot is immutable");
+        },
+    )
+    .await;
 }
 
-#[test]
-fn usage_ledger_stage_totals_require_exact_run_or_attached_descendant() {
-    with_ledger_seed(json!({"status":"running"}), |fixture| {
-        let view = fixture.view();
+#[tokio::test]
+async fn usage_ledger_stage_totals_require_exact_run_or_attached_descendant() {
+    with_ledger_seed(json!({"status":"running"}), |fixture| async move {
+        let view = fixture.view().await;
         let root = view.id().as_str();
         let sibling_run = format!("{root}.sibling");
         let attached_run = format!("{root}.attached");
@@ -108,7 +112,7 @@ fn usage_ledger_stage_totals_require_exact_run_or_attached_descendant() {
             entry.corr_id = entry.corr_id.with_stage(stage);
             fixture.account_event(&entry);
         }
-        let ledger = view.usage_ledger().unwrap();
+        let ledger = view.usage_ledger().await.unwrap();
         let direct = ledger.totals_for_stage(root, "inspect", &[]);
         assert_eq!(direct.revision, 7);
         assert_eq!(direct.prompt_tokens, Some(5));
@@ -127,13 +131,14 @@ fn usage_ledger_stage_totals_require_exact_run_or_attached_descendant() {
                 .prompt_tokens,
             Some(11016)
         );
-    });
+    })
+    .await;
 }
 
-#[test]
-fn usage_ledger_real_store_inspect_failures_child_and_torn_tail() {
-    with_ledger_seed(json!({"status":"running"}), |fixture| {
-        let view = fixture.view();
+#[tokio::test]
+async fn usage_ledger_real_store_inspect_failures_child_and_torn_tail() {
+    with_ledger_seed(json!({"status":"running"}), |fixture| async move {
+        let view = fixture.view().await;
         let root = view.id().as_str();
         let child_run = format!("{root}.verify.1.left");
         let mut plan = record(root, "plan", "plan-request", 7);
@@ -152,9 +157,9 @@ fn usage_ledger_real_store_inspect_failures_child_and_torn_tail() {
             fixture.account_event(entry);
         }
 
-        let before = fixture.tree_snapshot();
-        let ledger = view.usage_ledger().unwrap();
-        let revision = fixture.usage_revision();
+        let before = fixture.tree_snapshot().await;
+        let ledger = view.usage_ledger().await.unwrap();
+        let revision = fixture.usage_revision().await;
         assert_eq!(revision, 4);
         assert_eq!(ledger.revision(), revision);
         let run = CorrId::new().with_run(root);
@@ -191,12 +196,12 @@ fn usage_ledger_real_store_inspect_failures_child_and_torn_tail() {
             ]),
             total
         );
-        assert_eq!(fixture.tree_snapshot(), before);
+        assert_eq!(fixture.tree_snapshot().await, before);
 
         fixture.account_event(&reported);
-        let duplicate_revision = fixture.usage_revision();
+        let duplicate_revision = fixture.usage_revision().await;
         assert_eq!(duplicate_revision, revision);
-        let duplicate = view.usage_ledger().unwrap();
+        let duplicate = view.usage_ledger().await.unwrap();
         assert_eq!(duplicate.revision(), duplicate_revision);
         assert_eq!(duplicate.totals(std::slice::from_ref(&run)), total);
 
@@ -204,19 +209,19 @@ fn usage_ledger_real_store_inspect_failures_child_and_torn_tail() {
         let tail = log_line(&record(root, "tail", "torn-request", 100));
         bytes.extend_from_slice(&tail[..tail.len() - 1]);
         fixture.overwrite_log(&bytes);
-        let before_tail_read = fixture.tree_snapshot();
-        let torn = view.usage_ledger().unwrap();
+        let before_tail_read = fixture.tree_snapshot().await;
+        let torn = view.usage_ledger().await.unwrap();
         assert_eq!(torn.revision(), duplicate_revision);
         assert_eq!(torn.totals(std::slice::from_ref(&run)), total);
-        assert_eq!(fixture.tree_snapshot(), before_tail_read);
+        assert_eq!(fixture.tree_snapshot().await, before_tail_read);
         assert_eq!(fixture.log_bytes(), bytes);
 
         // A separate writer commits after this view was opened. The same view must
         // read the new journal revision and totals, without mutating old snapshots.
         let next = record(root, "next", "next-request", 17);
         let committed = fixture.account_event(&next);
-        let before_live_read = fixture.tree_snapshot();
-        let live = view.usage_ledger().unwrap();
+        let before_live_read = fixture.tree_snapshot().await;
+        let live = view.usage_ledger().await.unwrap();
         assert_eq!(committed.revision, revision + 1);
         assert_eq!(live.revision(), committed.revision);
         assert_eq!(live.totals(std::slice::from_ref(&run)), committed);
@@ -224,14 +229,15 @@ fn usage_ledger_real_store_inspect_failures_child_and_torn_tail() {
         assert_eq!(committed.turns, Some(3));
         assert_eq!(ledger.revision(), revision);
         assert_eq!(ledger.totals(&[run]), total);
-        assert_eq!(fixture.tree_snapshot(), before_live_read);
-    });
+        assert_eq!(fixture.tree_snapshot().await, before_live_read);
+    })
+    .await;
 }
 
-#[test]
-fn usage_ledger_checkpoint_only_and_log_only_agree() {
-    with_ledger_seed(json!({"status":"running"}), |fixture| {
-        let view = fixture.view();
+#[tokio::test]
+async fn usage_ledger_checkpoint_only_and_log_only_agree() {
+    with_ledger_seed(json!({"status":"running"}), |fixture| async move {
+        let view = fixture.view().await;
         let root = view.id().as_str();
         let child_run = format!("{root}.child");
         let partial_root = &root[..root.len() - 1];
@@ -245,6 +251,7 @@ fn usage_ledger_checkpoint_only_and_log_only_agree() {
         let prefix = CorrId::new().with_run(root);
         let expected = view
             .usage_ledger()
+            .await
             .unwrap()
             .totals(std::slice::from_ref(&prefix));
         assert_eq!(expected.prompt_tokens, Some(3));
@@ -256,15 +263,20 @@ fn usage_ledger_checkpoint_only_and_log_only_agree() {
         fixture.remove_log();
         assert_eq!(
             view.usage_ledger()
+                .await
                 .unwrap()
                 .totals(std::slice::from_ref(&prefix)),
             expected
         );
         fixture.overwrite_log(&log);
         fixture.remove_journal_checkpoint();
-        assert_eq!(view.usage_ledger().unwrap().totals(&[prefix]), expected);
+        assert_eq!(
+            view.usage_ledger().await.unwrap().totals(&[prefix]),
+            expected
+        );
         assert_eq!(
             view.usage_ledger()
+                .await
                 .unwrap()
                 .totals(&[CorrId::new().with_run(partial_root)])
                 .prompt_tokens,
@@ -272,24 +284,28 @@ fn usage_ledger_checkpoint_only_and_log_only_agree() {
         );
         assert_eq!(
             view.usage_ledger()
+                .await
                 .unwrap()
                 .totals(&[CorrId::new().with_stage_run_id("other")])
                 .prompt_tokens,
             None
         );
-    });
+    })
+    .await;
 }
 
-#[test]
-fn usage_ledger_rejects_conflicts_malformed_records_and_corrupt_checkpoint() {
+#[tokio::test]
+async fn usage_ledger_rejects_conflicts_malformed_records_and_corrupt_checkpoint() {
     for case in ["conflict", "malformed", "checkpoint", "overflow"] {
-        with_ledger_seed(json!({"status":"running"}), |fixture| {
-            let view = fixture.view();
+        with_ledger_seed(json!({"status":"running"}), |fixture| async move {
+            let view = fixture.view().await;
             let root = view.id().as_str();
             let first = record(root, "one", "first", 7);
             fixture.account_event(&first);
             fixture.recover_usage();
-            let offset = fixture.journal_checkpoint()["log_offset"].as_u64().unwrap() as usize;
+            let offset = fixture.journal_checkpoint().await["log_offset"]
+                .as_u64()
+                .unwrap() as usize;
             let mut log = vec![b' '; offset];
             match case {
                 "checkpoint" => fixture.overwrite_journal_checkpoint(b"broken"),
@@ -312,10 +328,11 @@ fn usage_ledger_rejects_conflicts_malformed_records_and_corrupt_checkpoint() {
                     fixture.overwrite_log(&log);
                 }
             }
-            let before = fixture.tree_snapshot();
-            assert!(view.usage_ledger().is_err(), "{case}");
-            assert_eq!(fixture.tree_snapshot(), before, "{case}");
-        });
+            let before = fixture.tree_snapshot().await;
+            assert!(view.usage_ledger().await.is_err(), "{case}");
+            assert_eq!(fixture.tree_snapshot().await, before, "{case}");
+        })
+        .await;
     }
 }
 
@@ -324,8 +341,8 @@ async fn descendant_capture_is_live_isolated_and_resume_stable() {
     let run = "gr-a";
     let child = "gr-a.group.1.scout";
     let nested = "gr-a.group.1.scout.inner.1.worker";
-    let (dir, store) = seed(json!({}));
-    let (child_dir, child_store) = dir.seed_sibling(json!({}));
+    let (dir, store) = seed(json!({})).await;
+    let (child_dir, child_store) = dir.seed_sibling(json!({})).await;
     let collector = AccountingCollector::start(
         run,
         store.clone(),
@@ -351,7 +368,7 @@ async fn descendant_capture_is_live_isolated_and_resume_stable() {
                 if event.corr_id().run() == Some(run)
                     && matches!(event.kind(), EventKind::UsageCommitted { .. })
                 {
-                    assert_committed_snapshot(event.kind(), &dir);
+                    assert_committed_snapshot(event.kind(), &dir).await;
                     break;
                 }
             }
@@ -359,9 +376,9 @@ async fn descendant_capture_is_live_isolated_and_resume_stable() {
     })
     .await
     .unwrap();
-    assert_eq!(totals(&dir)["prompt_tokens"], 10);
+    assert_eq!(totals(&dir).await["prompt_tokens"], 10);
     own.flush().await.unwrap();
-    assert_eq!(totals(&child_dir)["prompt_tokens"], 10);
+    assert_eq!(totals(&child_dir).await["prompt_tokens"], 10);
     let unrelated = record("gr-ab", "unrelated", "unrelated-request", 99);
     emit_corr_event(
         &unrelated.corr_id,
@@ -378,8 +395,8 @@ async fn descendant_capture_is_live_isolated_and_resume_stable() {
     );
     collector.flush().await.unwrap();
     own.flush().await.unwrap();
-    assert_eq!(totals(&dir)["prompt_tokens"], 30);
-    let projected = rows(&dir);
+    assert_eq!(totals(&dir).await["prompt_tokens"], 30);
+    let projected = rows(&dir).await;
     assert_eq!(projected.len(), 2);
     let child_row = projected.iter().find(|row| row["run_id"] == child).unwrap();
     assert_eq!(child_row["stage"], "pipeline.agent");
@@ -390,7 +407,7 @@ async fn descendant_capture_is_live_isolated_and_resume_stable() {
         .unwrap();
     assert_eq!(nested_row["stage"], "pipeline.agent");
     assert_eq!(nested_row["stage_run_id"], "grandchild-execution");
-    assert_eq!(checkpoint_records(&dir), 2);
+    assert_eq!(checkpoint_records(&dir).await, 2);
     let logged: Vec<Value> = String::from_utf8(dir.log().unwrap())
         .unwrap()
         .lines()
@@ -408,8 +425,8 @@ async fn descendant_capture_is_live_isolated_and_resume_stable() {
     let log = dir.log().unwrap();
     let resumed = AccountingCollector::start(
         run,
-        dir.reopen().clone(),
-        RunLog::start(dir.reopen(), run.to_string(), None),
+        dir.reopen().await.clone(),
+        RunLog::start(dir.reopen().await, run.to_string(), None),
     );
     emit_corr_event(
         &request.corr_id,
@@ -424,15 +441,15 @@ async fn descendant_capture_is_live_isolated_and_resume_stable() {
         },
     );
     resumed.flush().await.unwrap();
-    assert_eq!(totals(&dir)["prompt_tokens"], 30);
-    assert_eq!(checkpoint_records(&dir), 2);
-    assert_eq!(rows(&dir), projected);
+    assert_eq!(totals(&dir).await["prompt_tokens"], 30);
+    assert_eq!(checkpoint_records(&dir).await, 2);
+    assert_eq!(rows(&dir).await, projected);
     assert_eq!(dir.log().unwrap(), log);
 }
 
-#[test]
-fn recovery_ignores_torn_log_tail_without_truncation() {
-    let (dir, store) = seed(json!({}));
+#[tokio::test]
+async fn recovery_ignores_torn_log_tail_without_truncation() {
+    let (dir, store) = seed(json!({})).await;
     dir.overwrite_journal(
         json!({
             "records": [], "log_offset": 0
@@ -450,34 +467,34 @@ fn recovery_ignores_torn_log_tail_without_truncation() {
     store.account_event(&pending).unwrap();
     assert!(dir.log().unwrap().starts_with(&partial));
     store.recover_usage().unwrap();
-    assert_eq!(totals(&dir), json!({"prompt_tokens": 9, "turns": 1}));
-    assert_eq!(rows(&dir)[0]["prompt_tokens"], 9);
+    assert_eq!(totals(&dir).await, json!({"prompt_tokens": 9, "turns": 1}));
+    assert_eq!(rows(&dir).await[0]["prompt_tokens"], 9);
 }
 
-#[test]
-fn malformed_usage_log_record_does_not_rewrite_projections() {
-    let (dir, store) = seed(json!({"cmd": "keep"}));
+#[tokio::test]
+async fn malformed_usage_log_record_does_not_rewrite_projections() {
+    let (dir, store) = seed(json!({"cmd": "keep"})).await;
     store
         .account_event(&record("malformed", "execution", "first", 3))
         .unwrap();
-    let before = dir.projections();
+    let before = dir.projections().await;
     let mut log = dir.log().unwrap();
     let mut malformed = record("malformed", "execution", "invalid", 9);
     malformed.usage.request_id.clear();
     log.extend_from_slice(&log_line(&malformed));
     dir.overwrite_log(&log).unwrap();
     assert!(store.recover_usage().is_err());
-    assert_eq!(dir.projections(), before);
+    assert_eq!(dir.projections().await, before);
     assert_eq!(dir.log().unwrap(), log);
 }
 
-#[test]
-fn recovery_preserves_usage_after_loss_of_a_flushed_display_tail() {
-    let (dir, store) = seed(json!({}));
+#[tokio::test]
+async fn recovery_preserves_usage_after_loss_of_a_flushed_display_tail() {
+    let (dir, store) = seed(json!({})).await;
     let first = record("offset", "execution", "first", 3);
     store.account_event(&first).unwrap();
     let prefix = dir.log().unwrap();
-    fixture_block_on(async {
+    async {
         let mut stream = store.as_ref().append_stream(RUN_LOG).await.unwrap();
         // This display-only tail is visible, but has not crossed a sync barrier.
         stream
@@ -488,7 +505,8 @@ fn recovery_preserves_usage_after_loss_of_a_flushed_display_tail() {
         let mut journal = NativeJournal::load(store.clone()).await.unwrap();
         journal.project(store.clone(), true, None).await.unwrap();
         stream.close().await.unwrap();
-    });
+    }
+    .await;
     // Model a crash losing only the unsynced display tail.
     dir.overwrite_log(&prefix).unwrap();
     let second = record("offset", "execution", "next", 9);
@@ -497,11 +515,11 @@ fn recovery_preserves_usage_after_loss_of_a_flushed_display_tail() {
     dir.overwrite_log(&log).unwrap();
     drop(store);
     for _ in 0..2 {
-        let reopened = dir.reopen();
+        let reopened = dir.reopen().await;
         reopened.recover_usage().unwrap();
-        assert_eq!(totals(&dir), json!({"prompt_tokens": 12, "turns": 2}));
-        assert_eq!(checkpoint_records(&dir), 2);
-        let checkpoint = serde_json::from_slice::<Value>(&dir.journal().unwrap()).unwrap();
+        assert_eq!(totals(&dir).await, json!({"prompt_tokens": 12, "turns": 2}));
+        assert_eq!(checkpoint_records(&dir).await, 2);
+        let checkpoint = serde_json::from_slice::<Value>(&dir.journal().await.unwrap()).unwrap();
         let requests: Vec<_> = checkpoint["records"]
             .as_array()
             .unwrap()
@@ -512,38 +530,38 @@ fn recovery_preserves_usage_after_loss_of_a_flushed_display_tail() {
     }
 }
 
-#[test]
-fn crash_window_recovery_preserves_log_bytes_and_descendant_corr_path() {
-    let (dir, store) = seed(json!({"cmd": "keep"}));
+#[tokio::test]
+async fn crash_window_recovery_preserves_log_bytes_and_descendant_corr_path() {
+    let (dir, store) = seed(json!({"cmd": "keep"})).await;
     store.recover_usage().unwrap();
     let mut pending = record("parent.group.1.child", "execution", "pending", 9);
     pending.corr_id = pending.corr_id.with_stage("inspect.plan");
     let log = log_line(&pending);
     dir.append_log(&log);
-    let checkpoint = dir.journal().unwrap();
+    let checkpoint = dir.journal().await.unwrap();
     for _ in 0..2 {
         // Simulate a crash after projections but before advancing the checkpoint.
         dir.overwrite_journal(&checkpoint).unwrap();
-        let reopened = dir.reopen();
+        let reopened = dir.reopen().await;
         reopened.recover_usage().unwrap();
-        assert_eq!(totals(&dir), json!({"prompt_tokens": 9, "turns": 1}));
-        let projected = rows(&dir);
+        assert_eq!(totals(&dir).await, json!({"prompt_tokens": 9, "turns": 1}));
+        let projected = rows(&dir).await;
         assert_eq!(projected.len(), 1);
         assert_eq!(projected[0]["stage"], "inspect.plan");
         assert_eq!(projected[0]["run_id"], "parent.group.1.child");
         assert_eq!(projected[0]["prompt_tokens"], 9);
-        assert_eq!(checkpoint_records(&dir), 1);
+        assert_eq!(checkpoint_records(&dir).await, 1);
         assert_eq!(dir.log().unwrap(), log);
-        let before = dir.ledger();
+        let before = dir.ledger().await;
         reopened.account_event(&pending).unwrap();
         reopened.recover_usage().unwrap();
-        assert_eq!(dir.ledger(), before);
+        assert_eq!(dir.ledger().await, before);
     }
 }
 
-#[test]
-fn outer_usage_keeps_failed_attempts_and_excludes_tasks_and_other_runs() {
-    with_ledger_seed(json!({}), |fixture| {
+#[tokio::test]
+async fn outer_usage_keeps_failed_attempts_and_excludes_tasks_and_other_runs() {
+    with_ledger_seed(json!({}), |fixture| async move {
         let mut failed = record("session_chat", "outer", "failed", 3);
         failed.usage.agent_id.clear();
         failed.usage.completed = false;
@@ -561,7 +579,7 @@ fn outer_usage_keeps_failed_attempts_and_excludes_tasks_and_other_runs() {
         for record in [failed, completed, task, foreign, compaction, child] {
             fixture.account_event(&record);
         }
-        let ledger = fixture.view().usage_ledger().unwrap();
+        let ledger = fixture.view().await.usage_ledger().await.unwrap();
         let history = ledger.conversational_records("session_chat");
         assert_eq!(
             serde_json::to_value(&history).unwrap(),
@@ -582,18 +600,19 @@ fn outer_usage_keeps_failed_attempts_and_excludes_tasks_and_other_runs() {
             1
         );
         assert!(ledger.conversational_records("missing").is_empty());
-    });
+    })
+    .await;
 }
 
-#[test]
-fn request_id_conflicts_across_envelopes_without_charging_again() {
-    let (dir, store) = seed(json!({}));
+#[tokio::test]
+async fn request_id_conflicts_across_envelopes_without_charging_again() {
+    let (dir, store) = seed(json!({})).await;
     let root = uuid::Uuid::new_v4().to_string();
     let first = record(&root, "execution", "unique-request", 11);
     store.account_event(&first).unwrap();
     drop(store);
-    let store = dir.reopen();
-    let before = dir.ledger();
+    let store = dir.reopen().await;
+    let before = dir.ledger().await;
     let mut changed_path = first.clone();
     changed_path.corr_id = changed_path.corr_id.with_stage("other.agent");
     for conflict in [
@@ -608,21 +627,21 @@ fn request_id_conflicts_across_envelopes_without_charging_again() {
             error.accounting_conflict_request_id(),
             Some("unique-request")
         );
-        assert_eq!(dir.ledger(), before);
+        assert_eq!(dir.ledger().await, before);
     }
     store.account_event(&first).unwrap();
-    assert_eq!(totals(&dir)["prompt_tokens"], 11);
+    assert_eq!(totals(&dir).await["prompt_tokens"], 11);
 }
 
-#[test]
-fn completed_unreported_request_counts_turn_without_inventing_tokens() {
-    let (dir, store) = seed(json!({}));
+#[tokio::test]
+async fn completed_unreported_request_counts_turn_without_inventing_tokens() {
+    let (dir, store) = seed(json!({})).await;
     let mut entry = record("unreported", "execution", "request", 100);
     entry.usage.reported = false;
     entry.usage.usage.turns = 42;
     store.account_event(&entry).unwrap();
-    assert_eq!(totals(&dir), json!({"turns": 1}));
-    assert!(rows(&dir)[0].get("prompt_tokens").is_none());
+    assert_eq!(totals(&dir).await, json!({"turns": 1}));
+    assert!(rows(&dir).await[0].get("prompt_tokens").is_none());
     let mut failed = record("unreported", "execution", "failed", 3);
     failed.usage.completed = false;
     failed.usage.usage.turns = 99;
@@ -633,18 +652,18 @@ fn completed_unreported_request_counts_turn_without_inventing_tokens() {
     unreported_failure.usage.usage.turns = 99;
     store.account_event(&unreported_failure).unwrap();
     drop(store);
-    let store = dir.reopen();
+    let store = dir.reopen().await;
     store.account_event(&entry).unwrap();
-    assert_eq!(totals(&dir), json!({"prompt_tokens": 3, "turns": 1}));
-    let rows = rows(&dir);
+    assert_eq!(totals(&dir).await, json!({"prompt_tokens": 3, "turns": 1}));
+    let rows = rows(&dir).await;
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["turns"], 1);
     assert_eq!(rows[0]["prompt_tokens"], 3);
 }
 
-#[test]
-fn interrupted_projection_duplicate_then_next_request_fresh_and_legacy() {
-    let (dir, store) = seed(json!({}));
+#[tokio::test]
+async fn interrupted_projection_duplicate_then_next_request_fresh_and_legacy() {
+    let (dir, store) = seed(json!({})).await;
     let first = record("interrupted", "execution", "first", 9);
     dir.overwrite_journal(
         json!({
@@ -660,12 +679,12 @@ fn interrupted_projection_duplicate_then_next_request_fresh_and_legacy() {
         .account_event(&record("interrupted", "execution", "next", 3))
         .unwrap();
     store.recover_usage().unwrap();
-    let summary = read_summary(dir.store());
+    let summary = read_summary(dir.store()).await;
     assert_eq!(
         summary["token_usage"],
         json!({"prompt_tokens": 12, "turns": 2})
     );
-    let projected = rows(&dir);
+    let projected = rows(&dir).await;
     assert_eq!(projected.len(), 1);
     let native = projected
         .iter()
@@ -680,7 +699,7 @@ fn interrupted_projection_duplicate_then_next_request_fresh_and_legacy() {
 async fn missing_corr_segments_fail_stickily_without_committing() {
     for (suffix, missing) in [("x:e1", "s:"), ("s:a", "x:")] {
         let run = format!("accounting-missing-{}", missing.trim_end_matches(':'));
-        let (dir, store) = seed(json!({}));
+        let (dir, store) = seed(json!({})).await;
         let collector = AccountingCollector::start(
             &run,
             store.clone(),
@@ -698,7 +717,7 @@ async fn missing_corr_segments_fail_stickily_without_committing() {
             let error = collector.flush().await.unwrap_err().to_string();
             assert!(error.contains(missing), "{error}");
         }
-        assert!(dir.rows_bytes().map_or(true, |rows| rows.is_empty()));
+        assert!(dir.rows_bytes().await.map_or(true, |rows| rows.is_empty()));
         while let Ok(event) = receiver.try_recv() {
             assert!(!matches!(event.kind(), EventKind::UsageCommitted { .. }));
         }
@@ -708,7 +727,7 @@ async fn missing_corr_segments_fail_stickily_without_committing() {
 #[tokio::test]
 async fn committed_notification_follows_durable_projection_and_not_recovery() {
     let run = "accounting-commit-order";
-    let (dir, store) = seed(json!({}));
+    let (dir, store) = seed(json!({})).await;
     let (_subscriber, mut receiver) = crate::events::subscribe_run(run);
     let collector = AccountingCollector::start(
         run,
@@ -736,7 +755,7 @@ async fn committed_notification_follows_durable_projection_and_not_recovery() {
     let Recv::Event(committed) = committed else {
         panic!("missing commit event")
     };
-    assert_committed_snapshot(committed.kind(), &dir);
+    assert_committed_snapshot(committed.kind(), &dir).await;
     assert_eq!(committed.corr_id(), &CorrId::new().with_run(run));
     assert!(committed.seq() > source.seq());
     let log = String::from_utf8(dir.log().unwrap()).unwrap();
@@ -748,7 +767,7 @@ async fn committed_notification_follows_durable_projection_and_not_recovery() {
         serde_json::to_value(&persisted.event).unwrap(),
         serde_json::to_value(source.kind()).unwrap()
     );
-    assert_eq!(totals(&dir)["prompt_tokens"], 5);
+    assert_eq!(totals(&dir).await["prompt_tokens"], 5);
     collector.flush().await.unwrap();
     collector.flush().await.unwrap();
     assert!(receiver.try_recv().is_err());
@@ -756,7 +775,7 @@ async fn committed_notification_follows_durable_projection_and_not_recovery() {
 
 #[tokio::test]
 async fn accounting_projection_recovers_at_flush() {
-    let (dir, store) = seed(json!({}));
+    let (dir, store) = seed(json!({})).await;
     let collector = AccountingCollector::start(
         "accounting-write-failure",
         store.clone(),
@@ -793,15 +812,15 @@ async fn accounting_projection_recovers_at_flush() {
     }
     drop(blocked);
     collector.flush().await.unwrap();
-    assert_eq!(totals(&dir), json!({"prompt_tokens": 12, "turns": 2}));
-    assert_eq!(read_summary(dir.store())["usage_revision"], 2);
-    assert_eq!(checkpoint_records(&dir), 2);
+    assert_eq!(totals(&dir).await, json!({"prompt_tokens": 12, "turns": 2}));
+    assert_eq!(read_summary(dir.store()).await["usage_revision"], 2);
+    assert_eq!(checkpoint_records(&dir).await, 2);
     let notifications: Vec<_> = std::iter::from_fn(|| receiver.try_recv().ok())
         .filter(|event| matches!(event.kind(), EventKind::UsageCommitted { .. }))
         .collect();
     assert_eq!(notifications.len(), 2);
     for notification in notifications {
-        assert_committed_snapshot(notification.kind(), &dir);
+        assert_committed_snapshot(notification.kind(), &dir).await;
     }
     collector.flush().await.unwrap();
     assert!(receiver.try_recv().is_err());
@@ -810,7 +829,7 @@ async fn accounting_projection_recovers_at_flush() {
 #[tokio::test]
 async fn accounting_append_recovers_before_new_usage_at_flush() {
     let run = "accounting-append-recovery";
-    let (dir, store) = seed(json!({}));
+    let (dir, store) = seed(json!({})).await;
     let blocked = dir.block_log();
     let collector = AccountingCollector::start(
         run,
@@ -836,8 +855,8 @@ async fn accounting_append_recovers_before_new_usage_at_flush() {
         },
     );
     collector.flush().await.unwrap();
-    assert_eq!(read_summary(dir.store())["usage_revision"], 2);
-    let projected = rows(&dir);
+    assert_eq!(read_summary(dir.store()).await["usage_revision"], 2);
+    let projected = rows(&dir).await;
     assert_eq!(projected.len(), 2);
     for (execution, tokens) in [("first-execution", 5), ("second-execution", 7)] {
         let row = projected
@@ -847,7 +866,7 @@ async fn accounting_append_recovers_before_new_usage_at_flush() {
         assert_eq!(row["prompt_tokens"], tokens);
         assert_eq!(row["turns"], 1);
     }
-    assert_eq!(totals(&dir), json!({"prompt_tokens": 12, "turns": 2}));
+    assert_eq!(totals(&dir).await, json!({"prompt_tokens": 12, "turns": 2}));
     let notifications = std::iter::from_fn(|| receiver.try_recv().ok())
         .filter(|event| matches!(event.kind(), EventKind::UsageCommitted { .. }))
         .count();
@@ -858,7 +877,7 @@ async fn accounting_append_recovers_before_new_usage_at_flush() {
 
 #[tokio::test]
 async fn corrupt_journal_failure_is_visible_at_barrier() {
-    let (dir, store) = seed(json!({"cmd": "unchanged"}));
+    let (dir, store) = seed(json!({"cmd": "unchanged"})).await;
     dir.overwrite_journal(b"not-json").unwrap();
     let collector = AccountingCollector::start(
         "accounting-corrupt-start",
@@ -866,13 +885,13 @@ async fn corrupt_journal_failure_is_visible_at_barrier() {
         RunLog::start(store, "accounting-corrupt-start".to_string(), None),
     );
     assert!(collector.flush().await.is_err());
-    assert_eq!(read_summary(dir.store()), json!({"cmd": "unchanged"}));
+    assert_eq!(read_summary(dir.store()).await, json!({"cmd": "unchanged"}));
 }
 
 #[tokio::test]
 async fn interleaved_executions_keep_paths_and_preserve_cmd_state() {
     let initial = json!({"cmd": ["sh", "-c", "echo hello"], "stage": "cmd", "attempt": 3});
-    let (_dir, store) = seed(initial.clone());
+    let (_dir, store) = seed(initial.clone()).await;
     let (_subscriber, mut commits) = crate::events::subscribe_run("accounting-interleaving");
     let collector = AccountingCollector::start(
         "accounting-interleaving",
@@ -912,7 +931,12 @@ async fn interleaved_executions_keep_paths_and_preserve_cmd_state() {
         assert_ne!(event.corr_id().run(), Some("accounting-interleaving-other"));
     }
     drop(prefix_subscriber);
-    let summary = store.read_checkpoint().unwrap().decode_object().unwrap();
+    let summary = store
+        .read_checkpoint()
+        .await
+        .unwrap()
+        .decode_object()
+        .unwrap();
     assert_eq!(
         summary["token_usage"],
         json!({"prompt_tokens": 34, "turns": 5})
@@ -936,14 +960,15 @@ async fn interleaved_executions_keep_paths_and_preserve_cmd_state() {
     .unwrap();
     assert_eq!(log.lines().count(), 5);
     let journal: Value =
-        serde_json::from_slice(&store.as_ref().read_blob(USAGE_CHECKPOINT).unwrap()).unwrap();
+        serde_json::from_slice(&store.as_ref().read_blob(USAGE_CHECKPOINT).await.unwrap()).unwrap();
     let records = journal["records"].as_array().unwrap();
     assert_eq!(records.len(), 5);
-    let projected: Vec<Value> = String::from_utf8(store.as_ref().read_blob(USAGE_ROWS).unwrap())
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
+    let projected: Vec<Value> =
+        String::from_utf8(store.as_ref().read_blob(USAGE_ROWS).await.unwrap())
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
     assert_eq!(projected.len(), 4);
     for (execution, stage, tokens, turns) in [
         ("left", "parallel.left.agent", 7, 2),
@@ -994,8 +1019,8 @@ async fn compaction_then_agent_turn_persists_one_turn_and_both_requests() {
     drop(agent);
     collector.flush().await.unwrap();
 
-    let run = read_summary(store.as_ref());
-    let execution = usage_rows(store.as_ref()).remove(0);
+    let run = read_summary(store.as_ref()).await;
+    let execution = usage_rows(store.as_ref()).await.remove(0);
     for summary in [&run["token_usage"], &execution] {
         assert_eq!(summary["turns"], 1);
         assert_eq!(summary["prompt_tokens"], 180);
@@ -1004,7 +1029,7 @@ async fn compaction_then_agent_turn_persists_one_turn_and_both_requests() {
         assert_eq!(summary["cache_creation_input_tokens"], 10);
     }
     let journal =
-        serde_json::from_slice::<Value>(&store.as_ref().read_blob(USAGE_CHECKPOINT).unwrap())
+        serde_json::from_slice::<Value>(&store.as_ref().read_blob(USAGE_CHECKPOINT).await.unwrap())
             .unwrap();
     let records = journal["records"].as_array().unwrap();
     assert_eq!(records.len(), 2);
@@ -1018,14 +1043,14 @@ async fn compaction_then_agent_turn_persists_one_turn_and_both_requests() {
     }
 }
 
-fn store_snapshot(dir: &SeededLedger) -> super::super::gremlin::RunUsage {
-    super::super::gremlin::RunUsage::from_tree(read_summary(dir.store()).as_object().unwrap())
+async fn store_snapshot(dir: &SeededLedger) -> super::super::gremlin::RunUsage {
+    super::super::gremlin::RunUsage::from_tree(read_summary(dir.store()).await.as_object().unwrap())
 }
 
-#[test]
-fn usage_revision_recovers_log_ahead_and_lost_projections_without_advancing_twice() {
+#[tokio::test]
+async fn usage_revision_recovers_log_ahead_and_lost_projections_without_advancing_twice() {
     for checkpoint in [false, true] {
-        let (dir, store) = seed(json!({}));
+        let (dir, store) = seed(json!({})).await;
         let first = record("revision-recovery", "execution", "first", 9);
         store.account_event(&first).unwrap();
         store.recover_usage().unwrap();
@@ -1034,59 +1059,60 @@ fn usage_revision_recovers_log_ahead_and_lost_projections_without_advancing_twic
         drop(store);
 
         // Neither summary nor stage projection survived, but the checkpoint and log did.
-        dir.overwrite_summary(b"{}");
+        dir.overwrite_summary(b"{}").await;
         dir.remove_rows();
         // Interrupt publication after its optional checkpoint, before rows and state.
         let blocked = dir.block_rows();
-        let reopened = dir.reopen();
+        let reopened = dir.reopen().await;
         let log_before = dir.log().unwrap();
-        let checkpoint_before = dir.journal().unwrap();
-        fixture_block_on(async {
+        let checkpoint_before = dir.journal().await.unwrap();
+        async {
             assert!(NativeJournal::load(reopened.clone())
                 .await
                 .unwrap()
                 .project(reopened.clone(), checkpoint, None)
                 .await
                 .is_err());
-        });
-        assert_eq!(read_summary(dir.store()), json!({}));
+        }
+        .await;
+        assert_eq!(read_summary(dir.store()).await, json!({}));
         assert_eq!(dir.log().unwrap(), log_before);
         if checkpoint {
-            let published = serde_json::from_slice::<Value>(&dir.journal().unwrap()).unwrap();
+            let published = serde_json::from_slice::<Value>(&dir.journal().await.unwrap()).unwrap();
             assert_eq!(published["records"], json!([first.clone(), second.clone()]));
-            assert_ne!(dir.journal().unwrap(), checkpoint_before);
+            assert_ne!(dir.journal().await.unwrap(), checkpoint_before);
         } else {
             // Omitted replacement must not reformat or advance the checkpoint blob.
-            assert_eq!(dir.journal().unwrap(), checkpoint_before);
+            assert_eq!(dir.journal().await.unwrap(), checkpoint_before);
         }
 
         drop(blocked);
         reopened.recover_usage().unwrap();
         assert_eq!(dir.log().unwrap(), log_before);
-        let recovered = store_snapshot(&dir);
+        let recovered = store_snapshot(&dir).await;
         assert_eq!(recovered.revision, 2);
         assert_eq!(recovered.prompt_tokens, Some(12));
         assert_eq!(recovered.turns, Some(2));
-        let projected = rows(&dir);
+        let projected = rows(&dir).await;
         assert_eq!(projected.len(), 1);
         assert_eq!(projected[0]["prompt_tokens"], 12);
         assert_eq!(projected[0]["turns"], 2);
 
-        let recovered_files = dir.ledger();
+        let recovered_files = dir.ledger().await;
         reopened.recover_usage().unwrap();
         assert_eq!(reopened.account_event(&first).unwrap(), recovered);
         assert_eq!(reopened.account_event(&second).unwrap(), recovered);
-        assert_eq!(dir.ledger(), recovered_files);
+        assert_eq!(dir.ledger().await, recovered_files);
         let third = record("revision-recovery", "execution", "third", 1);
         assert_eq!(reopened.account_event(&third).unwrap().revision, 3);
     }
 }
 
-fn assert_committed_snapshot(event: &EventKind, dir: &SeededLedger) {
+async fn assert_committed_snapshot(event: &EventKind, dir: &SeededLedger) {
     let EventKind::UsageCommitted { revision, usage } = event else {
         panic!("expected usage commit, got {event:?}");
     };
-    let projected = store_snapshot(dir);
+    let projected = store_snapshot(dir).await;
     assert_eq!(*revision, projected.revision);
     assert_eq!(usage, &projected);
 }
@@ -1094,7 +1120,7 @@ fn assert_committed_snapshot(event: &EventKind, dir: &SeededLedger) {
 #[tokio::test]
 async fn committed_payload_tracks_each_projection_and_duplicate() {
     let run = "accounting-commit-snapshots";
-    let (dir, store) = seed(json!({}));
+    let (dir, store) = seed(json!({})).await;
     let collector = AccountingCollector::start(
         run,
         store.clone(),
@@ -1115,8 +1141,8 @@ async fn committed_payload_tracks_each_projection_and_duplicate() {
             loop {
                 if let Recv::Event(event) = receiver.recv().await {
                     if matches!(event.kind(), EventKind::UsageCommitted { .. }) {
-                        assert_committed_snapshot(event.kind(), &dir);
-                        let projected = store_snapshot(&dir);
+                        assert_committed_snapshot(event.kind(), &dir).await;
+                        let projected = store_snapshot(&dir).await;
                         assert_eq!(projected.revision, revision);
                         assert_eq!(projected.prompt_tokens, Some(total));
                         break;

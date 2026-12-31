@@ -559,7 +559,8 @@ async fn removal_waits_for_id_lock_runs_cleanup_and_publishes_once() {
         sandbox.path(),
         &workspace,
         &marker,
-    );
+    )
+    .await;
     let (subscription, mut events) = crate::events::subscribe_run(id);
     let lock = registry.acquire_id_lock(id).await;
     let request = serde_json::json!({"id": id, "purge": false});
@@ -577,7 +578,7 @@ async fn removal_waits_for_id_lock_runs_cleanup_and_publishes_once() {
         "clean commands observe assets before teardown"
     );
     assert!(!workspace.exists());
-    observation.assert_closed_checkpoint();
+    observation.assert_closed_checkpoint().await;
 
     drop(subscription);
     let mut removed = 0;
@@ -590,7 +591,7 @@ async fn removal_waits_for_id_lock_runs_cleanup_and_publishes_once() {
 
     let purged = super::handle_rm(&serde_json::json!({"id": id, "purge": true}), &registry).await;
     assert_eq!(purged["removed"], true);
-    observation.assert_removed();
+    observation.assert_removed().await;
 }
 
 #[tokio::test]
@@ -616,6 +617,7 @@ async fn handle_artifact_reads_live_run_map_store() {
     let id = gremlin.id().to_string();
     let live_display = gremlin
         .status_view()
+        .await
         .unwrap()
         .state_dir
         .display()
@@ -776,7 +778,9 @@ async fn chat_launch_seeds_project_root() {
     )
     .unwrap();
 
-    gremlin.assert_chat_project_root(&project_root.to_string_lossy());
+    gremlin
+        .assert_chat_project_root(&project_root.to_string_lossy())
+        .await;
     assert_eq!(
         gremlin.cwd(),
         project_root,
@@ -807,9 +811,9 @@ async fn chat_launch_persists_state_log_and_artifacts_after_drop() {
     let assert_persisted = gremlin.arrange_chat_launch_persistence().await;
     drop(gremlin);
 
-    let reopened = GremlinView::from(&id).unwrap();
+    let reopened = GremlinView::from(&id).await.unwrap();
     assert_eq!(reopened.status_view().kind, "chat");
-    assert_persisted();
+    assert_persisted().await;
 }
 
 #[tokio::test]
@@ -827,14 +831,14 @@ async fn reserve_chat_id_skips_disk_state_after_registry_restart() {
         Arc::new(crate::config::Config::default()),
     )
     .unwrap();
-    let pin = crate::executor::gremlin::Attempt::select(prepared.id());
-    prepared.assert_attempt(&pin);
-    let bytes = pin.record_snapshot();
+    let pin = crate::executor::gremlin::Attempt::select(prepared.id()).await;
+    prepared.assert_attempt(&pin).await;
+    let bytes = pin.record_snapshot().await;
     drop(prepared);
     drop(registry);
     let (registry, _) = test_registry().await;
     assert_eq!(registry.reserve_chat_id().await.unwrap(), "chat-0002");
-    assert_eq!(pin.record_snapshot(), bytes);
+    assert_eq!(pin.record_snapshot().await, bytes);
     // An incomplete first attempt must not be overwritten either.
     crate::executor::state::seed_empty_attempt("chat-0003", 1);
     assert_eq!(registry.reserve_chat_id().await.unwrap(), "chat-0004");

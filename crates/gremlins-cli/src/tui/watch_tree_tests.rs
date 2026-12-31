@@ -378,8 +378,10 @@ async fn store_results() {
     let definition = StaticDefinition::from_expanded_bytes(&definition_bytes()).unwrap();
     gremlins::store_test_support::persist_saved_watch_tree(&definition);
     GremlinView::from("gr-tree")
+        .await
         .unwrap()
         .definition_snapshot()
+        .await
         .unwrap();
     let (session, server) = session().await;
     let (mut app, mut live) = fixture();
@@ -510,8 +512,10 @@ async fn store_results() {
     }
     gremlins::store_test_support::corrupt_saved_watch_tree();
     let error = GremlinView::from("gr-tree")
+        .await
         .unwrap()
         .definition_snapshot()
+        .await
         .unwrap_err()
         .to_string();
     start_watch_follow(

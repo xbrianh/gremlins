@@ -313,21 +313,26 @@ impl StateStore for FileSystemStateStore {
         self.writers.drain().await;
     }
 
-    fn read_checkpoint(&self) -> Result<CheckpointSnapshot, StateError> {
-        let mut file = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NONBLOCK)
-            .open(self.state_file())?;
-        if !file.metadata()?.is_file() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "nonregular checkpoint: state.json is not a regular file",
-            )
-            .into());
-        }
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
-        Ok(CheckpointSnapshot::from_bytes(bytes))
+    async fn read_checkpoint(&self) -> Result<CheckpointSnapshot, StateError> {
+        let root = self.root.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut file = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(root.path().join("state.json"))?;
+            if !file.metadata()?.is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "nonregular checkpoint: state.json is not a regular file",
+                )
+                .into());
+            }
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            Ok(CheckpointSnapshot::from_bytes(bytes))
+        })
+        .await
+        .map_err(|error| StateError::Other(error.to_string()))?
     }
 
     fn replace_checkpoint(
@@ -361,22 +366,40 @@ impl StateStore for FileSystemStateStore {
         Ok(CheckpointWrite::Applied)
     }
 
-    fn read_blob(&self, name: &str) -> Result<Vec<u8>, StateError> {
-        validate_blob_name(name)?;
-        Ok(std::fs::read(self.root.path().join(name))?)
+    async fn read_blob(&self, name: &str) -> Result<Vec<u8>, StateError> {
+        let root = self.root.clone();
+        let name = name.to_owned();
+        tokio::task::spawn_blocking(move || {
+            validate_blob_name(&name)?;
+            Ok(std::fs::read(root.path().join(name))?)
+        })
+        .await
+        .map_err(|error| StateError::Other(error.to_string()))?
     }
 
-    fn list_blobs(&self, prefix: &str) -> Result<Vec<String>, StateError> {
-        validate_blob_name(prefix)?;
-        let mut names = Vec::new();
-        collect_blob_names(self.root.path(), "", prefix, &mut names)?;
-        names.sort();
-        Ok(names)
+    async fn list_blobs(&self, prefix: &str) -> Result<Vec<String>, StateError> {
+        let root = self.root.clone();
+        let prefix = prefix.to_owned();
+        tokio::task::spawn_blocking(move || {
+            validate_blob_name(&prefix)?;
+            let mut names = Vec::new();
+            collect_blob_names(root.path(), "", &prefix, &mut names)?;
+            names.sort();
+            Ok(names)
+        })
+        .await
+        .map_err(|error| StateError::Other(error.to_string()))?
     }
 
-    fn exists(&self, name: &str) -> Result<bool, StateError> {
-        validate_blob_name(name)?;
-        Ok(self.root.path().join(name).try_exists()?)
+    async fn exists(&self, name: &str) -> Result<bool, StateError> {
+        let root = self.root.clone();
+        let name = name.to_owned();
+        tokio::task::spawn_blocking(move || {
+            validate_blob_name(&name)?;
+            Ok(root.path().join(name).try_exists()?)
+        })
+        .await
+        .map_err(|error| StateError::Other(error.to_string()))?
     }
 
     fn publish_blob_if_absent(&self, name: &str, bytes: &[u8]) -> Result<bool, StateError> {
@@ -580,7 +603,7 @@ impl StateStore for FileSystemStateStore {
         let child = self.hidden_fork(&child_dir)?;
         self.stage_successor(&child, keys, checkpoint, copies)
             .await?;
-        if !self.read_checkpoint()?.version().eq(expected) {
+        if !self.read_checkpoint().await?.version().eq(expected) {
             return Ok(SuccessorWrite::Conflict);
         }
         std::fs::rename(child.root.path(), &child_dir)?;
@@ -778,7 +801,7 @@ mod replacement_durability_tests {
             for name in &ordered[..2] {
                 std::fs::write(store.root.path().join(name), b"old-companion").unwrap();
             }
-            let expected = store.read_checkpoint().unwrap().version().clone();
+            let expected = CheckpointSnapshot::from_bytes(OLD).version().clone();
             let events = Arc::new(Mutex::new(Vec::new()));
             let observed = events.clone();
             let root = store.root.path().to_owned();
@@ -837,7 +860,7 @@ mod replacement_durability_tests {
         std::fs::write(&orphan, b"retain").unwrap();
         let store = FileSystemStateStore::from_path(dir.path().to_owned());
         let lock = acquire_lock(&state).unwrap();
-        let expected = store.read_checkpoint().unwrap().version().clone();
+        let expected = CheckpointSnapshot::from_bytes(OLD).version().clone();
         let started = super::super::durable::signal_lock_attempt(&state);
         let mut write = Box::pin(store.replace_checkpoint_with_replacements(
             expected,

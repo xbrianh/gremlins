@@ -22,11 +22,12 @@ struct Selection {
 
 impl Selection {
     #[cfg(test)]
-    fn start(&self, body_height: usize) -> Result<(LogFollow, Vec<String>), String> {
+    async fn start(&self, body_height: usize) -> Result<(LogFollow, Vec<String>), String> {
         self.start_cancellable(body_height, Arc::new(AtomicBool::new(false)))
+            .await
     }
 
-    fn start_cancellable(
+    async fn start_cancellable(
         &self,
         body_height: usize,
         cancelled: Arc<AtomicBool>,
@@ -70,7 +71,8 @@ impl Selection {
                     watch_record_visible,
                     enough_watch_rows,
                     cancelled,
-                );
+                )
+                .await;
             }
         };
         LogFollow::start_watch_cancellable(
@@ -82,6 +84,7 @@ impl Selection {
             enough_watch_rows,
             cancelled,
         )
+        .await
     }
 }
 
@@ -195,7 +198,7 @@ impl WatchLog {
             live.push_watch_line("loading…".into());
             let body_height = self.body_height;
             let cancelled = self.cancelled.clone();
-            self.launch(move || selection.start_cancellable(body_height, cancelled));
+            self.launch(async move { selection.start_cancellable(body_height, cancelled).await });
         }
     }
 
@@ -203,7 +206,9 @@ impl WatchLog {
     // alive while they run, but never queue a second job for this generation.
     fn launch(
         &mut self,
-        work: impl FnOnce() -> Result<(LogFollow, Vec<String>), String> + Send + 'static,
+        work: impl std::future::Future<Output = Result<(LogFollow, Vec<String>), String>>
+            + Send
+            + 'static,
     ) {
         if self.pending {
             return;
@@ -213,8 +218,8 @@ impl WatchLog {
         };
         self.pending = true;
         let generation = self.generation;
-        tokio::task::spawn_blocking(move || {
-            let result = work();
+        tokio::spawn(async move {
+            let result = work.await;
             let _ = sender.send(ResultEvent { generation, result });
         });
     }
@@ -254,7 +259,7 @@ impl WatchLog {
         }
     }
 
-    pub(super) fn tick<B: ratatui::backend::Backend>(&mut self, live: &mut LiveArea<B>) {
+    pub(super) async fn tick<B: ratatui::backend::Backend>(&mut self, live: &mut LiveArea<B>) {
         if self.pending {
             return;
         }
@@ -265,12 +270,12 @@ impl WatchLog {
         {
             let follow = self.follow.take().unwrap();
             if !follow.is_ended() {
-                self.launch(move || follow.retry_watch());
+                self.launch(async move { follow.retry_watch().await });
             }
             return;
         }
         if let Some(follow) = &mut self.follow {
-            let tick = follow.tick();
+            let tick = follow.tick().await;
             self.push(tick.lines, live);
             match tick.end {
                 Some(crate::daemon_client::End::Error(error)) => {
@@ -306,10 +311,10 @@ mod tests {
     const CHILD_RUN: &str = "R.verify.1.left";
     type TestArea = LiveArea<TestBackend>;
 
-    fn sandbox(name: &str, test: impl FnOnce()) {
+    async fn sandbox<F: std::future::Future<Output = ()>>(name: &str, test: impl FnOnce() -> F) {
         if std::env::var_os(CHILD).is_some() {
             gremlins::config::init_global().unwrap();
-            test();
+            test().await;
             fs::write(std::env::var_os(CHILD).unwrap(), b"completed").unwrap();
             return;
         }
@@ -390,9 +395,9 @@ mod tests {
         assert!(!enough_watch_rows(&[chunk("\n  \n")], 0));
     }
 
-    #[test]
-    fn sandbox_selection_scopes_history_before_tail() {
-        sandbox("sandbox_selection_scopes_history_before_tail", || {
+    #[tokio::test]
+    async fn sandbox_selection_scopes_history_before_tail() {
+        sandbox("sandbox_selection_scopes_history_before_tail", || async {
             let early = [
                 record("R", "inspect", "parent-inspect"),
                 record("R", "inspect.plan", "parent-plan"),
@@ -417,7 +422,7 @@ mod tests {
                 (RowKey::Root, records.clone()),
             ] {
                 let selection = selection(row);
-                let (_, admitted) = selection.start(2010).unwrap();
+                let (_, admitted) = selection.start(2010).await.unwrap();
                 assert_eq!(admitted, expected, "{:?}", selection.row);
             }
             // Exact-run admission precedes the tail cap: child records cannot crowd out R's.
@@ -425,7 +430,7 @@ mod tests {
             crowded.extend((0..WATCH_STREAM_MAX_LINES).map(|_| early[3].clone()));
             log_fixture(&crowded);
             let selected = selection(RowKey::Stage("inspect.plan".into()));
-            let (_, lines) = selected.start(2010).unwrap();
+            let (_, lines) = selected.start(2010).await.unwrap();
             assert_eq!(lines, vec![early[1].clone()]);
             // Stage names with correlation metacharacters are escaped, not parsed.
             let odd = serde_json::to_string(
@@ -440,7 +445,7 @@ mod tests {
             .unwrap();
             log_fixture(&[odd.clone(), early[0].clone()]);
             let (_, lines) = selection(RowKey::Stage("build:debug\\x".into()))
-                .start(2010)
+                .start(2010).await
                 .unwrap();
             assert_eq!(lines, vec![odd]);
 
@@ -482,151 +487,156 @@ mod tests {
                     stage_run_id: "attempt".into(),
                 },
             }
-            .start(2010)
+            .start(2010).await
             .unwrap();
             assert_eq!(lines, vec![own]);
-        });
+        }).await;
     }
 
-    #[test]
-    fn sandbox_task_selection_scopes_history_and_follow() {
-        sandbox("sandbox_task_selection_scopes_history_and_follow", || {
-            let execution = CorrId::new()
-                .with_run("R")
-                .with_stage("inspect:debug\\x")
-                .with_stage_run_id("invocation:1\\x");
-            let scope = execution.clone().with_task("review:code\\x");
-            let record = |corr: CorrId, text: &str| {
-                let value = json!({"ts":1,"seq":1,"corr_id":corr.to_string(),
+    #[tokio::test]
+    async fn sandbox_task_selection_scopes_history_and_follow() {
+        sandbox(
+            "sandbox_task_selection_scopes_history_and_follow",
+            || async {
+                let execution = CorrId::new()
+                    .with_run("R")
+                    .with_stage("inspect:debug\\x")
+                    .with_stage_run_id("invocation:1\\x");
+                let scope = execution.clone().with_task("review:code\\x");
+                let record = |corr: CorrId, text: &str| {
+                    let value = json!({"ts":1,"seq":1,"corr_id":corr.to_string(),
                     "event":{"type":"log_line","level":"info","line":text}});
-                serde_json::to_string(&LogRecord::decode(&value.to_string()).unwrap()).unwrap()
-            };
-            let matching = [
-                execution.clone(),
-                scope.clone(),
-                scope.clone().with_task("review:code\\x.child"),
-                scope.clone().with_task("review:code\\xy"),
-                scope.clone().with_task("review:code\\x.child.grandchild"),
-                scope.clone().with_task("review:code\\x.sibling"),
-            ];
-            let nonmatching = [
-                scope
-                    .clone()
-                    .with_task("review:code\\x.child")
-                    .with_stage_run_id("invocation:2\\x"),
-                scope.clone().with_stage("other"),
-                scope.clone().with_run(CHILD_RUN),
-                CorrId::new().with_run("R").with_stage("inspect:debug\\x"),
-            ];
-            let history: Vec<_> = matching
-                .iter()
-                .enumerate()
-                .map(|(i, corr)| record(corr.clone(), &format!("history-{i}")))
-                .collect();
-            let excluded: Vec<_> = nonmatching
-                .iter()
-                .enumerate()
-                .map(|(i, corr)| record(corr.clone(), &format!("excluded-history-{i}")))
-                .collect();
-            let mut records = history.clone();
-            records.extend(
-                (0..WATCH_STREAM_MAX_LINES + 5).map(|i| excluded[i % excluded.len()].clone()),
-            );
-            let log = log_fixture(&records);
-            let (mut execution_follow, execution_lines) = selection(RowKey::Execution {
-                path: "inspect:debug\\x".into(),
-                stage_run_id: "invocation:1\\x".into(),
-            })
-            .start(2010)
-            .unwrap();
-            assert_eq!(execution_lines, history);
-            let selected = selection(RowKey::Task {
-                path: "inspect:debug\\x".into(),
-                stage_run_id: "invocation:1\\x".into(),
-                task: "review:code\\x".into(),
-            });
-            let (mut follow, lines) = selected.start(2010).unwrap();
-            let parent_history = [history[1..3].to_vec(), history[4..].to_vec()].concat();
-            assert_eq!(lines, parent_history);
-
-            let mut tree = StageTree::new("R".into());
-            tree.load(
-                &gremlins::definition::r#static::StaticDefinition::from_expanded_bytes(
-                    &serde_json::to_vec(&json!({
-                        "name": "tasks",
-                        "default_model": "openai/true",
-                        "stages": [{"name": "inspect:debug\\x", "type": "agent",
-                            "prompt": ["inspect"]}]
-                    }))
-                    .unwrap(),
-                )
-                .unwrap(),
-            );
-            for line in &history {
-                tree.observe_record(&LogRecord::decode(line).unwrap());
-            }
-            let child = RowKey::Task {
-                path: "inspect:debug\\x".into(),
-                stage_run_id: "invocation:1\\x".into(),
-                task: "review:code\\x.child".into(),
-            };
-            assert!(tree.rows.iter().any(|row| row.key == child));
-            tree.cursor = child.clone();
-            let mut completed =
-                LogRecord::decode(&record(scope.clone(), "parent-completed")).unwrap();
-            completed.event = gremlins::events::EventKind::TaskFinished {
-                outcome: gremlins::events::TaskOutcome::Succeeded,
-            };
-            tree.observe_record(&completed);
-            assert_eq!(
-                tree.rows
+                    serde_json::to_string(&LogRecord::decode(&value.to_string()).unwrap()).unwrap()
+                };
+                let matching = [
+                    execution.clone(),
+                    scope.clone(),
+                    scope.clone().with_task("review:code\\x.child"),
+                    scope.clone().with_task("review:code\\xy"),
+                    scope.clone().with_task("review:code\\x.child.grandchild"),
+                    scope.clone().with_task("review:code\\x.sibling"),
+                ];
+                let nonmatching = [
+                    scope
+                        .clone()
+                        .with_task("review:code\\x.child")
+                        .with_stage_run_id("invocation:2\\x"),
+                    scope.clone().with_stage("other"),
+                    scope.clone().with_run(CHILD_RUN),
+                    CorrId::new().with_run("R").with_stage("inspect:debug\\x"),
+                ];
+                let history: Vec<_> = matching
                     .iter()
-                    .find(|row| row.key == selected.row)
-                    .unwrap()
-                    .status,
-                crate::tui::stage_tree::Status::Done,
-            );
-            assert_eq!(tree.cursor, child);
-            completed.corr_id = scope.clone().with_task("review:code\\x.child");
-            tree.observe_record(&completed);
-            assert_eq!(tree.cursor, child);
-            tree.observe(&json!({
-                "ts": 1, "seq": 1, "corr_id": execution.to_string(),
-                "event": {"type": "stage_boundary", "stage": "inspect:debug\\x",
-                    "stage_run_id": "invocation:1\\x", "stage_type": "agent",
-                    "active": false}
-            }));
-            assert_eq!(tree.cursor, child);
-            assert_eq!(tree.rows[tree.cursor_index()].key, child);
-            assert_eq!(
-                tree.rows[tree.cursor_index()].status,
-                crate::tui::stage_tree::Status::Done,
-            );
-            let (mut child_follow, child_lines) =
-                selection(tree.cursor.clone()).start(2010).unwrap();
-            assert_eq!(child_lines, vec![history[2].clone(), history[4].clone()]);
-            let mut writer = log.append_existing();
-            let mut appended = Vec::new();
-            for (i, (matching, nonmatching)) in
-                matching.iter().zip(nonmatching.iter().cycle()).enumerate()
-            {
-                let line = record(matching.clone(), &format!("follow-{i}"));
-                writeln!(writer, "{line}").unwrap();
-                appended.push(line);
-                let excluded = record(nonmatching.clone(), &format!("excluded-follow-{i}"));
-                writeln!(writer, "{excluded}").unwrap();
-            }
-            assert_eq!(execution_follow.tick().lines, appended);
-            assert!(execution_follow.tick().lines.is_empty());
-            let parent_appended = [appended[1..3].to_vec(), appended[4..].to_vec()].concat();
-            assert_eq!(follow.tick().lines, parent_appended);
-            assert!(follow.tick().lines.is_empty());
-            assert_eq!(
-                child_follow.tick().lines,
-                vec![appended[2].clone(), appended[4].clone()],
-            );
-            assert!(child_follow.tick().lines.is_empty());
-        });
+                    .enumerate()
+                    .map(|(i, corr)| record(corr.clone(), &format!("history-{i}")))
+                    .collect();
+                let excluded: Vec<_> = nonmatching
+                    .iter()
+                    .enumerate()
+                    .map(|(i, corr)| record(corr.clone(), &format!("excluded-history-{i}")))
+                    .collect();
+                let mut records = history.clone();
+                records.extend(
+                    (0..WATCH_STREAM_MAX_LINES + 5).map(|i| excluded[i % excluded.len()].clone()),
+                );
+                let log = log_fixture(&records);
+                let (mut execution_follow, execution_lines) = selection(RowKey::Execution {
+                    path: "inspect:debug\\x".into(),
+                    stage_run_id: "invocation:1\\x".into(),
+                })
+                .start(2010)
+                .await
+                .unwrap();
+                assert_eq!(execution_lines, history);
+                let selected = selection(RowKey::Task {
+                    path: "inspect:debug\\x".into(),
+                    stage_run_id: "invocation:1\\x".into(),
+                    task: "review:code\\x".into(),
+                });
+                let (mut follow, lines) = selected.start(2010).await.unwrap();
+                let parent_history = [history[1..3].to_vec(), history[4..].to_vec()].concat();
+                assert_eq!(lines, parent_history);
+
+                let mut tree = StageTree::new("R".into());
+                tree.load(
+                    &gremlins::definition::r#static::StaticDefinition::from_expanded_bytes(
+                        &serde_json::to_vec(&json!({
+                            "name": "tasks",
+                            "default_model": "openai/true",
+                            "stages": [{"name": "inspect:debug\\x", "type": "agent",
+                                "prompt": ["inspect"]}]
+                        }))
+                        .unwrap(),
+                    )
+                    .unwrap(),
+                );
+                for line in &history {
+                    tree.observe_record(&LogRecord::decode(line).unwrap());
+                }
+                let child = RowKey::Task {
+                    path: "inspect:debug\\x".into(),
+                    stage_run_id: "invocation:1\\x".into(),
+                    task: "review:code\\x.child".into(),
+                };
+                assert!(tree.rows.iter().any(|row| row.key == child));
+                tree.cursor = child.clone();
+                let mut completed =
+                    LogRecord::decode(&record(scope.clone(), "parent-completed")).unwrap();
+                completed.event = gremlins::events::EventKind::TaskFinished {
+                    outcome: gremlins::events::TaskOutcome::Succeeded,
+                };
+                tree.observe_record(&completed);
+                assert_eq!(
+                    tree.rows
+                        .iter()
+                        .find(|row| row.key == selected.row)
+                        .unwrap()
+                        .status,
+                    crate::tui::stage_tree::Status::Done,
+                );
+                assert_eq!(tree.cursor, child);
+                completed.corr_id = scope.clone().with_task("review:code\\x.child");
+                tree.observe_record(&completed);
+                assert_eq!(tree.cursor, child);
+                tree.observe(&json!({
+                    "ts": 1, "seq": 1, "corr_id": execution.to_string(),
+                    "event": {"type": "stage_boundary", "stage": "inspect:debug\\x",
+                        "stage_run_id": "invocation:1\\x", "stage_type": "agent",
+                        "active": false}
+                }));
+                assert_eq!(tree.cursor, child);
+                assert_eq!(tree.rows[tree.cursor_index()].key, child);
+                assert_eq!(
+                    tree.rows[tree.cursor_index()].status,
+                    crate::tui::stage_tree::Status::Done,
+                );
+                let (mut child_follow, child_lines) =
+                    selection(tree.cursor.clone()).start(2010).await.unwrap();
+                assert_eq!(child_lines, vec![history[2].clone(), history[4].clone()]);
+                let mut writer = log.append_existing();
+                let mut appended = Vec::new();
+                for (i, (matching, nonmatching)) in
+                    matching.iter().zip(nonmatching.iter().cycle()).enumerate()
+                {
+                    let line = record(matching.clone(), &format!("follow-{i}"));
+                    writeln!(writer, "{line}").unwrap();
+                    appended.push(line);
+                    let excluded = record(nonmatching.clone(), &format!("excluded-follow-{i}"));
+                    writeln!(writer, "{excluded}").unwrap();
+                }
+                assert_eq!(execution_follow.tick().await.lines, appended);
+                assert!(execution_follow.tick().await.lines.is_empty());
+                let parent_appended = [appended[1..3].to_vec(), appended[4..].to_vec()].concat();
+                assert_eq!(follow.tick().await.lines, parent_appended);
+                assert!(follow.tick().await.lines.is_empty());
+                assert_eq!(
+                    child_follow.tick().await.lines,
+                    vec![appended[2].clone(), appended[4].clone()],
+                );
+                assert!(child_follow.tick().await.lines.is_empty());
+            },
+        )
+        .await;
     }
 
     fn hidden_records(corr: &CorrId) -> Vec<String> {
@@ -649,11 +659,11 @@ mod tests {
         .collect()
     }
 
-    #[test]
-    fn sandbox_accounting_admission_precedes_watch_retention_and_follow() {
+    #[tokio::test]
+    async fn sandbox_accounting_admission_precedes_watch_retention_and_follow() {
         sandbox(
             "sandbox_accounting_admission_precedes_watch_retention_and_follow",
-            || {
+            || async {
                 for row in [
                     RowKey::Root,
                     RowKey::Child(CHILD_RUN.into()),
@@ -696,7 +706,7 @@ mod tests {
                     }
                     let log = log_fixture(&records);
                     let selected = selection(row);
-                    let (mut follow, lines) = selected.start(2010).unwrap();
+                    let (mut follow, lines) = selected.start(2010).await.unwrap();
                     assert_eq!(lines, vec![initial], "{:?}", selected.row);
                     let (app, mut live) = fixture();
                     for line in lines {
@@ -707,7 +717,7 @@ mod tests {
                     for line in &hidden {
                         writeln!(writer, "{line}").unwrap();
                     }
-                    let tick = follow.tick();
+                    let tick = follow.tick().await;
                     assert!(tick.lines.is_empty());
                     assert!(tick.end.is_none());
                     let appended = visible("visible-after-hidden-tick");
@@ -715,7 +725,7 @@ mod tests {
                     if selected.row != RowKey::Root {
                         writeln!(writer, "{excluded}").unwrap();
                     }
-                    let lines = follow.tick().lines;
+                    let lines = follow.tick().await.lines;
                     assert_eq!(lines, vec![appended]);
                     for line in lines {
                         live.push_watch_line(line);
@@ -725,16 +735,17 @@ mod tests {
                     for kind in ["token_usage", "model_call_usage", "usage_committed"] {
                         assert!(!output.contains(kind), "{output}");
                     }
-                    assert!(follow.tick().lines.is_empty());
+                    assert!(follow.tick().await.lines.is_empty());
                 }
             },
-        );
+        )
+        .await;
     }
 
-    fn start_watch(live: &mut TestArea, height: usize) -> WatchLog {
+    async fn start_watch(live: &mut TestArea, height: usize) -> WatchLog {
         let selected = selection(RowKey::Stage("inspect".into()));
         let cancelled = Arc::new(AtomicBool::new(false));
-        let result = selected.start_cancellable(height, cancelled.clone());
+        let result = selected.start_cancellable(height, cancelled.clone()).await;
         let mut watch = WatchLog {
             selection: Some(selected),
             previewing: false,
@@ -770,26 +781,30 @@ mod tests {
         .to_string()
     }
 
-    #[test]
-    fn sandbox_done_fallback_waits_for_older_stream_state() {
-        sandbox("sandbox_done_fallback_waits_for_older_stream_state", || {
-            let done = json!({"ts":1,"seq":1,"corr_id":"r:R:s:inspect",
+    #[tokio::test]
+    async fn sandbox_done_fallback_waits_for_older_stream_state() {
+        sandbox(
+            "sandbox_done_fallback_waits_for_older_stream_state",
+            || async {
+                let done = json!({"ts":1,"seq":1,"corr_id":"r:R:s:inspect",
                 "event":{"type":"done","text":"actual\nstreamed\noutput\n","summary":""}})
-            .to_string();
-            assert!(!enough_watch_rows(std::slice::from_ref(&done), 2));
-            let wrong = record("R", "publish", &"padding".repeat(3000));
-            log_fixture(&[chunk("actual\nstreamed\noutput\n"), wrong, done]);
-            let (_, mut live) = fixture();
-            let _watch = start_watch(&mut live, 3);
-            assert_rows(&mut live, &["streamed", "output", "── done"]);
-        });
+                .to_string();
+                assert!(!enough_watch_rows(std::slice::from_ref(&done), 2));
+                let wrong = record("R", "publish", &"padding".repeat(3000));
+                log_fixture(&[chunk("actual\nstreamed\noutput\n"), wrong, done]);
+                let (_, mut live) = fixture();
+                let _watch = start_watch(&mut live, 3).await;
+                assert_rows(&mut live, &["streamed", "output", "── done"]);
+            },
+        )
+        .await;
     }
 
-    #[test]
-    fn sandbox_sparse_history_crosses_large_unrelated_gaps() {
+    #[tokio::test]
+    async fn sandbox_sparse_history_crosses_large_unrelated_gaps() {
         sandbox(
             "sandbox_sparse_history_crosses_large_unrelated_gaps",
-            || {
+            || async {
                 let task_record = |task: &str, text: &str| {
                     json!({"ts":1,"seq":1,
                         "corr_id": CorrId::new().with_run("R").with_stage("inspect")
@@ -820,26 +835,27 @@ mod tests {
                     watch.apply(
                         ResultEvent {
                             generation: 0,
-                            result: selected.start(3),
+                            result: selected.start(3).await,
                         },
                         &mut live,
                     );
                     assert_rows(&mut live, &["older-match", "middle-match"]);
                     let mut writer = log.append_existing();
                     writeln!(writer, "{}", task_record("A", "new-match")).unwrap();
-                    watch.tick(&mut live);
+                    watch.tick(&mut live).await;
                     assert_rows(&mut live, &["older-match", "middle-match", "new-match"]);
-                    watch.tick(&mut live);
+                    watch.tick(&mut live).await;
                     assert_rows(&mut live, &["older-match", "middle-match", "new-match"]);
                 }
             },
-        );
+        )
+        .await;
     }
 
-    #[test]
-    fn sandbox_session_preview_waits_for_registration() {
-        sandbox("sandbox_session_preview_waits_for_registration", || {
-            tokio::runtime::Runtime::new().unwrap().block_on(async {
+    #[tokio::test]
+    async fn sandbox_session_preview_waits_for_registration() {
+        sandbox("sandbox_session_preview_waits_for_registration", || async {
+            (async {
                 let mut app = App::new("test-project".to_owned());
                 app.set_chat_run_id("R".into());
                 app.show_runs();
@@ -864,62 +880,69 @@ mod tests {
                 watch.apply(result, &mut live);
                 let painted = rendered(&app, &mut live);
                 assert!(painted.contains("registered-session-output"), "{painted}");
-            });
-        });
+            })
+            .await;
+        })
+        .await;
     }
 
-    #[test]
-    fn sandbox_body_growth_reloads_unchanged_selection() {
-        sandbox("sandbox_body_growth_reloads_unchanged_selection", || {
-            let rows: Vec<_> = (0..100).map(|i| format!("row-{i:03}")).collect();
-            log_fixture(&[chunk(&rows.join("\n"))]);
-            tokio::runtime::Runtime::new().unwrap().block_on(async {
-                let (app, _) = fixture();
-                let mut live = LiveArea::with_backend(TestBackend::new(160, 15), 160, 15);
-                live.show_runs();
-                let (tx, mut rx) = mpsc::unbounded_channel();
-                let mut watch = WatchLog::default();
-                watch.reconcile(&app, &tx, &mut live);
-                let first = tokio::time::timeout(Duration::from_secs(10), rx.recv())
-                    .await
-                    .unwrap()
-                    .unwrap();
-                watch.apply(first, &mut live);
-                let small_height = watch.body_height;
-                let generation = watch.generation;
-                assert!(small_height > 0);
-                live = LiveArea::with_backend(TestBackend::new(160, 45), 160, 45);
-                live.show_runs();
-                watch.reconcile(&app, &tx, &mut live);
-                assert!(watch.body_height > small_height);
-                assert!(watch.generation > generation);
-                let expanded_height = watch.body_height;
-                let expanded = tokio::time::timeout(Duration::from_secs(10), rx.recv())
-                    .await
-                    .unwrap()
-                    .unwrap();
-                watch.apply(expanded, &mut live);
-                let painted = rendered(&app, &mut live);
-                for row in &rows[rows.len() - expanded_height..] {
-                    assert!(painted.contains(row), "missing {row}: {painted}");
-                }
-                let generation = watch.generation;
-                watch.reconcile(&app, &tx, &mut live);
-                live = LiveArea::with_backend(TestBackend::new(160, 15), 160, 15);
-                live.show_runs();
-                watch.reconcile(&app, &tx, &mut live);
-                assert_eq!(watch.generation, generation);
-                assert!(rx.try_recv().is_err());
-            });
-        });
+    #[tokio::test]
+    async fn sandbox_body_growth_reloads_unchanged_selection() {
+        sandbox(
+            "sandbox_body_growth_reloads_unchanged_selection",
+            || async {
+                let rows: Vec<_> = (0..100).map(|i| format!("row-{i:03}")).collect();
+                log_fixture(&[chunk(&rows.join("\n"))]);
+                (async {
+                    let (app, _) = fixture();
+                    let mut live = LiveArea::with_backend(TestBackend::new(160, 15), 160, 15);
+                    live.show_runs();
+                    let (tx, mut rx) = mpsc::unbounded_channel();
+                    let mut watch = WatchLog::default();
+                    watch.reconcile(&app, &tx, &mut live);
+                    let first = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    watch.apply(first, &mut live);
+                    let small_height = watch.body_height;
+                    let generation = watch.generation;
+                    assert!(small_height > 0);
+                    live = LiveArea::with_backend(TestBackend::new(160, 45), 160, 45);
+                    live.show_runs();
+                    watch.reconcile(&app, &tx, &mut live);
+                    assert!(watch.body_height > small_height);
+                    assert!(watch.generation > generation);
+                    let expanded_height = watch.body_height;
+                    let expanded = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    watch.apply(expanded, &mut live);
+                    let painted = rendered(&app, &mut live);
+                    for row in &rows[rows.len() - expanded_height..] {
+                        assert!(painted.contains(row), "missing {row}: {painted}");
+                    }
+                    let generation = watch.generation;
+                    watch.reconcile(&app, &tx, &mut live);
+                    live = LiveArea::with_backend(TestBackend::new(160, 15), 160, 15);
+                    live.show_runs();
+                    watch.reconcile(&app, &tx, &mut live);
+                    assert_eq!(watch.generation, generation);
+                    assert!(rx.try_recv().is_err());
+                })
+                .await;
+            },
+        )
+        .await;
     }
 
-    #[test]
-    fn sandbox_list_previews_highlighted_run_and_follow_scopes_to_cursor() {
+    #[tokio::test]
+    async fn sandbox_list_previews_highlighted_run_and_follow_scopes_to_cursor() {
         sandbox(
             "sandbox_list_previews_highlighted_run_and_follow_scopes_to_cursor",
-            || {
-                tokio::runtime::Runtime::new().unwrap().block_on(async {
+            || async {
+                (async {
                     let (mut app, mut live) = fixture();
                     let (tx, mut rx) = mpsc::unbounded_channel();
                     let mut watch = WatchLog::default();
@@ -1039,44 +1062,47 @@ mod tests {
                     app.exit_screen();
                     watch.reconcile(&app, &tx, &mut live);
                     assert!(!watch.is_active());
-                });
+                })
+                .await;
             },
-        );
+        )
+        .await;
     }
 
-    #[test]
-    fn sandbox_oversized_unfinished_end_resumes_after_newline_once() {
+    #[tokio::test]
+    async fn sandbox_oversized_unfinished_end_resumes_after_newline_once() {
         sandbox(
             "sandbox_oversized_unfinished_end_resumes_after_newline_once",
-            || {
+            || async {
                 let log = log_fixture(&[chunk("older\n")]);
                 let oversized = chunk(&"x".repeat(1024 * 1024 + 8192));
                 let mut writer = log.append_existing();
                 write!(writer, "{oversized}").unwrap();
                 let (_, mut live) = fixture();
-                let mut watch = start_watch(&mut live, 3);
+                let mut watch = start_watch(&mut live, 3).await;
                 assert_rows(&mut live, &["older"]);
-                watch.tick(&mut live);
+                watch.tick(&mut live).await;
                 assert_rows(&mut live, &["older"]);
                 writeln!(writer).unwrap();
                 writeln!(writer, "{}", chunk("valid-after-newline")).unwrap();
-                watch.tick(&mut live);
+                watch.tick(&mut live).await;
                 assert_rows(&mut live, &["older", "valid-after-newline"]);
-                watch.tick(&mut live);
+                watch.tick(&mut live).await;
                 assert_rows(&mut live, &["older", "valid-after-newline"]);
             },
-        );
+        )
+        .await;
     }
 
-    #[test]
-    fn sandbox_initially_missing_file_retries_on_worker_from_tick() {
+    #[tokio::test]
+    async fn sandbox_initially_missing_file_retries_on_worker_from_tick() {
         sandbox(
             "sandbox_initially_missing_file_retries_on_worker_from_tick",
-            || {
+            || async {
                 let log = log_fixture(&[]);
                 log.remove();
                 let (_, mut live) = fixture();
-                let mut watch = start_watch(&mut live, 2);
+                let mut watch = start_watch(&mut live, 2).await;
                 assert_rows(&mut live, &[]);
                 let wrong = record("R", "publish", &"wrong".repeat(1024));
                 let mut records = vec![chunk("older-match\n")];
@@ -1084,17 +1110,17 @@ mod tests {
                 records.extend([chunk("discarded\none\ntw"), chunk("o\nthree")]);
                 log_fixture(&records);
                 assert!(log.byte_len() > 1024 * 1024);
-                tokio::runtime::Runtime::new().unwrap().block_on(async {
+                (async {
                     let (tx, mut rx) = mpsc::unbounded_channel();
                     watch.sender = Some(tx);
                     let follow = watch.follow.as_mut().unwrap();
                     assert!(!follow.has_reader() && !follow.is_ended());
                     // Exercise the initiating production tick, not launch directly.
-                    watch.tick(&mut live);
+                    watch.tick(&mut live).await;
                     assert!(watch.pending && watch.follow.is_none() && watch.is_active());
                     for _ in 0..10 {
-                        watch.tick(&mut live);
-                        watch.launch(|| panic!("duplicate retry"));
+                        watch.tick(&mut live).await;
+                        watch.launch(async { panic!("duplicate retry") });
                     }
                     assert!(watch.pending && watch.is_active());
                     assert_rows(&mut live, &[]);
@@ -1109,62 +1135,69 @@ mod tests {
                     assert_rows(&mut live, &["two", "three"]);
                     let mut writer = log.append_existing();
                     writeln!(writer, "{}", chunk("\nappend-marker")).unwrap();
-                    watch.tick(&mut live);
+                    watch.tick(&mut live).await;
                     assert_rows(&mut live, &["two", "three", "append-marker"]);
-                    watch.tick(&mut live);
+                    watch.tick(&mut live).await;
                     assert_rows(&mut live, &["two", "three", "append-marker"]);
                     assert!(rx.try_recv().is_err());
-                });
+                })
+                .await;
             },
-        );
+        )
+        .await;
     }
 
-    #[test]
-    fn sandbox_open_error_stops_following_on_next_tick() {
-        sandbox("sandbox_open_error_stops_following_on_next_tick", || {
-            log_fixture(&[chunk("recovered-marker\n")]);
-            let (_, mut live) = fixture();
-            let mut watch = WatchLog::default();
-            watch.selection = Some(selection(RowKey::Stage("inspect".into())));
-            watch.body_height = 3;
-            watch.pending = true;
-            watch.apply(
-                ResultEvent {
-                    generation: watch.generation,
-                    result: Err("transient open failure".into()),
-                },
-                &mut live,
-            );
-            assert!(!watch.pending && !watch.is_active());
-            assert!(watch.follow.is_none());
-            assert_rows(&mut live, &["error: transient open failure"]);
-            tokio::runtime::Runtime::new().unwrap().block_on(async {
-                let (tx, mut rx) = mpsc::unbounded_channel();
-                watch.sender = Some(tx);
-                for _ in 0..10 {
-                    watch.tick(&mut live);
-                    assert!(!watch.pending && !watch.is_active());
-                    assert!(watch.follow.is_none());
-                    assert_rows(&mut live, &["error: transient open failure"]);
-                    assert!(rx.try_recv().is_err());
-                }
-            });
-        });
+    #[tokio::test]
+    async fn sandbox_open_error_stops_following_on_next_tick() {
+        sandbox(
+            "sandbox_open_error_stops_following_on_next_tick",
+            || async {
+                log_fixture(&[chunk("recovered-marker\n")]);
+                let (_, mut live) = fixture();
+                let mut watch = WatchLog::default();
+                watch.selection = Some(selection(RowKey::Stage("inspect".into())));
+                watch.body_height = 3;
+                watch.pending = true;
+                watch.apply(
+                    ResultEvent {
+                        generation: watch.generation,
+                        result: Err("transient open failure".into()),
+                    },
+                    &mut live,
+                );
+                assert!(!watch.pending && !watch.is_active());
+                assert!(watch.follow.is_none());
+                assert_rows(&mut live, &["error: transient open failure"]);
+                (async {
+                    let (tx, mut rx) = mpsc::unbounded_channel();
+                    watch.sender = Some(tx);
+                    for _ in 0..10 {
+                        watch.tick(&mut live).await;
+                        assert!(!watch.pending && !watch.is_active());
+                        assert!(watch.follow.is_none());
+                        assert_rows(&mut live, &["error: transient open failure"]);
+                        assert!(rx.try_recv().is_err());
+                    }
+                })
+                .await;
+            },
+        )
+        .await;
     }
 
-    #[test]
-    fn sandbox_ended_missing_file_does_not_retry() {
-        sandbox("sandbox_ended_missing_file_does_not_retry", || {
+    #[tokio::test]
+    async fn sandbox_ended_missing_file_does_not_retry() {
+        sandbox("sandbox_ended_missing_file_does_not_retry", || async {
             let log = log_fixture(&[]);
             log.remove();
             log.finish();
             let (_, mut live) = fixture();
-            let mut watch = start_watch(&mut live, 2);
+            let mut watch = start_watch(&mut live, 2).await;
             assert!(!watch.follow.as_ref().unwrap().has_reader());
-            tokio::runtime::Runtime::new().unwrap().block_on(async {
+            (async {
                 let (tx, mut rx) = mpsc::unbounded_channel();
                 watch.sender = Some(tx);
-                watch.tick(&mut live);
+                watch.tick(&mut live).await;
                 let result = tokio::time::timeout(Duration::from_secs(10), rx.recv())
                     .await
                     .unwrap()
@@ -1175,14 +1208,16 @@ mod tests {
                 watch.apply(result, &mut live);
                 assert!(!watch.pending && watch.follow.is_none() && !watch.is_active());
                 for _ in 0..10 {
-                    watch.tick(&mut live);
+                    watch.tick(&mut live).await;
                     assert!(!watch.pending && !watch.is_active());
                 }
                 assert!(rx.try_recv().is_err());
                 assert_rows(&mut live, &[]);
                 assert!(!log.exists());
-            });
-        });
+            })
+            .await;
+        })
+        .await;
     }
 
     struct PausedScan {
@@ -1207,12 +1242,12 @@ mod tests {
         }
     }
 
-    #[test]
-    fn sandbox_controlled_scan_cancelled_on_supersede_and_close() {
+    #[tokio::test]
+    async fn sandbox_controlled_scan_cancelled_on_supersede_and_close() {
         sandbox(
             "sandbox_controlled_scan_cancelled_on_supersede_and_close",
-            || {
-                tokio::runtime::Runtime::new().unwrap().block_on(async {
+            || async {
+                (async {
                     log_fixture(&[record("R", "publish", "new-selection-marker")]);
                     for close in [false, true] {
                         let (mut app, mut live) = fixture();
@@ -1236,34 +1271,40 @@ mod tests {
                             started,
                             release: wait,
                         };
-                        watch.launch(move || {
-                            let result = crate::daemon_client::LineFollower::watch_tail_for_test(
-                                source,
-                                || token.load(Ordering::Relaxed),
-                                |records| {
-                                    assert!(records
-                                        .iter()
-                                        .all(|line| !line.contains("older-prefix")));
-                                    false
-                                },
-                            );
-                            match result {
-                                Err(error) => {
-                                    assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
-                                    Err(error.to_string())
+                        watch.launch(async move {
+                            tokio::task::spawn_blocking(move || {
+                                let result =
+                                    crate::daemon_client::LineFollower::watch_tail_for_test(
+                                        source,
+                                        || token.load(Ordering::Relaxed),
+                                        |records| {
+                                            assert!(records
+                                                .iter()
+                                                .all(|line| !line.contains("older-prefix")));
+                                            false
+                                        },
+                                    );
+                                match result {
+                                    Err(error) => {
+                                        assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
+                                        Err(error.to_string())
+                                    }
+                                    Ok(_) => panic!("cancelled scan reached the older prefix"),
                                 }
-                                Ok(_) => panic!("cancelled scan reached the older prefix"),
-                            }
+                            })
+                            .await
+                            .unwrap()
                         });
+                        tokio::task::yield_now().await;
                         assert_eq!(
                             reading.recv_timeout(Duration::from_secs(10)).unwrap(),
                             end - 8192
                         );
                         assert!(watch.pending && watch.is_active());
                         for _ in 0..10 {
-                            watch.tick(&mut live);
+                            watch.tick(&mut live).await;
                         }
-                        watch.launch(|| panic!("duplicate scan"));
+                        watch.launch(async { panic!("duplicate scan") });
                         let cancelled = watch.cancelled.clone();
                         if close {
                             app.watch_selection = None;
@@ -1298,15 +1339,17 @@ mod tests {
                         assert!(!after.contains("older-prefix") && !after.contains("error:"));
                         assert_eq!(watch.is_active(), !close);
                     }
-                });
+                })
+                .await;
             },
-        );
+        )
+        .await;
     }
 
-    #[test]
-    fn sandbox_pending_worker_cancellation_lifecycle() {
-        sandbox("sandbox_pending_worker_cancellation_lifecycle", || {
-            tokio::runtime::Runtime::new().unwrap().block_on(async {
+    #[tokio::test]
+    async fn sandbox_pending_worker_cancellation_lifecycle() {
+        sandbox("sandbox_pending_worker_cancellation_lifecycle", || async {
+            (async {
                 let (app, mut live) = fixture();
                 let (tx, mut rx) = mpsc::unbounded_channel();
                 let mut watch = WatchLog::default();
@@ -1314,16 +1357,20 @@ mod tests {
                 watch.selection = Some(selection(RowKey::Root));
                 let token = watch.cancelled.clone();
                 let (release, wait) = std::sync::mpsc::channel();
-                watch.launch(move || {
-                    wait.recv().unwrap();
-                    Err("cancelled worker result".into())
+                watch.launch(async move {
+                    tokio::task::spawn_blocking(move || {
+                        wait.recv().unwrap();
+                        Err("cancelled worker result".into())
+                    })
+                    .await
+                    .unwrap()
                 });
                 assert!(watch.pending && watch.is_active());
                 // No tick may launch a duplicate while the worker owns the job.
                 for _ in 0..10 {
-                    watch.tick(&mut live);
+                    watch.tick(&mut live).await;
                 }
-                watch.launch(|| panic!("duplicate job"));
+                watch.launch(async { panic!("duplicate job") });
                 watch.apply(
                     ResultEvent {
                         generation: u64::MAX,
@@ -1347,9 +1394,13 @@ mod tests {
 
                 let token = watch.cancelled.clone();
                 let (release, wait) = std::sync::mpsc::channel();
-                watch.launch(move || {
-                    wait.recv().unwrap();
-                    Err("dropped worker result".into())
+                watch.launch(async move {
+                    tokio::task::spawn_blocking(move || {
+                        wait.recv().unwrap();
+                        Err("dropped worker result".into())
+                    })
+                    .await
+                    .unwrap()
                 });
                 drop(watch);
                 assert!(token.load(Ordering::Relaxed));
@@ -1358,114 +1409,121 @@ mod tests {
                     .await
                     .unwrap()
                     .unwrap();
-            });
-        });
+            })
+            .await;
+        })
+        .await;
     }
 
-    #[test]
-    fn sandbox_stale_results_and_close_are_invalidated() {
-        sandbox("sandbox_stale_results_and_close_are_invalidated", || {
-            log_fixture(&[
-                record("R", "inspect", "first-marker"),
-                record("R", "publish", "second-marker"),
-            ]);
-            tokio::runtime::Runtime::new().unwrap().block_on(async {
-                let (mut app, mut live) = fixture();
-                let (tx, mut rx) = mpsc::unbounded_channel();
-                let mut watch = WatchLog::default();
-                app.watch_tree.as_mut().unwrap().cursor = RowKey::Stage("inspect".into());
-                watch.reconcile(&app, &tx, &mut live);
-                let first = tokio::time::timeout(Duration::from_secs(10), rx.recv())
-                    .await
-                    .unwrap()
-                    .unwrap();
-                watch.reconcile(&app, &tx, &mut live);
-                assert!(rx.try_recv().is_err());
-                let superseded = watch.cancelled.clone();
-                app.watch_tree.as_mut().unwrap().cursor = RowKey::Stage("publish".into());
-                watch.reconcile(&app, &tx, &mut live);
-                assert!(superseded.load(Ordering::Relaxed));
-                assert!(!watch.cancelled.load(Ordering::Relaxed));
-                assert!(watch.pending && watch.is_active());
-                let second = tokio::time::timeout(Duration::from_secs(10), rx.recv())
-                    .await
-                    .unwrap()
-                    .unwrap();
-                let second_generation = second.generation;
-                watch.apply(second, &mut live);
-                let painted = rendered(&app, &mut live);
-                assert!(
-                    painted.contains("second-marker") && !painted.contains("first-marker"),
-                    "{painted}"
-                );
-                watch.apply(first, &mut live);
-                assert_eq!(rendered(&app, &mut live), painted);
-                assert!(watch.follow.is_some());
-                let height = watch.body_height;
-                // A layout change that does not grow the body does not reload.
-                app.watch_follow_error = Some("layout change".into());
-                watch.reconcile(&app, &tx, &mut live);
-                assert_eq!(watch.body_height, height);
-                assert_eq!(watch.generation, second_generation);
-                // Replace an outstanding read, then deliver its successful stale result last.
-                watch.reconnected(&app, &tx, &mut live);
-                let stale = tokio::time::timeout(Duration::from_secs(10), rx.recv())
-                    .await
-                    .unwrap()
-                    .unwrap();
-                log_fixture(&[record("R", "publish", "fresh-marker")]);
-                // A reconnect of that same selection forces a fresh read.
-                watch.reconnected(&app, &tx, &mut live);
-                assert!(watch.generation > second_generation);
-                assert!(watch.follow.is_none());
-                let fresh = tokio::time::timeout(Duration::from_secs(10), rx.recv())
-                    .await
-                    .unwrap()
-                    .unwrap();
-                watch.apply(
-                    ResultEvent {
-                        generation: second_generation,
-                        result: Err("stale-reconnect-error".into()),
-                    },
-                    &mut live,
-                );
-                assert!(!rendered(&app, &mut live).contains("stale-reconnect-error"));
-                watch.apply(fresh, &mut live);
-                let refreshed = rendered(&app, &mut live);
-                assert!(refreshed.contains("fresh-marker"));
-                assert!(!refreshed.contains("second-marker"));
-                watch.apply(stale, &mut live);
-                assert_eq!(rendered(&app, &mut live), refreshed);
-                let closed = watch.cancelled.clone();
-                app.watch_selection = None;
-                app.watch_following = None;
-                watch.reconcile(&app, &tx, &mut live);
-                assert!(closed.load(Ordering::Relaxed));
-                assert!(watch.selection.is_none() && watch.follow.is_none());
-                assert!(watch.generation > second_generation);
-                // Keep the pane visible to detect any late result mutating its buffer.
-                app.watch_following = Some("R".into());
-                let closed = rendered(&app, &mut live);
-                assert!(!closed.contains("fresh-marker"));
-                watch.apply(
-                    ResultEvent {
-                        generation: second_generation,
-                        result: selection(RowKey::Root).start(45),
-                    },
-                    &mut live,
-                );
-                watch.apply(
-                    ResultEvent {
-                        generation: watch.generation,
-                        result: Err("closed-error".into()),
-                    },
-                    &mut live,
-                );
-                watch.tick(&mut live);
-                assert!(watch.follow.is_none());
-                assert_eq!(rendered(&app, &mut live), closed);
-                assert!(!rendered(&app, &mut live).contains("fresh-marker"));
-            });
-        });
+    #[tokio::test]
+    async fn sandbox_stale_results_and_close_are_invalidated() {
+        sandbox(
+            "sandbox_stale_results_and_close_are_invalidated",
+            || async {
+                log_fixture(&[
+                    record("R", "inspect", "first-marker"),
+                    record("R", "publish", "second-marker"),
+                ]);
+                (async {
+                    let (mut app, mut live) = fixture();
+                    let (tx, mut rx) = mpsc::unbounded_channel();
+                    let mut watch = WatchLog::default();
+                    app.watch_tree.as_mut().unwrap().cursor = RowKey::Stage("inspect".into());
+                    watch.reconcile(&app, &tx, &mut live);
+                    let first = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    watch.reconcile(&app, &tx, &mut live);
+                    assert!(rx.try_recv().is_err());
+                    let superseded = watch.cancelled.clone();
+                    app.watch_tree.as_mut().unwrap().cursor = RowKey::Stage("publish".into());
+                    watch.reconcile(&app, &tx, &mut live);
+                    assert!(superseded.load(Ordering::Relaxed));
+                    assert!(!watch.cancelled.load(Ordering::Relaxed));
+                    assert!(watch.pending && watch.is_active());
+                    let second = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let second_generation = second.generation;
+                    watch.apply(second, &mut live);
+                    let painted = rendered(&app, &mut live);
+                    assert!(
+                        painted.contains("second-marker") && !painted.contains("first-marker"),
+                        "{painted}"
+                    );
+                    watch.apply(first, &mut live);
+                    assert_eq!(rendered(&app, &mut live), painted);
+                    assert!(watch.follow.is_some());
+                    let height = watch.body_height;
+                    // A layout change that does not grow the body does not reload.
+                    app.watch_follow_error = Some("layout change".into());
+                    watch.reconcile(&app, &tx, &mut live);
+                    assert_eq!(watch.body_height, height);
+                    assert_eq!(watch.generation, second_generation);
+                    // Replace an outstanding read, then deliver its successful stale result last.
+                    watch.reconnected(&app, &tx, &mut live);
+                    let stale = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    log_fixture(&[record("R", "publish", "fresh-marker")]);
+                    // A reconnect of that same selection forces a fresh read.
+                    watch.reconnected(&app, &tx, &mut live);
+                    assert!(watch.generation > second_generation);
+                    assert!(watch.follow.is_none());
+                    let fresh = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    watch.apply(
+                        ResultEvent {
+                            generation: second_generation,
+                            result: Err("stale-reconnect-error".into()),
+                        },
+                        &mut live,
+                    );
+                    assert!(!rendered(&app, &mut live).contains("stale-reconnect-error"));
+                    watch.apply(fresh, &mut live);
+                    let refreshed = rendered(&app, &mut live);
+                    assert!(refreshed.contains("fresh-marker"));
+                    assert!(!refreshed.contains("second-marker"));
+                    watch.apply(stale, &mut live);
+                    assert_eq!(rendered(&app, &mut live), refreshed);
+                    let closed = watch.cancelled.clone();
+                    app.watch_selection = None;
+                    app.watch_following = None;
+                    watch.reconcile(&app, &tx, &mut live);
+                    assert!(closed.load(Ordering::Relaxed));
+                    assert!(watch.selection.is_none() && watch.follow.is_none());
+                    assert!(watch.generation > second_generation);
+                    // Keep the pane visible to detect any late result mutating its buffer.
+                    app.watch_following = Some("R".into());
+                    let closed = rendered(&app, &mut live);
+                    assert!(!closed.contains("fresh-marker"));
+                    watch.apply(
+                        ResultEvent {
+                            generation: second_generation,
+                            result: selection(RowKey::Root).start(45).await,
+                        },
+                        &mut live,
+                    );
+                    watch.apply(
+                        ResultEvent {
+                            generation: watch.generation,
+                            result: Err("closed-error".into()),
+                        },
+                        &mut live,
+                    );
+                    watch.tick(&mut live).await;
+                    assert!(watch.follow.is_none());
+                    assert_eq!(rendered(&app, &mut live), closed);
+                    assert!(!rendered(&app, &mut live).contains("fresh-marker"));
+                })
+                .await;
+            },
+        )
+        .await;
     }
 }

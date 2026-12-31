@@ -1,8 +1,8 @@
 use super::contracts::{StateStore, STREAM_PART_SIZE};
 use super::filesystem::FileSystemStateStore;
 
-#[test]
-fn blob_listing() {
+#[tokio::test]
+async fn blob_listing() {
     let dir = tempfile::tempdir().unwrap();
     let filesystem = FileSystemStateStore::from_path(dir.path().to_path_buf());
     {
@@ -19,7 +19,7 @@ fn blob_listing() {
                 assert_ne!(description, other);
             }
         }
-        assert!(store.list_blobs("").unwrap().is_empty());
+        assert!(store.list_blobs("").await.unwrap().is_empty());
         for name in [
             "bin/z",
             "bin/nested/b",
@@ -35,7 +35,7 @@ fn blob_listing() {
         assert_eq!(store.blob_uri_display("bin/a"), descriptions[2]);
         assert_eq!(store.blob_uri_display("bin/nested/a"), descriptions[3]);
         assert_eq!(
-            store.list_blobs("bin/").unwrap(),
+            store.list_blobs("bin/").await.unwrap(),
             [
                 "bin/.blob_helpers.tmp/report",
                 "bin/.blob_pending.tmp",
@@ -47,18 +47,21 @@ fn blob_listing() {
             ]
         );
         assert_eq!(
-            store.list_blobs("bin/nested/").unwrap(),
+            store.list_blobs("bin/nested/").await.unwrap(),
             [
                 "bin/nested/.blob_pending.tmp",
                 "bin/nested/a",
                 "bin/nested/b"
             ]
         );
-        assert_eq!(store.list_blobs("bin/nested/b").unwrap(), ["bin/nested/b"]);
-        assert!(store.list_blobs("missing/").unwrap().is_empty());
-        assert!(store.list_blobs("bin/no-match").unwrap().is_empty());
         assert_eq!(
-            store.list_blobs("").unwrap(),
+            store.list_blobs("bin/nested/b").await.unwrap(),
+            ["bin/nested/b"]
+        );
+        assert!(store.list_blobs("missing/").await.unwrap().is_empty());
+        assert!(store.list_blobs("bin/no-match").await.unwrap().is_empty());
+        assert_eq!(
+            store.list_blobs("").await.unwrap(),
             [
                 "bin/.blob_helpers.tmp/report",
                 "bin/.blob_pending.tmp",
@@ -73,8 +76,8 @@ fn blob_listing() {
     }
 }
 
-#[test]
-fn filesystem_blob_listing_skips_in_flight_publications() {
+#[tokio::test]
+async fn filesystem_blob_listing_skips_in_flight_publications() {
     let dir = tempfile::tempdir().unwrap();
     let store = FileSystemStateStore::from_path(dir.path().to_path_buf());
     std::fs::create_dir_all(dir.path().join("bin/nested")).unwrap();
@@ -87,9 +90,9 @@ fn filesystem_blob_listing_skips_in_flight_publications() {
         assert!(store.publish_blob_if_absent(name, b"blob").is_err());
     }
     store.publish_blob_if_absent("bin/ready", b"blob").unwrap();
-    assert_eq!(store.list_blobs("").unwrap(), ["bin/ready"]);
-    assert_eq!(store.list_blobs("bin/").unwrap(), ["bin/ready"]);
-    assert!(store.list_blobs("bin/nested/").unwrap().is_empty());
+    assert_eq!(store.list_blobs("").await.unwrap(), ["bin/ready"]);
+    assert_eq!(store.list_blobs("bin/").await.unwrap(), ["bin/ready"]);
+    assert!(store.list_blobs("bin/nested/").await.unwrap().is_empty());
 }
 
 #[tokio::test]

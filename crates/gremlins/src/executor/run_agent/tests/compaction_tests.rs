@@ -66,8 +66,8 @@ async fn chat_compaction_policy_is_inherited_with_independent_descendant_state()
             [false, true, false, false],
         ),
     ] {
-        let mut fixture = RunFixture::new(chat_gremlin());
-        fixture.gremlin.arrange_agent_chat();
+        let mut fixture = RunFixture::new(chat_gremlin().await);
+        fixture.gremlin.arrange_agent_chat().await;
         let limits = &mut fixture.gremlin.runtime_config.limits;
         limits.compaction_threshold_tokens = threshold;
         limits.max_prompt_bytes = 16_384;
@@ -237,8 +237,8 @@ async fn chat_compaction_suppression_lasts_until_a_new_chat_but_allows_manual_co
     use rig_core::test_utils::MockStreamEvent as E;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    let mut fixture = RunFixture::new(chat_gremlin());
-    fixture.gremlin.arrange_agent_chat();
+    let mut fixture = RunFixture::new(chat_gremlin().await);
+    fixture.gremlin.arrange_agent_chat().await;
     fixture
         .gremlin
         .runtime_config
@@ -294,7 +294,7 @@ async fn chat_compaction_suppression_lasts_until_a_new_chat_but_allows_manual_co
             .unwrap();
         let node = fixture.gremlin.next_stage().await.unwrap();
         let invocation =
-            StageInvocation::enter(fixture.gremlin.id().as_str(), node.name(), "agent");
+            StageInvocation::enter(fixture.gremlin.id().as_str(), node.name(), "agent").await;
         let result = fixture.execute(&node, &invocation).await;
         if prompt == CHAT_A {
             assert_contains(
@@ -350,7 +350,8 @@ async fn chat_compaction_suppression_lasts_until_a_new_chat_but_allows_manual_co
         )
         .unwrap();
     let node = fixture.gremlin.next_stage().await.unwrap();
-    let invocation = StageInvocation::enter(fixture.gremlin.id().as_str(), node.name(), "agent");
+    let invocation =
+        StageInvocation::enter(fixture.gremlin.id().as_str(), node.name(), "agent").await;
     fixture.execute(&node, &invocation).await.unwrap();
     assert_eq!(
         backend.server_attempts.load(Ordering::Relaxed),
@@ -435,8 +436,8 @@ impl Backend for SubmissionBackend {
 async fn chat_submissions_carry_observations_even_when_automatic_compaction_is_disabled() {
     use crate::definition::ChatDefinition;
 
-    let mut fixture = RunFixture::new(chat_gremlin());
-    fixture.gremlin.arrange_agent_chat();
+    let mut fixture = RunFixture::new(chat_gremlin().await);
+    fixture.gremlin.arrange_agent_chat().await;
     let spec = "anthropic/carried-chat";
     let model = ModelURI::parse(spec).unwrap();
     let backend = Arc::new(SubmissionBackend {
@@ -464,7 +465,7 @@ async fn chat_submissions_carry_observations_even_when_automatic_compaction_is_d
             .gremlin
             .set_fixture_definition(Box::new(chat.clone()));
         let invocation =
-            StageInvocation::enter(fixture.gremlin.id().as_str(), node.name(), "agent");
+            StageInvocation::enter(fixture.gremlin.id().as_str(), node.name(), "agent").await;
         fixture.execute(&node, &invocation).await.unwrap();
     }
     let requests = backend.requests.lock().unwrap();

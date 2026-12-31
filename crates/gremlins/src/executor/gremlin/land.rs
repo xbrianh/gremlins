@@ -20,9 +20,9 @@ pub struct LandPreparation {
 }
 
 impl LandPreparation {
-    pub fn open(id: &str) -> Result<Self, RunError> {
-        let (id, store, _, tree) = view::open_run_state(id)?;
-        let status = view::persisted_status(id.as_str(), store.as_ref(), &tree)?;
+    pub async fn open(id: &str) -> Result<Self, RunError> {
+        let (id, store, _, tree) = view::open_run_state(id).await?;
+        let status = view::persisted_status(id.as_str(), store.as_ref(), &tree).await?;
         Ok(Self { store, status })
     }
 
@@ -31,12 +31,12 @@ impl LandPreparation {
         &self.status
     }
 
-    pub fn definition_bytes(&self) -> Result<Vec<u8>, StateError> {
-        snapshot::read(self.store.as_ref())
+    pub async fn definition_bytes(&self) -> Result<Vec<u8>, StateError> {
+        snapshot::read(self.store.as_ref()).await
     }
 
-    pub fn materialize_scripts(&self) -> Result<Arc<tempfile::TempDir>, RunError> {
-        scripts::materialize_scripts(self.store.as_ref())
+    pub async fn materialize_scripts(&self) -> Result<Arc<tempfile::TempDir>, RunError> {
+        scripts::materialize_scripts(self.store.as_ref()).await
     }
 
     /// Resolve commands against committed content and an exact, private checkout.

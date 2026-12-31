@@ -87,7 +87,8 @@ async fn headless_parallel_and_nested_tasks_persist_each_request_once() {
         store.as_ref(),
         "execution",
         [110_100, 11_010, 65_050, 6],
-    );
+    )
+    .await;
     let events = crate::test_support::drain_events(&mut events);
     let context_events: Vec<_> = events
         .iter()
@@ -176,18 +177,18 @@ async fn cancellation_usage_cases() {
     }
 }
 
-fn assert_live_totals(case: &str, store: &dyn StateStore) {
-    assert_projected_totals(case, store, "cancel-execution", [50_030, 5_003, 25_015, 2]);
+async fn assert_live_totals(case: &str, store: &dyn StateStore) {
+    assert_projected_totals(case, store, "cancel-execution", [50_030, 5_003, 25_015, 2]).await;
 }
 
-fn assert_projected_totals(
+async fn assert_projected_totals(
     case: &str,
     store: &dyn StateStore,
     execution: &str,
     expected: [u64; 4],
 ) {
-    let state = read_summary(store);
-    let rows = usage_rows(store);
+    let state = read_summary(store).await;
+    let rows = usage_rows(store).await;
     assert_eq!(rows.len(), 1, "{case}: usage row count");
     assert_eq!(rows[0]["stage"], "plan", "{case}: stage");
     assert_eq!(rows[0]["stage_run_id"], execution, "{case}: stage run");
@@ -242,7 +243,7 @@ async fn cancellation_preserves_usage(case: &str, task_outstanding: bool, before
         .await
         .unwrap();
     wait_for_projection(case, store.as_ref(), 2, 2).await;
-    assert_live_totals(case, store.as_ref());
+    assert_live_totals(case, store.as_ref()).await;
     assert!(!handle.is_finished(), "{case}: model must remain blocked");
     // In the outstanding case the parent has not resumed from Task dispatch.
     assert_eq!(
@@ -257,7 +258,7 @@ async fn cancellation_preserves_usage(case: &str, task_outstanding: bool, before
         "{case}: child usage must be persisted"
     );
     cancel.cancel();
-    assert_live_totals(case, store.as_ref());
+    assert_live_totals(case, store.as_ref()).await;
     let result = tokio::time::timeout(Duration::from_secs(5), handle)
         .await
         .unwrap()
@@ -267,7 +268,7 @@ async fn cancellation_preserves_usage(case: &str, task_outstanding: bool, before
         "{case}: cancelled loop must return an error"
     );
     wait_for_projection(case, store.as_ref(), 3, 2).await;
-    assert_live_totals(case, store.as_ref());
+    assert_live_totals(case, store.as_ref()).await;
     let records = assert_request_records(store.as_ref(), case, 3, 50_030, "cancel-execution");
     let incomplete: Vec<_> = records
         .iter()

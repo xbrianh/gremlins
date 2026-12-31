@@ -41,12 +41,12 @@ impl std::fmt::Debug for PreparedPipeline {
 }
 
 impl PreparedPipeline {
-    pub(in crate::executor) fn save_options(
+    pub(in crate::executor) async fn save_options(
         self,
         command: &str,
         level: Option<RunLogLevel>,
     ) -> Result<ReadyPipeline, (Box<Self>, state::contracts::StateError)> {
-        match self.gremlin.save_launch_options(command, level) {
+        match self.gremlin.save_launch_options(command, level).await {
             Ok(()) => Ok(ReadyPipeline { prepared: self }),
             Err(error) => Err((Box::new(self), error)),
         }
@@ -188,6 +188,7 @@ impl Gremlin {
             execution_inputs: Default::default(),
             accounting: Arc::new(std::sync::OnceLock::new()),
             run_log: None,
+            invocation_cleanup: Default::default(),
             clean_cmds: Vec::new(),
             session_access: Default::default(),
             extra_sandbox_roots: Vec::new(),
@@ -209,7 +210,7 @@ impl Gremlin {
     /// snapshot and loaded by [`Gremlin::init_runtime`] when [`Gremlin::run`] is
     /// called. Ephemeral definitions with native stages are retained in memory
     /// instead; the handle carries a stub until runtime initialization.
-    pub fn init(
+    pub async fn init(
         definition_name: &str,
         definition_path: &Path,
         definition: &StaticDefinition,
@@ -237,7 +238,9 @@ impl Gremlin {
                 config,
                 settings.clone(),
                 has_native_stage,
-            )? {
+            )
+            .await?
+            {
                 return Ok(worker);
             }
         }
@@ -277,7 +280,8 @@ impl Gremlin {
                 config,
                 settings.clone(),
                 has_native_stage,
-            )?
+            )
+            .await?
             else {
                 continue;
             };
@@ -286,7 +290,7 @@ impl Gremlin {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn assemble_launch(
+    async fn assemble_launch(
         namespace: &state::Namespace,
         gremlin_id: GremlinId,
         definition_path: &Path,
@@ -326,7 +330,8 @@ impl Gremlin {
         if let WorkDir::Persistent(path) = &workdir {
             if let Err(error) = std::fs::create_dir_all(path) {
                 if !config.ephemeral {
-                    super::discovery::remove_exact(namespace, &key, &gremlin_id, Some(&initial));
+                    super::discovery::remove_exact(namespace, &key, &gremlin_id, Some(&initial))
+                        .await;
                 }
                 return Err(RunError::Message(format!(
                     "failed to create workdir {}: {error}",
@@ -362,6 +367,7 @@ impl Gremlin {
             native_definition: has_native_stage.then(|| definition.clone()),
             accounting: Default::default(),
             run_log: None,
+            invocation_cleanup: Default::default(),
             resume_cursor: None,
         };
 
@@ -374,7 +380,7 @@ impl Gremlin {
         )
         .and_then(|()| write_launch_snapshot(definition, has_native_stage, gremlin.state.as_ref()));
         if let Err(error) = saved {
-            futures::executor::block_on(gremlin.clean(true));
+            gremlin.clean(true).await;
             return Err(error);
         }
         Ok(Some(gremlin))
@@ -621,18 +627,19 @@ impl Gremlin {
         .unwrap()
     }
 
-    pub(in crate::executor) fn assert_chat_project_root(&self, expected: &str) {
-        let pin = super::Attempt::select(self.id());
-        pin.assert_worker_backing(self.state.as_ref());
-        pin.assert_recorded_project_root(expected);
+    pub(in crate::executor) async fn assert_chat_project_root(&self, expected: &str) {
+        let pin = super::Attempt::select(self.id()).await;
+        pin.assert_worker_backing(self.state.as_ref()).await;
+        pin.assert_recorded_project_root(expected).await;
     }
 
     pub(in crate::executor) async fn arrange_chat_launch_persistence(
         &self,
-    ) -> impl FnOnce() + 'static {
-        let observation = super::Attempt::select(self.id());
-        self.assert_attempt(&observation);
-        observation.assert_first_attempt();
+    ) -> impl FnOnce() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + 'static
+    {
+        let observation = super::Attempt::select(self.id()).await;
+        self.assert_attempt(&observation).await;
+        observation.assert_first_attempt().await;
         let mut log = self
             .state
             .as_ref()
@@ -642,7 +649,13 @@ impl Gremlin {
         log.write(b"persisted log\n").await.unwrap();
         log.close().await.unwrap();
         observation.write_conversation(b"conversation");
-        move || observation.assert_chat_bytes(b"persisted log\n", b"conversation")
+        move || {
+            Box::pin(async move {
+                observation
+                    .assert_chat_bytes(b"persisted log\n", b"conversation")
+                    .await;
+            })
+        }
     }
 }
 
@@ -656,8 +669,9 @@ mod tests {
         Arc::new(RunRegistry::new(tokio::sync::watch::channel(false).0))
     }
 
-    fn assert_no_launch_remains(prefix: &str) {
+    async fn assert_no_launch_remains(prefix: &str) {
         assert!(super::super::discovery::occupied_ids(prefix)
+            .await
             .unwrap()
             .is_empty());
         assert!(!std::fs::read_dir(config::work_root())
@@ -703,11 +717,12 @@ mod tests {
                     &config,
                     settings.clone(),
                 )
+                .await
                 .map(|_| ())
             };
             let error = result.unwrap_err();
             assert!(error.to_string().contains("stage plan"), "{error}");
-            assert_no_launch_remains("invalid-model");
+            assert_no_launch_remains("invalid-model").await;
         }
     }
 }

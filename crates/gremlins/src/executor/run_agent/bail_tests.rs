@@ -39,12 +39,15 @@ impl Backend for BailBackend {
         let corr = &params.output_corr_id;
         if let Some(id) = &self.fail_accounting {
             // Start succeeded; make the subsequent durable write fail, not setup.
-            *self.blocked.lock().unwrap() = Some(crate::executor::gremlin::obstruct(
-                id,
-                crate::executor::state::StoredObject::Blob(
-                    crate::executor::accounting::USAGE_CHECKPOINT,
-                ),
-            ));
+            *self.blocked.lock().unwrap() = Some(
+                crate::executor::gremlin::obstruct(
+                    id,
+                    crate::executor::state::StoredObject::Blob(
+                        crate::executor::accounting::USAGE_CHECKPOINT,
+                    ),
+                )
+                .await,
+            );
         }
         emit_corr_event(
             corr,
@@ -136,7 +139,7 @@ async fn assert_bail_boundary(fail_accounting: bool, chat: bool) {
         .model("openai/run-agent-old-default")
         .build();
     if chat {
-        gremlin.arrange_agent_chat();
+        gremlin.arrange_agent_chat().await;
     }
     let (sessions, handle) = InteractiveSessionFactory::new();
     handle.set_input_registry(gremlin.execution_inputs.clone());
@@ -160,7 +163,7 @@ async fn assert_bail_boundary(fail_accounting: bool, chat: bool) {
         unreachable!()
     };
     *model = Some(ModelURI::parse(spec).unwrap());
-    let invocation = StageInvocation::enter(gremlin.id().as_str(), node.name(), "agent");
+    let invocation = StageInvocation::enter(gremlin.id().as_str(), node.name(), "agent").await;
     let (_guard, mut rx) = crate::events::subscribe_run(gremlin.id().as_str());
     let state = state_store(&gremlin);
     let observe = async {
@@ -187,6 +190,7 @@ async fn assert_bail_boundary(fail_accounting: bool, chat: bool) {
                     assert_eq!(event.corr_id(), &invocation.corr_id());
                     // The charge must be durable when the terminal is received.
                     let row = crate::executor::accounting_test_support::usage_rows(state.as_ref())
+                        .await
                         .remove(0);
                     assert_eq!(row["prompt_tokens"], 17);
                     assert_eq!(row["completion_tokens"], 3);
@@ -214,8 +218,8 @@ async fn assert_bail_boundary(fail_accounting: bool, chat: bool) {
             error.contains("operator bailed: wrong deployment target"),
             "{error}"
         );
-        gremlin.assert_persisted_tokens(17, 3);
-        let rows = usage_rows(&gremlin);
+        gremlin.assert_persisted_tokens(17, 3).await;
+        let rows = usage_rows(&gremlin).await;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["stage_run_id"], invocation.stage_run_id);
         assert_eq!(rows[0]["prompt_tokens"], 17);
@@ -282,7 +286,11 @@ async fn pipeline_final_answer_bail_records_class_and_detail() {
             .iter()
             .any(|event| matches!(event.kind(), EventKind::Bail { .. }));
         assert_eq!(bailed, expected.is_some(), "{answer}");
-        let recorded = GremlinView::from(&id).unwrap().status_view().bail_info;
+        let recorded = GremlinView::from(&id)
+            .await
+            .unwrap()
+            .status_view()
+            .bail_info;
         match expected {
             Some((class, detail)) => {
                 let record = recorded.expect("agent bail must be recorded");

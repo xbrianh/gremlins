@@ -107,10 +107,10 @@ async fn race(stop: bool) {
     let mut gremlin = gremlin;
     let id = gremlin.id().to_string();
     let lock = registry.lock_inactive(&id).await.unwrap();
-    let pin = Arc::new(Attempt::select(&id));
-    gremlin.assert_attempt(&pin);
+    let pin = Arc::new(Attempt::select(&id).await);
+    gremlin.assert_attempt(&pin).await;
     let observation = pin.observe_terminal();
-    let view = GremlinView::from(&id).unwrap();
+    let view = GremlinView::from(&id).await.unwrap();
     let accepted = Arc::new(AtomicUsize::new(0));
     gremlin.set_fixture_definition(Box::new(WritingDefinition {
         inner: gremlin.clone_definition(),
@@ -134,7 +134,7 @@ async fn race(stop: bool) {
     let progress = accepted.clone();
     let (seen_tx, seen_rx) = oneshot::channel();
     let reader = tokio::spawn(async move {
-        while !view.is_finished().unwrap() {
+        while !view.is_finished().await.unwrap() {
             tokio::task::yield_now().await;
         }
         let _ = seen_tx.send(());
@@ -142,6 +142,7 @@ async fn race(stop: bool) {
         assert!(count >= 10);
         let mut log = String::new();
         view.open_log()
+            .await
             .unwrap()
             .unwrap()
             .read_to_string(&mut log)
@@ -160,9 +161,10 @@ async fn race(stop: bool) {
         pin.assert_terminal(
             if stop { "stopped" } else { "done" },
             if stop { 1 } else { 0 },
-        );
+        )
+        .await;
         if !stop {
-            pin.assert_final();
+            pin.assert_final().await;
             assert_eq!(count, 32);
         }
     });
@@ -213,11 +215,11 @@ async fn stop_joins_background_command_before_drain_and_finished_marker() {
         let mut gremlin = gremlin;
         let id = gremlin.id().to_string();
         let lock = registry.lock_inactive(&id).await.unwrap();
-        let pin = Arc::new(Attempt::select(&id));
-        gremlin.assert_attempt(&pin);
+        let pin = Arc::new(Attempt::select(&id).await);
+        gremlin.assert_attempt(&pin).await;
         let observation = pin.gate_command_close();
         let commands = gremlin.command_context(None).jobs.unwrap();
-        let view = GremlinView::from(&id).unwrap();
+        let view = GremlinView::from(&id).await.unwrap();
         let streams = gremlin.command_context(None).command_streams.unwrap();
         let runtime = AgentLoopRuntime {
             max_read_tokens: crate::config::RunLimits::default().max_read_tokens,
@@ -316,7 +318,7 @@ async fn stop_joins_background_command_before_drain_and_finished_marker() {
         observation.wait_for_command_close().await;
         observation.assert_command_reaped();
         assert!(!stopping.is_finished());
-        assert!(!view.is_finished().unwrap());
+        assert!(!view.is_finished().await.unwrap());
         assert_eq!(observation.marker_attempts(), 0);
         assert_eq!(observation.drains(), 0);
         stopping.abort();
@@ -357,7 +359,7 @@ async fn stop_joins_background_command_before_drain_and_finished_marker() {
             }
         }
         assert_eq!(stopped, 1);
-        assert!(view.is_finished().unwrap());
+        assert!(view.is_finished().await.unwrap());
         assert_eq!(observation.marker_attempts(), 1);
         observation.assert_command_reaped();
         assert_eq!(observation.successful_command_closes(), 1);

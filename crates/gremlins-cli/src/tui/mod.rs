@@ -1478,13 +1478,11 @@ async fn enrich_chat_request(
     let prefetch_root = project_root.clone();
     let enriched_input = match tokio::time::timeout(
         CONTEXT_TIMEOUT,
-        tokio::task::spawn_blocking(move || {
-            chat_prefetch::prefetch_context(&prefetch_input, &prefetch_root, deadline)
-        }),
+        chat_prefetch::prefetch_context(&prefetch_input, &prefetch_root, deadline),
     )
     .await
     {
-        Ok(Ok(prefetch)) if !prefetch.is_empty() => format!("{prefetch}\n\n---\n\n{input}"),
+        Ok(prefetch) if !prefetch.is_empty() => format!("{prefetch}\n\n---\n\n{input}"),
         _ => input,
     };
     let remaining = deadline
@@ -2075,9 +2073,9 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
             }
             _ = frame_tick.tick(), if log_follow.is_some() || watch_log.is_active() || live_area.is_animating()
                 || app.watch_clock_running() => {
-                watch_log.tick(live_area);
+                watch_log.tick(live_area).await;
                 if let Some(follow) = log_follow.as_mut() {
-                    let crate::daemon_client::Tick { lines, end } = follow.tick();
+                    let crate::daemon_client::Tick { lines, end } = follow.tick().await;
                     for line in lines {
                         live_area.push_transcript_line(line);
                     }
@@ -2635,7 +2633,7 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                                             Some(200),
                                             crate::daemon_client::Format::Text,
                                             None,
-                                        ) {
+                                        ).await {
                                             Ok((follow, lines)) => {
                                                 log_follow = Some(follow);
                                                 frame_tick.reset();

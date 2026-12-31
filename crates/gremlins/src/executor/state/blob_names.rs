@@ -3,10 +3,10 @@ use std::path::Path;
 
 pub(super) const CHECKPOINT: &str = "state.json";
 
-pub(in crate::executor) fn checkpoint_entry_present(
+pub(in crate::executor) async fn checkpoint_entry_present(
     store: &dyn StateStore,
 ) -> Result<bool, StateError> {
-    store.exists(CHECKPOINT)
+    store.exists(CHECKPOINT).await
 }
 
 /// Remove the checkpoint around its writer lock, for loss scenarios only.

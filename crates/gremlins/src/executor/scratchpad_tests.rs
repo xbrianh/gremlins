@@ -61,14 +61,14 @@ fn install(script: &ScriptedModel) -> String {
 
 async fn stage(run: &mut Gremlin, name: &str) -> Result<(), super::RunError> {
     run.cancel_token = Some(CancelToken::new());
-    run.arrange_unfinished_agent_cursor(name);
+    run.arrange_unfinished_agent_cursor(name).await;
     let node = StaticDefinition::stub().convert_stage(
         AgentBuilder::new(name)
             .prompt("Use the provided temporary storage and finish.")
             .build()
             .unwrap(),
     );
-    let invocation = StageInvocation::enter(run.id().as_str(), name, "agent");
+    let invocation = StageInvocation::enter(run.id().as_str(), name, "agent").await;
     run_agent(&node, run, &invocation).await
 }
 
@@ -92,7 +92,7 @@ async fn scratchpad_tools_and_cleanup_for_pipeline_and_chat() {
         let settings = crate::config::Config::load().unwrap();
         run.runtime_config = RuntimeConfig::snapshot(Arc::new(settings));
         if chat {
-            run.arrange_agent_chat();
+            run.arrange_agent_chat().await;
         }
         let path = run.ensure_scratchpad().unwrap();
         assert!(!path.starts_with(run.cwd()));
@@ -179,7 +179,9 @@ async fn scratchpad_clearing_between_pipeline_stages() {
         assert_eq!(first.is_err(), fail_first, "{first:?}");
         if fail_first {
             run.retire_fixture().await;
-            let mut reopened = GremlinBuilder::new([]).reconstruct(&run, run.project_root.clone());
+            let mut reopened = GremlinBuilder::new([])
+                .reconstruct(&run, run.project_root.clone())
+                .await;
             reopened.runtime_config = run.runtime_config.clone();
             reopened.with_model(&ModelURI::parse(&spec).unwrap());
             reopened.resume_cursor = Some(json!([]));

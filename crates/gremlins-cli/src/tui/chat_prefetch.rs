@@ -10,10 +10,6 @@
 //! The overall pre-fetch block is capped at 2000 bytes so it never crowds out
 //! the operator's actual message.
 //!
-//! This module is designed to run inside `spawn_blocking` under a timeout —
-//! it performs synchronous I/O (directory scans, file reads) and must never
-//! execute on the TUI's async event-loop thread.
-
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -45,13 +41,20 @@ const MAX_DEFINITION_NAMES: usize = 3;
 /// Every matcher degrades gracefully: an unavailable summary, an unreadable
 /// definition, or a malformed definition silently omits that candidate — the
 /// pre-fetch block never fails the turn.
-pub(crate) fn prefetch_context(text: &str, project_root: &str, deadline: Instant) -> String {
+pub(crate) async fn prefetch_context(text: &str, project_root: &str, deadline: Instant) -> String {
     let mut sections: Vec<String> = Vec::new();
 
-    if let Some(s) = prefetch_gremlins(text, deadline) {
+    if let Some(s) = prefetch_gremlins(text, deadline).await {
         sections.push(s);
     }
-    if let Some(s) = prefetch_definitions(text, project_root, deadline) {
+    let text = text.to_owned();
+    let project_root = project_root.to_owned();
+    let definitions =
+        tokio::task::spawn_blocking(move || prefetch_definitions(&text, &project_root, deadline))
+            .await
+            .ok()
+            .flatten();
+    if let Some(s) = definitions {
         sections.push(s);
     }
 
@@ -70,7 +73,7 @@ pub(crate) fn prefetch_context(text: &str, project_root: &str, deadline: Instant
 
 // ── Gremlin ID matcher ────────────────────────────────────────────────────
 
-fn prefetch_gremlins(text: &str, deadline: Instant) -> Option<String> {
+async fn prefetch_gremlins(text: &str, deadline: Instant) -> Option<String> {
     // Match IDs created by Gremlin::init: <definition_name>-<4 hex digits>.
     let re_persistent = regex::Regex::new(r"\b[a-zA-Z][a-zA-Z0-9_-]*[_-][a-fA-F0-9]{4}\b").ok()?;
 
@@ -98,7 +101,7 @@ fn prefetch_gremlins(text: &str, deadline: Instant) -> Option<String> {
         if Instant::now() >= deadline {
             break;
         }
-        let line = match reader.summary(id) {
+        let line = match reader.summary(id).await {
             Ok(Some(summary)) => format!("{id}: {}", format_attempt_summary(&summary)),
             Ok(None) => continue,
             Err(error) => format!("{id}: status unavailable: {error}"),
@@ -311,8 +314,8 @@ mod tests {
         assert_eq!(result.chars().count(), 9); // 8 + '…'
     }
 
-    #[test]
-    fn mentioned_definition_inlines_recipe_even_when_disabled() {
+    #[tokio::test]
+    async fn mentioned_definition_inlines_recipe_even_when_disabled() {
         let sandbox = SandboxGuard::new();
         let project = sandbox.path().join("project");
         let overlay = project.join(".gremlins");
@@ -330,13 +333,13 @@ mod tests {
 
         let deadline = Instant::now() + std::time::Duration::from_secs(5);
         assert_eq!(
-            prefetch_context("please run local", project.to_str().unwrap(), deadline),
+            prefetch_context("please run local", project.to_str().unwrap(), deadline).await,
             "## Pre-fetched context\n\n### Definitions\nlocal: format → test → finish\n"
         );
     }
 
-    #[test]
-    fn prefetch_gremlins_deduplicates_and_caps() {
+    #[tokio::test]
+    async fn prefetch_gremlins_deduplicates_and_caps() {
         let _sandbox = SandboxGuard::new();
         gremlins::store_test_support::seed_chat_prefetch_deduplicates_and_caps();
 
@@ -344,7 +347,8 @@ mod tests {
         let result = prefetch_gremlins(
             "what about local-abc1? and local-abc1 again? and local-def4? and drag-optimizer-ab12?",
             deadline,
-        );
+        )
+        .await;
 
         assert_eq!(
             result.as_deref(),
@@ -352,13 +356,13 @@ mod tests {
         );
     }
 
-    #[test]
-    fn prefetch_gremlins_degraded_by_bad_entry() {
+    #[tokio::test]
+    async fn prefetch_gremlins_degraded_by_bad_entry() {
         let _sandbox = SandboxGuard::new();
         gremlins::store_test_support::seed_chat_prefetch_degraded_by_bad_entry();
 
         let deadline = Instant::now() + std::time::Duration::from_secs(5);
-        let result = prefetch_gremlins("local-c789", deadline);
+        let result = prefetch_gremlins("local-c789", deadline).await;
 
         assert_eq!(
             result.as_deref(),

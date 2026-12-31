@@ -36,10 +36,10 @@ fn boundary(state: &Map<String, Value>) -> Result<Option<u64>, StateError> {
 }
 
 /// Keep the exact raw checkpoint together with its complete planning projection.
-pub(in crate::executor) fn read_planning_pair(
+pub(in crate::executor) async fn read_planning_pair(
     store: &dyn StateStore,
 ) -> Result<(CheckpointSnapshot, Map<String, Value>), StateError> {
-    let snapshot = store.read_checkpoint()?;
+    let snapshot = store.read_checkpoint().await?;
     let mut state = snapshot.decode_object()?;
     let bytes = match replay_boundary(&state)? {
         Some(0) => Vec::new(),
@@ -50,17 +50,17 @@ pub(in crate::executor) fn read_planning_pair(
     Ok((snapshot, state))
 }
 
-pub(in crate::executor) fn read_planning_state(
+pub(in crate::executor) async fn read_planning_state(
     store: &dyn StateStore,
 ) -> Result<Map<String, Value>, StateError> {
-    read_planning_pair(store).map(|(_, state)| state)
+    read_planning_pair(store).await.map(|(_, state)| state)
 }
 
 /// Propagate checkpoint failures while suppressing failed replay provenance.
-pub(in crate::executor) fn materialize(
+pub(in crate::executor) async fn materialize(
     store: &dyn StateStore,
 ) -> Result<Map<String, Value>, StateError> {
-    let mut state = super::strict_checkpoint(store)?;
+    let mut state = super::strict_checkpoint(store).await?;
     if state.is_empty() {
         return Ok(state);
     }

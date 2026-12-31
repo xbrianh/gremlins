@@ -317,8 +317,9 @@ pub fn persist_info_active_done() {
 }
 
 /// Verify that querying the done run left both saved invocations unchanged.
-pub fn assert_info_active_entries_saved() {
-    crate::executor::gremlin::Gremlin::assert_info_active_entries_saved(&info_active_entries());
+pub async fn assert_info_active_entries_saved() {
+    crate::executor::gremlin::Gremlin::assert_info_active_entries_saved(&info_active_entries())
+        .await;
 }
 
 /// Seed the finished persisted CLI query observation.

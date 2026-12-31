@@ -471,8 +471,8 @@ async fn nested_stage_watch_routes_structural_paths_and_closes_exact_invocation(
     }
 }
 
-#[test]
-fn watch_records_preserve_dispatch_envelope() {
+#[tokio::test]
+async fn watch_records_preserve_dispatch_envelope() {
     let filter = corr("r:P");
     let corr = corr("r:P:s:impl:k:2.a3f1:x:inv:q:t1:y:agent");
     for event in [chunk("hello"), completed()] {

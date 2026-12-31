@@ -43,71 +43,92 @@ impl Namespace {
     }
 
     /// List literal physical keys holding checkpoints, excluding staging entries.
-    pub(in crate::executor::ownership) fn list(
+    pub(in crate::executor::ownership) async fn list(
         &self,
         prefix: &str,
     ) -> Result<Vec<String>, StateError> {
-        if !prefix.is_empty() {
-            super::validate_namespace_key(prefix)?;
-        }
-        let entries = match std::fs::read_dir(&self.root) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(error.into()),
-        };
-        let mut keys = Vec::new();
-        for entry in entries {
-            let entry = entry?;
-            let Ok(key) = entry.file_name().into_string() else {
-                continue;
+        let namespace = self.clone();
+        let prefix = prefix.to_owned();
+        tokio::task::spawn_blocking(move || {
+            if !prefix.is_empty() {
+                super::validate_namespace_key(&prefix)?;
+            }
+            let entries = match std::fs::read_dir(&namespace.root) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+                Err(error) => return Err(error.into()),
             };
-            if !key.starts_with(prefix) || super::validate_namespace_key(&key).is_err() {
-                continue;
+            let mut keys = Vec::new();
+            for entry in entries {
+                let entry = entry?;
+                let Ok(key) = entry.file_name().into_string() else {
+                    continue;
+                };
+                if !key.starts_with(&prefix) || super::validate_namespace_key(&key).is_err() {
+                    continue;
+                }
+                if !entry.file_type()?.is_dir() {
+                    continue;
+                }
+                match std::fs::symlink_metadata(entry.path().join("state.json")) {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    _ => keys.push(key),
+                }
             }
-            if !entry.file_type()?.is_dir() {
-                continue;
-            }
-            match std::fs::symlink_metadata(entry.path().join("state.json")) {
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                _ => keys.push(key),
-            }
-        }
-        keys.sort();
-        Ok(keys)
+            keys.sort();
+            Ok(keys)
+        })
+        .await
+        .map_err(|error| StateError::Other(error.to_string()))?
     }
 
     /// List occupied literal keys, including incomplete entries.
-    pub(in crate::executor::ownership) fn occupied_keys(
+    pub(in crate::executor::ownership) async fn occupied_keys(
         &self,
         prefix: &str,
     ) -> std::io::Result<Vec<String>> {
-        let entries = match std::fs::read_dir(&self.root) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(error),
-        };
-        let mut keys = Vec::new();
-        for entry in entries {
-            let entry = entry?;
-            let Ok(key) = entry.file_name().into_string() else {
-                continue;
+        let namespace = self.clone();
+        let prefix = prefix.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let entries = match std::fs::read_dir(&namespace.root) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+                Err(error) => return Err(error),
             };
-            if key.starts_with(prefix)
-                && super::validate_namespace_key(&key).is_ok()
-                && std::fs::metadata(entry.path())?.is_dir()
-            {
-                keys.push(key);
+            let mut keys = Vec::new();
+            for entry in entries {
+                let entry = entry?;
+                let Ok(key) = entry.file_name().into_string() else {
+                    continue;
+                };
+                if key.starts_with(&prefix)
+                    && super::validate_namespace_key(&key).is_ok()
+                    && std::fs::metadata(entry.path())?.is_dir()
+                {
+                    keys.push(key);
+                }
             }
-        }
-        keys.sort();
-        Ok(keys)
+            keys.sort();
+            Ok(keys)
+        })
+        .await
+        .map_err(std::io::Error::other)?
     }
 
     /// Open exactly this physical key; never select a different entry.
-    pub(in crate::executor::ownership) fn open(&self, key: &str) -> Result<Store, StateError> {
-        Ok(Box::new(FileSystemStateStore::selected(checked_location(
-            self, key,
-        )?)))
+    pub(in crate::executor::ownership) async fn open(
+        &self,
+        key: &str,
+    ) -> Result<Store, StateError> {
+        let namespace = self.clone();
+        let key = key.to_owned();
+        tokio::task::spawn_blocking(move || {
+            Ok(Box::new(FileSystemStateStore::selected(checked_location(
+                &namespace, &key,
+            )?)) as Store)
+        })
+        .await
+        .map_err(|error| StateError::Other(error.to_string()))?
     }
 
     /// Create a literal key, permitting a checkpointless directory.
@@ -164,20 +185,20 @@ mod tests {
     use super::super::contracts::CheckpointWrite;
     use super::*;
 
-    #[test]
-    fn namespace_lists_checkpoints_preserves_duplicates_and_deletes_exact_keys() {
+    #[tokio::test]
+    async fn namespace_lists_checkpoints_preserves_duplicates_and_deletes_exact_keys() {
         let temporary = tempfile::tempdir().unwrap();
         let namespace = Namespace {
             root: temporary.path().join("state"),
         };
         let first = namespace.root.join("a-0001");
         std::fs::create_dir_all(&first).unwrap();
-        assert!(namespace.list("").unwrap().is_empty());
+        assert!(namespace.list("").await.unwrap().is_empty());
         let initial = serde_json::json!({"id": "different", "attempt": 900});
         let store = namespace
             .create("a-0001", initial.as_object().unwrap())
             .unwrap();
-        let bytes = store.read_checkpoint().unwrap().bytes().to_vec();
+        let bytes = store.read_checkpoint().await.unwrap().bytes().to_vec();
         let later = namespace.root.join("a-0010");
         std::fs::create_dir(&later).unwrap();
         let later_store = FileSystemStateStore::selected(later);
@@ -190,11 +211,11 @@ mod tests {
         std::fs::create_dir(&staging).unwrap();
         std::fs::write(staging.join("state.json"), b"{}").unwrap();
         assert_eq!(
-            namespace.list("").unwrap(),
+            namespace.list("").await.unwrap(),
             ["a-0001", "a-0010", "a-prefix"]
         );
         assert_eq!(
-            namespace.list("a-").unwrap(),
+            namespace.list("a-").await.unwrap(),
             ["a-0001", "a-0010", "a-prefix"]
         );
         assert!(matches!(
@@ -205,24 +226,28 @@ mod tests {
         assert_eq!(
             namespace
                 .open("a-0001")
+                .await
                 .unwrap()
                 .read_checkpoint()
+                .await
                 .unwrap()
                 .bytes(),
             bytes
         );
         namespace.delete("a-0010").unwrap();
-        assert_eq!(namespace.list("").unwrap(), ["a-0001", "a-prefix"]);
+        assert_eq!(namespace.list("").await.unwrap(), ["a-0001", "a-prefix"]);
         assert_eq!(
             namespace
                 .open("a-0001")
+                .await
                 .unwrap()
                 .read_checkpoint()
+                .await
                 .unwrap()
                 .bytes(),
             bytes
         );
-        assert!(namespace.open("a-prefix").is_ok());
+        assert!(namespace.open("a-prefix").await.is_ok());
         assert!(staging.join("state.json").is_file());
     }
 }
@@ -231,8 +256,8 @@ mod tests {
 mod occupied_key_tests {
     use super::*;
 
-    #[test]
-    fn scan_collects_literal_occupied_directory_keys() {
+    #[tokio::test]
+    async fn scan_collects_literal_occupied_directory_keys() {
         let root = tempfile::tempdir().unwrap();
         let namespace = Namespace {
             root: root.path().to_owned(),
@@ -251,7 +276,7 @@ mod occupied_key_tests {
         #[cfg(unix)]
         std::os::unix::fs::symlink("chat-0001-0001", root.path().join("chat-000b-0001")).unwrap();
         assert_eq!(
-            namespace.occupied_keys("chat-").unwrap(),
+            namespace.occupied_keys("chat-").await.unwrap(),
             vec![
                 "chat-0001-0001",
                 "chat-0001-0002",
@@ -262,37 +287,40 @@ mod occupied_key_tests {
                 "chat-000b-0001",
             ]
         );
-        assert!(namespace.list("chat-").unwrap().is_empty());
+        assert!(namespace.list("chat-").await.unwrap().is_empty());
     }
 
-    #[test]
-    fn missing_root_is_empty_but_other_root_errors_propagate() {
+    #[tokio::test]
+    async fn missing_root_is_empty_but_other_root_errors_propagate() {
         let root = tempfile::tempdir().unwrap();
         let namespace = Namespace {
             root: root.path().join("missing"),
         };
-        assert!(namespace.occupied_keys("chat-").unwrap().is_empty());
+        assert!(namespace.occupied_keys("chat-").await.unwrap().is_empty());
         let file = root.path().join("file");
         std::fs::write(&file, b"").unwrap();
-        assert!(Namespace { root: file }.occupied_keys("chat-").is_err());
+        assert!(Namespace { root: file }
+            .occupied_keys("chat-")
+            .await
+            .is_err());
     }
 
     #[cfg(unix)]
-    #[test]
-    fn entry_metadata_errors_propagate() {
+    #[tokio::test]
+    async fn entry_metadata_errors_propagate() {
         use std::os::unix::fs::symlink;
         let root = tempfile::tempdir().unwrap();
         let namespace = Namespace {
             root: root.path().to_owned(),
         };
         symlink("missing", root.path().join("other-0001-0001")).unwrap();
-        assert!(namespace.occupied_keys("chat-").unwrap().is_empty());
+        assert!(namespace.occupied_keys("chat-").await.unwrap().is_empty());
         std::fs::create_dir(root.path().join("chat-0001-0002")).unwrap();
         let link = root.path().join("chat-0001-0001");
         symlink("missing", &link).unwrap();
-        assert!(namespace.occupied_keys("chat-").is_err());
+        assert!(namespace.occupied_keys("chat-").await.is_err());
         std::fs::remove_file(&link).unwrap();
         symlink("chat-0001-0001", &link).unwrap();
-        assert!(namespace.occupied_keys("chat-").is_err());
+        assert!(namespace.occupied_keys("chat-").await.is_err());
     }
 }
