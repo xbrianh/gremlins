@@ -236,15 +236,20 @@ pub async fn run_shell(
     prepared: &ExecPrepared,
     log_writer: Option<Box<dyn StreamWriter>>,
 ) -> Result<ShellResult, ExecError> {
+    let log_name = format!("exec-{}", prepared.name);
     if prepared.cmds.is_empty() {
-        if let Some(writer) = log_writer {
-            let _ = writer.close().await;
-        }
-        return Ok(ShellResult {
-            output: String::new(),
-            stderr: String::new(),
-            rc: 0,
-        });
+        return run_logged_commands(
+            &log_name,
+            &prepared.cmds,
+            &prepared.cwd,
+            &prepared.env,
+            &prepared.substitution_env,
+            prepared.timeout,
+            log_writer,
+            None,
+        )
+        .await
+        .map_err(ExecError::Proc);
     }
 
     // A prepared env is authoritative when present; otherwise fall back to
@@ -259,8 +264,6 @@ pub async fn run_shell(
     for (k, v) in &prepared.substitution_env {
         env.insert(k.clone(), v.clone());
     }
-
-    let log_name = format!("exec-{}", prepared.name);
 
     log::info!(
         "exec {}: running {} command(s) via instrumented script (timeout={:?})",

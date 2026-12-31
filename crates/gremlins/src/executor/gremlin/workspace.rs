@@ -5,8 +5,8 @@ use std::sync::Arc;
 use serde_json::{Map, Value};
 
 use super::{system_env, Gremlin, GremlinId, WorkDir};
-use crate::core::proc::run_logged_commands;
-use crate::executor::state::contracts::{StateStore, StreamWriter};
+use crate::core::proc::{run_logged_commands, ProcError};
+use crate::executor::state::contracts::{StateError, StateStore, StreamWriter};
 use crate::executor::{vars, RunError};
 use crate::interpolation::{placeholder_keys, resolve_key};
 
@@ -23,7 +23,7 @@ enum CommandLog<'a> {
 }
 
 impl CommandLog<'_> {
-    async fn open(self, store: &dyn StateStore) -> Option<Box<dyn StreamWriter>> {
+    async fn open(self, store: &dyn StateStore) -> Result<Box<dyn StreamWriter>, StateError> {
         let name = match self {
             Self::Exec(stage) => labeled_log("exec", stage),
             Self::Bootstrap => BOOTSTRAP_LOG.into(),
@@ -31,7 +31,7 @@ impl CommandLog<'_> {
             Self::Join(child_name) => labeled_log("join", child_name),
             Self::Clean => CLEAN_LOG.into(),
         };
-        store.append_stream(&name).await.ok()
+        store.append_stream(&name).await
     }
 }
 
@@ -98,14 +98,14 @@ impl ChildResult {
         group_name: &str,
         child_name: &str,
         commands: &[String],
-    ) {
+    ) -> Result<(), RunError> {
         if !self
             .teardown
             .workdir
             .as_ref()
             .is_some_and(|workdir| !workdir.path().as_os_str().is_empty())
         {
-            return;
+            return Ok(());
         }
         let child_workdir = self.teardown.workdir.as_ref().expect("join workspace");
         let parent_workdir = parent
@@ -124,7 +124,7 @@ impl ChildResult {
             child_workdir.path().to_string_lossy().into_owned(),
         );
         let log_name = format!("join-{child_name}");
-        let log_writer = parent.join_log_writer(child_name).await;
+        let log_writer = parent.join_log_writer(child_name).await?;
         let result = run_logged_commands(
             &log_name,
             commands,
@@ -132,7 +132,7 @@ impl ChildResult {
             &env,
             &HashMap::new(),
             None,
-            log_writer,
+            Some(log_writer),
             None,
         )
         .await;
@@ -150,10 +150,16 @@ impl ChildResult {
                     crate::core::text::truncate_tail(detail, 500),
                 );
             }
+            Err(error @ ProcError::CommandLog { .. }) => {
+                return Err(RunError::Message(format!(
+                    "parallel group {group_name}: join command(s) for child {child_name} failed: {error}"
+                )));
+            }
             Err(error) => log::warn!(
                 "parallel group {group_name}: join command(s) for child {child_name} failed: {error}"
             ),
         }
+        Ok(())
     }
 
     pub(in crate::executor) async fn clean(self) {
@@ -194,15 +200,17 @@ impl Gremlin {
     pub(in crate::executor) async fn exec_log_writer(
         &self,
         stage: &str,
-    ) -> Option<Box<dyn StreamWriter>> {
+    ) -> Result<Box<dyn StreamWriter>, StateError> {
         CommandLog::Exec(stage).open(self.state.as_ref()).await
     }
 
-    pub(in crate::executor) async fn bootstrap_log_writer(&self) -> Option<Box<dyn StreamWriter>> {
+    pub(in crate::executor) async fn bootstrap_log_writer(
+        &self,
+    ) -> Result<Box<dyn StreamWriter>, StateError> {
         CommandLog::Bootstrap.open(self.state.as_ref()).await
     }
 
-    async fn join_log_writer(&self, child_name: &str) -> Option<Box<dyn StreamWriter>> {
+    async fn join_log_writer(&self, child_name: &str) -> Result<Box<dyn StreamWriter>, StateError> {
         CommandLog::Join(child_name).open(self.state.as_ref()).await
     }
 
@@ -424,7 +432,9 @@ impl Gremlin {
             .collect();
 
         let log_name = format!("fork-{child_key}");
-        let log_writer = CommandLog::Fork(child_key).open(self.state.as_ref()).await;
+        let log_writer = CommandLog::Fork(child_key)
+            .open(self.state.as_ref())
+            .await?;
         let result = run_logged_commands(
             &log_name,
             &substituted_cmds,
@@ -432,7 +442,7 @@ impl Gremlin {
             &env,
             &substitution_env,
             None,
-            log_writer,
+            Some(log_writer),
             None,
         )
         .await;
@@ -631,7 +641,13 @@ impl WorkspaceTeardown {
         substitution_env: &HashMap<String, String>,
     ) {
         let log_name = "clean";
-        let log_writer = CommandLog::Clean.open(self.store.as_ref()).await;
+        let log_writer = match CommandLog::Clean.open(self.store.as_ref()).await {
+            Ok(writer) => Some(writer),
+            Err(error) => {
+                log::warn!("clean: could not open command log (continuing teardown): {error}");
+                None
+            }
+        };
         let result = run_logged_commands(
             log_name,
             substituted,
@@ -735,11 +751,34 @@ mod tests {
 
 #[cfg(test)]
 mod shell_tests {
+    use crate::builders::exec::ExecBuilder;
     use crate::events::{emit_corr_event, CorrId};
     use crate::executor::exec_runner::{run_shell, ExecError, ExecPrepared};
-    use crate::executor::gremlin::Attempt;
+    use crate::executor::gremlin::{Attempt, GremlinView};
+    use crate::executor::state::StoredObject;
     use crate::executor::test_harness::GremlinBuilder;
+    use crate::executor::RunError;
     use std::collections::HashMap;
+
+    #[tokio::test]
+    async fn exec_log_open_failure_fails_run_before_commands_start() {
+        let stage = ExecBuilder::new("logged")
+            .cmd("touch \"$GREMLINS_PROJECT_ROOT/command-started\"")
+            .build()
+            .unwrap();
+        let (sandbox, gremlin) = GremlinBuilder::new([stage]).random_id().build();
+        let id = gremlin.id().to_string();
+        let name = super::labeled_log("exec", "logged");
+        let _obstruction = crate::executor::gremlin::obstruct(&id, StoredObject::Blob(&name));
+
+        let error = gremlin.run(None).await.into_outcome().unwrap_err();
+
+        assert!(matches!(error, RunError::State(_)));
+        let view = GremlinView::from(&id).unwrap();
+        assert!(view.is_finished());
+        assert_eq!(view.exit_code(), Some(1));
+        assert!(!sandbox.path().join("command-started").exists());
+    }
 
     #[tokio::test]
     async fn clean_commands_resolve_artifact_aliases_and_preserve_shell_references() {
@@ -817,8 +856,8 @@ mod shell_tests {
             .with_stage("drain")
             .with_stage_run_id("drain-execution");
         prepared.output_corr_id = route.clone();
-        let writer = worker.exec_log_writer(&prepared.name).await;
-        let result = run_shell(&prepared, writer).await;
+        let writer = worker.exec_log_writer(&prepared.name).await.unwrap();
+        let result = run_shell(&prepared, Some(writer)).await;
         if rc == 0 {
             assert_eq!(result.unwrap().rc, 0);
         } else {
@@ -892,8 +931,8 @@ mod shell_tests {
             substitution_env,
             ..make_prepared("resolved", vec!["echo ok"])
         };
-        let writer = worker.exec_log_writer(&prepared.name).await;
-        let result = run_shell(&prepared, writer).await.unwrap();
+        let writer = worker.exec_log_writer(&prepared.name).await.unwrap();
+        let result = run_shell(&prepared, Some(writer)).await.unwrap();
         assert!(result.output.contains("/tmp/input.md"));
 
         let log = pin.exec_log_text("resolved");
@@ -910,10 +949,10 @@ mod shell_tests {
 
         let prepared1 = make_prepared("repeat", vec!["echo RUN_ONE"]);
         let prepared2 = make_prepared("repeat", vec!["echo RUN_TWO"]);
-        let writer = worker.exec_log_writer(&prepared1.name).await;
-        run_shell(&prepared1, writer).await.unwrap();
-        let writer = worker.exec_log_writer(&prepared2.name).await;
-        run_shell(&prepared2, writer).await.unwrap();
+        let writer = worker.exec_log_writer(&prepared1.name).await.unwrap();
+        run_shell(&prepared1, Some(writer)).await.unwrap();
+        let writer = worker.exec_log_writer(&prepared2.name).await.unwrap();
+        run_shell(&prepared2, Some(writer)).await.unwrap();
 
         let log = pin.exec_log_text("repeat");
         // Both runs appear.
@@ -934,30 +973,13 @@ mod shell_tests {
     }
 
     #[tokio::test]
-    async fn test_run_shell_succeeds_when_log_dir_cannot_be_created() {
-        let (_sandbox, worker) = GremlinBuilder::new([]).random_id().build();
-        let pin = Attempt::select(worker.id().as_str());
-        let prepared = make_prepared("resilient", vec!["echo still-works"]);
-        let obstruction = crate::executor::gremlin::obstruct(
-            worker.id().as_str(),
-            crate::executor::state::StoredObject::Blob(&super::labeled_log("exec", &prepared.name)),
-        );
-        let writer = worker.exec_log_writer(&prepared.name).await;
-        let result = run_shell(&prepared, writer).await.unwrap();
-        assert!(result.output.contains("still-works"));
-        assert_eq!(result.rc, 0);
-        drop(obstruction);
-        assert!(!pin.has_exec_log("exec-resilient.log"));
-    }
-
-    #[tokio::test]
     async fn test_run_shell_sanitizes_dangerous_stage_name() {
         let (_sandbox, worker) = GremlinBuilder::new([]).random_id().build();
         let pin = Attempt::select(worker.id().as_str());
 
         let prepared = make_prepared("../../../etc/passwd", vec!["echo ok"]);
-        let writer = worker.exec_log_writer(&prepared.name).await;
-        let result = run_shell(&prepared, writer).await.unwrap();
+        let writer = worker.exec_log_writer(&prepared.name).await.unwrap();
+        let result = run_shell(&prepared, Some(writer)).await.unwrap();
         assert!(result.output.contains("ok"));
 
         assert!(pin.has_exec_log("exec-%2E%2E%2F%2E%2E%2F%2E%2E%2Fetc%2Fpasswd.log"));

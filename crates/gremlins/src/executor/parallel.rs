@@ -112,13 +112,11 @@ pub(crate) async fn run_parallel(
         &mut child_results,
         first_error,
     );
-    run_join_commands(gremlin, group_name, join.as_ref(), &child_results).await;
-    if group_error.is_none() {
-        finalize_group(gremlin, cursor_path, child_results).await?;
-    }
-    match group_error {
-        Some(err) => Err(err),
-        None => Ok(()),
+    let join_result = run_join_commands(gremlin, group_name, join.as_ref(), &child_results).await;
+    match (group_error, join_result) {
+        (Some(error), Err(join_error)) => Err(error.with_finalization(join_error)),
+        (Some(error), Ok(())) | (None, Err(error)) => Err(error),
+        (None, Ok(())) => finalize_group(gremlin, cursor_path, child_results).await,
     }
 }
 
@@ -497,16 +495,24 @@ async fn run_join_commands(
     group_name: &str,
     join: Option<&crate::definition::JoinSpec>,
     child_results: &[ChildOutcome],
-) {
+) -> Result<(), RunError> {
     let Some(join) = join else {
-        return;
+        return Ok(());
     };
+    let mut first_error = None;
     for outcome in child_results {
         if let Some(child) = &outcome.gremlin {
-            child
+            if let Err(error) = child
                 .join(gremlin, group_name, &outcome.child_name, &join.cmds)
-                .await;
+                .await
+            {
+                first_error.get_or_insert(error);
+            }
         }
+    }
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(()),
     }
 }
 
