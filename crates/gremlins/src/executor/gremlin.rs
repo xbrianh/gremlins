@@ -581,22 +581,27 @@ impl DirectRunResult {
 }
 
 pub(in crate::executor) struct TerminalFinish {
-    pub(in crate::executor) publication: Result<i32, StateError>,
-    direct: DirectFinish,
-}
-
-struct DirectFinish {
+    publication: Result<i32, RunError>,
     accounting: Result<(), RunError>,
-    close: Result<(), StateError>,
+    close: Result<(), RunError>,
 }
 
 impl TerminalFinish {
+    pub(in crate::executor) fn into_registered(
+        self,
+    ) -> (Result<(), RunError>, Result<i32, RunError>) {
+        (self.close, self.publication)
+    }
+
     fn into_direct(self) -> Result<(), RunError> {
-        let DirectFinish { accounting, close } = self.direct;
-        if let Err(error) = self.publication {
-            let mut error = RunError::TerminalPublication(Box::new(error.into()));
+        let Self {
+            accounting,
+            close,
+            publication,
+        } = self;
+        if let Err(mut error) = publication {
             if let Err(close) = close {
-                error = RunError::from(close).with_finalization(error);
+                error = close.with_finalization(error);
             }
             if let Err(accounting) = accounting {
                 error = accounting.with_finalization(error);
@@ -604,11 +609,9 @@ impl TerminalFinish {
             return Err(error);
         }
         match (accounting, close) {
-            (Err(accounting), Err(close)) => {
-                Err(accounting.with_finalization(RunError::from(close)))
-            }
+            (Err(accounting), Err(close)) => Err(accounting.with_finalization(close)),
             (Err(error), Ok(())) => Err(error),
-            (Ok(()), close) => close.map_err(RunError::from),
+            (Ok(()), close) => close,
         }
     }
 }
@@ -637,8 +640,8 @@ impl ChatTurnCleanup {
         }
     }
 
-    pub(in crate::executor) fn report_run_error(&self, detail: &str) {
-        Gremlin::record_run_error(self.id.as_str(), &self.store, detail);
+    pub(in crate::executor) fn report_run_error(&self, detail: &str) -> Result<(), StateError> {
+        Gremlin::record_run_error(self.id.as_str(), &self.store, detail)
     }
 
     pub(in crate::executor) async fn finalize_replacement(&self) {
@@ -746,17 +749,23 @@ impl TerminalOwner {
         recorded_model_label(self.store.as_ref())
     }
 
-    pub(in crate::executor) fn record_error(&self, detail: &str) {
-        Gremlin::record_run_error(self.id.as_str(), &self.store, detail);
+    pub(in crate::executor) fn record_error(&self, detail: &str) -> Result<(), StateError> {
+        Gremlin::record_run_error(self.id.as_str(), &self.store, detail)
     }
 
     /// Stop calls this only after joining all admitted producers and commands.
-    pub(in crate::executor) async fn flush_accounting(&self) {
+    pub(in crate::executor) async fn flush_accounting(&self) -> Result<(), RunError> {
         if let Some(collector) = self.accounting.get() {
             if let Err(error) = collector.flush().await {
-                self.record_error(&format!("accounting flush failed: {error}"));
+                let recording = self.record_error(&format!("accounting flush failed: {error}"));
+                let error = RunError::from(error);
+                return Err(match recording {
+                    Ok(()) => error,
+                    Err(recording) => error.with_finalization(recording.into()),
+                });
             }
         }
+        Ok(())
     }
 
     /// Consume authority after all producers have stopped. Publication is the last write.
@@ -769,41 +778,38 @@ impl TerminalOwner {
             TerminalMode::Registered(log) => Some(log),
             TerminalMode::Direct { run_log, .. } => run_log.as_ref(),
         };
-        let close_result = match run_log {
-            Some(log) => log.close().await,
+        let close = match run_log {
+            Some(log) => log.close().await.map_err(RunError::from),
             None => Ok(()),
         };
-        if let Err(error) = &close_result {
-            stage_errors::record(
+        let close = close.map_err(|close| {
+            exit_code = 1;
+            match stage_errors::record(
                 self.store.as_ref(),
                 "other",
-                &format!("run log close failed: {error}"),
-            );
-            exit_code = 1;
-        }
-        let direct = match self.mode {
+                &format!("run log close failed: {close}"),
+            ) {
+                Ok(()) => close,
+                Err(recording) => close.with_finalization(recording.into()),
+            }
+        });
+        let publication =
+            Gremlin::publish_terminal_state(self.id.as_str(), self.store.as_ref(), exit_code)
+                .map(|()| exit_code)
+                .map_err(|error| RunError::TerminalPublication(Box::new(error.into())));
+        let accounting = match self.mode {
             TerminalMode::Registered(_) => {
                 crate::events::remove_run_log_level(self.id.as_str());
-                DirectFinish {
-                    accounting: Ok(()),
-                    close: Ok(()),
-                }
+                Ok(())
             }
             TerminalMode::Direct {
                 accounting_result, ..
-            } => DirectFinish {
-                accounting: accounting_result,
-                close: close_result,
-            },
+            } => accounting_result,
         };
         TerminalFinish {
-            publication: Gremlin::publish_terminal_state(
-                self.id.as_str(),
-                self.store.as_ref(),
-                exit_code,
-            )
-            .map(|()| exit_code),
-            direct,
+            publication,
+            accounting,
+            close,
         }
     }
 }
@@ -861,24 +867,43 @@ impl Gremlin {
         }
     }
 
-    pub(in crate::executor) fn record_stage_error(&self, class: &str, detail: &str) {
-        stage_errors::record(self.state.as_ref(), class, detail);
+    pub(in crate::executor) fn record_stage_error(
+        &self,
+        class: &str,
+        detail: &str,
+    ) -> Result<(), StateError> {
+        stage_errors::record(self.state.as_ref(), class, detail)
     }
 
-    pub(in crate::executor) fn report_run_error(&self, detail: &str) {
-        Self::record_run_error(self.id.as_str(), &self.state, detail);
+    pub(in crate::executor) fn report_run_error(&self, detail: &str) -> Result<(), StateError> {
+        Self::record_run_error(self.id.as_str(), &self.state, detail)
     }
 
-    /// Persist the first stage error and emit one correlated line per report.
-    fn record_run_error(id: &str, store: &Arc<dyn StateStore + Send + Sync>, detail: &str) {
-        stage_errors::record(store.as_ref(), "other", detail);
+    /// Report the error and any recording failure on the run's correlation ID.
+    fn record_run_error(
+        id: &str,
+        store: &Arc<dyn StateStore + Send + Sync>,
+        detail: &str,
+    ) -> Result<(), StateError> {
+        let corr_id = crate::events::CorrId::new().with_run(id);
         crate::events::emit_corr_event(
-            &crate::events::CorrId::new().with_run(id),
+            &corr_id,
             crate::events::EventKind::log_line(
                 crate::events::LogLevel::Error,
                 format!("error: {detail}"),
             ),
         );
+        let recording = stage_errors::record(store.as_ref(), "other", detail);
+        if let Err(error) = &recording {
+            crate::events::emit_corr_event(
+                &corr_id,
+                crate::events::EventKind::log_line(
+                    crate::events::LogLevel::Error,
+                    format!("error: failed to record stage error: {error}"),
+                ),
+            );
+        }
+        recording
     }
 
     pub(in crate::executor) fn publish_setup_failure(&self) -> Result<(), StateError> {

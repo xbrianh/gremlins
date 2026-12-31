@@ -1,17 +1,15 @@
 use serde_json::{Map, Value};
 
-use crate::executor::state;
 use crate::executor::state::contracts::{StateError, StateStore};
 
-fn current_suffix(store: &dyn StateStore) -> Option<String> {
-    if !state::checkpoint_entry_present(store) {
-        return None;
+fn current_suffix(store: &dyn StateStore) -> Result<Option<String>, StateError> {
+    let checkpoint = store.read_checkpoint()?.decode_object()?;
+    match checkpoint.get("attempt") {
+        None | Some(Value::Null | Value::String(_) | Value::Number(_)) => Ok(suffix(&checkpoint)),
+        Some(_) => Err(StateError::Other(
+            "stage error: attempt must be a string or number".into(),
+        )),
     }
-    let checkpoint = store
-        .read_checkpoint()
-        .and_then(|snapshot| snapshot.decode_object())
-        .ok()?;
-    suffix(&checkpoint)
 }
 
 pub(super) fn suffix(checkpoint: &Map<String, Value>) -> Option<String> {
@@ -46,7 +44,7 @@ fn decode(bytes: &[u8]) -> Result<Map<String, Value>, String> {
 }
 
 pub(in crate::executor) fn current(store: &dyn StateStore) -> Option<Map<String, Value>> {
-    let suffix = current_suffix(store)?;
+    let suffix = current_suffix(store).ok()??;
     read(store, &suffix).ok().flatten()
 }
 
@@ -64,16 +62,21 @@ pub(in crate::executor) fn read(
     decode(&bytes).map(Some)
 }
 
-pub(in crate::executor) fn record(store: &dyn StateStore, class: &str, detail: &str) {
+pub(in crate::executor) fn record(
+    store: &dyn StateStore,
+    class: &str,
+    detail: &str,
+) -> Result<(), StateError> {
     if class.is_empty() {
-        return;
+        return Ok(());
     }
-    let Some(suffix) = current_suffix(store) else {
-        return;
+    let Some(suffix) = current_suffix(store)? else {
+        return Ok(());
     };
     let payload =
         serde_json::json!({"class": class, "detail": detail, "ts": crate::core::clock::now_iso()});
-    let _ = store.publish_blob_if_absent(&name(&suffix), payload.to_string().as_bytes());
+    store.publish_blob_if_absent(&name(&suffix), payload.to_string().as_bytes())?;
+    Ok(())
 }
 
 pub(in crate::executor) fn clear(store: &dyn StateStore, suffix: &str) -> Result<(), StateError> {

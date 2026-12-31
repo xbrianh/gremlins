@@ -537,7 +537,7 @@ mod snapshot_tests {
             .replace_checkpoint(empty.version(), &serde_json::to_vec(&snapshot).unwrap())
             .unwrap();
         assert!(!snapshot_has_bail(&store, &snapshot).unwrap());
-        stage_errors::record(&store, "other", "attempt zero");
+        stage_errors::record(&store, "other", "attempt zero").unwrap();
         assert!(snapshot_has_bail(&store, &snapshot).unwrap());
     }
 
@@ -558,7 +558,7 @@ mod snapshot_tests {
         assert_eq!(expected["status"], "stopped");
         assert_eq!(expected["stage"], "review");
 
-        stage_errors::record(store.as_ref(), "other", "old attempt");
+        stage_errors::record(store.as_ref(), "other", "old attempt").unwrap();
         assert!(snapshot_has_bail(store.as_ref(), &expected).unwrap());
         let predecessor = store.read_checkpoint().unwrap();
         let changed = serde_json::json!({

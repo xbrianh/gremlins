@@ -464,10 +464,32 @@ impl RunCompletion {
     }
 }
 
+#[derive(Debug)]
+pub(in crate::executor) struct AccountingFailure {
+    flush: crate::executor::accounting::AccountingError,
+    recording: Option<crate::executor::state::contracts::StateError>,
+}
+
+impl AccountingFailure {
+    pub(in crate::executor) fn recording_failed(&self) -> bool {
+        self.recording.is_some()
+    }
+}
+
+impl From<AccountingFailure> for RunError {
+    fn from(failure: AccountingFailure) -> Self {
+        let primary = Self::from(failure.flush);
+        match failure.recording {
+            Some(recording) => primary.with_finalization(recording.into()),
+            None => primary,
+        }
+    }
+}
+
 struct ExecutedRun {
     outcome: Result<RunCompletion, RunError>,
     exit_code: i32,
-    accounting: Result<(), RunError>,
+    accounting: Result<(), AccountingFailure>,
 }
 
 impl Gremlin {
@@ -514,8 +536,12 @@ impl Gremlin {
         );
         match self.drive_run(resume_from).await {
             Ok(executed) => {
-                self.finish(executed.outcome, executed.exit_code, executed.accounting)
-                    .await
+                self.finish(
+                    executed.outcome,
+                    executed.exit_code,
+                    executed.accounting.map_err(RunError::from),
+                )
+                .await
             }
             Err(error) => self.finish_early(error).await,
         }
@@ -525,7 +551,13 @@ impl Gremlin {
     pub(in crate::executor) async fn drive_registered(
         &mut self,
         resume_from: Option<&str>,
-    ) -> Result<(Result<RunCompletion, RunError>, Result<(), RunError>), RunError> {
+    ) -> Result<
+        (
+            Result<RunCompletion, RunError>,
+            Result<(), AccountingFailure>,
+        ),
+        RunError,
+    > {
         assert!(
             self.is_daemon_run,
             "registered terminal authority not transferred"
@@ -556,22 +588,29 @@ impl Gremlin {
     async fn execute_run(&mut self, resume_from: Option<&str>) -> Result<RunCompletion, RunError> {
         if let Err(error) = self.run_applicable_bootstrap(resume_from).await {
             emit_corr_event(&self.run_corr_id(), EventKind::info("bootstrap failed"));
-            self.record_stage_error(
+            let recording = self.record_stage_error(
                 "other",
                 &truncate(&format!("bootstrap failed: {error}"), 200),
             );
-            return Err(error);
+            return Err(match recording {
+                Ok(()) => error,
+                Err(recording) => error.with_finalization(recording.into()),
+            });
         }
 
         loop {
             let stage = match self.next_stage().await {
                 Ok(stage) => stage,
                 Err(error) => {
-                    self.record_stage_error(
+                    let recording = self.record_stage_error(
                         "other",
                         &truncate(&format!("definition error: {error}"), 200),
                     );
-                    return Err(RunError::Message(error.to_string()));
+                    let error = RunError::Message(error.to_string());
+                    return Err(match recording {
+                        Ok(()) => error,
+                        Err(recording) => error.with_finalization(recording.into()),
+                    });
                 }
             };
 
@@ -589,15 +628,24 @@ impl Gremlin {
             match self.run_announced_stage(&stage).await {
                 Ok(()) => {}
                 Err(RunError::Bail { class, reason }) => {
-                    self.record_stage_error(class.as_str(), &truncate(&reason, 200));
+                    if let Err(recording) =
+                        self.record_stage_error(class.as_str(), &truncate(&reason, 200))
+                    {
+                        return Err(
+                            RunError::Bail { class, reason }.with_finalization(recording.into())
+                        );
+                    }
                     return Ok(RunCompletion::Bail);
                 }
                 Err(error) => {
-                    self.record_stage_error(
+                    let recording = self.record_stage_error(
                         "other",
                         &truncate(&format!("unexpected error: {error}"), 200),
                     );
-                    return Err(error);
+                    return Err(match recording {
+                        Ok(()) => error,
+                        Err(recording) => error.with_finalization(recording.into()),
+                    });
                 }
             }
         }
@@ -628,16 +676,30 @@ impl Gremlin {
                 return outcome;
             }
         }
-        finish_result?;
-        outcome
+        match (outcome, finish_result) {
+            (Err(primary @ RunError::Finalization { .. }), Err(secondary)) => {
+                Err(primary.with_finalization(secondary))
+            }
+            (_, Err(error)) => Err(error),
+            (outcome, Ok(())) => outcome,
+        }
     }
 
     /// Cut worker accounting, reap clients, and emit the final projected usage.
-    async fn worker_cut(&mut self, exit_code: i32) -> (i32, Result<(), RunError>) {
+    async fn worker_cut(&mut self, exit_code: i32) -> (i32, Result<(), AccountingFailure>) {
         let corr = self.run_corr_id();
-        let accounting_result = self.flush_accounting().await;
-        let exit_code = if let Err(error) = &accounting_result {
-            self.record_stage_error("other", &format!("accounting flush failed: {error}"));
+        let accounting_result = match self.flush_accounting().await {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                let recording =
+                    self.record_stage_error("other", &format!("accounting flush failed: {error}"));
+                Err(AccountingFailure {
+                    flush: error,
+                    recording: recording.err(),
+                })
+            }
+        };
+        let exit_code = if accounting_result.is_err() {
             1
         } else {
             exit_code
@@ -656,7 +718,7 @@ impl Gremlin {
             let usage = self.observed_usage();
             crate::events::emit_usage_committed(&corr, usage);
         }
-        (exit_code, accounting_result.map_err(RunError::from))
+        (exit_code, accounting_result)
     }
 }
 
@@ -711,7 +773,11 @@ mod tests {
         let view = GremlinView::from(gremlin.id().as_str()).unwrap();
         let barrier = gremlin.arrange_abandoned_storage_write().await;
         let (exit, accounting) = gremlin.worker_cut(0).await;
-        let mut finish = Box::pin(gremlin.finish(Ok(RunCompletion::Exit(0)), exit, accounting));
+        let mut finish = Box::pin(gremlin.finish(
+            Ok(RunCompletion::Exit(0)),
+            exit,
+            accounting.map_err(RunError::from),
+        ));
         assert!(futures::poll!(finish.as_mut()).is_pending());
         assert!(!view.is_finished());
         barrier.release();
@@ -760,7 +826,11 @@ mod tests {
         let id = gremlin.id().to_string();
         let (exit, accounting) = gremlin.worker_cut(0).await;
         assert!(gremlin
-            .finish(Ok(RunCompletion::Exit(0)), exit, accounting)
+            .finish(
+                Ok(RunCompletion::Exit(0)),
+                exit,
+                accounting.map_err(RunError::from)
+            )
             .await
             .into_outcome()
             .is_err());
@@ -787,7 +857,11 @@ mod tests {
         let corr = gremlin.run_corr_id();
         let (exit, accounting) = gremlin.worker_cut(0).await;
         gremlin
-            .finish(Ok(RunCompletion::Exit(0)), exit, accounting)
+            .finish(
+                Ok(RunCompletion::Exit(0)),
+                exit,
+                accounting.map_err(RunError::from),
+            )
             .await
             .into_outcome()
             .unwrap();

@@ -14,7 +14,7 @@ async fn record_run_error_publishes_one_error_log() {
         .subscribe(SubscriberRegistration::lossless(corr.clone()))
         .unwrap();
 
-    gremlin.report_run_error("run failed");
+    gremlin.report_run_error("run failed").unwrap();
 
     let event = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
         .await

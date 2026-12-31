@@ -613,7 +613,10 @@ impl RunRegistry {
         if let Some(task) = handle.task.take() {
             if let Err(error) = task.await {
                 if !error.is_cancelled() {
-                    handle.owner.record_error(&error.to_string());
+                    // The owner has already emitted all diagnostics.
+                    match handle.owner.record_error(&error.to_string()) {
+                        Ok(()) | Err(_) => (),
+                    }
                 }
             }
         }
@@ -623,9 +626,16 @@ impl RunRegistry {
             let _ = producer.await;
         }
         handle.owner.stop_jobs().await;
-        handle.owner.flush_accounting().await;
+        // The owner has already emitted all diagnostics.
+        match handle.owner.flush_accounting().await {
+            Ok(()) | Err(_) => (),
+        }
         let model = handle.owner.recorded_model();
-        let publication = handle.owner.finish(1).await.publication.map(|_| ());
+        let (close, publication) = handle.owner.finish(1).await.into_registered();
+        if let Err(error) = close {
+            emit_cleanup_failure(id, &log_close_failure(id, &error));
+        }
+        let publication = publication.map(|_| ());
         let _ = handle.state_tx.send(terminal_state(id, "stopped"));
         if let Some(tx) = handle.launch_outcome.take() {
             let _ = tx.send(if publication.is_ok() {
@@ -964,13 +974,16 @@ impl RunRegistry {
 
         // Keep liveness and terminal persistence behind the same map lock.
         // Observers must not resume a run while its completion writes are pending.
-        let publication = handle
+        let (close, publication) = handle
             .owner
             .finish(completion.exit_code())
             .await
-            .publication;
+            .into_registered();
+        let cleanup = close.err().map(|error| log_close_failure(&id, &error));
         let outcome = match &publication {
-            Ok(code) if *code == completion.exit_code() => LaunchOutcome::completed(completion),
+            Ok(code) if cleanup.is_none() && *code == completion.exit_code() => {
+                LaunchOutcome::completed(completion)
+            }
             _ => LaunchOutcome::Failure,
         };
         if let Some(tx) = handle.launch_outcome.take() {
@@ -988,6 +1001,9 @@ impl RunRegistry {
 
         match publication {
             Err(error) => {
+                if let Some(diagnostic) = cleanup {
+                    emit_cleanup_failure(&id, &diagnostic);
+                }
                 terminal_publication_failure(&id, &error);
             }
             Ok(0) => emit_corr_event(&corr_id, EventKind::RunCompleted { exit_code: 0 }),
@@ -995,7 +1011,7 @@ impl RunRegistry {
                 &corr_id,
                 EventKind::RunFailed {
                     exit_code: code,
-                    error: None,
+                    error: cleanup,
                 },
             ),
         }
@@ -1037,6 +1053,19 @@ struct LaunchCommon {
     aborted: Arc<AtomicBool>,
     interactive: InteractiveHandle,
     owner: TerminalOwner,
+}
+
+fn log_close_failure(id: &str, error: &RunError) -> String {
+    let diagnostic = format!("gremlin {id}: run log close failed: {error}");
+    log::error!("{diagnostic}");
+    diagnostic
+}
+
+fn emit_cleanup_failure(id: &str, diagnostic: &str) {
+    emit_corr_event(
+        &CorrId::new().with_run(id),
+        EventKind::log_line(crate::events::LogLevel::Error, diagnostic.to_owned()),
+    );
 }
 
 fn terminal_publication_failure(id: &str, error: &impl std::fmt::Display) -> String {
@@ -1274,7 +1303,11 @@ mod lifecycle_event_tests {
                         assert_eq!(event.corr_id(), &corr_id);
                         assert_ne!(published_code, 0);
                         assert_eq!(*exit_code, published_code);
-                        assert!(error.is_none());
+                        assert_eq!(error.is_some(), close_fails);
+                        if let Some(error) = error {
+                            assert!(error.contains("run log close failed:"));
+                            assert!(error.contains(&id));
+                        }
                         finished += 1;
                     }
                     _ => {}

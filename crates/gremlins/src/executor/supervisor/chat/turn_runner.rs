@@ -188,8 +188,10 @@ impl TurnRunner {
                 })
                 .await;
             } else {
-                cleanup.report_run_error(&message);
-                end = TurnEnd::Failed(message);
+                // The owner has already emitted all recording diagnostics.
+                end = match cleanup.report_run_error(&message) {
+                    Ok(()) | Err(_) => TurnEnd::Failed(message),
+                };
             }
         }
         if matches!(end, TurnEnd::Complete) {
@@ -302,8 +304,10 @@ impl TurnRunner {
             Ok(()) => message.to_string(),
             Err(error) => {
                 let detail = format!("{message}; accounting flush failed: {error}");
-                gremlin.report_run_error(&detail);
-                detail
+                // The owner has already emitted all recording diagnostics.
+                match gremlin.report_run_error(&detail) {
+                    Ok(()) | Err(_) => detail,
+                }
             }
         };
         self.reinsert(gremlin).await;

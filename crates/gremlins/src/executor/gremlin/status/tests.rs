@@ -482,7 +482,7 @@ fn live_forces_running_and_preserves_snapshot_and_bail() {
         json!({"status": "done", "stage": "stale", "cursor": {"name":"last","type":"exec","done":true}, "pid": "legacy", "exit_code": 7, "ended_at": "end", "attempt": "live", "unrelated": {"large": true}}),
     );
     let tree = store.read_checkpoint().unwrap().decode_object().unwrap();
-    super::super::stage_errors::record(store.as_ref(), "other", "live bail");
+    super::super::stage_errors::record(store.as_ref(), "other", "live bail").unwrap();
     let view = GremlinStatus::live("gr-live", &tree, store.as_ref());
     assert_eq!(view.status, "running");
     assert_eq!(view.stage, "last");

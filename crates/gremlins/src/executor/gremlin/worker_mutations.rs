@@ -122,13 +122,13 @@ mod tests {
         worker.prepare_stage_attempt("build");
         let build = saved(&worker)["attempt"].as_str().unwrap().to_owned();
         assert!(build.starts_with("build-"));
-        worker.record_stage_error("other", "build failure");
+        worker.record_stage_error("other", "build failure").unwrap();
 
         worker.prepare_stage_attempt("build");
         assert_eq!(saved(&worker)["attempt"], build);
         assert!(stage_errors::read(store, &build).unwrap().is_none());
 
-        worker.record_stage_error("other", "build failure");
+        worker.record_stage_error("other", "build failure").unwrap();
         worker.prepare_stage_attempt("review");
         assert!(saved(&worker)["attempt"]
             .as_str()
@@ -138,7 +138,9 @@ mod tests {
 
         worker.prepare_stage_attempt("review-code");
         let review_code = saved(&worker)["attempt"].as_str().unwrap().to_owned();
-        worker.record_stage_error("other", "review-code failure");
+        worker
+            .record_stage_error("other", "review-code failure")
+            .unwrap();
         worker.prepare_stage_attempt("review");
         let review = saved(&worker)["attempt"].as_str().unwrap().to_owned();
         let suffix = review.strip_prefix("review-").unwrap();
@@ -148,7 +150,9 @@ mod tests {
 
         let resumed_build = format!("{build}-resume-1a2b");
         worker.edit_fixture_checkpoint(&[("attempt", json!(resumed_build))], &[]);
-        worker.record_stage_error("other", "resumed build failure");
+        worker
+            .record_stage_error("other", "resumed build failure")
+            .unwrap();
         worker.prepare_stage_attempt("build");
         assert_eq!(saved(&worker)["attempt"], resumed_build);
         assert!(stage_errors::read(store, &resumed_build).unwrap().is_none());
