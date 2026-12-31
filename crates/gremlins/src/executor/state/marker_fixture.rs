@@ -16,14 +16,6 @@ pub(in crate::executor::ownership::state) fn write_finished_bytes(
     write_completion(directory, name, bytes)
 }
 
-#[cfg(feature = "store-test-support")]
-pub(in crate::executor::ownership::state) fn write_finished_marker(
-    directory: &Path,
-    name: &str,
-) -> io::Result<()> {
-    write_completion(directory, name, b"")
-}
-
 #[cfg(test)]
 pub(in crate::executor::ownership::state) fn write_closed(
     directory: &Path,

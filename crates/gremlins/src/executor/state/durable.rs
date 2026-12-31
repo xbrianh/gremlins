@@ -1,6 +1,6 @@
 //! Filesystem discovery, locking, and atomic persistence primitives.
 use super::contracts::StateError;
-#[cfg(any(test, feature = "store-test-support"))]
+#[cfg(test)]
 use crate::config;
 #[cfg(any(test, feature = "store-test-support"))]
 use serde_json::{Map, Value};
@@ -236,12 +236,12 @@ fn durable_replace_with_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<(),
 }
 
 /// The supplied attempt directory for `gremlin_id` under the state root.
-#[cfg(any(test, feature = "store-test-support"))]
+#[cfg(test)]
 pub(super) fn attempt_dir_path(gremlin_id: &str, attempt: u32) -> PathBuf {
     config::state_root().join(attempt_dir_name(gremlin_id, attempt))
 }
 
-#[cfg(any(test, feature = "store-test-support"))]
+#[cfg(test)]
 pub(super) fn attempt_dir_name(gremlin_id: &str, attempt: u32) -> String {
     format!("{gremlin_id}-{attempt:04}")
 }
@@ -272,18 +272,6 @@ pub(in crate::executor) fn seed_checkpoint_attempt(
     let evidence = seed_empty_attempt(id, number);
     std::fs::write(evidence.0.join("state.json"), bytes).unwrap();
     evidence
-}
-
-#[cfg(feature = "store-test-support")]
-pub(crate) fn write_first_entry_record(id: &str, record: &Map<String, Value>) {
-    let directory = attempt_dir_path(id, 1);
-    std::fs::create_dir_all(&directory).unwrap();
-    write_state(&directory, record).expect("write complete fixture record");
-}
-
-#[cfg(feature = "store-test-support")]
-pub(crate) fn write_first_entry_finished_marker(id: &str, name: &str) {
-    super::marker_fixture::write_finished_marker(&attempt_dir_path(id, 1), name).unwrap();
 }
 
 #[cfg(test)]

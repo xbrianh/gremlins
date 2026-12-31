@@ -30,10 +30,16 @@ pub(in crate::executor) use blob_names::checkpoint_entry_present;
 pub(in crate::executor) use blob_names::delete_checkpoint;
 pub use uri::{Uri, UriError};
 pub mod contracts;
-#[cfg(any(test, feature = "store-test-support"))]
+#[cfg(test)]
 mod marker_fixture;
 #[cfg(any(test, feature = "store-test-support"))]
+#[cfg_attr(not(feature = "store-test-support"), allow(dead_code))]
+mod raw_fixture;
+#[cfg(any(test, feature = "store-test-support"))]
 use contracts::StateStore;
+#[cfg(any(test, feature = "store-test-support"))]
+#[cfg_attr(not(feature = "store-test-support"), allow(unused_imports))]
+pub(crate) use raw_fixture::{list_attempt_keys, reserve_entry, RawAttempt};
 
 mod artifacts;
 mod durable;
@@ -46,33 +52,10 @@ mod query_fixture;
 pub(crate) use query_fixture::persist_compact_usage_listing;
 #[cfg(test)]
 pub(in crate::executor) use query_fixture::{status_query_fixture, QueryDiskEvidence};
-#[cfg(feature = "store-test-support")]
-pub(crate) mod cli_fixture;
-#[cfg(feature = "store-test-support")]
-pub(crate) mod prefetch_fixture;
-#[cfg(feature = "store-test-support")]
-mod replay_fixture;
-#[cfg(feature = "store-test-support")]
-pub(crate) use replay_fixture::{
-    capture_reconnect, capture_run, require_sandbox as require_replay_sandbox, reserve_arrival,
-    reserve_failure, seed as seed_replay, seed_deleted, seed_replay_run,
-};
-#[cfg(feature = "store-test-support")]
-pub(crate) mod replay_types {
-    pub use super::replay_fixture::{ReplayCleanup, ReplayLog, RunReplayLog};
-}
 mod streams;
-#[cfg(feature = "store-test-support")]
-pub(crate) mod watch_fixture;
-#[cfg(feature = "store-test-support")]
-use durable::attempt_dir_path;
-#[cfg(feature = "store-test-support")]
-use durable::write_state;
 
 #[cfg(test)]
 pub(in crate::executor) use durable::{seed_checkpoint_attempt, seed_empty_attempt};
-#[cfg(feature = "store-test-support")]
-pub(crate) use durable::{write_first_entry_finished_marker, write_first_entry_record};
 #[cfg(test)]
 use filesystem::FileSystemStateStore;
 #[cfg(test)]
