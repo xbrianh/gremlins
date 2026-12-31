@@ -6,11 +6,11 @@ use std::fs::File;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
-/// Flush `file` to stable storage. Tests and test-support builds skip the
-/// flush: they never survive a power loss, and a full drive flush per state
-/// write dominates their run time.
+/// Flush `file` to stable storage. Tests and debug test-support builds skip
+/// the flush: they never survive a power loss, and a full drive flush per
+/// state write dominates their run time. Release builds always flush.
 pub(crate) fn sync(file: &File) -> std::io::Result<()> {
-    if cfg!(any(test, feature = "test-support")) {
+    if cfg!(any(test, all(feature = "test-support", debug_assertions))) {
         return Ok(());
     }
     file.sync_all()

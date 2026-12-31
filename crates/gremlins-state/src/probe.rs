@@ -48,7 +48,8 @@ fn probes() -> &'static Mutex<BTreeMap<PathBuf, Arc<dyn StoreProbe>>> {
 }
 
 fn probe(root: &Path) -> Option<Arc<dyn StoreProbe>> {
-    probes().lock().unwrap().get(root).cloned()
+    let root = std::path::absolute(root).ok()?;
+    probes().lock().unwrap().get(&root).cloned()
 }
 
 pub(super) fn observe_publication(root: &Path, name: &str) {
