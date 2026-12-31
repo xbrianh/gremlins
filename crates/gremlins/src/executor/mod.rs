@@ -62,6 +62,10 @@ impl BailClass {
 /// Terminal publication and finalization wrappers preserve completion failures.
 #[derive(Debug, Error)]
 pub enum RunError {
+    /// No persisted run has the requested identity.
+    #[error("no state directory for {0:?}")]
+    NotFound(String),
+
     /// The definition asked to bail; the reason is the operator-facing message.
     #[error("{reason}")]
     Bail { class: BailClass, reason: String },

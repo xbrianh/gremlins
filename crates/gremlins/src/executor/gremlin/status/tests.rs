@@ -160,10 +160,14 @@ fn status_view_is_typed_and_preserves_output_keys() {
     let view = GremlinView::from("gr-status").unwrap().status_view();
     assert_eq!(view.definition, "pipeline");
     assert_eq!(view.project_root, std::path::Path::new("/project"));
-    let listed = list_runs()
+    let RunListing::Readable(listed) = list_runs()
+        .unwrap()
         .into_iter()
-        .find(|run| run.view.id == "gr-status")
-        .unwrap();
+        .find(|run| run.id() == "gr-status")
+        .unwrap()
+    else {
+        panic!("expected readable listing");
+    };
     assert_eq!(listed.view.project_root, view.project_root);
     let log_file = view.log_file();
     assert_eq!(view.info_json()["log_file"], log_file.display());
@@ -242,10 +246,14 @@ fn persisted_status_reports_only_unfinished_abandoned_processes_as_orphan() {
             expected,
             "{id}"
         );
-        let listing = list_runs()
+        let RunListing::Readable(listing) = list_runs()
+            .unwrap()
             .into_iter()
-            .find(|run| run.view.id == id)
-            .unwrap();
+            .find(|run| run.id() == id)
+            .unwrap()
+        else {
+            panic!("expected readable listing");
+        };
         assert_eq!(listing.view.status, expected, "{id}");
         assert_eq!(history::materialize(store.as_ref()).unwrap(), before);
     }
@@ -313,14 +321,13 @@ fn definition_snapshot_rejects_corrupt_saved_bytes() {
 }
 
 #[test]
-fn listings_select_latest_and_skip_closed_empty_and_corrupt() {
+fn listings_select_latest_and_skip_closed_and_empty() {
     let _sandbox = Sandbox::new();
     let (_store, old) = create("gr-list", json!({"stage": "old"}));
     old.second_sibling(json!({"id": "gr-list", "status": "running", "stage": "stale", "cursor": {"name":"new","type":"exec","done":false}, "started_at": "2026", "metadata": {"cli": {"launch_cmd": "gremlins launch test"}}}).to_string().as_bytes());
     for (id, contents, closed) in [
         ("gr-closed", r#"{"id":"gr-closed"}"#, true),
         ("gr-empty", "{}", false),
-        ("gr-corrupt", "not json", false),
     ] {
         let (_store, old) = create(id, json!({}));
         let winner = old.second_sibling(contents.as_bytes());
@@ -328,19 +335,23 @@ fn listings_select_latest_and_skip_closed_empty_and_corrupt() {
             winner.write_closed(crate::executor::gremlin::CLOSED);
         }
     }
-    let runs = list_runs();
+    let runs = list_runs().unwrap();
     assert_eq!(runs.len(), 1);
-    assert_eq!(runs[0].view.stage, "new");
-    assert_eq!(runs[0].view.status, "running");
-    assert_eq!(runs[0].launch_cmd, "gremlins launch test");
-    assert_eq!(runs[0].root_stage, "new");
+    let RunListing::Readable(status) = &runs[0] else {
+        panic!("expected readable listing");
+    };
+    assert_eq!(status.view.stage, "new");
+    assert_eq!(status.view.status, "running");
+    assert_eq!(status.launch_cmd, "gremlins launch test");
+    assert_eq!(status.root_stage, "new");
 
     create("gr-z-early", json!({"started_at": "2025"}));
     create("gr-a-early", json!({"started_at": "2025"}));
     assert_eq!(
         list_runs()
+            .unwrap()
             .iter()
-            .map(|run| run.view.id.as_str())
+            .map(|run| run.id())
             .collect::<Vec<_>>(),
         ["gr-a-early", "gr-z-early", "gr-list"]
     );
@@ -355,10 +366,35 @@ fn listings_select_latest_and_skip_closed_empty_and_corrupt() {
     );
     let required = GremlinView::from("gr-list").unwrap().status_view();
     assert_eq!(required.stage, "new");
-    let runs = list_runs();
-    let listed = runs.iter().find(|run| run.view.id == "gr-list").unwrap();
+    let runs = list_runs().unwrap();
+    let RunListing::Readable(listed) = runs.iter().find(|run| run.id() == "gr-list").unwrap()
+    else {
+        panic!("expected readable listing");
+    };
     assert_eq!(listed.view.stage, "catalogue-only");
     assert_eq!(listed.root_stage, "catalogue-only");
+}
+
+#[test]
+fn listings_keep_healthy_status_when_another_checkpoint_is_unreadable() {
+    let _sandbox = Sandbox::new();
+    create("gr-healthy", json!({}));
+    create("gr-unreadable", json!({}));
+    let key = super::super::discovery::fixture_attempt_key("gr-unreadable");
+    let _obstruction = state::obstruct(&key, state::StoredObject::Checkpoint);
+
+    let runs = list_runs().unwrap();
+    assert_eq!(runs.len(), 2);
+    let healthy = runs.iter().find(|run| run.id() == "gr-healthy").unwrap();
+    let RunListing::Readable(status) = healthy else {
+        panic!("expected healthy listing");
+    };
+    assert_eq!(status.view.id, "gr-healthy");
+    assert_eq!(status.view.status, "running");
+    let unreadable = runs.iter().find(|run| run.id() == "gr-unreadable").unwrap();
+    assert!(
+        matches!(unreadable, RunListing::Unreadable { id, error } if id == "gr-unreadable" && !error.is_empty())
+    );
 }
 
 #[test]
@@ -386,13 +422,17 @@ fn listings_and_info_project_active_nested_cursor_without_writing_state() {
     assert_eq!(recorded["sub_stage"], "stale-sub-stage");
 
     for _ in 0..2 {
-        let runs = list_runs();
+        let runs = list_runs().unwrap();
         assert_eq!(runs.len(), 1);
-        assert_eq!(runs[0].view.id, id);
-        assert_eq!(runs[0].view.status, "running");
-        assert_eq!(runs[0].view.stage, "work");
-        assert_eq!(runs[0].root_stage, "pipeline");
-        assert_eq!(runs[0].view.info_json()["stage"], "work");
+        assert_eq!(runs[0].id(), id);
+        let RunListing::Readable(status) = &runs[0] else {
+            panic!("expected readable listing");
+        };
+        assert_eq!(status.view.id, id);
+        assert_eq!(status.view.status, "running");
+        assert_eq!(status.view.stage, "work");
+        assert_eq!(status.root_stage, "pipeline");
+        assert_eq!(status.view.info_json()["stage"], "work");
         assert_eq!(evidence.checkpoint_bytes(), before);
 
         let info = GremlinView::from(id).unwrap().status_view().info_json();
@@ -479,10 +519,14 @@ fn live_forces_running_and_preserves_snapshot_and_bail() {
             .as_ref()
             .blob_uri_display(crate::executor::run_log::RUN_LOG)
     );
-    let listed = list_runs()
+    let RunListing::Readable(listed) = list_runs()
+        .unwrap()
         .into_iter()
-        .find(|run| run.view.id == "gr-live")
-        .unwrap();
+        .find(|run| run.id() == "gr-live")
+        .unwrap()
+    else {
+        panic!("expected readable listing");
+    };
     assert_eq!(
         listed.view.info_json()["bail_info"],
         view.info_json()["bail_info"]

@@ -279,9 +279,39 @@ impl GremlinStatus {
     }
 }
 
-/// A persisted run and its original CLI launch command.
+/// A persisted run's identity and either its metadata or its storage error.
 #[derive(Debug, Clone)]
-pub struct RunListing {
+pub enum RunListing {
+    Readable(Box<RunListingStatus>),
+    Unreadable { id: String, error: String },
+}
+
+impl RunListing {
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Readable(status) => &status.view.id,
+            Self::Unreadable { id, .. } => id,
+        }
+    }
+
+    /// Order readable runs oldest first, followed by unreadable runs by ID.
+    pub fn compare(&self, other: &Self) -> std::cmp::Ordering {
+        match (self, other) {
+            (Self::Readable(a), Self::Readable(b)) => a
+                .view
+                .started_at
+                .cmp(&b.view.started_at)
+                .then(a.view.id.cmp(&b.view.id)),
+            (Self::Readable(_), Self::Unreadable { .. }) => std::cmp::Ordering::Less,
+            (Self::Unreadable { .. }, Self::Readable(_)) => std::cmp::Ordering::Greater,
+            (Self::Unreadable { id: a, .. }, Self::Unreadable { id: b, .. }) => a.cmp(b),
+        }
+    }
+}
+
+/// Metadata read from one persisted run snapshot.
+#[derive(Debug, Clone)]
+pub struct RunListingStatus {
     pub view: GremlinStatus,
     /// Root cursor stage from the same snapshot as the status view.
     pub root_stage: String,
@@ -289,42 +319,48 @@ pub struct RunListing {
 }
 
 /// List the latest attempt of each open persisted run, oldest first.
-/// Closed, unreadable, and empty state entries are omitted.
-pub fn list_runs() -> Vec<RunListing> {
+/// Closed and empty-object checkpoints are omitted; unreadable runs carry their errors.
+/// Only a failure to enumerate the store fails the listing. Errored runs sort last by ID.
+pub fn list_runs() -> Result<Vec<RunListing>, StateError> {
     let mut runs = Vec::new();
-    for attempt in super::discovery::catalogue() {
-        let tree = attempt.snapshot;
-        let status = persisted_status(&tree, attempt.finished_marker_absent);
-        let view = GremlinStatus::project(
-            &attempt.id,
-            &tree,
-            attempt.display_state_dir.into(),
-            attempt.display_artifact_dir.into(),
-            attempt.display_blob.into(),
-            status,
-            attempt.bail_info,
-        );
-        let launch_cmd = tree
-            .get("metadata")
-            .and_then(|v| v.get("cli"))
-            .and_then(|v| v.get("launch_cmd"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        let root_stage = projection::root_stage(&tree).unwrap_or_default().to_owned();
-        runs.push(RunListing {
-            view,
-            root_stage,
-            launch_cmd,
+    for attempt in super::discovery::catalogue()? {
+        runs.push(match attempt.status {
+            Ok(status) => RunListing::Readable(Box::new(listing_status(&attempt.id, status))),
+            Err(error) => RunListing::Unreadable {
+                id: attempt.id,
+                error: error.to_string(),
+            },
         });
     }
-    runs.sort_by(|a, b| {
-        a.view
-            .started_at
-            .cmp(&b.view.started_at)
-            .then(a.view.id.cmp(&b.view.id))
-    });
-    runs
+    runs.sort_by(RunListing::compare);
+    Ok(runs)
+}
+
+fn listing_status(id: &str, attempt: super::discovery::CatalogueStatus) -> RunListingStatus {
+    let tree = attempt.snapshot;
+    let status = persisted_status(&tree, attempt.finished_marker_absent);
+    let view = GremlinStatus::project(
+        id,
+        &tree,
+        attempt.display_state_dir.into(),
+        attempt.display_artifact_dir.into(),
+        attempt.display_blob.into(),
+        status,
+        attempt.bail_info,
+    );
+    let launch_cmd = tree
+        .get("metadata")
+        .and_then(|v| v.get("cli"))
+        .and_then(|v| v.get("launch_cmd"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let root_stage = projection::root_stage(&tree).unwrap_or_default().to_owned();
+    RunListingStatus {
+        view,
+        root_stage,
+        launch_cmd,
+    }
 }
 
 fn display_recorded(value: &Value) -> String {

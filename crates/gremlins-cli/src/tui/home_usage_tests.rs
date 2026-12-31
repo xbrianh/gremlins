@@ -43,11 +43,11 @@ fn listing(id: &str, usage: RunUsage) -> RunListing {
     view.id = id.into();
     view.status = "running".into();
     view.usage = usage;
-    RunListing {
+    RunListing::Readable(Box::new(gremlins::executor::gremlin::RunListingStatus {
         root_stage: String::new(),
         view,
         launch_cmd: String::new(),
-    }
+    }))
 }
 
 struct Home {

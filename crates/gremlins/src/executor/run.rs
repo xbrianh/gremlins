@@ -235,9 +235,11 @@ async fn run_stage_scoped(
             Err(RunError::State(error)) => Some(format!("error: {error}")),
             Err(RunError::Accounting(error)) => Some(format!("error: {error}")),
             Err(RunError::Cancelled) => Some("error: cancelled".into()),
-            Err(error @ (RunError::Finalization { .. } | RunError::TerminalPublication(_))) => {
-                Some(format!("error: {error}"))
-            }
+            Err(
+                error @ (RunError::NotFound(_)
+                | RunError::Finalization { .. }
+                | RunError::TerminalPublication(_)),
+            ) => Some(format!("error: {error}")),
             Ok(()) => None,
         };
         if let Some(line) = line {

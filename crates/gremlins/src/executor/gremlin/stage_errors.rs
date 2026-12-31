@@ -4,8 +4,12 @@ use crate::executor::state::contracts::{StateError, StateStore};
 
 fn current_suffix(store: &dyn StateStore) -> Result<Option<String>, StateError> {
     let checkpoint = store.read_checkpoint()?.decode_object()?;
+    checked_suffix(&checkpoint)
+}
+
+fn checked_suffix(checkpoint: &Map<String, Value>) -> Result<Option<String>, StateError> {
     match checkpoint.get("attempt") {
-        None | Some(Value::Null | Value::String(_) | Value::Number(_)) => Ok(suffix(&checkpoint)),
+        None | Some(Value::Null | Value::String(_) | Value::Number(_)) => Ok(suffix(checkpoint)),
         Some(_) => Err(StateError::Other(
             "stage error: attempt must be a string or number".into(),
         )),
@@ -20,23 +24,36 @@ pub(super) fn suffix(checkpoint: &Map<String, Value>) -> Option<String> {
     }
 }
 
-pub(super) fn observe_detail<E>(
+pub(super) fn observe_detail(
     checkpoint: &Map<String, Value>,
-    diagnostic: impl FnOnce(&str) -> Result<Vec<u8>, E>,
-) -> Option<String> {
-    observe(checkpoint, diagnostic)?
-        .get("detail")?
-        .as_str()
-        .map(str::to_owned)
+    diagnostic: impl FnOnce(&str) -> Result<Vec<u8>, StateError>,
+) -> Result<Option<String>, StateError> {
+    Ok(observe(checkpoint, diagnostic)?.and_then(|record| {
+        record
+            .get("detail")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    }))
 }
 
-pub(super) fn observe<E>(
+pub(super) fn observe(
     checkpoint: &Map<String, Value>,
-    diagnostic: impl FnOnce(&str) -> Result<Vec<u8>, E>,
-) -> Option<Map<String, Value>> {
-    let suffix = suffix(checkpoint)?;
-    let bytes = diagnostic(&name(&suffix)).ok()?;
-    decode(&bytes).ok()
+    diagnostic: impl FnOnce(&str) -> Result<Vec<u8>, StateError>,
+) -> Result<Option<Map<String, Value>>, StateError> {
+    let Some(suffix) = checked_suffix(checkpoint)? else {
+        return Ok(None);
+    };
+    decode_record(diagnostic(&name(&suffix)))
+}
+
+fn decode_record(
+    bytes: Result<Vec<u8>, StateError>,
+) -> Result<Option<Map<String, Value>>, StateError> {
+    match bytes {
+        Ok(bytes) => decode(&bytes).map(Some),
+        Err(StateError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 fn decode(bytes: &[u8]) -> Result<Map<String, Value>, StateError> {
@@ -56,14 +73,7 @@ pub(in crate::executor) fn read(
     store: &dyn StateStore,
     suffix: &str,
 ) -> Result<Option<Map<String, Value>>, StateError> {
-    let bytes = match store.read_blob(&name(suffix)) {
-        Ok(bytes) => bytes,
-        Err(StateError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(None);
-        }
-        Err(error) => return Err(error),
-    };
-    decode(&bytes).map(Some)
+    decode_record(store.read_blob(&name(suffix)))
 }
 
 pub(in crate::executor) fn record(

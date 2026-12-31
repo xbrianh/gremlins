@@ -696,14 +696,19 @@ fn live_tree_collapsed_watch_and_ls_agree_at_the_same_ledger_commit() {
         );
         assert!(f.tree().take_usage_request().is_some());
         let snapshot = f.read();
-        let listing = RunListing {
-            root_stage: String::new(),
-            view: f.gremlin.status_view().unwrap(),
-            launch_cmd: String::new(),
+        let view = f.gremlin.status_view().unwrap();
+        let listing =
+            RunListing::Readable(Box::new(gremlins::executor::gremlin::RunListingStatus {
+                root_stage: String::new(),
+                view,
+                launch_cmd: String::new(),
+            }));
+        let RunListing::Readable(status) = &listing else {
+            panic!("expected readable listing");
         };
         assert_eq!(snapshot.revision, committed.revision);
-        assert_eq!(snapshot.totals[&RowKey::Root], listing.view.usage);
-        assert_eq!(listing.view.usage, committed);
+        assert_eq!(snapshot.totals[&RowKey::Root], status.view.usage);
+        assert_eq!(status.view.usage, committed);
         f.apply(snapshot);
 
         let rows = rendered_usage(&f.app, 320);

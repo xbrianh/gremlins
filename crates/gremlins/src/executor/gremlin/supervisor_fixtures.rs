@@ -4,15 +4,16 @@ use serde_json::{json, Value};
 
 use super::Gremlin;
 use crate::executor::gremlin::Attempt;
-use crate::executor::state;
+use crate::executor::{state, RunError};
 
 impl Gremlin {
     pub(in crate::executor) fn commit_fixture_entry(
         id: &str,
         cursor: Value,
-    ) -> Result<(), state::contracts::StateError> {
+    ) -> Result<(), RunError> {
         let store = super::discovery::required(id)?;
-        super::commit_entry(store.as_ref(), &[], cursor)
+        super::commit_entry(store.as_ref(), &[], cursor)?;
+        Ok(())
     }
 
     fn arrange_supervisor_checkpoint(&self, values: &[(&str, Value)]) {

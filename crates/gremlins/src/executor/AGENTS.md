@@ -54,7 +54,7 @@ take no lock.
 | `gremlin/projection.rs` | Pure private cursor interpretation from borrowed checkpoint objects: display-copy projection, root-stage and optional model-path facts. Never reads storage or writes checkpoints. |
 | `gremlin/progress.rs` | Private frame/path builders, compact history entries, occurrence admission, cursor transition, ordered output selection and checkpoint candidate updates in combined publication planning, checked worker publication and exact-path completion predicate. |
 | `state.rs` | Storage module and Namespace interface. Namespace supplies opaque-key physical operations; private Gremlin discovery owns logical identity and backing-key selection. Published artifact keys belong to Gremlin in the checkpoint’s sorted `artifacts` list; state owns only key-addressed payload storage. Gremlin privately retains the selected backing. |
-| `gremlin/history.rs` | Private progress entry encoding, boundary interpretation, checked planning, best-effort observer reconstruction and occurrence folding. Ordinary reads release their read-only observation before folding; protected rewind retains its separate namespace through publication. |
+| `gremlin/history.rs` | Private progress entry encoding, boundary interpretation, checked planning, observer reconstruction with errors surfaced on the affected run and occurrence folding. Ordinary reads release their read-only observation before folding; protected rewind retains its separate namespace through publication. |
 | `state/` | Storage behind `state.rs`: `contracts` (the `StateStore` trait and its types), `namespace` (opaque-key namespace operations and scoped test registration), `backend` (physical storage implementation), `filesystem` (`FileSystemStateStore`), private `contracts/writers` (shared blocking-job registration and drain), `durable` (atomic writes and the filesystem's internal write locks), `artifacts` (key-addressed payload I/O), `blob_names` (checkpoint name and blob-name validation). Owners name their blobs; `HISTORY_STREAM` and the checkpoint are reserved from generic writes. Companions are named by the caller. Provides exact-version conditional checkpoint replacement, same-backing namespace copies, ordered durability and registered writer drain. |
 | `gremlin/artifact_reads.rs` | Private retained-backing reader and owner of the checkpoint’s `artifacts` field; implements narrow `ArtifactRead` without write authority. |
 | `checkout.rs` | Executor-private, non-`StateStore` artifact workspace. Owns temporary files, key admission, private slots and a key → local path map for interpolation; implements `ArtifactRead`. |
@@ -81,8 +81,9 @@ take no lock.
 `gremlin::ChatPrefetchReader` captures the configured state root once and
 summarizes one chat ID at a time. It selects the attempt with Gremlin's winner
 rule, rereads only that attempt's checkpoint, and returns a detached
-`ChatAttemptSummary` of optional string facts. A nonempty string `attempt`
-selects the bail diagnostic to read; numeric attempts never do. It never opens a
+`ChatAttemptSummary` of optional string facts. A nonempty string or numeric
+`attempt` selects the bail diagnostic to read. Missing identities return no
+summary; storage and decode errors surface on the affected run. It never opens a
 writable store, locks or writes. The TUI owns matching and presentation.
 
 ## Gremlin
@@ -250,9 +251,9 @@ publication errors. During execution these fail the run, combined with its origi
 error; a bail then becomes a failure rather than a bail completion. Losing to an
 earlier writer remains successful recording. Other runs keep going, and terminal
 publication is still attempted. Already-ending callers log recording failures on
-the run's correlation ID. Per-run status reads propagate storage and decode errors;
-listing observations remain best-effort. Resume reads strictly with
-the suffix from its planning snapshot.
+the run's correlation ID. Per-run status displays surface storage and decode errors
+on the affected run, including in listings. Resume reads strictly
+with the suffix from its planning snapshot.
 
 ### Active invocations
 

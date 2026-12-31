@@ -856,7 +856,10 @@ mod tests {
         let workdir = &child.status_view().workdir;
         assert!(!workdir.as_os_str().is_empty());
         assert_eq!(workdir.exists(), retained);
-        assert_eq!(list_runs().iter().any(|run| run.view.id == id), retained);
+        assert_eq!(
+            list_runs().unwrap().iter().any(|run| run.id() == id),
+            retained
+        );
     }
 
     // --- ErrorPolicy::Any ---

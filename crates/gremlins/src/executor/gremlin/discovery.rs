@@ -11,11 +11,12 @@ use crate::executor::state::{
     self,
     contracts::{StateError, StateStore},
 };
+use crate::executor::RunError;
 
 type Store = Box<dyn StateStore + Send + Sync>;
 type ConfirmedStore = (Store, (state::Namespace, String), Map<String, Value>);
 
-/// Best-effort chat observations within one captured namespace.
+/// Chat observations within one captured namespace, preserving storage errors.
 pub struct ChatPrefetchReader {
     namespace: state::Namespace,
 }
@@ -29,21 +30,24 @@ impl ChatPrefetchReader {
     }
 
     /// Read the latest exact recorded identity, then observe its facts afresh.
-    pub fn summary(&self, id: &str) -> Option<ChatAttemptSummary> {
-        super::check_gremlin_id(id).ok()?;
-        let (_, store) = select(&self.namespace, id).ok()??;
-        let value = decode_object(store.read_checkpoint().ok()?.bytes()).ok()?;
+    pub fn summary(&self, id: &str) -> Result<Option<ChatAttemptSummary>, StateError> {
+        super::check_gremlin_id(id)?;
+        let Some((_, store)) = scan(&self.namespace, id, Err)? else {
+            return Ok(None);
+        };
+        let value = decode_object(store.read_checkpoint()?.bytes())?;
         if !identifies(&value, id) {
-            return None;
+            return Ok(None);
         }
-        let bail_detail = super::stage_errors::observe_detail(&value, |name| store.read_blob(name));
+        let bail_detail =
+            super::stage_errors::observe_detail(&value, |name| store.read_blob(name))?;
         let string = |key| value.get(key).and_then(Value::as_str).map(str::to_owned);
-        Some(ChatAttemptSummary {
+        Ok(Some(ChatAttemptSummary {
             status: string("status"),
             stage: string("stage"),
             error: string("error"),
             bail_detail,
-        })
+        }))
     }
 }
 
@@ -96,15 +100,35 @@ pub(super) fn attempt_keys(
 }
 
 fn select(namespace: &state::Namespace, id: &str) -> Result<Option<(String, Store)>, StateError> {
+    let mut first_error = None;
+    let selected = scan(namespace, id, |error| {
+        first_error.get_or_insert(error);
+        Ok(())
+    })?;
+    match selected {
+        Some(selected) => Ok(Some(selected)),
+        None => first_error.map_or(Ok(None), Err),
+    }
+}
+
+fn scan(
+    namespace: &state::Namespace,
+    id: &str,
+    mut checkpoint_error: impl FnMut(StateError) -> Result<(), StateError>,
+) -> Result<Option<(String, Store)>, StateError> {
     let mut keys = attempt_keys(namespace, id)?;
-    keys.sort_unstable();
-    for key in keys.into_iter().rev() {
+    keys.sort_unstable_by(|left, right| right.cmp(left));
+    for key in keys {
         let store = namespace.open(&key)?;
-        let Ok(snapshot) = store.read_checkpoint() else {
-            continue;
-        };
-        let Ok(checkpoint) = decode_object(snapshot.bytes()) else {
-            continue;
+        let checkpoint = store
+            .read_checkpoint()
+            .and_then(|snapshot| decode_object(snapshot.bytes()).map_err(StateError::from));
+        let checkpoint = match checkpoint {
+            Ok(checkpoint) => checkpoint,
+            Err(error) => {
+                checkpoint_error(error)?;
+                continue;
+            }
         };
         if identifies(&checkpoint, id) {
             return Ok(Some((key, store)));
@@ -212,9 +236,7 @@ pub(super) fn purge(namespace: &state::Namespace, id: &super::GremlinId) {
     }
 }
 
-pub(super) fn required_location(
-    id: &str,
-) -> Result<(Store, (state::Namespace, String)), StateError> {
+pub(super) fn required_location(id: &str) -> Result<(Store, (state::Namespace, String)), RunError> {
     let namespace = state::Namespace::capture();
     required_in(&namespace, id).map(|(store, key)| (store, (namespace, key)))
 }
@@ -222,11 +244,11 @@ pub(super) fn required_location(
 pub(super) fn required_in(
     namespace: &state::Namespace,
     id: &str,
-) -> Result<(Store, String), StateError> {
+) -> Result<(Store, String), RunError> {
     super::check_gremlin_id(id)?;
     select(namespace, id)?
         .map(|(key, store)| (store, key))
-        .ok_or_else(|| StateError::Other(format!("no state directory for {id:?}")))
+        .ok_or_else(|| RunError::NotFound(id.to_owned()))
 }
 
 pub(super) fn confirmed_store(
@@ -238,8 +260,8 @@ pub(super) fn confirmed_store(
     Ok((store, location, checkpoint))
 }
 
-pub(super) fn required(id: &str) -> Result<Store, StateError> {
-    optional(id)?.ok_or_else(|| StateError::Other(format!("no state directory for {id:?}")))
+pub(super) fn required(id: &str) -> Result<Store, RunError> {
+    required_location(id).map(|(store, _)| store)
 }
 
 pub(super) fn optional(id: &str) -> Result<Option<Store>, StateError> {
@@ -249,6 +271,10 @@ pub(super) fn optional(id: &str) -> Result<Option<Store>, StateError> {
 
 pub(super) struct CatalogueEntry {
     pub(super) id: String,
+    pub(super) status: Result<CatalogueStatus, StateError>,
+}
+
+pub(super) struct CatalogueStatus {
     pub(super) snapshot: Map<String, Value>,
     pub(super) display_state_dir: String,
     pub(super) display_artifact_dir: String,
@@ -257,67 +283,66 @@ pub(super) struct CatalogueEntry {
     pub(super) bail_info: Option<Map<String, Value>>,
 }
 
-pub(super) fn catalogue() -> Vec<CatalogueEntry> {
+pub(super) fn catalogue() -> Result<Vec<CatalogueEntry>, StateError> {
     let namespace = state::Namespace::capture();
-    let Ok(keys) = namespace.list("") else {
-        return Vec::new();
-    };
+    let keys = namespace.list("")?;
     let mut latest = HashMap::new();
     for key in keys {
-        let Ok(store) = namespace.open(&key) else {
-            continue;
-        };
-        let raw = store
-            .read_checkpoint()
-            .ok()
-            .and_then(|snapshot| decode_object(snapshot.bytes()).ok())
-            .unwrap_or_default();
-        let id = raw
-            .get("id")
-            .and_then(Value::as_str)
-            .filter(|id| !id.is_empty())
-            .map(str::to_owned)
-            .or_else(|| attempt_base(&key).map(str::to_owned))
-            .unwrap_or_else(|| key.clone());
-        if latest
-            .get(&id)
-            .is_none_or(|(previous, _, _)| key > *previous)
-        {
-            latest.insert(id, (key, raw, store));
+        let checkpoint = (|| {
+            let store = namespace.open(&key)?;
+            let snapshot = decode_object(store.read_checkpoint()?.bytes())?;
+            Ok::<_, StateError>((snapshot, store))
+        })();
+        let id = match &checkpoint {
+            Ok((raw, _)) => raw.get("id"),
+            Err(_) => None,
+        }
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+        .or_else(|| attempt_base(&key).map(str::to_owned))
+        .unwrap_or_else(|| key.clone());
+        if latest.get(&id).is_none_or(|(previous, _)| key > *previous) {
+            latest.insert(id, (key, checkpoint));
         }
     }
-    latest
+    Ok(latest
         .into_iter()
-        .filter_map(|(id, (_, snapshot, store))| {
-            if store
-                .as_ref()
-                .exists(crate::executor::gremlin::CLOSED)
-                .unwrap_or(false)
-                || snapshot.is_empty()
-            {
-                return None;
+        .filter_map(|(id, (_, checkpoint))| {
+            let status =
+                checkpoint.and_then(|(snapshot, store)| catalogue_status(snapshot, store.as_ref()));
+            match status {
+                Ok(None) => None,
+                Ok(Some(status)) => Some(CatalogueEntry {
+                    id,
+                    status: Ok(status),
+                }),
+                Err(error) => Some(CatalogueEntry {
+                    id,
+                    status: Err(error),
+                }),
             }
-            let finished_marker_absent = matches!(
-                store.as_ref().exists(crate::executor::gremlin::FINISHED),
-                Ok(false)
-            );
-            let display_state_dir = store.state_uri_display();
-            let display_artifact_dir = store.artifact_uri_display();
-            let display_blob = store
-                .as_ref()
-                .blob_uri_display(crate::executor::run_log::RUN_LOG);
-            let bail_info = super::stage_errors::observe(&snapshot, |name| store.read_blob(name));
-            Some(CatalogueEntry {
-                id,
-                snapshot,
-                display_state_dir,
-                display_artifact_dir,
-                display_blob,
-                finished_marker_absent,
-                bail_info,
-            })
         })
-        .collect()
+        .collect())
+}
+
+fn catalogue_status(
+    snapshot: Map<String, Value>,
+    store: &dyn StateStore,
+) -> Result<Option<CatalogueStatus>, StateError> {
+    if store.exists(super::CLOSED)? || snapshot.is_empty() {
+        return Ok(None);
+    }
+    let finished_marker_absent = !store.exists(super::FINISHED)?;
+    let bail_info = super::stage_errors::observe(&snapshot, |name| store.read_blob(name))?;
+    Ok(Some(CatalogueStatus {
+        snapshot,
+        display_state_dir: store.state_uri_display(),
+        display_artifact_dir: store.artifact_uri_display(),
+        display_blob: store.blob_uri_display(crate::executor::run_log::RUN_LOG),
+        finished_marker_absent,
+        bail_info,
+    }))
 }
 
 #[cfg(test)]

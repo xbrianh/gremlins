@@ -39,8 +39,12 @@ pub(crate) const LIST_COLUMNS: [ColumnSpec; 13] = {
     ]
 };
 
-pub(crate) fn sort_listings<T>(listings: &mut [T], view: impl Fn(&T) -> &GremlinStatus) {
-    listings.sort_by(|a, b| view(a).started_at.cmp(&view(b).started_at));
+pub(crate) fn listing_error_row(id: &str, error: &str) -> Vec<String> {
+    let mut row = vec![String::new(); LIST_COLUMNS.len()];
+    row[0] = id.to_owned();
+    row[1] = "error".to_owned();
+    row[LIST_COLUMNS.len() - 1] = error.to_owned();
+    row
 }
 
 pub(crate) fn listing_row(

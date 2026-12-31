@@ -145,7 +145,7 @@ pub use crate::usage::RunUsage;
 pub use land::{LandPreparation, LandPrepared};
 pub(in crate::executor) use resume::RewindSeed;
 pub use snapshot::DefinitionSnapshotError;
-pub use status::{list_runs, ActiveInvocation, GremlinStatus, RunListing};
+pub use status::{list_runs, ActiveInvocation, GremlinStatus, RunListing, RunListingStatus};
 pub use view::GremlinView;
 pub(in crate::executor) use workspace::ChildResult;
 
@@ -1375,7 +1375,6 @@ impl Gremlin {
                     id.as_str(),
                 )
                 .map(|(store, _)| store)
-                .map_err(RunError::from)
             }) {
                 Ok(scripts) => gremlin.scripts = Some(scripts),
                 Err(error) => {
@@ -1910,17 +1909,34 @@ mod tests {
     }
 
     #[test]
+    fn views_surface_checkpoint_decode_errors() {
+        let _sandbox = Sandbox::new();
+        use state::InvalidStateCase::{Array, BrokenJson};
+
+        for case in [BrokenJson, Array] {
+            let _fixture = state::invalid_state_fixture(case);
+            assert!(matches!(
+                GremlinView::persisted("gr-invalid-state"),
+                Err(RunError::State(StateError::Json(_)))
+            ));
+            assert!(matches!(
+                GremlinView::from("gr-invalid-state"),
+                Err(RunError::State(StateError::Json(_)))
+            ));
+        }
+    }
+
+    #[test]
     fn view_from_ignores_unidentified_checkpoints() {
         let _sandbox = Sandbox::new();
-        use state::InvalidStateCase::{Array, BrokenJson, EmptyObject};
-        // Discovery requires an identifying checkpoint, not just an attempt directory.
-        for case in [BrokenJson, Array, EmptyObject] {
-            let _fixture = state::invalid_state_fixture(case);
-            assert!(GremlinView::persisted("gr-invalid-state")
-                .unwrap()
-                .is_none());
-            assert!(GremlinView::from("gr-invalid-state").is_err());
-        }
+        let _fixture = state::invalid_state_fixture(state::InvalidStateCase::EmptyObject);
+        assert!(GremlinView::persisted("gr-invalid-state")
+            .unwrap()
+            .is_none());
+        assert!(matches!(
+            GremlinView::from("gr-invalid-state"),
+            Err(RunError::NotFound(_))
+        ));
     }
 
     // --- id validation ---

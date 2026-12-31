@@ -11,6 +11,8 @@ use super::namespace::CreateError;
 use crate::artifacts::uri::Uri;
 use serde_json::{Map, Value};
 use std::collections::HashSet;
+use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -312,9 +314,20 @@ impl StateStore for FileSystemStateStore {
     }
 
     fn read_checkpoint(&self) -> Result<CheckpointSnapshot, StateError> {
-        Ok(CheckpointSnapshot::from_bytes(std::fs::read(
-            self.state_file(),
-        )?))
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(self.state_file())?;
+        if !file.metadata()?.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "nonregular checkpoint: state.json is not a regular file",
+            )
+            .into());
+        }
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        Ok(CheckpointSnapshot::from_bytes(bytes))
     }
 
     fn replace_checkpoint(

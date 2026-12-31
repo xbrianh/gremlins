@@ -115,6 +115,7 @@ impl LiveExecution {
 /// Daemon-derived run presentation data shared by the app and runs view.
 #[derive(Debug, Clone, Default)]
 pub struct ActiveRun {
+    pub listing_error: Option<String>,
     pub status: String,
     pub started_at: String,
     pub ended_at: String,

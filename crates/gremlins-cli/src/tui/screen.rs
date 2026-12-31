@@ -1053,7 +1053,7 @@ fn run_status(run: &ActiveRun) -> &'static str {
     match run.status.as_str() {
         "running" => motif::glyph::RUNNING,
         "done" => motif::glyph::DONE,
-        "failed" => motif::glyph::FAILED,
+        "failed" | "error" => motif::glyph::FAILED,
         "stopped" => motif::glyph::STOPPED,
         _ => motif::glyph::DONE,
     }
@@ -1163,7 +1163,7 @@ impl ColumnWidths {
             let raw_id = *id;
             let raw_status = run_status(run);
             let raw_stage = run.stage.as_str();
-            let raw_def = run.definition.as_str();
+            let raw_def = run.listing_error.as_deref().unwrap_or(&run.definition);
             let cells = run_usage_cells(run);
             let duration = run.duration(now);
             w.duration = Some(w.duration.unwrap_or_default().max(duration.width()));
@@ -1318,6 +1318,24 @@ impl RunsView {
         };
 
         let sel = if selected { "▶" } else { " " };
+        if let Some(error) = &run.listing_error {
+            let prefix = format!(
+                "{sel} {}  {}  {}  ",
+                pad_to_display_width(motif::glyph::FAILED, w.status),
+                pad_to_display_width(&truncate_str(id, w.id), w.id),
+                " ".repeat(w.stage)
+            );
+            let width = w.clip_width.unwrap_or_else(|| w.natural_width());
+            let text = truncate_str(&format!("{prefix}error: {error}"), width);
+            return Line::from(Span::styled(
+                text,
+                if selected {
+                    style
+                } else {
+                    style.fg(DEFAULT_THEME.danger)
+                },
+            ));
+        }
         let glyph = run_status(run);
         let (text, glyph_range) = w.line(
             sel,

@@ -17,6 +17,7 @@ use gremlins::core::proc::run_shell_async;
 use gremlins::definition::{ExecutorStage, GremlinDefinition, StaticDefinition};
 use gremlins::executor::gremlin::{
     list_runs, system_env, validate_gremlin_id, GremlinStatus, GremlinView, LandPreparation,
+    RunListing,
 };
 use gremlins::executor::socket::{self, GremlinsDaemonLock};
 use gremlins::executor::supervisor;
@@ -605,10 +606,10 @@ async fn ls(here: bool) -> Result<(), String> {
     let now = chrono::Utc::now();
     let mut listings = Vec::new();
 
-    for listing in list_runs() {
-        let project = listing.view.project_root.to_string_lossy();
-        let project = project.as_ref();
-        if here {
+    for listing in list_runs().map_err(|error| error.to_string())? {
+        if let (true, RunListing::Readable(status)) = (here, &listing) {
+            let project = status.view.project_root.to_string_lossy();
+            let project = project.as_ref();
             if project.is_empty() {
                 continue;
             }
@@ -623,7 +624,6 @@ async fn ls(here: bool) -> Result<(), String> {
         listings.push(listing);
     }
 
-    presentation::sort_listings(&mut listings, |run| &run.view);
     let mut rows: Vec<_> = listings
         .into_iter()
         .map(|listing| ls_row(listing, now))
@@ -636,8 +636,14 @@ fn ls_row(
     listing: gremlins::executor::gremlin::RunListing,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Vec<String> {
-    let mut view = listing.view;
-    view.stage = listing.root_stage;
+    let status = match listing {
+        RunListing::Readable(status) => *status,
+        RunListing::Unreadable { id, error } => {
+            return presentation::listing_error_row(&id, &error)
+        }
+    };
+    let mut view = status.view;
+    view.stage = status.root_stage;
     let project = view.project_root.to_string_lossy();
     let project_display = Path::new(project.as_ref())
         .file_name()
@@ -647,7 +653,7 @@ fn ls_row(
     presentation::listing_row(
         &view,
         project_display.to_owned(),
-        listing.launch_cmd,
+        status.launch_cmd,
         &usage,
         now,
     )
@@ -731,13 +737,22 @@ fn check_gremlin_id(id: &str) -> Result<(), String> {
     validate_gremlin_id(id).map(|_| ())
 }
 
+fn run_lookup_error(error: gremlins::executor::RunError) -> String {
+    match error {
+        gremlins::executor::RunError::NotFound(id) => {
+            format!("unknown gremlin {id:?} — use `gremlins ls` to list gremlins")
+        }
+        error => error.to_string(),
+    }
+}
+
 /// Print the detailed status block for one gremlin.
 async fn status(id: &str) -> Result<(), String> {
     config::init_global().map_err(|e| e.to_string())?;
 
     check_gremlin_id(id)?;
 
-    let gremlin = GremlinView::from(id).map_err(|error| error.to_string())?;
+    let gremlin = GremlinView::from(id).map_err(run_lookup_error)?;
     let view = gremlin.status_view();
 
     println!("id:            {}", view.id);
@@ -767,7 +782,7 @@ async fn info(id: &str) -> Result<(), String> {
 
     check_gremlin_id(id)?;
 
-    let gremlin = GremlinView::from(id).map_err(|error| error.to_string())?;
+    let gremlin = GremlinView::from(id).map_err(run_lookup_error)?;
     let response = info_response(gremlin)?;
 
     println!(
@@ -1278,7 +1293,7 @@ async fn rm_one(id: &str, purge: bool) -> Result<(), String> {
 async fn rm_all(purge: bool) -> Result<(), String> {
     config::init_global().map_err(|e| e.to_string())?;
 
-    let entries = list_runs();
+    let entries = list_runs().map_err(|error| error.to_string())?;
     if entries.is_empty() {
         return Ok(());
     }
@@ -1288,8 +1303,16 @@ async fn rm_all(purge: bool) -> Result<(), String> {
     let mut executor_reachable: Option<bool> = None;
 
     for entry in &entries {
-        let id = &entry.view.id;
-        let (outcome, next_reachable) = rm_all_entry(&entry.view, executor_reachable, purge).await;
+        let id = entry.id();
+        let status = match entry {
+            RunListing::Readable(status) => status,
+            RunListing::Unreadable { error, .. } => {
+                println!("gremlin {id}: skipped ({error})");
+                skipped += 1;
+                continue;
+            }
+        };
+        let (outcome, next_reachable) = rm_all_entry(&status.view, executor_reachable, purge).await;
         executor_reachable = next_reachable;
         match outcome {
             RmAllEntry::Removed => removed += 1,
@@ -1428,7 +1451,7 @@ async fn land(id: &str) -> Result<(), String> {
 
     check_gremlin_id(id)?;
 
-    let preparation = LandPreparation::open(id).map_err(|error| error.to_string())?;
+    let preparation = LandPreparation::open(id).map_err(run_lookup_error)?;
     let view = preparation.status_view();
 
     let definition = read_land_definition(&preparation)?;
@@ -2433,11 +2456,15 @@ mod tests {
         let pid = child.id();
         child.wait().unwrap();
         gremlins::store_test_support::seed_cli_crashed(&sandbox.root, pid);
-        let view = list_runs()
-            .into_iter()
-            .find(|run| run.view.id == "gr-crashed-fixture")
+        let listing = list_runs()
             .unwrap()
-            .view;
+            .into_iter()
+            .find(|run| run.id() == "gr-crashed-fixture")
+            .unwrap();
+        let RunListing::Readable(status) = listing else {
+            panic!("expected readable listing");
+        };
+        let view = status.view;
         assert_eq!(view.status, "orphan");
 
         let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -2468,8 +2495,9 @@ mod tests {
         let _sandbox = LandSandbox::new();
         gremlins::store_test_support::persist_compact_usage_listing();
         let listing = list_runs()
+            .unwrap()
             .into_iter()
-            .find(|run| run.view.id == "gr-ls-usage")
+            .find(|run| run.id() == "gr-ls-usage")
             .unwrap();
         let row = ls_row(listing, chrono::Utc::now());
         assert_eq!(row[2], "address-2");

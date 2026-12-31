@@ -105,9 +105,9 @@ allow agency and where we refuse to.
   stage-error record policy in private `gremlin/stage_errors.rs`; state supplies
   physical storage operations only. Stage-error recording failures fail the
   affected run without crashing the daemon or stopping other runs; terminal
-  publication is still attempted. Per-run status reads propagate bail-record storage
-  and decode errors; listing observations remain best-effort. Resume checks the
-  attempt selected by its planning snapshot and propagates read or decode errors.
+  publication is still attempted. Per-run status displays surface bail-record storage
+  and decode errors on the affected run, including in listings.
+  Resume checks the attempt selected by its planning snapshot and propagates read or decode errors.
 
 **Delegate to a model for:**
 
@@ -200,8 +200,9 @@ any JSON number (including `0`) selects the suffix; missing, null and empty
 strings select nothing, while other types are errors. Recording requires a
 nonempty class and publishes only if absent (first writer wins). Checkpoint read,
 decode and publication errors propagate; losing to an earlier writer succeeds.
-Per-run status reads propagate storage and decode failures rather than treating
-them as no record; listing observations remain best-effort. Resume uses a strict
+Per-run status displays surface storage and decode failures on the affected run
+rather than treating them as no record, including in listings.
+Resume uses a strict
 read with the explicit suffix selected from its planning snapshot: a missing record
 is allowed, while storage and decode errors propagate. Records retain their JSON values without
 coercing fields to strings.
@@ -361,9 +362,9 @@ more, the trait gains an S3-feasible operation.
 
 `StateStore` has one presence probe: `exists` returns `Result<bool, StateError>`;
 only confirmed absence returns `Ok(false)`. Failed probes propagate rather than
-implying absence or a running attempt. Per-run reads return these errors; during
-execution, storage errors fail the affected run, not the daemon, and terminal
-publication is still attempted.
+implying absence or a running attempt. Per-run displays surface these errors on
+the affected run; during execution, storage errors fail the affected run, not the
+daemon, and terminal publication is still attempted.
 
 Storage holds key-addressed payloads; Gremlin gives them meaning. Each payload
 is addressed by its own `artifact://scope/key` URI within an attempt. Gremlin

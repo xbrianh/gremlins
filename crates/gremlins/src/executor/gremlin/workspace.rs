@@ -537,9 +537,7 @@ impl WorkspaceTeardown {
                 let (namespace, _) = self.location.as_ref().ok_or_else(|| {
                     RunError::Message("private cleanup has no persisted ancestry".into())
                 })?;
-                super::discovery::required_in(namespace, parent)
-                    .map(|(store, _)| store)
-                    .map_err(RunError::from)
+                super::discovery::required_in(namespace, parent).map(|(store, _)| store)
             })
         }) {
             Ok(scripts) => scripts,
