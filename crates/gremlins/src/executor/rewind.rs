@@ -498,13 +498,15 @@ mod tests {
         use super::super::gremlin::pipeline_conversation_uri;
         use crate::builders::agent::AgentBuilder;
         use crate::executor::state::Uri;
-        use crate::{executor::state, test_support::Sandbox};
+        use crate::test_support::Sandbox;
 
         let agent = AgentBuilder::new("check").prompt("check").build().unwrap();
         let stages = vec![sequence("outer", vec![agent])];
         let _sandbox = Sandbox::new();
         let initial = json!({"id":"gr-test", "attempt":"test-0001", "stage":"starting", "model":"openai/true"});
-        let store = state::persistent_fixture("gr-test", initial.as_object().unwrap()).await;
+        let store =
+            crate::executor::gremlin::persistent_fixture("gr-test", initial.as_object().unwrap())
+                .await;
         let state = json!({
             "cursor": {"name":"outer", "type":"sequence", "done":true, "iteration":1,"child_index":0},
             "progress_history":[], "progress_history_complete":true,
@@ -546,11 +548,13 @@ mod tests {
 
     #[tokio::test]
     async fn plan_requires_cursor_and_publication_provenance() {
-        use crate::{executor::state, test_support::Sandbox};
+        use crate::test_support::Sandbox;
         let stages = vec![sequence("outer", vec![exec("target", "true")])];
         let _sandbox = Sandbox::new();
         let initial = json!({"id":"gr-test", "attempt":"test-0001", "stage":"starting", "model":"openai/true"});
-        let store = state::persistent_fixture("gr-test", initial.as_object().unwrap()).await;
+        let store =
+            crate::executor::gremlin::persistent_fixture("gr-test", initial.as_object().unwrap())
+                .await;
         let cursor = json!({"name":"outer", "type":"sequence", "done":false, "iteration":1, "child_index":0});
         for state in [
             json!({}),

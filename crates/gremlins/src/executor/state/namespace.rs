@@ -201,12 +201,6 @@ fn checked_location(namespace: &Namespace, key: &str) -> Result<PathBuf, StateEr
 }
 
 #[cfg(test)]
-pub(super) fn location(key: &str) -> PathBuf {
-    checked_location(&Namespace::new(crate::config::state_root()), key)
-        .expect("existing attempt directory")
-}
-
-#[cfg(test)]
 mod tests {
     use super::super::contracts::CheckpointWrite;
     use super::*;

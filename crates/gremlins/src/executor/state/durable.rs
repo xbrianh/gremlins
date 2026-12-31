@@ -1,7 +1,5 @@
 //! Filesystem discovery, locking, and atomic persistence primitives.
 use super::contracts::StateError;
-#[cfg(test)]
-use crate::config;
 #[cfg(any(test, feature = "store-test-support"))]
 use serde_json::{Map, Value};
 use std::fs::File;
@@ -233,52 +231,6 @@ fn durable_replace_with_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<(),
         Ok(())
     })()
     .map_err(ReplaceError::AfterRename)
-}
-
-/// The supplied attempt directory for `gremlin_id` under the state root.
-#[cfg(test)]
-pub(super) fn attempt_dir_path(gremlin_id: &str, attempt: u32) -> PathBuf {
-    config::state_root().join(attempt_dir_name(gremlin_id, attempt))
-}
-
-#[cfg(test)]
-pub(super) fn attempt_dir_name(gremlin_id: &str, attempt: u32) -> String {
-    format!("{gremlin_id}-{attempt:04}")
-}
-
-#[cfg(test)]
-pub(in crate::executor) struct EmptyAttemptEvidence(PathBuf);
-
-#[cfg(test)]
-impl EmptyAttemptEvidence {
-    pub(in crate::executor) fn assert_empty(&self) {
-        assert_eq!(std::fs::read_dir(&self.0).unwrap().count(), 0);
-    }
-}
-
-#[cfg(test)]
-pub(in crate::executor) fn seed_empty_attempt(id: &str, number: u32) -> EmptyAttemptEvidence {
-    let directory = attempt_dir_path(id, number);
-    std::fs::create_dir_all(&directory).unwrap();
-    EmptyAttemptEvidence(directory)
-}
-
-#[cfg(test)]
-pub(in crate::executor) fn seed_checkpoint_attempt(
-    id: &str,
-    number: u32,
-    bytes: &[u8],
-) -> EmptyAttemptEvidence {
-    let evidence = seed_empty_attempt(id, number);
-    std::fs::write(evidence.0.join("state.json"), bytes).unwrap();
-    evidence
-}
-
-#[cfg(test)]
-pub(in crate::executor) fn seed_listing_extra_attempt(raw: &Map<String, Value>) {
-    let path = attempt_dir_path("gr-list", 3);
-    std::fs::create_dir_all(&path).unwrap();
-    write_state(&path, raw).unwrap();
 }
 
 #[cfg(any(test, feature = "store-test-support"))]

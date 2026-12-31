@@ -120,8 +120,9 @@ impl GremlinBuilder {
             r#"{{"id":"{}","attempt":"test-0001","stage":"pipeline"}}"#,
             self.id
         );
-        let store: Arc<dyn StateStore + Send + Sync> =
-            Arc::from(state::persistent_fixture(&self.id, &serde_json::Map::new()).await);
+        let store: Arc<dyn StateStore + Send + Sync> = Arc::from(
+            crate::executor::gremlin::persistent_fixture(&self.id, &serde_json::Map::new()).await,
+        );
         let empty = store.read_checkpoint().await.unwrap();
         store
             .replace_checkpoint(empty.version().clone(), initial.as_bytes().to_vec())
@@ -341,7 +342,7 @@ impl ResumeFixture {
     pub(in crate::executor) async fn new(_owner: &Sandbox, id: &str) -> Self {
         Self {
             id: id.into(),
-            store: state::persistent_fixture(id, &serde_json::Map::new()).await,
+            store: crate::executor::gremlin::persistent_fixture(id, &serde_json::Map::new()).await,
         }
     }
 

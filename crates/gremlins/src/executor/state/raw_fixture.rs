@@ -84,9 +84,48 @@ impl RawAttempt {
             .expect("open fixture blob for append")
     }
 
+    #[cfg(test)]
+    pub(crate) fn copy_to(&self, destination: &Self) {
+        super::durable::copy_dir_sync(existing_directory(self), &destination.directory)
+            .expect("copy fixture attempt");
+    }
+
+    #[cfg(test)]
+    pub(crate) fn delete_checkpoint(&self) {
+        self.remove_blob(CHECKPOINT);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn assert_empty(&self) {
+        assert_eq!(
+            fs::read_dir(&self.directory)
+                .expect("list fixture directory")
+                .count(),
+            0,
+            "attempt directory must be empty"
+        );
+    }
+
     pub(crate) fn remove(&self) {
         fs::remove_dir_all(&self.directory).expect("remove fixture directory");
     }
+}
+
+#[cfg(test)]
+pub(super) fn directory(attempt: &RawAttempt) -> &Path {
+    &attempt.directory
+}
+
+#[cfg(test)]
+pub(super) fn existing_directory(attempt: &RawAttempt) -> &Path {
+    let path = directory(attempt);
+    let metadata = fs::metadata(path).expect("read existing fixture attempt directory metadata");
+    assert!(
+        metadata.is_dir(),
+        "fixture attempt is not a directory: {}",
+        path.display()
+    );
+    path
 }
 
 pub(crate) fn list_attempt_keys(root: impl AsRef<Path>) -> Vec<String> {

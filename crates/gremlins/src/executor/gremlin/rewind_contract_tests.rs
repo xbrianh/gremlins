@@ -14,7 +14,7 @@ async fn recorded_rewind_retains_published_child_artifact() {
         "rewind-registered-{}",
         crate::core::entropy::secure_token_hex(8).unwrap()
     );
-    let child = state::persistent_fixture(&id, &serde_json::Map::new()).await;
+    let child = crate::executor::gremlin::persistent_fixture(&id, &serde_json::Map::new()).await;
     let keep = "artifact://retained.bin";
     super::publish_bytes(
         child.as_ref(),

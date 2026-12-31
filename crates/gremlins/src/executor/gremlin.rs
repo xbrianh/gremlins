@@ -87,13 +87,21 @@ pub(in crate::executor) async fn obstruct(
     id: &str,
     object: state::StoredObject<'_>,
 ) -> state::Obstruction {
-    state::obstruct(&discovery::fixture_attempt_key(id).await, object)
+    let attempt = state::RawAttempt::new(
+        crate::config::state_root(),
+        &discovery::fixture_attempt_key(id).await,
+    );
+    state::obstruct(&attempt, object)
 }
 
 /// Fail checkpoint writes of the attempt Gremlin would open for `id`, until the guard drops.
 #[cfg(test)]
 pub(in crate::executor) async fn block_checkpoint_writes(id: &str) -> impl Drop {
-    state::block_checkpoint_writes(&discovery::fixture_attempt_key(id).await)
+    let attempt = state::RawAttempt::new(
+        crate::config::state_root(),
+        &discovery::fixture_attempt_key(id).await,
+    );
+    state::block_checkpoint_writes(&attempt)
 }
 mod primitives;
 #[cfg(test)]
@@ -132,6 +140,8 @@ pub(in crate::executor) mod snapshot;
 #[cfg(test)]
 pub(in crate::executor) use resume::{prepare_rewind_destination, publish_rewind};
 mod discovery;
+#[cfg(any(test, feature = "store-test-support"))]
+mod namespace_fixtures;
 #[cfg(test)]
 mod required_store_tests;
 mod runtime;
@@ -141,6 +151,12 @@ mod scratchpad;
 mod script_tests;
 mod scripts;
 mod stage_errors;
+#[cfg(test)]
+pub(in crate::executor) use namespace_fixtures::open_attempt;
+#[cfg(feature = "store-test-support")]
+pub(crate) use namespace_fixtures::persist_compact_usage_listing;
+#[cfg(test)]
+pub(in crate::executor) use namespace_fixtures::persistent_fixture;
 #[cfg(feature = "store-test-support")]
 mod store_fixtures;
 pub use discovery::{ChatAttemptSummary, ChatPrefetchReader};
@@ -1951,7 +1967,7 @@ mod tests {
         let _sandbox = Sandbox::new();
         let id = "gr-finished-probe";
         let checkpoint = serde_json::json!({"id": id, "status": "running"});
-        let _store = state::persistent_fixture(id, checkpoint.as_object().unwrap()).await;
+        let _store = persistent_fixture(id, checkpoint.as_object().unwrap()).await;
         let view = GremlinView::from(id).await.unwrap();
         let _obstruction = obstruct(id, state::StoredObject::BlobPresence(FINISHED)).await;
 
@@ -1968,7 +1984,7 @@ mod tests {
             if operation == "conversation" {
                 checkpoint["kind"] = serde_json::json!("chat");
             }
-            let store = state::persistent_fixture(id, checkpoint.as_object().unwrap()).await;
+            let store = persistent_fixture(id, checkpoint.as_object().unwrap()).await;
             if operation == "runtime" {
                 snapshot::save(store.as_ref(), HERMETIC_DEFINITION.as_bytes())
                     .await
@@ -2000,10 +2016,10 @@ mod tests {
     #[tokio::test]
     async fn views_surface_checkpoint_decode_errors() {
         let _sandbox = Sandbox::new();
-        use state::InvalidStateCase::{Array, BrokenJson};
+        use crate::executor::store_fixtures::InvalidStateCase::{Array, BrokenJson};
 
         for case in [BrokenJson, Array] {
-            let _fixture = state::invalid_state_fixture(case);
+            let _fixture = crate::executor::store_fixtures::invalid_state_fixture(case);
             assert!(matches!(
                 GremlinView::persisted("gr-invalid-state").await,
                 Err(RunError::State(StateError::Json(_)))
@@ -2018,7 +2034,9 @@ mod tests {
     #[tokio::test]
     async fn view_from_ignores_unidentified_checkpoints() {
         let _sandbox = Sandbox::new();
-        let _fixture = state::invalid_state_fixture(state::InvalidStateCase::EmptyObject);
+        let _fixture = crate::executor::store_fixtures::invalid_state_fixture(
+            crate::executor::store_fixtures::InvalidStateCase::EmptyObject,
+        );
         assert!(GremlinView::persisted("gr-invalid-state")
             .await
             .unwrap()
@@ -2451,7 +2469,8 @@ mod tests {
                 .unwrap()
                 .trim_start_matches('{')
         );
-        let confirmed = [2, 3].map(|number| state::seed_attempt(&id, number, &checkpoint));
+        let confirmed = [2, 3]
+            .map(|number| crate::executor::store_fixtures::seed_attempt(&id, number, &checkpoint));
         let ambiguous: [(u32, &[u8]); 4] = [
             (4, b"{malformed"),
             (5, b"{}"),
@@ -2460,16 +2479,12 @@ mod tests {
         ];
         let mut retained = Vec::new();
         for (number, bytes) in ambiguous {
-            let key = state::seed_attempt(&id, number, bytes);
-            let blobs = state::open_attempt(&key)
-                .await
-                .list_blobs("")
-                .await
-                .unwrap();
+            let key = crate::executor::store_fixtures::seed_attempt(&id, number, bytes);
+            let blobs = open_attempt(&key).await.list_blobs("").await.unwrap();
             retained.push((key, blobs));
         }
         let decoy = format!("{id}-prefix");
-        let decoy_key = state::seed_attempt(&decoy, 1, &checkpoint);
+        let decoy_key = crate::executor::store_fixtures::seed_attempt(&decoy, 1, &checkpoint);
         assert!(created.is_stub());
         drop(created);
 
@@ -2486,11 +2501,7 @@ mod tests {
         for (key, blobs) in retained {
             assert!(remaining.contains(&key), "ambiguous attempt {key} removed");
             assert_eq!(
-                state::open_attempt(&key)
-                    .await
-                    .list_blobs("")
-                    .await
-                    .unwrap(),
+                open_attempt(&key).await.list_blobs("").await.unwrap(),
                 blobs
             );
         }

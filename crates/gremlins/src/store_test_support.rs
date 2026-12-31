@@ -246,7 +246,7 @@ pub async fn persist_compact_usage_listing() {
             "cache_creation_input_tokens": 0, "turns": 4
         }
     });
-    crate::executor::state::persist_compact_usage_listing(initial.as_object().unwrap()).await;
+    crate::executor::gremlin::persist_compact_usage_listing(initial.as_object().unwrap()).await;
 }
 
 /// Persist a fixture in the configured sandbox, with a dead process for orphan tests.

@@ -318,7 +318,7 @@ async fn checked_writer(
     let pin = crate::executor::gremlin::Attempt::select(id).await;
     let key = super::discovery::fixture_attempt_key(id).await;
     (
-        Arc::from(crate::executor::state::open_attempt(&key).await),
+        Arc::from(crate::executor::gremlin::open_attempt(&key).await),
         pin,
     )
 }
@@ -481,7 +481,7 @@ async fn seed_in_sandbox(
 ) -> (SeededLedger, Arc<dyn StateStore + Send + Sync>) {
     let id = format!("gr-test-{}", uuid::Uuid::new_v4().simple());
     let store: Arc<dyn StateStore + Send + Sync> = Arc::from(
-        crate::executor::state::persistent_fixture(&id, json!({"id": id}).as_object().unwrap())
+        crate::executor::gremlin::persistent_fixture(&id, json!({"id": id}).as_object().unwrap())
             .await,
     );
     let key = crate::executor::gremlin::discovery::fixture_attempt_key(&id).await;
@@ -511,7 +511,7 @@ impl SeededLedger {
     }
 
     pub(crate) async fn reopen(&self) -> Arc<dyn StateStore + Send + Sync> {
-        Arc::from(crate::executor::state::open_attempt(&self.key).await)
+        Arc::from(crate::executor::gremlin::open_attempt(&self.key).await)
     }
 
     pub(crate) async fn overwrite_summary(&self, bytes: &[u8]) {
@@ -580,12 +580,18 @@ impl SeededLedger {
 
     #[must_use]
     pub(in crate::executor) fn block_rows(&self) -> Obstruction {
-        crate::executor::state::obstruct(&self.key, StoredObject::Blob(USAGE_ROWS))
+        crate::executor::state::obstruct(
+            &crate::executor::state::RawAttempt::new(crate::config::state_root(), &self.key),
+            StoredObject::Blob(USAGE_ROWS),
+        )
     }
 
     #[must_use]
     pub(in crate::executor) fn block_log(&self) -> Obstruction {
-        crate::executor::state::obstruct(&self.key, StoredObject::Blob(RUN_LOG))
+        crate::executor::state::obstruct(
+            &crate::executor::state::RawAttempt::new(crate::config::state_root(), &self.key),
+            StoredObject::Blob(RUN_LOG),
+        )
     }
 
     /// Summary, journal and rows: everything accounting projects.

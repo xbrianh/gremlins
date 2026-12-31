@@ -18,7 +18,7 @@
 #[cfg(test)]
 use std::path::{Path, PathBuf};
 
-#[cfg(any(test, feature = "store-test-support"))]
+#[cfg(test)]
 use serde_json::{Map, Value};
 
 mod namespace;
@@ -30,12 +30,10 @@ pub(in crate::executor) use blob_names::checkpoint_entry_present;
 pub(in crate::executor) use blob_names::delete_checkpoint;
 pub use uri::{Uri, UriError};
 pub mod contracts;
-#[cfg(test)]
-mod marker_fixture;
 #[cfg(any(test, feature = "store-test-support"))]
 #[cfg_attr(not(feature = "store-test-support"), allow(dead_code))]
 mod raw_fixture;
-#[cfg(any(test, feature = "store-test-support"))]
+#[cfg(test)]
 use contracts::StateStore;
 #[cfg(any(test, feature = "store-test-support"))]
 #[cfg_attr(not(feature = "store-test-support"), allow(unused_imports))]
@@ -43,19 +41,9 @@ pub(crate) use raw_fixture::{list_attempt_keys, reserve_entry, RawAttempt};
 
 mod artifacts;
 mod durable;
-#[cfg(test)]
-pub(in crate::executor) use durable::seed_listing_extra_attempt;
 mod filesystem;
-#[cfg(any(test, feature = "store-test-support"))]
-mod query_fixture;
-#[cfg(feature = "store-test-support")]
-pub(crate) use query_fixture::persist_compact_usage_listing;
-#[cfg(test)]
-pub(in crate::executor) use query_fixture::{status_query_fixture, QueryDiskEvidence};
 mod streams;
 
-#[cfg(test)]
-pub(in crate::executor) use durable::{seed_checkpoint_attempt, seed_empty_attempt};
 #[cfg(test)]
 use filesystem::FileSystemStateStore;
 #[cfg(test)]
@@ -88,13 +76,7 @@ mod stream_tests;
 #[cfg(test)]
 pub(in crate::executor) use parallel_fixture::PreparationCopyBarrier;
 #[cfg(test)]
-mod attempt_fixture;
-#[cfg(test)]
 pub(in crate::executor) mod probe;
-#[cfg(test)]
-pub(in crate::executor) use attempt_fixture::{
-    copy_attempt, open_attempt, overwrite_checkpoint, seed_attempt,
-};
 
 fn validate_namespace_key(key: &str) -> Result<(), contracts::StateError> {
     if key.is_empty()
@@ -132,50 +114,6 @@ pub(crate) fn shared_store_from_path(
             .expect("seed initial fixture checkpoint");
     }
     std::sync::Arc::new(FileSystemStateStore::from_path(directory))
-}
-
-/// A persisted first attempt for `id`, selected by ID like a real run's.
-#[cfg(any(test, feature = "store-test-support"))]
-pub(in crate::executor) async fn persistent_fixture(
-    id: &str,
-    initial: &Map<String, Value>,
-) -> Box<dyn StateStore + Send + Sync> {
-    Namespace::new(crate::config::state_root())
-        .create(&format!("{id}-0001"), initial)
-        .await
-        .unwrap()
-}
-
-#[cfg(test)]
-pub(in crate::executor) use view_fixtures::{invalid_state_fixture, InvalidStateCase};
-
-#[cfg(test)]
-mod view_fixtures {
-    use super::*;
-
-    pub(in crate::executor) enum InvalidStateCase {
-        BrokenJson,
-        Array,
-        EmptyObject,
-    }
-
-    pub(in crate::executor) fn invalid_state_fixture(case: InvalidStateCase) -> impl Drop {
-        let root = crate::config::state_root().join("gr-invalid-state-0001");
-        std::fs::create_dir_all(&root).unwrap();
-        let bytes = match case {
-            InvalidStateCase::BrokenJson => "{broken",
-            InvalidStateCase::Array => "[]",
-            InvalidStateCase::EmptyObject => "{}",
-        };
-        std::fs::write(root.join("state.json"), bytes).unwrap();
-        struct Cleanup(PathBuf);
-        impl Drop for Cleanup {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-        Cleanup(root)
-    }
 }
 
 #[cfg(test)]

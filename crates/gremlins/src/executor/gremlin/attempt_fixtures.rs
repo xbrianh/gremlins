@@ -5,10 +5,7 @@ use std::{fmt, fs, path::Path};
 use serde_json::{json, Map, Value};
 
 use super::{Gremlin, ACTIVE_INVOCATIONS};
-use crate::executor::state::{
-    self,
-    contracts::{CheckpointWrite, StateStore},
-};
+use crate::executor::state::contracts::{CheckpointWrite, StateStore};
 
 use crate::executor::store_fixtures::terminal::{self, TerminalObservation};
 
@@ -101,7 +98,7 @@ impl Attempt {
         let key = super::discovery::fixture_attempt_key(id).await;
         let attempt = Self {
             id: id.to_owned(),
-            store: state::open_attempt(&key).await,
+            store: super::open_attempt(&key).await,
             key,
         };
         let record = attempt.strict_checkpoint_object().await;
@@ -147,12 +144,12 @@ impl Attempt {
     }
 
     pub(in crate::executor) fn overwrite_checkpoint(&self, bytes: Option<&[u8]>) {
-        state::overwrite_checkpoint(&self.key, bytes);
+        crate::executor::store_fixtures::overwrite_checkpoint(&self.key, bytes);
     }
 
     /// Persist run `child` as a copy of this attempt holding `checkpoint`.
     pub(in crate::executor) fn copy_to_run(&self, child: &str, checkpoint: &Map<String, Value>) {
-        state::copy_attempt(&self.key, child, checkpoint);
+        crate::executor::store_fixtures::copy_attempt(&self.key, child, checkpoint);
     }
 
     pub(in crate::executor) async fn assert_first_attempt(&self) {
@@ -208,7 +205,7 @@ impl Attempt {
             .expect("enumerate persisted fixture attempts");
         let mut image = Vec::new();
         for key in keys {
-            let store = state::open_attempt(&key).await;
+            let store = super::open_attempt(&key).await;
             image.extend(blob_image(&format!("{key}/"), store.as_ref()).await);
         }
         BlobImage(image)

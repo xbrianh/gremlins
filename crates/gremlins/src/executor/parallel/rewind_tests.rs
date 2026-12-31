@@ -240,9 +240,15 @@ async fn cancelled_preparation_excludes_child_until_physical_copy_finishes() {
         let id = child_id(parent.id().as_str(), "group", 1, branch_name);
         let other_id = format!("{}.unrelated", parent.id());
         let barrier = if retained {
-            PreparationCopyBarrier::arm_retained_copy(&id)
+            PreparationCopyBarrier::arm_retained_copy(&crate::executor::state::RawAttempt::new(
+                crate::config::state_root(),
+                &format!("{id}-0002"),
+            ))
         } else {
-            PreparationCopyBarrier::arm_staging(&id)
+            PreparationCopyBarrier::arm_staging(&crate::executor::state::RawAttempt::new(
+                crate::config::state_root(),
+                &format!("{id}-0001"),
+            ))
         };
         let group = ParallelGroup {
             name: "group",

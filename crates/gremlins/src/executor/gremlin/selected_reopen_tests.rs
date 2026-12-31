@@ -2,7 +2,6 @@
 use serde_json::{Map, Value};
 
 use super::{discovery, materialize_history, ArtifactReader, ACTIVE_INVOCATIONS};
-use crate::executor::state;
 use crate::executor::state::contracts::{self, ArtifactRead, CheckpointWrite, StateStore};
 use crate::executor::state::Uri;
 use crate::test_support::with_sandbox;
@@ -19,7 +18,7 @@ async fn blob_image(store: &dyn StateStore) -> Vec<(String, Vec<u8>)> {
 }
 
 async fn selected_attempt(id: &str) -> Box<dyn StateStore + Send + Sync> {
-    state::open_attempt(&discovery::fixture_attempt_key(id).await).await
+    crate::executor::gremlin::open_attempt(&discovery::fixture_attempt_key(id).await).await
 }
 
 #[test]
@@ -31,7 +30,7 @@ fn failed_self_copy_preserves_source_through_state_store() {
                 .into_iter()
                 .collect();
             let store: Box<dyn StateStore + Send + Sync> =
-                state::persistent_fixture(id, &initial).await;
+                crate::executor::gremlin::persistent_fixture(id, &initial).await;
             super::snapshot::save(store.as_ref(), b"original definition")
                 .await
                 .unwrap();

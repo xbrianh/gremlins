@@ -155,7 +155,7 @@ impl CommittedHistory {
 
 async fn selected_checkpoint(id: &str) -> Vec<u8> {
     let selected =
-        crate::executor::state::open_attempt(&discovery::fixture_attempt_key(id).await).await;
+        crate::executor::gremlin::open_attempt(&discovery::fixture_attempt_key(id).await).await;
     selected.read_checkpoint().await.unwrap().bytes().to_vec()
 }
 

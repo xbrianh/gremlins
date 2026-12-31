@@ -29,7 +29,8 @@ fn register(key: &str, marker: &str, gate: bool) -> TerminalObservation {
         closed: AtomicUsize::new(0),
         drains: AtomicUsize::new(0),
     });
-    let guard = probe::install(key, state.clone());
+    let attempt = crate::executor::state::RawAttempt::new(crate::config::state_root(), key);
+    let guard = probe::install(&attempt, state.clone());
     TerminalObservation {
         _guard: guard,
         state,

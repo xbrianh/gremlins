@@ -105,8 +105,10 @@ impl Gremlin {
         &self,
     ) -> crate::executor::state::PreparationCopyBarrier {
         let child = format!("{}.drain", self.id());
-        let barrier = crate::executor::state::PreparationCopyBarrier::arm_staging(&child);
         let key = super::discovery::first_key(&child);
+        let barrier = crate::executor::state::PreparationCopyBarrier::arm_staging(
+            &crate::executor::state::RawAttempt::new(crate::config::state_root(), &key),
+        );
         let mut write = Box::pin(super::prepare_binding_namespace(self.state.as_ref(), &key));
         tokio::select! {
             biased;

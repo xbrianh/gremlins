@@ -1,5 +1,5 @@
 //! Physical fixture interventions, and copy synchronization.
-use super::durable;
+use super::RawAttempt;
 
 impl dyn super::contracts::StateStore + Send + Sync {
     pub(in crate::executor) async fn assert_output_outside_backing(
@@ -64,20 +64,16 @@ pub(in crate::executor) struct PreparationCopyBarrier {
 }
 
 impl PreparationCopyBarrier {
-    pub(in crate::executor) fn arm_staging(id: &str) -> Self {
-        Self::arm(id, PreparationCopyPoint::Staging)
+    pub(in crate::executor) fn arm_staging(attempt: &RawAttempt) -> Self {
+        Self::arm(attempt, PreparationCopyPoint::Staging)
     }
 
-    pub(in crate::executor) fn arm_retained_copy(id: &str) -> Self {
-        Self::arm(id, PreparationCopyPoint::Retained)
+    pub(in crate::executor) fn arm_retained_copy(attempt: &RawAttempt) -> Self {
+        Self::arm(attempt, PreparationCopyPoint::Retained)
     }
 
-    fn arm(id: &str, point: PreparationCopyPoint) -> Self {
-        let attempt = match point {
-            PreparationCopyPoint::Staging => 1,
-            PreparationCopyPoint::Retained => 2,
-        };
-        let target = durable::attempt_dir_path(id, attempt);
+    fn arm(attempt: &RawAttempt, point: PreparationCopyPoint) -> Self {
+        let target = super::raw_fixture::directory(attempt).to_path_buf();
         let barrier = std::sync::Arc::new(CopyBarrier {
             released: std::sync::Mutex::new(false),
             release: std::sync::Condvar::new(),

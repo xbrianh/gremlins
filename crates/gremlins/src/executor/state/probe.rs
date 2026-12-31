@@ -19,8 +19,11 @@ pub(in crate::executor) struct ProbeGuard {
     directory: PathBuf,
 }
 
-pub(in crate::executor) fn install(key: &str, probe: Arc<dyn StoreProbe>) -> ProbeGuard {
-    let directory = super::namespace::location(key);
+pub(in crate::executor) fn install(
+    attempt: &super::RawAttempt,
+    probe: Arc<dyn StoreProbe>,
+) -> ProbeGuard {
+    let directory = super::raw_fixture::existing_directory(attempt).to_path_buf();
     let inserted = {
         let mut table = probes().lock().unwrap();
         match table.entry(directory.clone()) {

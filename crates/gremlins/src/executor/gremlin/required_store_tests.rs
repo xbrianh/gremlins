@@ -225,7 +225,10 @@ async fn bail_record_storage_failure_fails_the_run() {
             .decode_object()
             .unwrap();
         let attempt = checkpoint["attempt"].as_str().unwrap();
-        let obstruction = state::obstruct(&key, StoredObject::Blob(&stage_errors::name(attempt)));
+        let obstruction = state::obstruct(
+            &state::RawAttempt::new(crate::config::state_root(), &key),
+            StoredObject::Blob(&stage_errors::name(attempt)),
+        );
         release.send(()).unwrap();
         obstruction
     };
