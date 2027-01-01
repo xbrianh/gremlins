@@ -53,26 +53,19 @@ impl RunSnapshot {
 }
 
 async fn fetch_run_snapshots() -> Result<Vec<RunSnapshot>, gremlins_state::contracts::StateError> {
-    let entries = gremlins::executor::gremlin::list_runs(None).await?;
-    Ok(
-        futures::future::join_all(entries.into_iter().map(|entry| async move {
-            let id = entry.id().to_owned();
-            match GremlinView::from(&id).await {
-                Ok(run) => {
-                    let view = run.status_view();
-                    RunSnapshot::Readable(Box::new(RunSnapshotStatus {
-                        launch_cmd: view.launch_command_display(),
-                        view,
-                    }))
-                }
-                Err(error) => RunSnapshot::Unreadable {
-                    id,
-                    error: error.to_string(),
-                },
-            }
-        }))
-        .await,
-    )
+    let entries = gremlins::executor::gremlin::list_fleet_statuses().await?;
+    let mut runs: Vec<_> = entries
+        .into_iter()
+        .map(|entry| match entry {
+            Ok(view) => RunSnapshot::Readable(Box::new(RunSnapshotStatus {
+                launch_cmd: view.launch_command_display(),
+                view,
+            })),
+            Err((id, error)) => RunSnapshot::Unreadable { id, error },
+        })
+        .collect();
+    runs.sort_by(RunSnapshot::compare);
+    Ok(runs)
 }
 
 #[derive(Debug)]

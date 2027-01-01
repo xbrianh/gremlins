@@ -334,33 +334,74 @@ pub struct RunListingStatus {
     pub launch_cmd: String,
 }
 
+type ListedAttempt =
+    Result<(RunListingStatus, Box<dyn StateStore + Send + Sync>), (String, String)>;
+
+async fn listed_attempts(project: Option<&str>) -> Result<Vec<ListedAttempt>, StateError> {
+    let namespace = super::namespace();
+    let latest = super::discovery::latest_listing_attempts(&namespace, project).await?;
+    Ok(
+        futures::future::join_all(latest.into_iter().map(|(id, (key, labels))| {
+            let namespace = &namespace;
+            async move {
+                let result = async {
+                    let labels = labels?;
+                    let store = namespace.open(&key).await?;
+                    let summary = store.read_checkpoint_summary().await?;
+                    let status =
+                        decode_listing(&id, &summary, !labels.contains(&super::finished_label()))
+                            .await?;
+                    Ok::<_, StateError>((status, store))
+                }
+                .await;
+                result.map_err(|error| (id, error.to_string()))
+            }
+        }))
+        .await,
+    )
+}
+
 /// List open runs from labels and summaries, optionally scoped to a project.
 /// Only enumeration failures fail the listing; per-key errors sort last by ID.
 pub async fn list_runs(project: Option<&str>) -> Result<Vec<RunListing>, StateError> {
-    let namespace = super::namespace();
-    let latest = super::discovery::latest_listing_attempts(&namespace, project).await?;
-    let mut runs = futures::future::join_all(latest.into_iter().map(|(id, (key, labels))| {
-        let namespace = &namespace;
-        async move {
-            let result = async {
-                let labels = labels?;
-                let store = namespace.open(&key).await?;
-                let summary = store.read_checkpoint_summary().await?;
-                decode_listing(&id, &summary, !labels.contains(&super::finished_label())).await
-            }
-            .await;
-            match result {
-                Ok(status) => RunListing::Readable(Box::new(status)),
-                Err(error) => RunListing::Unreadable {
-                    id,
-                    error: error.to_string(),
-                },
-            }
-        }
-    }))
-    .await;
+    let mut runs: Vec<_> = listed_attempts(project)
+        .await?
+        .into_iter()
+        .map(|entry| match entry {
+            Ok((status, _)) => RunListing::Readable(Box::new(status)),
+            Err((id, error)) => RunListing::Unreadable { id, error },
+        })
+        .collect();
     runs.sort_by(RunListing::compare);
     Ok(runs)
+}
+
+type FleetStatus = Result<GremlinStatus, (String, String)>;
+
+/// Read fleet statuses on the attempts selected by one summary enumeration.
+/// Unreadable summaries remain per-run errors without reading their checkpoints.
+pub async fn list_fleet_statuses() -> Result<Vec<FleetStatus>, StateError> {
+    let attempts = listed_attempts(None).await?;
+    Ok(
+        futures::future::join_all(attempts.into_iter().map(|entry| async move {
+            let (listing, store) = entry?;
+            let id = listing.id;
+            let result = async {
+                let requested = super::validate_gremlin_id(&id)?;
+                let snapshot = store
+                    .read_checkpoint()
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let tree = super::discovery::confirmed_checkpoint(&requested, &snapshot)?;
+                GremlinStatus::persisted(&id, &tree, store.as_ref())
+                    .await
+                    .map_err(|error| error.to_string())
+            }
+            .await;
+            result.map_err(|error| (id, error))
+        }))
+        .await,
+    )
 }
 
 async fn decode_listing(

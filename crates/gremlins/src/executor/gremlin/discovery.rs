@@ -99,19 +99,19 @@ pub(super) async fn latest_listing_attempts(
         let Some(id) = attempt_base(&key) else {
             continue;
         };
-        if let Ok(labels) = &labels {
-            if labels.contains(&super::closed_label())
-                || project_label
-                    .as_ref()
-                    .is_some_and(|project| !labels.iter().any(|label| label.as_str() == project))
-            {
-                continue;
-            }
-        }
         if latest.get(id).is_none_or(|(previous, _)| key > *previous) {
             latest.insert(id.to_owned(), (key, labels));
         }
     }
+    latest.retain(|_, (_, labels)| match labels {
+        Err(_) => true,
+        Ok(labels) => {
+            !labels.contains(&super::closed_label())
+                && project_label
+                    .as_ref()
+                    .is_none_or(|project| labels.iter().any(|label| label.as_str() == project))
+        }
+    });
     Ok(latest)
 }
 

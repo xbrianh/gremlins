@@ -500,7 +500,7 @@ settings_schemas! {
 fn deserialize_project_identifier<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<String>, D::Error> {
-    let project = String::deserialize(deserializer)?;
+    let project = StrictString::deserialize(deserializer)?.0;
     if project.len() > 38
         || !project.bytes().all(|byte| {
             byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_')

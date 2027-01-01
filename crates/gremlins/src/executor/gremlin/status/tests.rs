@@ -380,8 +380,10 @@ async fn listings_use_project_labels_and_latest_summaries_without_reading_checkp
     for (key, project, stage, extra_label) in [
         ("gr-alpha-0001", "alpha", "old", None),
         ("gr-alpha-0002", "alpha", "latest", None),
-        ("gr-beta-0001", "beta", "other", None),
-        ("gr-closed-0001", "alpha", "closed", Some("closed")),
+        ("gr-beta-0001", "alpha", "old", None),
+        ("gr-beta-0002", "beta", "other", None),
+        ("gr-closed-0001", "alpha", "open", None),
+        ("gr-closed-0002", "alpha", "closed", Some("closed")),
         ("gr-finished-0001", "alpha", "finished", Some("finished")),
         ("gr-unreadable-0001", "beta", "unreadable", None),
     ] {
@@ -391,7 +393,8 @@ async fn listings_use_project_labels_and_latest_summaries_without_reading_checkp
             "pid": dead_pid, "project_root": format!("/projects/{project}"),
             "cursor": {"name": stage, "type": "exec", "done": false},
             "metadata": {"cli": {"launch_cmd": "gremlins launch test"}},
-            "token_usage": {"prompt_tokens": 5}
+            "token_usage": {"prompt_tokens": 5},
+            "usage_revision": 7
         });
         let tree = tree.as_object().unwrap();
         let mut labels = vec![super::super::project_label(project).unwrap()];
@@ -436,6 +439,7 @@ async fn listings_use_project_labels_and_latest_summaries_without_reading_checkp
                     assert_eq!(status.started_at, "2026-01-01");
                     assert_eq!(status.ended_at, "");
                     assert_eq!(status.usage.prompt_tokens, Some(5));
+                    assert_eq!(status.usage.revision, 7);
                     let expected_stage = match status.id.as_str() {
                         "gr-alpha" => "latest",
                         "gr-beta" => "other",

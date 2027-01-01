@@ -243,13 +243,15 @@ impl Gremlin {
             config,
             &settings,
         )?;
+        let (definition_path, project_root) = resolve_launch_paths(definition_path);
         let namespace = crate::executor::gremlin::namespace();
         loop {
             let candidate = generate_launch_candidate(definition_name, config.ephemeral);
             if let Some(worker) = Self::assemble_launch(
                 &namespace,
                 candidate,
-                definition_path,
+                &definition_path,
+                &project_root,
                 &definition,
                 stage_inputs,
                 config,
@@ -275,7 +277,6 @@ impl Gremlin {
         model_override: Option<&str>,
         config: &GremlinConfig,
         settings: Arc<config::Config>,
-        project: &str,
     ) -> Result<PreparedPipeline, RunError> {
         let (definition, has_native_stage) = validate_launch(
             definition_name,
@@ -284,6 +285,9 @@ impl Gremlin {
             config,
             &settings,
         )?;
+        let (definition_path, project_root) = resolve_launch_paths(definition_path);
+        let project = config::resolve_project_identifier(&project_root)
+            .map_err(|error| RunError::Message(error.to_string()))?;
         let namespace = crate::executor::gremlin::namespace();
         loop {
             let candidate = generate_launch_candidate(definition_name, config.ephemeral);
@@ -296,13 +300,14 @@ impl Gremlin {
                 Self::assemble_launch(
                     &namespace,
                     candidate,
-                    definition_path,
+                    &definition_path,
+                    &project_root,
                     &definition,
                     stage_inputs,
                     config,
                     settings.clone(),
                     has_native_stage,
-                    project,
+                    &project,
                 ),
             )
             .await?
@@ -318,6 +323,7 @@ impl Gremlin {
         namespace: &gremlins_state::Namespace,
         gremlin_id: GremlinId,
         definition_path: &Path,
+        project_root: &Path,
         definition: &StaticDefinition,
         stage_inputs: &HashMap<String, String>,
         config: &GremlinConfig,
@@ -325,12 +331,6 @@ impl Gremlin {
         has_native_stage: bool,
         project: &str,
     ) -> Result<Option<Gremlin>, RunError> {
-        let definition_path = definition_path
-            .canonicalize()
-            .unwrap_or_else(|_| definition_path.to_path_buf());
-
-        let project_root = project_root_for(&definition_path);
-
         let scratchpad = super::scratchpad(&gremlin_id, config.ephemeral).map_err(|error| {
             RunError::Message(format!("failed to allocate scratchpad: {error}"))
         })?;
@@ -342,8 +342,8 @@ impl Gremlin {
             namespace,
             &key,
             &gremlin_id,
-            &definition_path,
-            &project_root,
+            definition_path,
+            project_root,
             &workdir_str,
             stage_inputs,
             config,
@@ -368,11 +368,11 @@ impl Gremlin {
             }
         }
         let mut stub = StaticDefinition::stub();
-        stub.path = definition_path.clone();
+        stub.path = definition_path.to_path_buf();
         let gremlin = Gremlin {
             scratchpad,
             id: gremlin_id,
-            definition_path: Some(definition_path),
+            definition_path: Some(definition_path.to_path_buf()),
             definition: Box::new(stub),
             workdir: Some(workdir),
             project_root: project_root.to_path_buf(),
@@ -419,6 +419,14 @@ impl Gremlin {
         }
         Ok(Some(gremlin))
     }
+}
+
+fn resolve_launch_paths(definition_path: &Path) -> (PathBuf, PathBuf) {
+    let definition_path = definition_path
+        .canonicalize()
+        .unwrap_or_else(|_| definition_path.to_path_buf());
+    let project_root = project_root_for(&definition_path);
+    (definition_path, project_root)
 }
 
 fn validate_launch(
@@ -768,7 +776,6 @@ mod tests {
                     None,
                     &config,
                     settings.clone(),
-                    "test",
                 )
                 .await
                 .map(|_| ())

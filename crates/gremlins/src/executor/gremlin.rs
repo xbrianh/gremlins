@@ -60,6 +60,7 @@ pub(crate) fn checkpoint_summary(tree: &Map<String, Value>) -> Map<String, Value
         "pid",
         "pid_recorded_at",
         "token_usage",
+        "usage_revision",
     ]
     .into_iter()
     .filter_map(|key| tree.get(key).map(|value| (key.into(), value.clone())))
@@ -200,7 +201,9 @@ pub use crate::usage::RunUsage;
 pub use land::{LandPreparation, LandPrepared};
 pub(in crate::executor) use resume::RewindSeed;
 pub use snapshot::DefinitionSnapshotError;
-pub use status::{list_runs, ActiveInvocation, GremlinStatus, RunListing, RunListingStatus};
+pub use status::{
+    list_fleet_statuses, list_runs, ActiveInvocation, GremlinStatus, RunListing, RunListingStatus,
+};
 pub use view::GremlinView;
 pub(in crate::executor) use workspace::ChildResult;
 
@@ -1691,11 +1694,8 @@ impl Gremlin {
 /// Walks up from the definition path looking for the nearest ancestor
 /// `.gremlins` directory; the parent of that directory is the project root.
 /// Falls back to the definition's own parent when no overlay is found.
-pub(super) fn project_root_for(definition_path: &Path) -> PathBuf {
-    let canonical = definition_path
-        .canonicalize()
-        .unwrap_or_else(|_| definition_path.to_path_buf());
-    let mut current = canonical.parent();
+fn project_root_for(definition_path: &Path) -> PathBuf {
+    let mut current = definition_path.parent();
     while let Some(directory) = current {
         if directory
             .file_name()
@@ -1708,7 +1708,7 @@ pub(super) fn project_root_for(definition_path: &Path) -> PathBuf {
         }
         current = directory.parent();
     }
-    canonical
+    definition_path
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."))
