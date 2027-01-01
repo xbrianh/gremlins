@@ -46,8 +46,16 @@ pub(crate) fn write_first_entry_record(
 }
 
 #[cfg(feature = "store-test-support")]
-pub(crate) fn write_first_entry_finished_marker(id: &str, name: &str) {
-    numbered_attempt(crate::config::state_root(), id, 1).add_label(name);
+pub(crate) fn write_first_entry_finished(id: &str) {
+    finish_fixture(&numbered_attempt(crate::config::state_root(), id, 1));
+}
+
+#[cfg(feature = "store-test-support")]
+fn finish_fixture(attempt: &gremlins_state::RawAttempt) {
+    let mut checkpoint: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_slice(&attempt.read_checkpoint()).expect("decode fixture checkpoint");
+    checkpoint.insert("finished".into(), serde_json::Value::Bool(true));
+    write_fixture_checkpoint_map(attempt, &checkpoint);
 }
 
 fn write_fixture_checkpoint(attempt: &gremlins_state::RawAttempt, checkpoint: &[u8]) {

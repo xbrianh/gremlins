@@ -110,7 +110,6 @@ async fn race(stop: bool) {
     let lock = registry.lock_inactive(&id).await.unwrap();
     let pin = Arc::new(Attempt::select(&id).await);
     gremlin.assert_attempt(&pin).await;
-    let observation = pin.observe_terminal();
     let view = GremlinView::from(&id).await.unwrap();
     let accepted = Arc::new(AtomicUsize::new(0));
     gremlin.set_fixture_definition(Box::new(WritingDefinition {
@@ -180,11 +179,9 @@ async fn race(stop: bool) {
         }
         let response = handle_stop(&serde_json::json!({"id": id}), &registry).await;
         assert_eq!(response["type"], "ok");
-        assert_eq!(observation.marker_attempts(), 1);
     }
     seen_rx.await.unwrap();
     reader.await.unwrap();
-    assert_eq!(observation.marker_attempts(), 1);
 }
 
 #[tokio::test]
@@ -326,7 +323,6 @@ async fn stop_joins_background_command_before_drain_and_finished_marker() {
         observation.assert_command_reaped();
         assert!(!stopping.is_finished());
         assert!(!view.is_finished().await.unwrap());
-        assert_eq!(observation.marker_attempts(), 0);
         assert_eq!(observation.drains(), 0);
         stopping.abort();
         assert!(stopping.await.unwrap_err().is_cancelled());
@@ -367,7 +363,6 @@ async fn stop_joins_background_command_before_drain_and_finished_marker() {
         }
         assert_eq!(stopped, 1);
         assert!(view.is_finished().await.unwrap());
-        assert_eq!(observation.marker_attempts(), 1);
         observation.assert_command_reaped();
         assert_eq!(observation.successful_command_closes(), 1);
         assert!(observation.drains() > 0);

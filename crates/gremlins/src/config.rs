@@ -501,13 +501,13 @@ fn deserialize_project_identifier<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<String>, D::Error> {
     let project = StrictString::deserialize(deserializer)?.0;
-    if project.len() > 38
+    if project.is_empty()
         || !project.bytes().all(|byte| {
             byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_')
         })
     {
         return Err(serde::de::Error::custom(format!(
-            "invalid project identifier {project:?}: expected at most 38 ASCII lowercase letters, digits, '-' or '_'"
+            "invalid project identifier {project:?}: expected one or more ASCII lowercase letters, digits, '-' or '_'"
         )));
     }
     Ok(Some(project))
@@ -1858,7 +1858,6 @@ fn default_project_identifier(project_root: &Path) -> String {
                 '-'
             }
         })
-        .take(38)
         .collect()
 }
 
@@ -1882,6 +1881,8 @@ mod tests {
     fn project_identifiers_are_resolved_and_recorded_at_launch() {
         let sandbox = Sandbox::new();
         let long_basename = "Ab".repeat(30);
+        let long_project = "ab".repeat(30);
+        let long_setting = format!("project: {long_project}\n");
         for (basename, initial, expected) in [
             ("Missing", None, Some("missing")),
             (
@@ -1894,7 +1895,12 @@ mod tests {
                 Some("project: chosen_name-2\n"),
                 Some("chosen_name-2"),
             ),
-            ("Invalid", Some("project: Not.Valid\n"), None),
+            ("Invalid", Some("project: Foo\n"), None),
+            (
+                "LongConfigured",
+                Some(long_setting.as_str()),
+                Some(long_project.as_str()),
+            ),
             (
                 "Flow",
                 Some("{model: 'test:model',} # retain\n"),
@@ -1905,11 +1911,7 @@ mod tests {
                 Some("---\n  model: test:model\n...\n# retain trailing text\n"),
                 Some("terminated"),
             ),
-            (
-                long_basename.as_str(),
-                None,
-                Some("ababababababababababababababababababab"),
-            ),
+            (long_basename.as_str(), None, Some(long_project.as_str())),
         ] {
             let root = sandbox.path().join(basename);
             let path = project_overlay_dir(&root).join("settings.yaml");

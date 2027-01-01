@@ -479,7 +479,7 @@ impl Gremlin {
     /// the handle points at paths that no longer exist, so any use after a
     /// `clean` is a compile error rather than a silent read of a dead run.
     ///
-    /// Two ordering rules carry the meaning. The `closed` marker is touched
+    /// Two ordering rules carry the meaning. The checkpoint records `closed: true`
     /// *first*, so fleet viewers (`liveness_of_state_file`) see the gremlin as
     /// closed even if filesystem removal fails part-way. The state directory
     /// is removed *last*, so a partial cleanup never strands a workspace
@@ -492,15 +492,16 @@ impl Gremlin {
 
 impl WorkspaceTeardown {
     pub(super) async fn clean(self, remove_state_dir: bool) {
-        // Mark closed before touching anything: a run that vanished without a
-        // marker reads as a crash, not an intentional cleanup.
-        if let Err(error) = self
-            .store
-            .as_ref()
-            .update_labels(&[super::closed_label()], &[])
-            .await
+        // Record intentional cleanup before attempting any removal.
+        if let Err(error) = super::checkpoint_edit::edit_checkpoint(self.store.as_ref(), |tree| {
+            tree.insert("closed".into(), true.into());
+            Ok::<_, gremlins_state::contracts::StateError>(
+                super::checkpoint_edit::Change::Write(()),
+            )
+        })
+        .await
         {
-            log::warn!("clean: could not touch closed marker: {error}");
+            log::warn!("clean: could not record closed checkpoint: {error}");
         }
 
         if !self.clean_cmds.is_empty() {

@@ -63,7 +63,6 @@ impl Gremlin {
                 &format!("{id}-0001"),
                 initial.as_object().unwrap(),
                 &crate::executor::gremlin::checkpoint_summary(initial.as_object().unwrap()),
-                &[],
             )
             .await
             .unwrap();

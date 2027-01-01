@@ -173,10 +173,10 @@ impl<S> GremlinView<S> {
         super::snapshot::load(self.store.as_ref()).await
     }
 
-    /// Read current active invocations, preserving checkpoint and marker lookup failures.
+    /// Read current active invocations, preserving checkpoint read and validation failures.
     pub async fn active_invocations(&self) -> Result<Vec<ActiveInvocation>, RunError> {
         let tree = self.validated_checkpoint().await?;
-        Ok(super::status::active_invocations(&tree, self.store.as_ref()).await?)
+        Ok(super::status::active_invocations(&tree).await?)
     }
 
     /// Read current native accounting without recovery, writes, or runtime initialization.

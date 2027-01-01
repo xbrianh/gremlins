@@ -3,7 +3,7 @@
 use serde_json::{Map, Value};
 
 use crate::executor::store_fixtures::{
-    cli_fixture, prefetch_fixture, replay_fixture, watch_fixture, write_first_entry_finished_marker,
+    cli_fixture, prefetch_fixture, replay_fixture, watch_fixture, write_first_entry_finished,
 };
 
 impl super::Gremlin {
@@ -38,23 +38,23 @@ impl super::Gremlin {
     }
 
     pub(crate) fn capture_reconnect_fixture() -> replay_fixture::ReplayLog {
-        replay_fixture::capture_reconnect(crate::executor::run_log::RUN_LOG, "finished")
+        replay_fixture::capture_reconnect(crate::executor::run_log::RUN_LOG)
     }
 
     pub(crate) fn seed_deleted_fixture(
         bytes: &[u8],
     ) -> (replay_fixture::ReplayLog, replay_fixture::ReplayCleanup) {
-        replay_fixture::seed_deleted(crate::executor::run_log::RUN_LOG, "finished", bytes)
+        replay_fixture::seed_deleted(crate::executor::run_log::RUN_LOG, bytes)
     }
 
     pub(crate) fn seed_replay_run_fixture(
         bytes: &[u8],
     ) -> (replay_fixture::ReplayLog, replay_fixture::ReplayCleanup) {
-        replay_fixture::seed_replay_run(crate::executor::run_log::RUN_LOG, "finished", bytes)
+        replay_fixture::seed_replay_run(crate::executor::run_log::RUN_LOG, bytes)
     }
 
     pub(crate) fn seed_replay_fixture(id: &str, bytes: &[u8]) -> replay_fixture::ReplayLog {
-        replay_fixture::seed(id, crate::executor::run_log::RUN_LOG, "finished", bytes)
+        replay_fixture::seed(id, crate::executor::run_log::RUN_LOG, bytes)
     }
 
     pub(crate) fn capture_run_fixture(id: &str) -> replay_fixture::RunReplayLog {
@@ -97,15 +97,15 @@ impl super::Gremlin {
     }
 
     pub(crate) fn write_listing_fixture_finished(id: &str) {
-        write_first_entry_finished_marker(id, "finished");
+        write_first_entry_finished(id);
     }
 
     pub(crate) fn finish_cli_fixture(seed: cli_fixture::Seeded<'_>) {
-        seed.with_label("finished");
+        seed.with_checkpoint_field("finished", Value::Bool(true));
     }
 
     pub(crate) fn close_cli_fixture(seed: cli_fixture::Seeded<'_>) {
-        seed.with_label("closed");
+        seed.with_checkpoint_field("closed", Value::Bool(true));
     }
 
     pub(crate) fn project_cli_fixture<'a>(
@@ -114,8 +114,7 @@ impl super::Gremlin {
     ) -> cli_fixture::Seeded<'a> {
         let project = crate::config::read_project_identifier(project_dir)
             .expect("read fixture project identifier");
-        let label = super::project_label(&project).expect("valid fixture project label");
-        seed.with_label(label.as_str())
+        seed.with_checkpoint_field("project", Value::String(project))
     }
 
     pub(crate) fn install_cli_fixture_definition(seed: cli_fixture::Seeded<'_>, bytes: &[u8]) {

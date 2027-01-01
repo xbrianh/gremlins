@@ -3,11 +3,10 @@ use std::io::Write;
 
 use gremlins_state::{reserve_entry, RawAttempt};
 
-/// Authority over only one fixture's operational log and completion label.
+/// Authority over only one fixture's operational log and completion checkpoint.
 pub struct ReplayLog {
     attempt: RawAttempt,
     log_name: String,
-    finished_name: String,
 }
 
 impl ReplayLog {
@@ -32,7 +31,7 @@ impl ReplayLog {
     }
 
     pub fn finish(&self) {
-        self.attempt.add_label(&self.finished_name);
+        super::finish_fixture(&self.attempt);
     }
 
     pub fn append_existing(&self) -> impl Write {
@@ -59,8 +58,8 @@ impl ReplayCleanup {
     }
 }
 
-pub(crate) fn seed(id: &str, log_name: &str, finished_name: &str, checkpoint: &[u8]) -> ReplayLog {
-    let log = capture(id, log_name, finished_name);
+pub(crate) fn seed(id: &str, log_name: &str, checkpoint: &[u8]) -> ReplayLog {
+    let log = capture(id, log_name);
     log.attempt.ensure();
     super::write_fixture_checkpoint(&log.attempt, checkpoint);
     log
@@ -75,26 +74,20 @@ pub(crate) fn require_sandbox() {
     );
 }
 
-fn capture(id: &str, log_name: &str, finished_name: &str) -> ReplayLog {
+fn capture(id: &str, log_name: &str) -> ReplayLog {
     require_sandbox();
     ReplayLog {
         attempt: super::numbered_attempt(crate::config::state_root(), id, 1),
         log_name: log_name.to_owned(),
-        finished_name: finished_name.to_owned(),
     }
 }
 
-pub(crate) fn capture_reconnect(log_name: &str, finished_name: &str) -> ReplayLog {
-    capture("gr-reconnect", log_name, finished_name)
+pub(crate) fn capture_reconnect(log_name: &str) -> ReplayLog {
+    capture("gr-reconnect", log_name)
 }
 
-fn disposable(
-    id: &str,
-    log_name: &str,
-    finished_name: &str,
-    checkpoint: &[u8],
-) -> (ReplayLog, ReplayCleanup) {
-    let log = seed(id, log_name, finished_name, checkpoint);
+fn disposable(id: &str, log_name: &str, checkpoint: &[u8]) -> (ReplayLog, ReplayCleanup) {
+    let log = seed(id, log_name, checkpoint);
     let cleanup = ReplayCleanup {
         attempt: log.attempt.clone(),
         reservation: None,
@@ -102,20 +95,12 @@ fn disposable(
     (log, cleanup)
 }
 
-pub(crate) fn seed_deleted(
-    log_name: &str,
-    finished_name: &str,
-    checkpoint: &[u8],
-) -> (ReplayLog, ReplayCleanup) {
-    disposable("gr-deleted", log_name, finished_name, checkpoint)
+pub(crate) fn seed_deleted(log_name: &str, checkpoint: &[u8]) -> (ReplayLog, ReplayCleanup) {
+    disposable("gr-deleted", log_name, checkpoint)
 }
 
-pub(crate) fn seed_replay_run(
-    log_name: &str,
-    finished_name: &str,
-    checkpoint: &[u8],
-) -> (ReplayLog, ReplayCleanup) {
-    disposable("gr-replay-test", log_name, finished_name, checkpoint)
+pub(crate) fn seed_replay_run(log_name: &str, checkpoint: &[u8]) -> (ReplayLog, ReplayCleanup) {
+    disposable("gr-replay-test", log_name, checkpoint)
 }
 
 pub(crate) fn reserve_arrival() -> (String, ReplayReservation) {

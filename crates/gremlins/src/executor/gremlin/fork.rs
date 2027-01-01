@@ -262,6 +262,7 @@ impl Gremlin {
         for (name, default) in [
             ("attempt", Value::String(String::new())),
             ("kind", Value::String(String::new())),
+            ("project", Value::String(String::new())),
             ("project_root", Value::String(String::new())),
             ("started_at", Value::String(String::new())),
             ("description", Value::String(String::new())),
@@ -324,7 +325,6 @@ impl Gremlin {
         let failed = |e: &dyn std::fmt::Display| {
             RunError::Message(format!("failed to write child state: {e}"))
         };
-        let bytes = serde_json::to_vec(&child).map_err(|e| failed(&e))?;
         let forked_store = crate::executor::gremlin::prepare_binding_namespace(
             self.state.as_ref(),
             destination_key,
@@ -336,6 +336,14 @@ impl Gremlin {
             Err(StateError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(failed(&error).into()),
         };
+        if let Some(snapshot) = &existing {
+            let previous = snapshot.decode_object().map_err(|error| failed(&error))?;
+            if let Some(closed) = previous.get("closed") {
+                child.insert("closed".into(), closed.clone());
+            }
+        }
+        let bytes = serde_json::to_vec(&child).map_err(|e| failed(&e))?;
+        let summary = crate::executor::gremlin::checkpoint_summary(&child);
         if let Some(existing) = existing {
             if let Some(definition) = &definition {
                 super::snapshot::recreate(forked_store.as_ref(), definition)
@@ -343,11 +351,7 @@ impl Gremlin {
                     .map_err(RunError::from)?;
             }
             match forked_store
-                .replace_checkpoint(
-                    existing.version().clone(),
-                    bytes.to_vec(),
-                    &crate::executor::gremlin::checkpoint_summary(&child),
-                )
+                .replace_checkpoint(existing.version().clone(), bytes.to_vec(), &summary)
                 .await
             {
                 Ok(CheckpointWrite::Applied) => {}
@@ -358,10 +362,7 @@ impl Gremlin {
             }
         } else {
             match forked_store
-                .create_checkpoint(
-                    bytes.to_vec(),
-                    &crate::executor::gremlin::checkpoint_summary(&child),
-                )
+                .create_checkpoint(bytes.to_vec(), &summary)
                 .await
             {
                 Ok(CheckpointWrite::Conflict) => {

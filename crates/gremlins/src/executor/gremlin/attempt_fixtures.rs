@@ -273,35 +273,25 @@ impl Attempt {
         assert_eq!(self.store.read_blob("final").await.unwrap(), b"complete");
     }
 
-    pub(in crate::executor) async fn assert_labels(&self, expected: &[&str]) {
-        let actual = self.store.labels().await.expect("read key labels");
+    pub(in crate::executor) async fn assert_project(&self, expected: &str) {
+        let record = self.strict_checkpoint_object().await;
         assert_eq!(
-            actual
-                .iter()
-                .map(|label| label.as_str())
-                .collect::<Vec<_>>(),
-            expected
+            record.get("project").and_then(Value::as_str),
+            Some(expected)
         );
     }
 
     pub(in crate::executor) async fn has_finished_marker(&self) -> bool {
-        self.store
-            .as_ref()
-            .labels()
+        self.strict_checkpoint_object()
             .await
-            .expect("look up finished label")
-            .contains(&super::finished_label())
+            .get("finished")
+            .and_then(Value::as_bool)
+            == Some(true)
     }
 
     pub(in crate::executor) async fn assert_closed_checkpoint(&self) {
-        self.strict_checkpoint_object().await;
-        assert!(self
-            .store
-            .as_ref()
-            .labels()
-            .await
-            .expect("look up closed label")
-            .contains(&super::closed_label()));
+        let record = self.strict_checkpoint_object().await;
+        assert_eq!(record.get("closed"), Some(&Value::Bool(true)));
     }
 
     pub(in crate::executor) async fn exec_log_text(&self, stem: &str) -> String {
@@ -321,12 +311,8 @@ impl Attempt {
             .expect("look up exec log")
     }
 
-    pub(in crate::executor) fn observe_terminal(&self) -> TerminalObservation {
-        terminal::observe_terminal(&self.key, "finished")
-    }
-
     pub(in crate::executor) fn gate_command_close(&self) -> TerminalObservation {
-        terminal::gate_command_close(&self.key, "finished")
+        terminal::gate_command_close(&self.key)
     }
 
     pub(in crate::executor) async fn assert_terminal(&self, status: &str, exit: i64) {

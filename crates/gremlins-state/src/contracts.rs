@@ -16,7 +16,6 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value};
 
-use crate::Label;
 use crate::Uri;
 
 /// The history stream appended only through checkpoint publication.
@@ -305,14 +304,6 @@ pub trait StateStore: Send + Sync + Debug {
     /// Wrappers must forward to the same backing; this is not a permanent close.
     async fn drain_writers(&self);
 
-    /// Read this key's labels in byte order.
-    async fn labels(&self) -> Result<Vec<Label>, StateError>;
-
-    /// Add labels, then remove labels, rejecting overlap and more than 15 labels
-    /// before any effect. Labels are opaque and never visible through blob operations.
-    /// Obeys the registration, admission and drain rule in [`StateStore::drain_writers`].
-    async fn update_labels(&self, add: &[Label], remove: &[Label]) -> Result<(), StateError>;
-
     /// Open at the end, creating the stream if missing. Reopening is normal.
     /// Opening a stream with a live writer is an error.
     async fn append_stream(&self, name: &str) -> Result<Box<dyn StreamWriter>, StateError>;
@@ -471,18 +462,16 @@ pub trait StateStore: Send + Sync + Debug {
     ) -> Result<HashSet<String>, Box<dyn std::error::Error>>;
 
     /// Copy this backing's artifact payloads to an independent child namespace.
-    /// Validate the literal physical destination key and initial labels before
-    /// effects. Persisted destinations are siblings in the source backing’s parent;
-    /// private sources receive private copies. Only supplied labels are installed.
+    /// Validate the literal physical destination key before effects. Persisted
+    /// destinations are siblings in the source backing’s parent; private sources
+    /// receive private copies.
     /// The child has no checkpoint; callers own inherited publication keys.
     async fn stage_binding_namespace(
         &self,
         name: &str,
-        labels: &[Label],
     ) -> Result<Box<dyn StateStore>, Box<dyn std::error::Error>>;
 
     /// Publish an independent successor, copying exactly the requested keys.
-    /// Only the supplied destination labels are installed, before its checkpoint.
     /// A missing payload is an error. Each named blob is carried unchanged if present.
     /// Validate the literal destination key and all copy names before any effects.
     /// The source must be persisted; the destination is its sibling, independent of config.
@@ -497,7 +486,6 @@ pub trait StateStore: Send + Sync + Debug {
         checkpoint: &[u8],
         summary: &Map<String, Value>,
         copies: &[&str],
-        labels: &[Label],
     ) -> Result<SuccessorWrite, Box<dyn std::error::Error>>;
 
     // --- locality ---

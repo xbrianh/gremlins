@@ -68,19 +68,6 @@ impl RawAttempt {
             .expect("probe fixture blob")
     }
 
-    pub fn add_label(&self, name: &str) {
-        let mut labels = super::labels::read(&self.directory).expect("read fixture labels");
-        labels.push(super::Label::new(name).expect("valid fixture label"));
-        super::labels::write(&self.directory, &labels).expect("write fixture labels");
-    }
-
-    pub fn has_label(&self, name: &str) -> bool {
-        super::labels::read(&self.directory)
-            .expect("read fixture labels")
-            .iter()
-            .any(|label| label.as_str() == name)
-    }
-
     pub fn blob_len(&self, name: &str) -> u64 {
         fs::metadata(self.directory.join(name))
             .expect("measure fixture blob")

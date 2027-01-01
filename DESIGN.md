@@ -368,6 +368,22 @@ outside `gremlins-state` may rely on paths, directories, renames, locks or file 
 behind it, and display strings are never used as locators. When a caller needs
 more, the trait gains an S3-feasible operation.
 
+Gremlin records the resolved `project` identifier in each launch checkpoint;
+forked children inherit it. Ordinary resume and child relaunch remove `finished`
+in their checkpoint replacement. New successor attempts retain `project` but
+start without `finished` or `closed`. Teardown first writes `closed: true`,
+warning and continuing if that write fails; an existing attempt never clears it.
+
+Every checkpoint publication supplies an opaque JSON summary to storage.
+Gremlin copies `project`, `finished` and `closed` into it when present, alongside
+other listing fields. Namespace lists sorted checkpoint-bearing keys only.
+Gremlin chooses each run's latest attempt key before reading its summary and
+filtering by `closed: true` and the selected `project`. Unreadable summaries stay
+in the listing with their errors regardless of the project filter. `ls`,
+`rm --all` and the TUI fleet catalogue filter latest attempts using summaries
+alone. The TUI then reads checkpoints for full status on retained entries with
+readable summaries. Storage interprets none of these fields.
+
 `StateStore` has one presence probe: `exists` returns `Result<bool, StateError>`;
 only confirmed absence returns `Ok(false)`. Failed probes propagate rather than
 implying absence or a running attempt. Per-run displays surface these errors on
@@ -425,23 +441,24 @@ operator inspects commands with `/bg`, `/bg all`, `/bg <id>` and
 chat or stopping the run terminates them, and a replacement chat never
 inherits them.
 
-**Finished-marker guarantee.** If the completion marker exists, the attempt is
-done: every blob publication has completed, every stream the run started is
+**Finished-checkpoint guarantee.** If the checkpoint has `finished: true`, the
+attempt is done: every blob publication has completed, every stream the run started is
 flushed and closed, and its terminal fields are set. This holds for success,
 failure, stop and kill; it is not a promise of infallible persistence. A run owns
 every writer it starts and joins them before terminal publication. Stop and kill
 wait for the run task and its log writer too. Never detach a task that writes to
-the run's store. Clients check the marker, read once and trust it; never add
-sleeps, retries or length checks. If a reader sees the marker with incomplete
+the run's store. Clients check `finished`, read once and trust it; never add
+sleeps, retries or length checks. If a reader sees `finished: true` with incomplete
 data, fix the writer-side ordering.
 
 To keep that guarantee, terminal authority is a single non-cloneable
 `TerminalOwner` that registry membership holds from before dispatch. It retains
 the run's backing, accounting and log, so aborting the worker doesn't lose the
 ability to finish. Finishing drains writers, closes the log, then publishes
-terminal fields and the marker, marker last. Terminal fields and the marker are
-separate writes, so a failure can leave terminal fields committed without a
-marker; the registry then reports a failed run, never success.
+terminal `status`, `exit_code`, `ended_at` and `finished: true` in one conditional
+checkpoint replacement, with its summary. Publication refuses a checkpoint that
+already has `finished: true` and writes nothing. A publication failure makes the
+registry report a failed run, never success.
 
 The store has two consumers with different needs:
 
@@ -1148,7 +1165,7 @@ Close is shared and clone-safe: the first caller stops append admission and
 queues shutdown after admitted appends; every caller awaits the same worker
 completion. The worker unsubscribes, drains queued bus events, closes the
 stream, and reports completion. Joining this completion before terminal
-publication preserves the existing shutdown and finished-marker ordering.
+publication preserves the existing shutdown and finished-checkpoint ordering.
 
 On open, an existing unterminated tail is preserved, not truncated. Before
 new records, the worker writes `!\n` to invalidate that tail for recovery.
@@ -1168,7 +1185,7 @@ incremental reads. The TUI only renders the lines returned by `LogFollow`.
 Missing logs are retried on the next tick; there is no socket fallback or
 live log subscription. Session sockets do not forward `LogLine` events.
 
-Completion relies on the finished-marker guarantee in the state-store section:
+Completion relies on the finished-checkpoint guarantee in the state-store section:
 check `is_finished()`, perform the final read, and report `exit_code()`.
 Following stays on the opened attempt; opening another follow selects the
 latest attempt. The daemon has no log op. Explicit watch attachments are a

@@ -75,7 +75,6 @@ impl GremlinBuilder {
                 &key,
                 initial.as_object().unwrap(),
                 &crate::executor::gremlin::checkpoint_summary(initial.as_object().unwrap()),
-                &[],
             )
             .await
             .unwrap();
@@ -264,7 +263,6 @@ pub(super) async fn log_reader(_sandbox: &Sandbox) -> Gremlin {
             &key,
             initial.as_object().unwrap(),
             &crate::executor::gremlin::checkpoint_summary(initial.as_object().unwrap()),
-            &[],
         )
         .await
         .unwrap();
@@ -421,9 +419,9 @@ impl ResumeFixture {
     }
 
     pub(in crate::executor) async fn write_finished(&self) -> Result<(), StateError> {
-        self.store
-            .update_labels(&[super::finished_label()], &[])
-            .await
+        let mut tree = super::strict_checkpoint(self.store.as_ref()).await?;
+        tree.insert("finished".into(), serde_json::Value::Bool(true));
+        self.write_checkpoint(&tree).await
     }
 
     pub(in crate::executor) async fn has_finished(&self) -> Result<bool, StateError> {

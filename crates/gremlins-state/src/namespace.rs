@@ -6,7 +6,6 @@ use serde_json::{Map, Value};
 
 use super::contracts::{check_writer, BlockingWriters, StateError, StateStore};
 use super::filesystem::FileSystemStateStore;
-use crate::Label;
 
 type Store = Box<dyn StateStore + Send + Sync>;
 
@@ -45,13 +44,9 @@ impl Namespace {
         }
     }
 
-    /// List literal physical keys and their byte-ordered labels, excluding staging entries.
-    /// Only keys holding checkpoints are selected. Label failures belong to their key;
-    /// enumeration failures fail the listing.
-    pub async fn list(
-        &self,
-        prefix: &str,
-    ) -> Result<Vec<(String, Result<Vec<Label>, StateError>)>, StateError> {
+    /// List sorted literal physical keys holding checkpoints, excluding staging entries.
+    /// Enumeration failures fail the listing.
+    pub async fn list(&self, prefix: &str) -> Result<Vec<String>, StateError> {
         let namespace = self.clone();
         let prefix = prefix.to_owned();
         tokio::task::spawn_blocking(move || {
@@ -77,10 +72,10 @@ impl Namespace {
                 }
                 match std::fs::symlink_metadata(entry.path().join("state.json")) {
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    _ => keys.push((key, super::labels::read(&entry.path()))),
+                    _ => keys.push(key),
                 }
             }
-            keys.sort_by(|(left, _), (right, _)| left.cmp(right));
+            keys.sort();
             Ok(keys)
         })
         .await
@@ -131,43 +126,35 @@ impl Namespace {
     }
 
     /// Create a literal key, permitting a checkpointless directory.
-    /// Install only the supplied labels before publishing the initial checkpoint.
     /// An existing checkpoint is never overwritten.
     pub async fn create(
         &self,
         id: &str,
         initial: &Map<String, Value>,
         summary: &Map<String, Value>,
-        labels: &[Label],
     ) -> Result<Store, CreateError> {
         super::validate_namespace_key(id)?;
         let store = FileSystemStateStore::selected(self.root.join(id));
         let writers = store.writers.clone();
-        super::labels::validate(labels)?;
-        let labels = labels.to_vec();
         let initial = initial.clone();
         let summary = summary.clone();
         writers
             .run(move |lease| {
                 Ok(store
-                    .persisted(&initial, &summary, &labels, lease)
+                    .persisted(&initial, &summary, lease)
                     .map(|store| Box::new(store) as Store))
             })
             .await?
     }
 
     /// A private backing removed when its last retained owner is dropped.
-    /// Install the supplied labels before publishing the initial checkpoint.
     pub async fn create_ephemeral(
         &self,
         id: &str,
         initial: &Map<String, Value>,
         summary: &Map<String, Value>,
-        labels: &[Label],
     ) -> Result<Store, StateError> {
         super::validate_namespace_key(id)?;
-        super::labels::validate(labels)?;
-        let labels = labels.to_vec();
         let initial = initial.clone();
         let summary = summary.clone();
         let writers = BlockingWriters::default();
@@ -178,7 +165,6 @@ impl Namespace {
                 Ok(Box::new(FileSystemStateStore::ephemeral(
                     &initial,
                     &summary,
-                    &labels,
                     backing_writers,
                 )?) as Store)
             })
@@ -219,15 +205,6 @@ mod tests {
     use super::super::contracts::CheckpointWrite;
     use super::*;
 
-    fn listed_labels(
-        entries: Vec<(String, Result<Vec<Label>, StateError>)>,
-    ) -> Vec<(String, Vec<Label>)> {
-        entries
-            .into_iter()
-            .map(|(key, labels)| (key, labels.unwrap()))
-            .collect()
-    }
-
     #[tokio::test]
     async fn checkpoint_summaries_follow_successful_writes_and_stay_outside_blobs() {
         use crate::contracts::{CheckpointAppend, CheckpointReplacement, SuccessorWrite};
@@ -240,7 +217,7 @@ mod tests {
                 .clone()
         };
         let store = namespace
-            .create("source", &Map::new(), &summary(0), &[])
+            .create("source", &Map::new(), &summary(0))
             .await
             .unwrap();
         assert_eq!(store.read_checkpoint_summary().await.unwrap(), summary(0));
@@ -306,7 +283,6 @@ mod tests {
                 b"{}",
                 &summary(4),
                 &[],
-                &[],
             )
             .await
             .unwrap()
@@ -315,7 +291,7 @@ mod tests {
         };
         assert_eq!(child.read_checkpoint_summary().await.unwrap(), summary(4));
         assert_eq!(child.list_blobs("").await.unwrap(), vec!["state.json"]);
-        let staged = store.stage_binding_namespace("staged", &[]).await.unwrap();
+        let staged = store.stage_binding_namespace("staged").await.unwrap();
         assert!(
             matches!(staged.read_checkpoint_summary().await, Err(StateError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound)
         );
@@ -327,153 +303,6 @@ mod tests {
             CheckpointWrite::Applied
         );
         assert_eq!(staged.read_checkpoint_summary().await.unwrap(), summary(5));
-    }
-
-    #[tokio::test]
-    async fn namespace_labels_follow_creation_mutation_and_destination_contracts() {
-        let temporary = tempfile::tempdir().unwrap();
-        let namespace = Namespace::new(temporary.path().join("state"));
-        let labels = |values: &[&str]| {
-            values
-                .iter()
-                .map(|value| Label::new(*value).unwrap())
-                .collect::<Vec<_>>()
-        };
-        let source = namespace
-            .create(
-                "source",
-                &Map::new(),
-                &serde_json::Map::new(),
-                &labels(&["z", "a"]),
-            )
-            .await
-            .unwrap();
-        assert_eq!(source.labels().await.unwrap(), labels(&["a", "z"]));
-        let blobs = source.list_blobs("").await.unwrap();
-        source.update_labels(&labels(&["b"]), &[]).await.unwrap();
-        source.update_labels(&[], &labels(&["z"])).await.unwrap();
-        source
-            .update_labels(&labels(&["c"]), &labels(&["a"]))
-            .await
-            .unwrap();
-        assert_eq!(source.labels().await.unwrap(), labels(&["b", "c"]));
-        assert_eq!(
-            listed_labels(namespace.list("").await.unwrap()),
-            vec![("source".into(), labels(&["b", "c"]))]
-        );
-        assert_eq!(source.list_blobs("").await.unwrap(), blobs);
-        let snapshot = source.read_checkpoint().await.unwrap();
-        let successor = source
-            .publish_successor(
-                "successor",
-                snapshot.version(),
-                &[],
-                b"{}",
-                &serde_json::Map::new(),
-                &[],
-                &labels(&["destination"]),
-            )
-            .await
-            .unwrap();
-        let super::super::contracts::SuccessorWrite::Published(successor) = successor else {
-            panic!("unchanged source must publish");
-        };
-        assert_eq!(successor.labels().await.unwrap(), labels(&["destination"]));
-        let staged = source
-            .stage_binding_namespace("staged", &labels(&["binding"]))
-            .await
-            .unwrap();
-        assert_eq!(staged.labels().await.unwrap(), labels(&["binding"]));
-        assert_eq!(
-            staged
-                .create_checkpoint(b"{}".to_vec(), &serde_json::Map::new())
-                .await
-                .unwrap(),
-            CheckpointWrite::Applied
-        );
-        let ephemeral = namespace
-            .create_ephemeral(
-                "private",
-                &Map::new(),
-                &serde_json::Map::new(),
-                &labels(&["private"]),
-            )
-            .await
-            .unwrap();
-        assert_eq!(ephemeral.labels().await.unwrap(), labels(&["private"]));
-        ephemeral
-            .update_labels(&labels(&["updated"]), &labels(&["private"]))
-            .await
-            .unwrap();
-        assert_eq!(ephemeral.labels().await.unwrap(), labels(&["updated"]));
-        let temporary_store = crate::temporary_store();
-        temporary_store
-            .update_labels(&labels(&["temporary"]), &[])
-            .await
-            .unwrap();
-        assert_eq!(
-            temporary_store.labels().await.unwrap(),
-            labels(&["temporary"])
-        );
-
-        enum Invalid {
-            Syntax(String),
-            Sixteenth,
-            Overlap,
-        }
-        let mut cases = vec![
-            Invalid::Syntax(String::new()),
-            Invalid::Syntax("a".repeat(41)),
-        ];
-        cases
-            .extend(["Upper", "a.b", "a/b", "a b", "é"].map(|value| Invalid::Syntax(value.into())));
-        cases.extend([Invalid::Sixteenth, Invalid::Overlap]);
-        for case in cases {
-            match case {
-                Invalid::Syntax(value) => assert!(Label::new(value).is_err()),
-                Invalid::Sixteenth => {
-                    let fifteen = (0..15)
-                        .map(|index| Label::new(format!("l{index}")).unwrap())
-                        .collect::<Vec<_>>();
-                    let full = namespace
-                        .create("full", &Map::new(), &serde_json::Map::new(), &fifteen)
-                        .await
-                        .unwrap();
-                    assert!(full
-                        .update_labels(&labels(&["sixteenth"]), &[])
-                        .await
-                        .is_err());
-                    assert_eq!(full.labels().await.unwrap().len(), 15);
-                    let mut sixteen = fifteen;
-                    sixteen.push(Label::new("sixteenth").unwrap());
-                    assert!(namespace
-                        .create("invalid", &Map::new(), &serde_json::Map::new(), &sixteen)
-                        .await
-                        .is_err());
-                    assert!(!namespace
-                        .occupied_keys("")
-                        .await
-                        .unwrap()
-                        .contains(&"invalid".into()));
-                }
-                Invalid::Overlap => {
-                    assert!(source
-                        .update_labels(&labels(&["overlap"]), &labels(&["overlap"]))
-                        .await
-                        .is_err());
-                }
-            }
-            assert_eq!(source.labels().await.unwrap(), labels(&["b", "c"]));
-        }
-        let listed = listed_labels(namespace.list("").await.unwrap());
-        assert!(listed.contains(&("successor".into(), labels(&["destination"]))));
-        assert!(listed.contains(&("staged".into(), labels(&["binding"]))));
-        namespace.delete("source").await.unwrap();
-        let recreated = namespace
-            .create("source", &Map::new(), &serde_json::Map::new(), &[])
-            .await
-            .unwrap();
-        assert!(recreated.labels().await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -492,7 +321,6 @@ mod tests {
                 "a-0001",
                 initial.as_object().unwrap(),
                 &serde_json::Map::new(),
-                &[],
             )
             .await
             .unwrap();
@@ -508,31 +336,23 @@ mod tests {
             CheckpointWrite::Applied
         );
         namespace
-            .create("a-prefix", &Map::new(), &serde_json::Map::new(), &[])
+            .create("a-prefix", &Map::new(), &serde_json::Map::new())
             .await
             .unwrap();
         let staging = namespace.root.join(".fork-to-stage-hidden");
         std::fs::create_dir(&staging).unwrap();
         std::fs::write(staging.join("state.json"), b"{}").unwrap();
         assert_eq!(
-            listed_labels(namespace.list("").await.unwrap()),
-            vec![
-                ("a-0001".into(), vec![]),
-                ("a-0010".into(), vec![]),
-                ("a-prefix".into(), vec![])
-            ]
+            namespace.list("").await.unwrap(),
+            vec!["a-0001", "a-0010", "a-prefix"]
         );
         assert_eq!(
-            listed_labels(namespace.list("a-").await.unwrap()),
-            vec![
-                ("a-0001".into(), vec![]),
-                ("a-0010".into(), vec![]),
-                ("a-prefix".into(), vec![])
-            ]
+            namespace.list("a-").await.unwrap(),
+            vec!["a-0001", "a-0010", "a-prefix"]
         );
         assert!(matches!(
             namespace
-                .create("a-0001", &Map::new(), &serde_json::Map::new(), &[])
+                .create("a-0001", &Map::new(), &serde_json::Map::new())
                 .await,
             Err(CreateError::Conflict)
         ));
@@ -550,8 +370,8 @@ mod tests {
         );
         namespace.delete("a-0010").await.unwrap();
         assert_eq!(
-            listed_labels(namespace.list("").await.unwrap()),
-            vec![("a-0001".into(), vec![]), ("a-prefix".into(), vec![])]
+            namespace.list("").await.unwrap(),
+            vec!["a-0001", "a-prefix"]
         );
         assert_eq!(
             namespace

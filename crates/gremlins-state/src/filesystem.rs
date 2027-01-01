@@ -8,7 +8,7 @@ use super::contracts::{
 use super::durable::sync_blob_directory;
 use super::durable::{acquire_lock, copy_dir_sync, durable_replace, RemoveOnDrop};
 use super::namespace::CreateError;
-use crate::{Label, Uri};
+use crate::Uri;
 use serde_json::{Map, Value};
 use std::collections::HashSet;
 use std::io::Read;
@@ -248,14 +248,12 @@ impl FileSystemStateStore {
         self,
         initial: &Map<String, Value>,
         summary: &Map<String, Value>,
-        labels: &[Label],
         lease: &WriterLease,
     ) -> Result<Self, CreateError> {
         use super::durable::sync;
         use super::durable::{durable_replace_phased, ReplaceError};
         use std::fs::File;
 
-        super::labels::validate(labels)?;
         let bytes = serde_json::to_vec(initial)?;
         let store = self;
         let checkpoint = store.state_file();
@@ -280,7 +278,6 @@ impl FileSystemStateStore {
         sync(&File::open(
             store.root.path().parent().expect("attempt has a parent"),
         )?)?;
-        super::labels::write(store.root.path(), labels)?;
         write_summary(store.root.path(), summary)?;
         match durable_replace_phased(&checkpoint, &bytes) {
             Ok(()) => Ok(store),
@@ -300,14 +297,11 @@ impl FileSystemStateStore {
     pub(super) fn ephemeral(
         initial: &Map<String, Value>,
         summary: &Map<String, Value>,
-        labels: &[Label],
         writers: BlockingWriters,
     ) -> Result<Self, StateError> {
-        super::labels::validate(labels)?;
         let root = StateRoot::Temp(Arc::new(tempfile::TempDir::new()?));
         std::fs::create_dir(root.path().join("artifacts"))?;
         let store = Self { writers, root };
-        super::labels::write(store.root.path(), labels)?;
         write_summary(store.root.path(), summary)?;
         durable_replace(&store.state_file(), &serde_json::to_vec(initial)?)?;
         Ok(store)
@@ -316,7 +310,7 @@ impl FileSystemStateStore {
     /// A private temporary backing seeded with `{}`, removed with its last clone.
     #[cfg(any(test, feature = "test-support"))]
     pub(super) fn temporary() -> Self {
-        Self::ephemeral(&Map::new(), &Map::new(), &[], Default::default())
+        Self::ephemeral(&Map::new(), &Map::new(), Default::default())
             .expect("temporary state store")
     }
 
@@ -350,46 +344,6 @@ impl FileSystemStateStore {
 
 #[async_trait::async_trait]
 impl StateStore for FileSystemStateStore {
-    async fn labels(&self) -> Result<Vec<Label>, StateError> {
-        let root = self.root.clone();
-        tokio::task::spawn_blocking(move || super::labels::read(root.path()))
-            .await
-            .map_err(|error| StateError::Other(error.to_string()))?
-    }
-
-    async fn update_labels(&self, add: &[Label], remove: &[Label]) -> Result<(), StateError> {
-        if add.iter().any(|label| remove.contains(label)) {
-            return Err(StateError::Other(
-                "a label cannot be both added and removed".into(),
-            ));
-        }
-        let add = add.to_vec();
-        let remove = remove.to_vec();
-        let root = self.root.clone();
-        self.writers
-            .run(move |lease| {
-                let path = root.path().join(super::labels::STORAGE_NAME);
-                let _lock = acquire_lock(&path)?;
-                check_writer(lease)?;
-                let mut labels: std::collections::BTreeSet<_> =
-                    super::labels::read(root.path())?.into_iter().collect();
-                labels.extend(add.iter().cloned());
-                super::labels::validate(&labels.iter().cloned().collect::<Vec<_>>())?;
-                for label in remove {
-                    labels.remove(&label);
-                }
-                #[cfg(any(test, feature = "test-support"))]
-                {
-                    for label in &add {
-                        super::probe::observe_publication(root.path(), label.as_str());
-                    }
-                    pause_admitted_mutation(root.path());
-                }
-                super::labels::write(root.path(), &labels.into_iter().collect::<Vec<_>>())
-            })
-            .await
-    }
-
     async fn create_checkpoint(
         &self,
         bytes: Vec<u8>,
@@ -574,8 +528,6 @@ impl StateStore for FileSystemStateStore {
                 check_writer(lease)?;
                 #[cfg(any(test, feature = "test-support"))]
                 pause_admitted_mutation(root.path());
-                #[cfg(any(test, feature = "test-support"))]
-                super::probe::observe_publication(root.path(), &name);
                 let path = root.path().join(&name);
                 let parent = path
                     .parent()
@@ -690,16 +642,13 @@ impl StateStore for FileSystemStateStore {
     async fn stage_binding_namespace(
         &self,
         name: &str,
-        labels: &[Label],
     ) -> Result<Box<dyn StateStore>, Box<dyn std::error::Error>> {
         super::validate_namespace_key(name)?;
-        super::labels::validate(labels)?;
         let source = Self {
             root: self.root.clone(),
             writers: self.writers.clone(),
         };
         let name = name.to_owned();
-        let labels = labels.to_vec();
         let writers = source.writers.clone();
         let mut child = writers
             .run(move |lease| {
@@ -728,7 +677,6 @@ impl StateStore for FileSystemStateStore {
                     writers: source.writers.clone(),
                     root,
                 };
-                super::labels::write(child.root.path(), &labels)?;
                 let parent_ad = source.artifact_dir();
                 let child_ad = child.artifact_dir();
                 std::fs::create_dir_all(&child_ad)?;
@@ -755,10 +703,7 @@ impl StateStore for FileSystemStateStore {
         checkpoint: &[u8],
         summary: &Map<String, Value>,
         copies: &[&str],
-        labels: &[Label],
     ) -> Result<SuccessorWrite, Box<dyn std::error::Error>> {
-        super::labels::validate(labels)?;
-        let labels = labels.to_vec();
         serde_json::from_slice::<Map<String, Value>>(checkpoint)?;
         for name in copies {
             validate_blob_name(name)?;
@@ -794,7 +739,6 @@ impl StateStore for FileSystemStateStore {
                         check_writer(lease)?;
                         let child = source.hidden_fork(&child_dir)?;
                         let copies: Vec<&str> = copies.iter().map(String::as_str).collect();
-                        super::labels::write(child.root.path(), &labels)?;
                         source.stage_successor(&child, &keys, &checkpoint, &summary, &copies)?;
                         let _lock = acquire_lock(&source.state_file())?;
                         if read_checkpoint_snapshot(&source.root)?.version() != &expected {
@@ -994,7 +938,7 @@ mod replacement_durability_tests {
     async fn probe_case(reverse: bool, failure: Option<(&'static str, ReplaceFault)>) -> ProbeCase {
         tokio::task::spawn_blocking(move || {
             let store =
-                FileSystemStateStore::ephemeral(&Map::new(), &Map::new(), &[], Default::default())
+                FileSystemStateStore::ephemeral(&Map::new(), &Map::new(), Default::default())
                     .unwrap();
             std::fs::write(store.state_file(), OLD).unwrap();
             let ordered = names(reverse);
@@ -1089,7 +1033,7 @@ mod replacement_durability_tests {
 
     #[tokio::test]
     async fn admitted_mutations_finish_after_cancellation_and_drain() {
-        for mutation in ["replace", "append", "create", "publish", "delete", "labels"] {
+        for mutation in ["replace", "append", "create", "publish", "delete"] {
             let store = FileSystemStateStore::temporary();
             let snapshot = store.read_checkpoint().await.unwrap();
             if mutation == "create" {
@@ -1143,12 +1087,6 @@ mod replacement_durability_tests {
                             .await
                             .unwrap();
                     }
-                    "labels" => {
-                        store
-                            .update_labels(&[Label::new("retained").unwrap()], &[])
-                            .await
-                            .unwrap();
-                    }
                     "delete" => {
                         store.delete_blob("blob").await.unwrap();
                     }
@@ -1172,10 +1110,6 @@ mod replacement_durability_tests {
                 }
                 "publish" => assert_eq!(store.read_blob("blob").await.unwrap(), b"new"),
                 "delete" => assert!(!store.exists("blob").await.unwrap()),
-                "labels" => assert_eq!(
-                    store.labels().await.unwrap(),
-                    [Label::new("retained").unwrap()]
-                ),
                 _ => unreachable!(),
             }
         }

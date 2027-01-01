@@ -87,31 +87,20 @@ fn attempt_base(key: &str) -> Option<&str> {
     split_attempt(key).map(|(base, _)| base)
 }
 
-type ListingAttempts = HashMap<String, (String, Result<Vec<gremlins_state::Label>, StateError>)>;
+type ListingAttempts = HashMap<String, String>;
 
 pub(super) async fn latest_listing_attempts(
     namespace: &gremlins_state::Namespace,
-    project: Option<&str>,
 ) -> Result<ListingAttempts, StateError> {
-    let project_label = project.map(super::project_label_name);
     let mut latest = ListingAttempts::new();
-    for (key, labels) in namespace.list("").await? {
+    for key in namespace.list("").await? {
         let Some(id) = attempt_base(&key) else {
             continue;
         };
-        if latest.get(id).is_none_or(|(previous, _)| key > *previous) {
-            latest.insert(id.to_owned(), (key, labels));
+        if latest.get(id).is_none_or(|previous| key > *previous) {
+            latest.insert(id.to_owned(), key);
         }
     }
-    latest.retain(|_, (_, labels)| match labels {
-        Err(_) => true,
-        Ok(labels) => {
-            !labels.contains(&super::closed_label())
-                && project_label
-                    .as_ref()
-                    .is_none_or(|project| labels.iter().any(|label| label.as_str() == project))
-        }
-    });
     Ok(latest)
 }
 
@@ -124,7 +113,6 @@ pub(super) async fn attempt_keys(
         .list(&format!("{id}-"))
         .await?
         .into_iter()
-        .map(|(key, _)| key)
         .filter(|key| attempt_base(key) == Some(id))
         .collect())
 }

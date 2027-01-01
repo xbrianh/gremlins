@@ -10,8 +10,6 @@ pub enum StoredObject<'a> {
     Checkpoint,
     Summary,
     Blob(&'a str),
-    /// Fail reading the key's label set.
-    Labels,
     Artifact(&'a Uri),
 }
 
@@ -95,7 +93,6 @@ fn object_path(
     match object {
         StoredObject::Checkpoint => Ok(root.join(super::blob_names::CHECKPOINT)),
         StoredObject::Summary => Ok(root.join(super::filesystem::SUMMARY_NAME)),
-        StoredObject::Labels => Ok(root.join(super::labels::STORAGE_NAME)),
         StoredObject::Blob(name) => {
             super::blob_names::validate_blob_name(name)?;
             Ok(root.join(name))

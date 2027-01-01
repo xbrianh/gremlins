@@ -45,6 +45,7 @@ fn failed_self_copy_preserves_source_through_state_store() {
             let mut candidate = snapshot
                 .decode_object()
                 .expect("decode terminal checkpoint");
+            candidate.insert("finished".into(), Value::Bool(true));
             candidate.insert("status".into(), Value::from("done"));
             candidate.insert("exit_code".into(), Value::from(0));
             let bytes = serde_json::to_vec(&candidate).expect("encode terminal checkpoint");
@@ -59,11 +60,6 @@ fn failed_self_copy_preserves_source_through_state_store() {
                     .expect("seed terminal checkpoint"),
                 CheckpointWrite::Applied
             );
-            store
-                .as_ref()
-                .update_labels(&[crate::executor::gremlin::finished_label()], &[])
-                .await
-                .unwrap();
             let before = materialize_history(store.as_ref()).await.unwrap();
             let blobs = blob_image(store.as_ref()).await;
 
@@ -120,7 +116,6 @@ fn successor_success_cases() {
                     &format!("{id}-0001"),
                     &initial,
                     &crate::executor::gremlin::checkpoint_summary(&initial),
-                    &[],
                 )
                 .await
                 .unwrap();

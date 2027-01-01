@@ -33,7 +33,6 @@ async fn seed_test() {
             "gr-test-0001",
             &initial,
             &crate::executor::gremlin::checkpoint_summary(&initial),
-            &[],
         )
         .await
         .unwrap();

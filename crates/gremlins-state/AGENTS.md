@@ -44,3 +44,11 @@ the backing:
   Selected-backing tests use `StateStore`. Physical setup and fault injection
   that need the filesystem stay in `gremlins-state` behind test-support hooks
   keyed by run ID and attempt key, never paths.
+
+## Checkpoint summaries
+
+Every checkpoint publication carries an opaque JSON summary, readable without
+the checkpoint payload. Namespace lists sorted keys holding checkpoints, not
+run metadata. Gremlin owns the meaning and projection of checkpoint `project`,
+`finished` and `closed` into summaries, latest-attempt selection and listing
+filters. Storage interprets none of these fields.

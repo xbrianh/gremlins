@@ -5,8 +5,8 @@ use std::sync::Arc;
 use serde_json::{Map, Value};
 
 use super::{
-    project_label, project_root_for, validate_gremlin_id, Gremlin, GremlinConfig, GremlinId,
-    RuntimeConfig, WorkDir,
+    project_root_for, validate_gremlin_id, Gremlin, GremlinConfig, GremlinId, RuntimeConfig,
+    WorkDir,
 };
 use crate::clients::client::Client as ModelClient;
 use crate::clients::execution_input::InputRegistry;
@@ -112,6 +112,7 @@ impl Gremlin {
         let mut initial: Map<String, Value> = serde_json::json!({
             "id": gremlin_id.as_str(),
             "kind": "chat",
+            "project": project,
             "project_root": project_root.to_string_lossy(),
             "workdir": "",
             "status": "running",
@@ -140,15 +141,9 @@ impl Gremlin {
             .map_err(|e| format!("failed to prepare scratchpad: {e}"))?;
         let namespace = crate::executor::gremlin::namespace();
         let key = super::discovery::first_key(gremlin_id.as_str());
-        let state = create_initial_state(
-            &namespace,
-            &key,
-            &initial,
-            false,
-            &[project_label(project).map_err(|e| e.to_string())?],
-        )
-        .await
-        .map_err(|e| format!("failed to write state: {e}"))?;
+        let state = create_initial_state(&namespace, &key, &initial, false)
+            .await
+            .map_err(|e| format!("failed to write state: {e}"))?;
 
         Self::assemble_chat(
             gremlin_id,
@@ -347,7 +342,7 @@ impl Gremlin {
             &workdir_str,
             stage_inputs,
             config,
-            &[project_label(project)?],
+            project,
         )
         .await
         {
@@ -505,7 +500,7 @@ async fn create_launch_state(
     workdir_str: &str,
     stage_inputs: &HashMap<String, String>,
     config: &GremlinConfig,
-    labels: &[gremlins_state::Label],
+    project: &str,
 ) -> Result<InitialState, gremlins_state::CreateError> {
     let definition_path_str = definition_path.to_string_lossy().into_owned();
 
@@ -516,6 +511,7 @@ async fn create_launch_state(
 
     let mut initial = Map::new();
     initial.insert("id".to_string(), Value::String(gremlin_id.to_string()));
+    initial.insert("project".to_string(), project.into());
     initial.insert("kind".to_string(), Value::String(String::new()));
     initial.insert(
         "project_root".to_string(),
@@ -552,7 +548,7 @@ async fn create_launch_state(
     initial.insert("metadata".to_string(), Value::Object(Map::new()));
 
     Gremlin::initialize_progress(&mut initial);
-    let store = create_initial_state(namespace, key, &initial, config.ephemeral, labels).await?;
+    let store = create_initial_state(namespace, key, &initial, config.ephemeral).await?;
     Ok((store, initial))
 }
 
@@ -561,16 +557,15 @@ async fn create_initial_state(
     key: &str,
     initial: &Map<String, Value>,
     ephemeral: bool,
-    labels: &[gremlins_state::Label],
 ) -> Result<Arc<dyn StateStore + Send + Sync>, gremlins_state::CreateError> {
     let created = if ephemeral {
         namespace
-            .create_ephemeral(key, initial, &super::checkpoint_summary(initial), labels)
+            .create_ephemeral(key, initial, &super::checkpoint_summary(initial))
             .await
             .map_err(gremlins_state::CreateError::from)
     } else {
         namespace
-            .create(key, initial, &super::checkpoint_summary(initial), labels)
+            .create(key, initial, &super::checkpoint_summary(initial))
             .await
     };
     created.map(Arc::from)
@@ -641,14 +636,13 @@ impl Gremlin {
         .await
         .unwrap();
 
-        let initial = serde_json::json!({"id": id, "status": "stopped", "model": "openai/echo"});
+        let initial = serde_json::json!({"id": id, "status": "stopped", "model": "openai/echo", "project": "test"});
         let state: Arc<dyn StateStore + Send + Sync> = Arc::from(
             crate::executor::gremlin::namespace()
                 .create_ephemeral(
                     &id,
                     initial.as_object().unwrap(),
                     &super::checkpoint_summary(initial.as_object().unwrap()),
-                    &[project_label("test").unwrap()],
                 )
                 .await
                 .unwrap(),

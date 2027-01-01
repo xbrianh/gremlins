@@ -71,6 +71,8 @@ pub(in crate::executor) fn prepare_rewind_destination(
 ) -> Result<Vec<u8>, String> {
     let mut destination = planned.clone();
     destination.remove(super::ACTIVE_INVOCATIONS);
+    destination.remove("finished");
+    destination.remove("closed");
     super::artifact_reads::set_listed_keys(&mut destination, keys.iter().cloned().collect());
     serde_json::to_vec(&destination).map_err(|error| error.to_string())
 }
@@ -101,7 +103,6 @@ pub(in crate::executor) async fn publish_rewind(
         .into_iter()
         .chain(scripts.iter().map(String::as_str))
         .collect();
-    let labels = super::project_labels(source).await?;
     match source
         .publish_successor(
             destination_key,
@@ -110,7 +111,6 @@ pub(in crate::executor) async fn publish_rewind(
             checkpoint,
             &super::checkpoint_summary(&serde_json::from_slice(checkpoint)?),
             &copies,
-            &labels,
         )
         .await?
     {
@@ -120,7 +120,7 @@ pub(in crate::executor) async fn publish_rewind(
 }
 
 /// Publish `fields` over the planned state if it is unchanged since planning.
-/// The finished marker goes first: a crash between the two leaves a stopped run.
+/// Completion is cleared in the same checkpoint replacement.
 pub(super) async fn publish_resume(
     store: &dyn gremlins_state::contracts::StateStore,
     expected: &serde_json::Map<String, Value>,
@@ -135,11 +135,8 @@ pub(super) async fn publish_resume(
     }
     let mut destination = snapshot.decode_object().map_err(|e| e.to_string())?;
     destination.extend(fields.clone());
+    destination.remove("finished");
     let bytes = serde_json::to_vec(&destination).map_err(|e| e.to_string())?;
-    store
-        .update_labels(&[], &[super::finished_label()])
-        .await
-        .map_err(|error| error.to_string())?;
     match store
         .replace_checkpoint(
             snapshot.version().clone(),
@@ -603,7 +600,8 @@ mod snapshot_tests {
     async fn stale_resume_snapshot_is_rejected_at_publication_boundary() {
         let store: Box<dyn StateStore + Send + Sync> = Box::new(gremlins_state::temporary_store());
         let original = serde_json::json!({
-            "status": "stopped", "stage": "review", "attempt": 1, "kind": "pipeline"
+            "status": "stopped", "stage": "review", "attempt": 1, "kind": "pipeline",
+            "finished": true
         })
         .as_object()
         .unwrap()
@@ -630,7 +628,8 @@ mod snapshot_tests {
         assert!(has_bail);
         let predecessor = store.read_checkpoint().await.unwrap();
         let changed = serde_json::json!({
-            "status": "running", "stage": "implement", "attempt": 2, "kind": "changed"
+            "status": "running", "stage": "implement", "attempt": 2, "kind": "changed",
+            "finished": true
         })
         .as_object()
         .unwrap()
@@ -673,5 +672,21 @@ mod snapshot_tests {
             .unwrap_err();
         assert_eq!(error.to_string(), RESUME_CONFLICT);
         assert_eq!(history::materialize(store.as_ref()).await.unwrap(), changed);
+        let current = history::read_planning_state(store.as_ref()).await.unwrap();
+        publish_resume(store.as_ref(), &current, &fields)
+            .await
+            .unwrap();
+        assert!(!store
+            .read_checkpoint()
+            .await
+            .unwrap()
+            .decode_object()
+            .unwrap()
+            .contains_key("finished"));
+        assert!(!store
+            .read_checkpoint_summary()
+            .await
+            .unwrap()
+            .contains_key("finished"));
     }
 }

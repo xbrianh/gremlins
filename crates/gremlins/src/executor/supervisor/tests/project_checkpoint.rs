@@ -14,9 +14,9 @@ use crate::executor::supervisor::{chat::handle_chat, handle_launch, rpc::ReplyWr
 use crate::test_support::Sandbox;
 
 #[tokio::test]
-async fn pipeline_and_chat_launch_persist_and_label_default_project() {
+async fn pipeline_and_chat_launch_persist_default_project() {
     let spec = format!(
-        "openai/project-labels-{}",
+        "openai/project-checkpoint-{}",
         crate::core::entropy::token_hex(8)
     );
     let sandbox = Sandbox::with_config(Some(&format!("tui-model: {spec}\n")));
@@ -32,10 +32,10 @@ async fn pipeline_and_chat_launch_persist_and_label_default_project() {
     let project = sandbox.join("Pipeline.Project");
     let overlay = project.join(".gremlins");
     fs::create_dir_all(&overlay).unwrap();
-    let definition = overlay.join("labels.gremlin.md");
+    let definition = overlay.join("project.gremlin.md");
     fs::write(
         &definition,
-        "---\ndescription: Label a launched run\nmodel: openai/true\n---\n# @exec run\n```run\ntrue\n```\n",
+        "---\ndescription: Record a launched run project\nmodel: openai/true\n---\n# @parallel fanout\n## @exec branch\n```run\ntrue\n```\n",
     )
     .unwrap();
     let settings = overlay.join("settings.yaml");
@@ -57,7 +57,11 @@ async fn pipeline_and_chat_launch_persist_and_label_default_project() {
     );
     Attempt::select(id)
         .await
-        .assert_labels(&["finished", "p-pipeline-project"])
+        .assert_project("pipeline-project")
+        .await;
+    Attempt::select(&format!("{id}.fanout.1.branch"))
+        .await
+        .assert_project("pipeline-project")
         .await;
     assert!(!request_settings.exists());
 
@@ -93,7 +97,7 @@ async fn pipeline_and_chat_launch_persist_and_label_default_project() {
     );
     Attempt::select(id)
         .await
-        .assert_labels(&["p-chat-project"])
+        .assert_project("chat-project")
         .await;
     teardown_session(&session).await;
 }

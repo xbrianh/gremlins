@@ -137,18 +137,6 @@ impl CommittedHistory {
     }
 
     async fn restore_and_publish(&self, store: &dyn StateStore) {
-        let project = gremlins_state::Label::new("p-history").unwrap();
-        store
-            .update_labels(
-                &[
-                    project.clone(),
-                    super::finished_label(),
-                    super::closed_label(),
-                ],
-                &[],
-            )
-            .await
-            .unwrap();
         install_history_bytes(store, &self.raw, 0, &self.original).await;
         install_history_bytes(store, &self.raw, self.end, Self::IGNORED).await;
         let successor = publish_rewind(
@@ -160,7 +148,18 @@ impl CommittedHistory {
         )
         .await
         .unwrap();
-        assert_eq!(successor.labels().await.unwrap(), vec![project]);
+        let checkpoint = successor
+            .read_checkpoint()
+            .await
+            .unwrap()
+            .decode_object()
+            .unwrap();
+        assert_eq!(
+            checkpoint.get("project").and_then(Value::as_str),
+            Some("history")
+        );
+        assert!(!checkpoint.contains_key("finished"));
+        assert!(!checkpoint.contains_key("closed"));
         assert_eq!(
             successor.read_checkpoint().await.unwrap().bytes(),
             self.padded
@@ -181,14 +180,14 @@ fn committed_history_publication_rejects_stale_observations() {
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             let id = "publication-stale-fork";
             let filesystem_initial = serde_json::json!({
-                "id": id, "progress_history_complete": true, "progress_history": []
+                "id": id, "project": "history", "finished": true, "closed": true,
+                "progress_history_complete": true, "progress_history": []
             });
             let filesystem = crate::executor::gremlin::namespace()
                 .create(
                     &format!("{id}-0001"),
                     filesystem_initial.as_object().unwrap(),
                     &super::checkpoint_summary(filesystem_initial.as_object().unwrap()),
-                    &[],
                 )
                 .await
                 .unwrap();

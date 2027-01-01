@@ -3,7 +3,7 @@
 mod idle_shutdown;
 mod markdown_launch;
 mod orphan_stop_contract_tests;
-mod project_labels;
+mod project_checkpoint;
 mod resume_context;
 mod resume_history;
 mod resume_snapshot;

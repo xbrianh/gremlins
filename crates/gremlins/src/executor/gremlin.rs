@@ -57,6 +57,9 @@ pub(crate) fn checkpoint_summary(tree: &Map<String, Value>) -> Map<String, Value
         "started_at",
         "ended_at",
         "project_root",
+        "project",
+        "finished",
+        "closed",
         "pid",
         "pid_recorded_at",
         "token_usage",
@@ -231,31 +234,6 @@ use crate::schemas::bootstrap::Bootstrap;
 use gremlins_state::contracts::CheckpointWrite;
 use gremlins_state::contracts::{ArtifactRead, StateError, StateStore};
 use gremlins_state::Uri;
-
-fn finished_label() -> gremlins_state::Label {
-    gremlins_state::Label::new("finished").expect("valid finished label")
-}
-
-fn closed_label() -> gremlins_state::Label {
-    gremlins_state::Label::new("closed").expect("valid closed label")
-}
-
-fn project_label_name(project: &str) -> String {
-    format!("p-{project}")
-}
-
-fn project_label(project: &str) -> Result<gremlins_state::Label, StateError> {
-    gremlins_state::Label::new(project_label_name(project))
-}
-
-async fn project_labels(store: &dyn StateStore) -> Result<Vec<gremlins_state::Label>, StateError> {
-    Ok(store
-        .labels()
-        .await?
-        .into_iter()
-        .filter(|label| label.as_str().starts_with("p-"))
-        .collect())
-}
 
 async fn strict_checkpoint(store: &dyn StateStore) -> Result<Map<String, Value>, StateError> {
     store.read_checkpoint().await?.decode_object()
@@ -1130,18 +1108,12 @@ impl Gremlin {
         store: &dyn StateStore,
         exit_code: i32,
     ) -> Result<(), StateError> {
-        if store
-            .labels()
-            .await
-            .map_err(|error| terminal_error("terminal publication preflight", error))?
-            .contains(&finished_label())
-        {
-            return Err(StateError::Other(format!(
-                "terminal publication preflight: run {id} already has a finished marker"
-            )));
-        }
         let ended_at = crate::core::clock::now_stamp();
-        checkpoint_edit::edit_checkpoint(store, |tree| {
+        let published = checkpoint_edit::edit_checkpoint(store, |tree| {
+            if tree.get("finished").and_then(Value::as_bool) == Some(true) {
+                return Ok(checkpoint_edit::Change::Keep(false));
+            }
+            tree.insert("finished".into(), true.into());
             tree.remove(ACTIVE_INVOCATIONS);
             tree.insert(
                 "status".into(),
@@ -1149,14 +1121,15 @@ impl Gremlin {
             );
             tree.insert("exit_code".into(), exit_code.into());
             tree.insert("ended_at".into(), ended_at.clone().into());
-            Ok::<_, StateError>(checkpoint_edit::Change::Write(()))
+            Ok::<_, StateError>(checkpoint_edit::Change::Write(true))
         })
         .await
         .map_err(|error| terminal_error("terminal state patch", error))?;
-        store
-            .update_labels(&[finished_label()], &[])
-            .await
-            .map_err(|error| terminal_error("terminal label publication", error))?;
+        if !published {
+            return Err(StateError::Other(format!(
+                "terminal publication preflight: run {id} already has a finished marker"
+            )));
+        }
         Ok(())
     }
 
@@ -1327,7 +1300,11 @@ impl Gremlin {
 }
 
 async fn is_finished(store: &dyn StateStore) -> Result<bool, StateError> {
-    Ok(store.labels().await?.contains(&finished_label()))
+    Ok(strict_checkpoint(store)
+        .await?
+        .get("finished")
+        .and_then(Value::as_bool)
+        == Some(true))
 }
 
 async fn stored_exit_code(store: &dyn StateStore) -> Result<Option<i64>, StateError> {
@@ -1389,7 +1366,7 @@ impl Gremlin {
         snapshot::load(self.state.as_ref()).await
     }
 
-    /// True once the finished marker exists. By the finished-marker guarantee,
+    /// True once the checkpoint records `finished: true`. By the completion guarantee,
     /// the log is complete and `exit_code().await` is set when this returns true.
     /// Performs an uncached lookup on every call and returns lookup errors.
     pub async fn is_finished(&self) -> Result<bool, StateError> {
@@ -1403,7 +1380,11 @@ impl Gremlin {
 
     /// Successful recovery requires publication, not merely terminal fields.
     pub(in crate::executor) async fn has_published_success(&self) -> Result<bool, StateError> {
-        Ok(self.is_finished().await? && self.exit_code().await? == Some(0))
+        let checkpoint = strict_checkpoint(self.state.as_ref()).await?;
+        Ok(
+            checkpoint.get("finished").and_then(Value::as_bool) == Some(true)
+                && checkpoint_exit_code(&checkpoint) == Some(0),
+        )
     }
 
     pub(in crate::executor) fn install_registered_run_log(
@@ -1472,11 +1453,12 @@ impl Gremlin {
 
     /// Admit relaunch on this retained backing.
     pub(in crate::executor) async fn admit_relaunch(&mut self) -> Result<(), RunError> {
-        self.state
-            .as_ref()
-            .update_labels(&[], &[finished_label()])
-            .await
-            .map_err(RunError::State)
+        checkpoint_edit::edit_checkpoint(self.state.as_ref(), |tree| {
+            tree.remove("finished");
+            Ok::<_, StateError>(checkpoint_edit::Change::Write(()))
+        })
+        .await
+        .map_err(RunError::State)
     }
 
     /// Reopen an inactive run. The caller holds its ID lock through preparation
@@ -2003,34 +1985,36 @@ mod tests {
             .unwrap();
         assert!(view.is_finished().await.unwrap());
         assert_eq!(view.exit_code().await.unwrap(), Some(17));
+        let finished = strict_checkpoint(gremlin.state.as_ref()).await.unwrap();
+        assert_eq!(finished["finished"], true);
+        assert_eq!(
+            gremlin.state.read_checkpoint_summary().await.unwrap()["finished"],
+            true
+        );
+        let error =
+            Gremlin::publish_terminal_state(gremlin.id().as_str(), gremlin.state.as_ref(), 0)
+                .await
+                .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "terminal publication preflight: run {} already has a finished marker",
+                gremlin.id()
+            )
+        );
+        assert_eq!(
+            strict_checkpoint(gremlin.state.as_ref()).await.unwrap(),
+            finished
+        );
         gremlin.admit_relaunch().await.unwrap();
+        assert!(!strict_checkpoint(gremlin.state.as_ref())
+            .await
+            .unwrap()
+            .contains_key("finished"));
         assert!(
             !view.is_finished().await.unwrap(),
             "finished checks must not be cached"
         );
-    }
-
-    #[tokio::test]
-    async fn finished_marker_lookup_errors_surface_in_run_reads() {
-        let _sandbox = Sandbox::new();
-        let healthy_id = "gr-finished";
-        let healthy = serde_json::json!({"id": healthy_id, "status": "running"});
-        let _healthy_store = persistent_fixture(healthy_id, healthy.as_object().unwrap()).await;
-        let id = "gr-finished-probe";
-        let checkpoint = serde_json::json!({"id": id, "status": "running"});
-        let _store = persistent_fixture(id, checkpoint.as_object().unwrap()).await;
-        let view = GremlinView::from(id).await.unwrap();
-        let _obstruction = obstruct(id, gremlins_state::StoredObject::Labels).await;
-
-        assert!(view.is_finished().await.is_err());
-        assert!(GremlinView::from(id).await.is_err());
-        assert!(GremlinView::from(healthy_id).await.is_ok());
-        let runs = list_runs(None).await.unwrap();
-        assert_eq!(runs.len(), 2);
-        assert!(runs.iter().any(|run| matches!(run, RunListing::Readable(status) if status.id == healthy_id && status.status == "running")));
-        assert!(runs.iter().any(
-            |run| matches!(run, RunListing::Unreadable { id: unreadable, .. } if unreadable == id)
-        ));
     }
 
     #[tokio::test]
@@ -2656,12 +2640,10 @@ mod tests {
         let (fx, parent) = git_fixture!(false);
 
         let store = parent.state.as_ref();
-        store
-            .update_labels(&[finished_label(), closed_label()], &[])
-            .await
-            .unwrap();
         let checkpoint = store.read_checkpoint().await.unwrap();
         let mut candidate = checkpoint.decode_object().unwrap();
+        candidate.insert("finished".into(), true.into());
+        candidate.insert("closed".into(), true.into());
         candidate.remove("definition_args");
         candidate.insert("metadata".into(), Value::Null);
         candidate.insert(
@@ -2690,10 +2672,10 @@ mod tests {
             .fork_with_context("gr-child", "", "", "", None, child_provider)
             .await
             .unwrap();
-        assert_eq!(
-            child.state.labels().await.unwrap(),
-            vec![gremlins_state::Label::new("p-test").unwrap()]
-        );
+        let checkpoint = strict_checkpoint(child.state.as_ref()).await.unwrap();
+        assert_eq!(checkpoint["project"], "test");
+        assert!(!checkpoint.contains_key("finished"));
+        assert!(!checkpoint.contains_key("closed"));
         assert_ne!(child.scratchpad.path(), parent.scratchpad.path());
         assert!(child
             .state
@@ -2749,6 +2731,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fork_retry_preserves_child_closure() {
+        let (fx, parent) = git_fixture!(false);
+        let child = fork_child(&parent, "gr-child", load_definition(&fx)).await;
+        child.clean(false).await;
+
+        let replacement = fork_child(&parent, "gr-child", load_definition(&fx)).await;
+        let checkpoint = strict_checkpoint(replacement.state.as_ref()).await.unwrap();
+        assert_eq!(checkpoint["closed"], true);
+        assert!(!checkpoint.contains_key("finished"));
+        assert_eq!(
+            replacement.state.read_checkpoint_summary().await.unwrap()["closed"],
+            true
+        );
+    }
+
+    #[tokio::test]
     async fn fork_keeps_parent_id_unless_one_is_given() {
         let (fx, parent) = git_fixture!(false);
 
@@ -2794,7 +2792,6 @@ mod tests {
                     &format!("{id}-0001"),
                     initial.as_object().unwrap(),
                     &checkpoint_summary(initial.as_object().unwrap()),
-                    &[],
                 )
                 .await
                 .unwrap();
@@ -2839,9 +2836,9 @@ mod tests {
 
         assert!(!fx.workdir.exists(), "workspace should be gone");
         assert!(state_exists(fx.state.as_ref()).await, "state should remain");
-        assert!(
-            fx.state.labels().await.unwrap().contains(&closed_label()),
-            "closed label should be present"
+        assert_eq!(
+            strict_checkpoint(fx.state.as_ref()).await.unwrap()["closed"],
+            true
         );
         assert!(!list_runs(None)
             .await

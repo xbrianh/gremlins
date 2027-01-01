@@ -17,7 +17,6 @@ pub(in crate::executor) async fn persistent_fixture(
             &super::discovery::first_key(id),
             initial,
             &crate::executor::gremlin::checkpoint_summary(initial),
-            &[],
         )
         .await
         .unwrap()

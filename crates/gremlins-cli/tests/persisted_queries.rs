@@ -33,7 +33,9 @@ fn cli(root: &Path, args: &[&str]) -> Output {
 fn success(output: Output) -> String {
     assert!(
         output.status.success(),
-        "{}",
+        "status: {}\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
     String::from_utf8(output.stdout).unwrap()
@@ -318,9 +320,20 @@ async fn remove_project_and_verify(root: &Path) {
         .unwrap()
         .expect("isolated removal supervisor");
     let listener = socket::bind_socket(&state_root).unwrap();
+    let mut connection = socket::connect_socket(&state_root).await.unwrap();
     let daemon = tokio::spawn(supervisor::run_supervisor(listener, state_root));
+    // Keep this fixture's daemon alive between the separate removal requests.
+    socket::write_json_line(&mut connection, &json!({"op": "version"}))
+        .await
+        .unwrap();
+    let mut connection = tokio::io::BufReader::new(connection);
+    socket::read_json_line(&mut connection)
+        .await
+        .unwrap()
+        .expect("supervisor ready");
     success(cli(root, &["rm", "--all"]));
     let listing = success(cli(root, &["ls", "--all"]));
+    drop(connection);
     daemon.abort();
     let _ = daemon.await;
     let ids: Vec<_> = listing

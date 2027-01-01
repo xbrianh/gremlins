@@ -12,12 +12,9 @@ use gremlins_state::contracts::{StateError, StateStore};
 
 mod process;
 
-async fn persisted_status(
-    tree: &Map<String, Value>,
-    finished_marker_absent: bool,
-) -> Result<String, StateError> {
+async fn persisted_status(tree: &Map<String, Value>) -> Result<String, StateError> {
     let status = str_field(tree, "status");
-    if status != "running" || !finished_marker_absent {
+    if status != "running" || tree.get("finished").and_then(Value::as_bool) == Some(true) {
         return Ok(status);
     }
     let Some(pid) = tree.get("pid").and_then(Value::as_u64) else {
@@ -30,13 +27,6 @@ async fn persisted_status(
     Ok(if gone { "orphan".into() } else { status })
 }
 
-/// Classify recorded status using only confirmed absence on the selected backing.
-/// Marker presence suppresses PID checks; lookup failures are returned.
-async fn classify(tree: &Map<String, Value>, store: &dyn StateStore) -> Result<String, StateError> {
-    let absent = str_field(tree, "status") == "running" && !super::is_finished(store).await?;
-    persisted_status(tree, absent).await
-}
-
 /// A recorded stage invocation in a running gremlin.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActiveInvocation {
@@ -47,12 +37,8 @@ pub struct ActiveInvocation {
 
 pub(super) async fn active_invocations(
     tree: &Map<String, Value>,
-    store: &dyn StateStore,
 ) -> Result<Vec<ActiveInvocation>, StateError> {
-    // Reuse status semantics, including the marker's suppression of orphan detection.
-    // Terminal writes atomically set status and remove active_invocations before
-    // writing the marker, so a separate marker filter is unnecessary.
-    if classify(tree, store).await? != "running" {
+    if persisted_status(tree).await? != "running" {
         return Ok(Vec::new());
     }
     let Some(entries) = tree.get(ACTIVE_INVOCATIONS).and_then(Value::as_object) else {
@@ -157,7 +143,7 @@ impl GremlinStatus {
             store
                 .blob_uri_display(crate::executor::run_log::RUN_LOG)
                 .into(),
-            classify(tree, store).await?,
+            persisted_status(tree).await?,
             super::stage_errors::current(store).await?,
         ))
     }
@@ -339,29 +325,36 @@ type ListedAttempt =
 
 async fn listed_attempts(project: Option<&str>) -> Result<Vec<ListedAttempt>, StateError> {
     let namespace = super::namespace();
-    let latest = super::discovery::latest_listing_attempts(&namespace, project).await?;
+    let latest = super::discovery::latest_listing_attempts(&namespace).await?;
     Ok(
-        futures::future::join_all(latest.into_iter().map(|(id, (key, labels))| {
+        futures::future::join_all(latest.into_iter().map(|(id, key)| {
             let namespace = &namespace;
             async move {
                 let result = async {
-                    let labels = labels?;
                     let store = namespace.open(&key).await?;
                     let summary = store.read_checkpoint_summary().await?;
-                    let status =
-                        decode_listing(&id, &summary, !labels.contains(&super::finished_label()))
-                            .await?;
-                    Ok::<_, StateError>((status, store))
+                    if summary.get("closed").and_then(Value::as_bool) == Some(true)
+                        || project.is_some_and(|project| {
+                            summary.get("project").and_then(Value::as_str) != Some(project)
+                        })
+                    {
+                        return Ok(None);
+                    }
+                    let status = decode_listing(&id, &summary).await?;
+                    Ok::<_, StateError>(Some((status, store)))
                 }
                 .await;
-                result.map_err(|error| (id, error.to_string()))
+                result.map_err(|error| (id, error.to_string())).transpose()
             }
         }))
-        .await,
+        .await
+        .into_iter()
+        .flatten()
+        .collect(),
     )
 }
 
-/// List open runs from labels and summaries, optionally scoped to a project.
+/// List open runs from summaries, optionally scoped to a project.
 /// Only enumeration failures fail the listing; per-key errors sort last by ID.
 pub async fn list_runs(project: Option<&str>) -> Result<Vec<RunListing>, StateError> {
     let mut runs: Vec<_> = listed_attempts(project)
@@ -407,7 +400,6 @@ pub async fn list_fleet_statuses() -> Result<Vec<FleetStatus>, StateError> {
 async fn decode_listing(
     id: &str,
     summary: &Map<String, Value>,
-    finished_marker_absent: bool,
 ) -> Result<RunListingStatus, StateError> {
     super::check_gremlin_id(id)?;
     if summary.get("id").and_then(Value::as_str) != Some(id) {
@@ -417,7 +409,7 @@ async fn decode_listing(
     }
     Ok(RunListingStatus {
         id: id.to_owned(),
-        status: persisted_status(summary, finished_marker_absent).await?,
+        status: persisted_status(summary).await?,
         root_stage: str_field(summary, "root_stage"),
         started_at: str_field(summary, "started_at"),
         ended_at: display_recorded(summary.get("ended_at").unwrap_or(&Value::Null)),
