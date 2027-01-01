@@ -12,6 +12,7 @@ async fn contract(store: &dyn StateStore) {
             .replace_checkpoint_with_replacements(
                 original.version().clone(),
                 br#"{"opaque": [null, 3]}"#.to_vec(),
+                &serde_json::Map::new(),
                 vec![
                     item("companion-rows", b"rows\0\xff"),
                     item("companion-checkpoint", b"checkpoint\xff")
@@ -41,6 +42,7 @@ async fn contract(store: &dyn StateStore) {
                 .replace_checkpoint_with_replacements(
                     original.version().clone(),
                     b"{}".to_vec(),
+                    &serde_json::Map::new(),
                     replacements,
                 )
                 .await
@@ -64,6 +66,7 @@ async fn contract(store: &dyn StateStore) {
         .replace_checkpoint_with_replacements(
             current.version().clone(),
             b"{}".to_vec(),
+            &serde_json::Map::new(),
             vec![
                 item("companion-checkpoint", b"first"),
                 item("companion-checkpoint", b"second")
@@ -84,6 +87,7 @@ async fn contract(store: &dyn StateStore) {
             .replace_checkpoint_with_replacements(
                 current.version().clone(),
                 b"{}".to_vec(),
+                &serde_json::Map::new(),
                 vec![item("companion-rows", b"")],
             )
             .await
@@ -101,6 +105,7 @@ async fn contract(store: &dyn StateStore) {
             .replace_checkpoint_with_replacements(
                 current.version().clone(),
                 br#"{"only":"checkpoint"}"#.to_vec(),
+                &serde_json::Map::new(),
                 Vec::new(),
             )
             .await
@@ -117,7 +122,11 @@ async fn contract(store: &dyn StateStore) {
     let spaced = b" { \"only\" : \"checkpoint\" } \n";
     assert_eq!(
         store
-            .replace_checkpoint(before.version().clone(), spaced.to_vec())
+            .replace_checkpoint(
+                before.version().clone(),
+                spaced.to_vec(),
+                &serde_json::Map::new()
+            )
             .await
             .unwrap(),
         CheckpointWrite::Applied
@@ -135,6 +144,7 @@ async fn contract(store: &dyn StateStore) {
             .replace_checkpoint_with_replacements(
                 before.version().clone(),
                 b"{}".to_vec(),
+                &serde_json::Map::new(),
                 vec![item("companion-checkpoint", b"whitespace loser")],
             )
             .await
@@ -174,6 +184,7 @@ async fn missing_checkpoint_is_not_an_empty_object() {
             .replace_checkpoint_with_replacements(
                 empty.version().clone(),
                 b"{}".to_vec(),
+                &serde_json::Map::new(),
                 vec![item("companion-checkpoint", b"bad")],
             )
             .await

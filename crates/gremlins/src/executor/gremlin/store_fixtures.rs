@@ -101,11 +101,21 @@ impl super::Gremlin {
     }
 
     pub(crate) fn finish_cli_fixture(seed: cli_fixture::Seeded<'_>) {
-        seed.finish("finished");
+        seed.with_label("finished");
     }
 
     pub(crate) fn close_cli_fixture(seed: cli_fixture::Seeded<'_>) {
-        seed.close("closed");
+        seed.with_label("closed");
+    }
+
+    pub(crate) fn project_cli_fixture<'a>(
+        seed: cli_fixture::Seeded<'a>,
+        project_dir: &std::path::Path,
+    ) -> cli_fixture::Seeded<'a> {
+        let project = crate::config::read_project_identifier(project_dir)
+            .expect("read fixture project identifier");
+        let label = super::project_label(&project).expect("valid fixture project label");
+        seed.with_label(label.as_str())
     }
 
     pub(crate) fn install_cli_fixture_definition(seed: cli_fixture::Seeded<'_>, bytes: &[u8]) {

@@ -897,7 +897,11 @@ mod tests {
         assert!(!workdir.as_os_str().is_empty());
         assert_eq!(workdir.exists(), retained);
         assert_eq!(
-            list_runs().await.unwrap().iter().any(|run| run.id() == id),
+            list_runs(None)
+                .await
+                .unwrap()
+                .iter()
+                .any(|run| run.id() == id),
             retained
         );
     }

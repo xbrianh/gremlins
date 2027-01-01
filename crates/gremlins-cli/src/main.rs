@@ -16,8 +16,8 @@ use gremlins::core::discovery;
 use gremlins::core::proc::run_shell_async;
 use gremlins::definition::{ExecutorStage, GremlinDefinition, StaticDefinition};
 use gremlins::executor::gremlin::{
-    list_runs, system_env, validate_gremlin_id, GremlinStatus, GremlinView, LandPreparation,
-    RunListing,
+    list_runs, system_env, validate_gremlin_id, GremlinView, LandPreparation, RunListing,
+    RunListingStatus,
 };
 use gremlins::executor::socket::{self, GremlinsDaemonLock};
 use gremlins::executor::supervisor;
@@ -102,14 +102,14 @@ enum Cmds {
         #[arg(long, help = model_help())]
         model: Option<String>,
     },
-    /// List gremlins from the state root as a plain-column table.
+    /// List the current project's gremlins as a plain-column table.
     #[command(
         after_help = "Listing metrics (run totals):\n  ◷  Duration: whole-run wall time, including pauses\n  ↑  Uncached input: total prompt tokens minus cached input tokens\n  ↓  Tokens down: completion tokens\n  ∴  Reasoning: reasoning tokens\n  %  Cached input: cached input tokens / prompt tokens, rounded to a whole percent\n  Σ↑ Total tokens up: all prompt input, including cached tokens\n  ↻  Turns: total turns"
     )]
     Ls {
-        /// Only list gremlins whose `project_root` is the current directory.
+        /// List gremlins from every project.
         #[arg(long)]
-        here: bool,
+        all: bool,
     },
     /// Print the full runtime state of one gremlin as pretty-printed JSON.
     Info {
@@ -223,7 +223,7 @@ enum Cmds {
         /// Gremlin id to remove.
         #[arg(required_unless_present = "all")]
         id: Option<String>,
-        /// Remove every gremlin in a terminal state (done/stopped/orphaned).
+        /// Remove the current project's terminal gremlins (done/stopped/orphaned).
         #[arg(long, conflicts_with = "id")]
         all: bool,
         /// Best-effort delete confirmed state attempts; retain ambiguous or unsafe entries.
@@ -391,7 +391,7 @@ async fn run_cli(cli: Cli, scope: Option<std::ffi::OsString>) {
             args,
             model,
         }) => validate(&definition, args, model).await,
-        Some(Cmds::Ls { here }) => ls(here).await,
+        Some(Cmds::Ls { all }) => ls(all).await,
         Some(Cmds::Info { id }) => info(&id).await,
         Some(Cmds::Stop { id }) => stop(&id).await,
         Some(Cmds::Resume { id, stage }) => resume(&id, stage.as_deref()).await,
@@ -596,35 +596,17 @@ async fn serve_daemon(lock_fd: i32) -> Result<(), String> {
 
 use presentation::LIST_COLUMNS;
 
-async fn ls(here: bool) -> Result<(), String> {
+async fn ls(all: bool) -> Result<(), String> {
     config::init_global().map_err(|e| e.to_string())?;
-
-    let cwd = std::env::current_dir()
-        .map(|path| path.canonicalize().unwrap_or(path))
-        .unwrap_or_else(|_| PathBuf::from("."));
-
+    let project = if all {
+        None
+    } else {
+        Some(config::read_project_identifier(&config::project_root()).map_err(|e| e.to_string())?)
+    };
     let now = chrono::Utc::now();
-    let mut listings = Vec::new();
-
-    for listing in list_runs().await.map_err(|error| error.to_string())? {
-        if let (true, RunListing::Readable(status)) = (here, &listing) {
-            let project = status.view.project_root.to_string_lossy();
-            let project = project.as_ref();
-            if project.is_empty() {
-                continue;
-            }
-            let Ok(project_path) = PathBuf::from(project).canonicalize() else {
-                continue;
-            };
-            if project_path != cwd {
-                continue;
-            }
-        }
-
-        listings.push(listing);
-    }
-
-    let mut rows: Vec<_> = listings
+    let mut rows: Vec<_> = list_runs(project.as_deref())
+        .await
+        .map_err(|error| error.to_string())?
         .into_iter()
         .map(|listing| ls_row(listing, now))
         .collect();
@@ -642,21 +624,12 @@ fn ls_row(
             return presentation::listing_error_row(&id, &error)
         }
     };
-    let mut view = status.view;
-    view.stage = status.root_stage;
-    let project = view.project_root.to_string_lossy();
+    let project = status.project_root.to_string_lossy();
     let project_display = Path::new(project.as_ref())
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or(project.as_ref());
-    let usage = presentation::Usage::from(view.usage);
-    presentation::listing_row(
-        &view,
-        project_display.to_owned(),
-        status.launch_cmd,
-        &usage,
-        now,
-    )
+    presentation::listing_summary_row(&status, project_display.to_owned(), now)
 }
 
 /// The fallback arm for `gremlins <id>`: an unknown subcommand is exactly the
@@ -1290,11 +1263,15 @@ async fn rm_one(id: &str, purge: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// Remove every gremlin in a terminal state (done/stopped/orphaned).
+/// Remove the current project's terminal gremlins (done/stopped/orphaned).
 async fn rm_all(purge: bool) -> Result<(), String> {
     config::init_global().map_err(|e| e.to_string())?;
 
-    let entries = list_runs().await.map_err(|error| error.to_string())?;
+    let project =
+        config::read_project_identifier(&config::project_root()).map_err(|e| e.to_string())?;
+    let entries = list_runs(Some(&project))
+        .await
+        .map_err(|error| error.to_string())?;
     if entries.is_empty() {
         return Ok(());
     }
@@ -1313,7 +1290,7 @@ async fn rm_all(purge: bool) -> Result<(), String> {
                 continue;
             }
         };
-        let (outcome, next_reachable) = rm_all_entry(&status.view, executor_reachable, purge).await;
+        let (outcome, next_reachable) = rm_all_entry(status, executor_reachable, purge).await;
         executor_reachable = next_reachable;
         match outcome {
             RmAllEntry::Removed => removed += 1,
@@ -1345,7 +1322,7 @@ enum RmAllEntry {
 /// remove it. Returns the outcome and the (possibly updated) executor
 /// reachability flag so the caller can thread it across iterations.
 async fn rm_all_entry(
-    view: &GremlinStatus,
+    view: &RunListingStatus,
     mut executor_reachable: Option<bool>,
     purge: bool,
 ) -> (RmAllEntry, Option<bool>) {
@@ -2458,7 +2435,7 @@ mod tests {
         let pid = child.id();
         child.wait().unwrap();
         gremlins::store_test_support::seed_cli_crashed(&sandbox.root, pid);
-        let listing = list_runs()
+        let listing = list_runs(None)
             .await
             .unwrap()
             .into_iter()
@@ -2467,7 +2444,7 @@ mod tests {
         let RunListing::Readable(status) = listing else {
             panic!("expected readable listing");
         };
-        let view = status.view;
+        let view = status;
         assert_eq!(view.status, "orphan");
 
         {
@@ -2475,9 +2452,11 @@ mod tests {
             let listener = socket::bind_socket(&state_root).unwrap();
             let daemon = tokio::spawn(supervisor::run_supervisor(listener, state_root));
             let (outcome, _) = rm_all_entry(&view, None, true).await;
-            daemon.abort();
             assert!(matches!(outcome, RmAllEntry::Removed));
             assert!(GremlinView::from(&view.id).await.is_err());
+
+            daemon.abort();
+            let _ = daemon.await;
         }
     }
 
@@ -2496,7 +2475,7 @@ mod tests {
     async fn ls_shows_root_stage_with_compact_usage() {
         let _sandbox = LandSandbox::new();
         gremlins::store_test_support::persist_compact_usage_listing().await;
-        let listing = list_runs()
+        let listing = list_runs(None)
             .await
             .unwrap()
             .into_iter()

@@ -21,7 +21,11 @@ impl Gremlin {
         let bytes = serde_json::to_vec(&candidate).expect("serialize fixture checkpoint");
         assert_eq!(
             store
-                .replace_checkpoint(snapshot.version().clone(), bytes.to_vec())
+                .replace_checkpoint(
+                    snapshot.version().clone(),
+                    bytes.to_vec(),
+                    &crate::executor::gremlin::checkpoint_summary(&candidate)
+                )
                 .await
                 .expect("replace fixture checkpoint"),
             CheckpointWrite::Applied,
@@ -44,7 +48,11 @@ impl Gremlin {
         let bytes = serde_json::to_vec(&candidate).expect("serialize fixture checkpoint");
         assert_eq!(
             store
-                .replace_checkpoint(snapshot.version().clone(), bytes.to_vec())
+                .replace_checkpoint(
+                    snapshot.version().clone(),
+                    bytes.to_vec(),
+                    &crate::executor::gremlin::checkpoint_summary(&candidate)
+                )
                 .await
                 .expect("replace fixture checkpoint"),
             CheckpointWrite::Applied,

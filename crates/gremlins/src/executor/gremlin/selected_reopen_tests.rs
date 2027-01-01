@@ -50,7 +50,11 @@ fn failed_self_copy_preserves_source_through_state_store() {
             let bytes = serde_json::to_vec(&candidate).expect("encode terminal checkpoint");
             assert_eq!(
                 store
-                    .replace_checkpoint(snapshot.version().clone(), bytes.to_vec())
+                    .replace_checkpoint(
+                        snapshot.version().clone(),
+                        bytes.to_vec(),
+                        &crate::executor::gremlin::checkpoint_summary(&candidate)
+                    )
                     .await
                     .expect("seed terminal checkpoint"),
                 CheckpointWrite::Applied
@@ -112,7 +116,12 @@ fn successor_success_cases() {
             );
             initial.insert("status".into(), Value::String("stopped".into()));
             let store = crate::executor::gremlin::namespace()
-                .create(&format!("{id}-0001"), &initial, &[])
+                .create(
+                    &format!("{id}-0001"),
+                    &initial,
+                    &crate::executor::gremlin::checkpoint_summary(&initial),
+                    &[],
+                )
                 .await
                 .unwrap();
 
@@ -127,7 +136,11 @@ fn successor_success_cases() {
             let bytes = serde_json::to_vec(&candidate).expect("encode fork checkpoint");
             assert_eq!(
                 store
-                    .replace_checkpoint(snapshot.version().clone(), bytes.to_vec())
+                    .replace_checkpoint(
+                        snapshot.version().clone(),
+                        bytes.to_vec(),
+                        &crate::executor::gremlin::checkpoint_summary(&candidate)
+                    )
                     .await
                     .expect("seed fork checkpoint"),
                 CheckpointWrite::Applied

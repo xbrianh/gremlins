@@ -31,7 +31,7 @@ pub(crate) struct CheckpointReplacement {
 
 impl CheckpointReplacement {
     pub(crate) fn write(self, bytes: &[u8]) {
-        self.attempt.write_checkpoint(bytes);
+        super::write_fixture_checkpoint(&self.attempt, bytes);
     }
 }
 
@@ -55,7 +55,7 @@ pub(crate) fn read_listing_checkpoint(id: &str) -> (Vec<u8>, CheckpointReplaceme
 pub(crate) fn seed_active_invocation(id: &str, checkpoint: &[u8]) {
     let attempt = first_entry(id);
     attempt.ensure();
-    attempt.write_checkpoint(checkpoint);
+    super::write_fixture_checkpoint(&attempt, checkpoint);
 }
 
 /// Exclusively create a fixed attempt, writing its locked checkpoint last.
@@ -77,7 +77,7 @@ pub(crate) fn install_fresh(
     if let Some(bytes) = log {
         attempt.write_blob(log_name, bytes);
     }
-    attempt.write_checkpoint_map(checkpoint);
+    super::write_fixture_checkpoint_map(&attempt, checkpoint);
 }
 
 /// Overwrite the saved Watch tree's definition snapshot.

@@ -17,6 +17,7 @@ async fn install_history_bytes(
         .replace_checkpoint_with_append(
             current.version().clone(),
             checkpoint.to_vec(),
+            &super::checkpoint_summary(&serde_json::from_slice(checkpoint).unwrap()),
             append.clone(),
         )
         .await
@@ -33,7 +34,8 @@ async fn initialize_readable_history(store: &dyn StateStore) -> Map<String, Valu
         store
             .replace_checkpoint(
                 predecessor.version().clone(),
-                serde_json::to_vec(&unreadable).unwrap()
+                serde_json::to_vec(&unreadable).unwrap(),
+                &crate::executor::gremlin::checkpoint_summary(&unreadable)
             )
             .await
             .unwrap(),
@@ -62,7 +64,8 @@ async fn initialize_readable_history(store: &dyn StateStore) -> Map<String, Valu
         store
             .replace_checkpoint(
                 before.version().clone(),
-                serde_json::to_vec(&expected).unwrap()
+                serde_json::to_vec(&expected).unwrap(),
+                &crate::executor::gremlin::checkpoint_summary(&expected)
             )
             .await
             .unwrap(),
@@ -184,6 +187,7 @@ fn committed_history_publication_rejects_stale_observations() {
                 .create(
                     &format!("{id}-0001"),
                     filesystem_initial.as_object().unwrap(),
+                    &super::checkpoint_summary(filesystem_initial.as_object().unwrap()),
                     &[],
                 )
                 .await

@@ -80,6 +80,7 @@ pub(in crate::executor) async fn publish_outputs(
             .replace_checkpoint_with_append(
                 snapshot.version().clone(),
                 serde_json::to_vec(&state)?,
+                &crate::executor::gremlin::checkpoint_summary(&state),
                 append,
             )
             .await?
@@ -639,6 +640,7 @@ pub(in crate::executor) async fn commit_entry(
             .replace_checkpoint_with_append(
                 snapshot.version().clone(),
                 serde_json::to_vec(&state)?,
+                &crate::executor::gremlin::checkpoint_summary(&state),
                 append
             )
             .await?,
@@ -660,6 +662,7 @@ pub(in crate::executor) async fn commit_completion(
             .replace_checkpoint_with_append(
                 snapshot.version().clone(),
                 serde_json::to_vec(&state)?,
+                &crate::executor::gremlin::checkpoint_summary(&state),
                 append
             )
             .await?,
@@ -702,7 +705,8 @@ mod tests {
             store
                 .replace_checkpoint(
                     snapshot.version().clone(),
-                    serde_json::to_vec(&tree).unwrap()
+                    serde_json::to_vec(&tree).unwrap(),
+                    &crate::executor::gremlin::checkpoint_summary(&tree)
                 )
                 .await
                 .unwrap(),

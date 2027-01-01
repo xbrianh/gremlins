@@ -32,15 +32,11 @@ impl QueryDiskEvidence {
 
     pub(in crate::executor) fn second_sibling(&self, checkpoint: &[u8]) -> Self {
         self.second.ensure();
-        self.second.write_checkpoint(checkpoint);
+        super::write_fixture_checkpoint(&self.second, checkpoint);
         Self {
             attempt: self.second.clone(),
             second: self.second.clone(),
         }
-    }
-
-    pub(in crate::executor) fn write_closed(&self, name: &str) {
-        self.attempt.add_label(name);
     }
 }
 
@@ -58,7 +54,7 @@ pub(in crate::executor) fn invalid_state_fixture(case: InvalidStateCase) -> impl
         InvalidStateCase::Array => b"[]",
         InvalidStateCase::EmptyObject => b"{}",
     };
-    attempt.write_checkpoint(bytes);
+    super::write_fixture_checkpoint(&attempt, bytes);
     struct Cleanup(RawAttempt);
     impl Drop for Cleanup {
         fn drop(&mut self) {

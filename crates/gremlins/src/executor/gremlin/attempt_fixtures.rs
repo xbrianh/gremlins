@@ -124,7 +124,11 @@ impl Attempt {
         let bytes = serde_json::to_vec(record).expect("encode attempt checkpoint");
         assert_eq!(
             self.store
-                .replace_checkpoint(snapshot.version().clone(), bytes.to_vec())
+                .replace_checkpoint(
+                    snapshot.version().clone(),
+                    bytes.to_vec(),
+                    &crate::executor::gremlin::checkpoint_summary(record)
+                )
                 .await
                 .expect("replace attempt checkpoint"),
             CheckpointWrite::Applied

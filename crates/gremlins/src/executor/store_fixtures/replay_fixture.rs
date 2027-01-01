@@ -62,7 +62,7 @@ impl ReplayCleanup {
 pub(crate) fn seed(id: &str, log_name: &str, finished_name: &str, checkpoint: &[u8]) -> ReplayLog {
     let log = capture(id, log_name, finished_name);
     log.attempt.ensure();
-    log.attempt.write_checkpoint(checkpoint);
+    super::write_fixture_checkpoint(&log.attempt, checkpoint);
     log
 }
 
@@ -133,7 +133,7 @@ pub(crate) struct ReplayReservation {
 
 impl ReplayReservation {
     pub(crate) fn seed(self, checkpoint: &[u8]) -> ReplayCleanup {
-        self.attempt.write_checkpoint(checkpoint);
+        super::write_fixture_checkpoint(&self.attempt, checkpoint);
         ReplayCleanup {
             attempt: self.attempt,
             reservation: Some(self.owner),

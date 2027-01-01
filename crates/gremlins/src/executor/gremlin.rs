@@ -48,6 +48,35 @@ use binding_edits::publish_file;
 use binding_edits::{prepare_binding_namespace, publish_file};
 mod bootstrap_outputs;
 mod checkpoint_edit;
+
+/// The listing projection written alongside every checkpoint.
+pub(crate) fn checkpoint_summary(tree: &Map<String, Value>) -> Map<String, Value> {
+    let mut summary: Map<String, Value> = [
+        "id",
+        "status",
+        "started_at",
+        "ended_at",
+        "project_root",
+        "pid",
+        "pid_recorded_at",
+        "token_usage",
+    ]
+    .into_iter()
+    .filter_map(|key| tree.get(key).map(|value| (key.into(), value.clone())))
+    .collect();
+    if let Some(stage) = projection::root_stage(tree) {
+        summary.insert("root_stage".into(), stage.into());
+    }
+    if let Some(command) = tree
+        .get("metadata")
+        .and_then(|value| value.get("cli"))
+        .and_then(|value| value.get("launch_cmd"))
+    {
+        summary.insert("launch_cmd".into(), command.clone());
+    }
+    summary
+}
+
 mod definition;
 mod definition_loading;
 pub(in crate::executor) use definition::TurnCheckpoint;
@@ -206,6 +235,14 @@ fn finished_label() -> gremlins_state::Label {
 
 fn closed_label() -> gremlins_state::Label {
     gremlins_state::Label::new("closed").expect("valid closed label")
+}
+
+fn project_label_name(project: &str) -> String {
+    format!("p-{project}")
+}
+
+fn project_label(project: &str) -> Result<gremlins_state::Label, StateError> {
+    gremlins_state::Label::new(project_label_name(project))
 }
 
 async fn project_labels(store: &dyn StateStore) -> Result<Vec<gremlins_state::Label>, StateError> {
@@ -536,7 +573,11 @@ impl Gremlin {
         let bytes = serde_json::to_vec(&candidate).expect("encode fixture checkpoint");
         assert_eq!(
             store
-                .replace_checkpoint(checkpoint.version().clone(), bytes.to_vec())
+                .replace_checkpoint(
+                    checkpoint.version().clone(),
+                    bytes.to_vec(),
+                    &crate::executor::gremlin::checkpoint_summary(&candidate)
+                )
                 .await
                 .expect("replace fixture checkpoint"),
             CheckpointWrite::Applied
@@ -1401,6 +1442,7 @@ impl Gremlin {
             self.id.as_str(),
             self.state.clone(),
             log,
+            checkpoint_summary,
         );
         let _ = self.accounting.set(collector.clone());
         Ok(collector)
@@ -1983,9 +2025,9 @@ mod tests {
         assert!(view.is_finished().await.is_err());
         assert!(GremlinView::from(id).await.is_err());
         assert!(GremlinView::from(healthy_id).await.is_ok());
-        let runs = list_runs().await.unwrap();
+        let runs = list_runs(None).await.unwrap();
         assert_eq!(runs.len(), 2);
-        assert!(runs.iter().any(|run| matches!(run, RunListing::Readable(status) if status.view.id == healthy_id && status.view.status == "running")));
+        assert!(runs.iter().any(|run| matches!(run, RunListing::Readable(status) if status.id == healthy_id && status.status == "running")));
         assert!(runs.iter().any(
             |run| matches!(run, RunListing::Unreadable { id: unreadable, .. } if unreadable == id)
         ));
@@ -2630,7 +2672,8 @@ mod tests {
             store
                 .replace_checkpoint(
                     checkpoint.version().clone(),
-                    serde_json::to_vec(&candidate).unwrap()
+                    serde_json::to_vec(&candidate).unwrap(),
+                    &crate::executor::gremlin::checkpoint_summary(&candidate)
                 )
                 .await
                 .unwrap(),
@@ -2747,7 +2790,12 @@ mod tests {
             let sandbox = Sandbox::new();
             let initial = serde_json::json!({"id": id});
             let state = namespace()
-                .create(&format!("{id}-0001"), initial.as_object().unwrap(), &[])
+                .create(
+                    &format!("{id}-0001"),
+                    initial.as_object().unwrap(),
+                    &checkpoint_summary(initial.as_object().unwrap()),
+                    &[],
+                )
                 .await
                 .unwrap();
             let workdir = sandbox.path().join(workspace.unwrap_or("unused"));
@@ -2795,11 +2843,11 @@ mod tests {
             fx.state.labels().await.unwrap().contains(&closed_label()),
             "closed label should be present"
         );
-        assert!(!discovery::catalogue()
+        assert!(!list_runs(None)
             .await
             .unwrap()
             .iter()
-            .any(|entry| entry.id == "gr-clean-keep"));
+            .any(|entry| entry.id() == "gr-clean-keep"));
     }
 
     #[tokio::test]

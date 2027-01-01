@@ -427,7 +427,7 @@ macro_rules! settings_schemas {
         #[derive(Debug, Clone, Default, Deserialize)]
         #[serde(deny_unknown_fields)]
         struct ProjectConfigFile {
-            #[serde(default, deserialize_with = "project_identifier")]
+            #[serde(default, deserialize_with = "deserialize_project_identifier")]
             project: Option<String>,
             $( $(#[$project_attr])* $project: $project_type, )*
         }
@@ -497,7 +497,7 @@ settings_schemas! {
     }
 }
 
-fn project_identifier<'de, D: serde::Deserializer<'de>>(
+fn deserialize_project_identifier<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<String>, D::Error> {
     let project = String::deserialize(deserializer)?;
@@ -1699,6 +1699,23 @@ pub(crate) fn overlay_dirname() -> &'static str {
     OVERLAY_DIRNAME
 }
 
+/// Read the project's configured identifier, or derive its default without writing settings.
+pub fn read_project_identifier(project_root: &Path) -> Result<String, ConfigError> {
+    let path = project_overlay_dir(project_root).join("settings.yaml");
+    let read = || -> Result<String, ConfigError> {
+        let content = match std::fs::read_to_string(&path) {
+            Ok(content) => content,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(error) => return Err(error.into()),
+        };
+        let settings: ProjectConfigFile = serde_yaml::from_str(&content)?;
+        Ok(settings
+            .project
+            .unwrap_or_else(|| default_project_identifier(project_root)))
+    };
+    read().map_err(|error| error.at_path(&path))
+}
+
 /// Resolve the project's identifier, recording its default only when absent.
 /// Call this at launch; ordinary settings reads never modify the project.
 pub(crate) fn resolve_project_identifier(project_root: &Path) -> Result<String, ConfigError> {
@@ -1722,10 +1739,10 @@ fn resolve_project_identifier_at(project_root: &Path, path: &Path) -> Result<Str
         Err(error) => return Err(error.into()),
     };
     let settings: ProjectConfigFile = serde_yaml::from_str(&content)?;
-    if let Some(project) = settings.project {
+    let project = read_project_identifier(project_root)?;
+    if settings.project.is_some() {
         return Ok(project);
     }
-    let project = default_project_identifier(project_root);
     let updated = insert_project_identifier(&content, &project)?;
     let target = match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() => std::fs::canonicalize(path)?,
@@ -1899,6 +1916,14 @@ mod tests {
             if let Some(initial) = initial {
                 fs::create_dir_all(path.parent().unwrap()).unwrap();
                 fs::write(&path, initial).unwrap();
+            }
+            let before = fs::read_to_string(&path).ok();
+            let read_only = read_project_identifier(&root);
+            assert_eq!(fs::read_to_string(&path).ok(), before);
+            if let Some(expected) = expected {
+                assert_eq!(read_only.unwrap(), expected);
+            } else {
+                assert!(read_only.is_err());
             }
             let result = resolve_project_identifier(&root);
             let Some(expected) = expected else {

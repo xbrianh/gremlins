@@ -11,7 +11,11 @@ impl Gremlin {
     ) -> Result<(), RunError> {
         self.ensure_run_log();
         self.clear_stale_active_invocations().await;
-        crate::executor::accounting::journal::recover(self.state.clone()).await?;
+        crate::executor::accounting::journal::recover(
+            self.state.clone(),
+            super::checkpoint_summary,
+        )
+        .await?;
         self.init_runtime(resume_from).await?;
         if resume_from.is_some() {
             let cursor = self

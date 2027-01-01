@@ -71,7 +71,12 @@ impl GremlinBuilder {
         let namespace = crate::executor::gremlin::namespace();
         let key = super::discovery::first_key(&self.id);
         let state = namespace
-            .create(&key, initial.as_object().unwrap(), &[])
+            .create(
+                &key,
+                initial.as_object().unwrap(),
+                &crate::executor::gremlin::checkpoint_summary(initial.as_object().unwrap()),
+                &[],
+            )
             .await
             .unwrap();
         let workdir = self.worktree.then(|| {
@@ -120,7 +125,14 @@ impl GremlinBuilder {
         );
         let empty = store.read_checkpoint().await.unwrap();
         store
-            .replace_checkpoint(empty.version().clone(), initial.as_bytes().to_vec())
+            .replace_checkpoint(
+                empty.version().clone(),
+                initial.as_bytes().to_vec(),
+                &crate::executor::gremlin::checkpoint_summary(
+                    &serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&initial)
+                        .unwrap(),
+                ),
+            )
             .await
             .unwrap();
         let (selected, location) = super::discovery::required_location(&self.id).await.unwrap();
@@ -248,7 +260,12 @@ pub(super) async fn log_reader(_sandbox: &Sandbox) -> Gremlin {
     let namespace = crate::executor::gremlin::namespace();
     let key = super::discovery::first_key("gr-log-reader");
     let state = namespace
-        .create(&key, initial.as_object().unwrap(), &[])
+        .create(
+            &key,
+            initial.as_object().unwrap(),
+            &crate::executor::gremlin::checkpoint_summary(initial.as_object().unwrap()),
+            &[],
+        )
         .await
         .unwrap();
     GremlinBuilder::new([]).stub().id("gr-log-reader").assemble(
@@ -272,6 +289,7 @@ pub(in crate::executor) async fn prepare_large_limits(sandbox: &Sandbox) -> Larg
         .replace_checkpoint(
             empty.version().clone(),
             serde_json::to_vec(&initial).unwrap(),
+            &crate::executor::gremlin::checkpoint_summary(initial.as_object().unwrap()),
         )
         .await
         .unwrap();
@@ -387,7 +405,14 @@ impl ResumeFixture {
         let current = self.store.read_checkpoint().await?;
         match self
             .store
-            .replace_checkpoint(current.version().clone(), bytes.to_vec())
+            .replace_checkpoint(
+                current.version().clone(),
+                bytes.to_vec(),
+                &crate::executor::gremlin::checkpoint_summary(
+                    &serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(bytes)
+                        .unwrap(),
+                ),
+            )
             .await?
         {
             CheckpointWrite::Applied => Ok(()),

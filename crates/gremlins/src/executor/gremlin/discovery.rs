@@ -1,4 +1,4 @@
-//! Logical request admission, persisted identity selection and catalogue policy.
+//! Logical request admission and persisted identity selection.
 //! Enumeration for an ID starts only after validation.
 
 use serde::de::{MapAccess, Visitor};
@@ -85,6 +85,34 @@ fn split_attempt(key: &str) -> Option<(&str, &str)> {
 
 fn attempt_base(key: &str) -> Option<&str> {
     split_attempt(key).map(|(base, _)| base)
+}
+
+type ListingAttempts = HashMap<String, (String, Result<Vec<gremlins_state::Label>, StateError>)>;
+
+pub(super) async fn latest_listing_attempts(
+    namespace: &gremlins_state::Namespace,
+    project: Option<&str>,
+) -> Result<ListingAttempts, StateError> {
+    let project_label = project.map(super::project_label_name);
+    let mut latest = ListingAttempts::new();
+    for (key, labels) in namespace.list("").await? {
+        let Some(id) = attempt_base(&key) else {
+            continue;
+        };
+        if let Ok(labels) = &labels {
+            if labels.contains(&super::closed_label())
+                || project_label
+                    .as_ref()
+                    .is_some_and(|project| !labels.iter().any(|label| label.as_str() == project))
+            {
+                continue;
+            }
+        }
+        if latest.get(id).is_none_or(|(previous, _)| key > *previous) {
+            latest.insert(id.to_owned(), (key, labels));
+        }
+    }
+    Ok(latest)
 }
 
 pub(super) async fn attempt_keys(
@@ -292,94 +320,6 @@ pub(super) async fn optional(id: &str) -> Result<Option<Store>, StateError> {
     select(&crate::executor::gremlin::namespace(), id)
         .await
         .map(|selected| selected.map(|(_, store)| store))
-}
-
-pub(super) struct CatalogueEntry {
-    pub(super) id: String,
-    pub(super) status: Result<CatalogueStatus, StateError>,
-}
-
-pub(super) struct CatalogueStatus {
-    pub(super) snapshot: Map<String, Value>,
-    pub(super) display_state_dir: String,
-    pub(super) display_artifact_dir: String,
-    pub(super) display_blob: String,
-    pub(super) finished_marker_absent: bool,
-    pub(super) bail_info: Option<Map<String, Value>>,
-}
-
-pub(super) async fn catalogue() -> Result<Vec<CatalogueEntry>, StateError> {
-    let namespace = crate::executor::gremlin::namespace();
-    let keys = namespace.list("").await?;
-    let mut latest = HashMap::new();
-    for (key, labels) in keys {
-        let checkpoint = match namespace.open(&key).await {
-            Ok(store) => {
-                let snapshot = store
-                    .read_checkpoint()
-                    .await
-                    .and_then(|snapshot| decode_object(snapshot.bytes()).map_err(StateError::from));
-                Ok((snapshot, store))
-            }
-            Err(error) => Err(error),
-        };
-        let id = match &checkpoint {
-            Ok((Ok(raw), _)) => raw.get("id"),
-            _ => None,
-        }
-        .and_then(Value::as_str)
-        .filter(|id| !id.is_empty())
-        .map(str::to_owned)
-        .or_else(|| attempt_base(&key).map(str::to_owned))
-        .unwrap_or_else(|| key.clone());
-        if latest.get(&id).is_none_or(|(previous, _)| key > *previous) {
-            latest.insert(id, (key, (checkpoint, labels)));
-        }
-    }
-    let mut entries = Vec::new();
-    for (id, (_, (checkpoint, labels))) in latest {
-        let status = match (labels, checkpoint) {
-            (Ok(labels), _) if labels.contains(&super::closed_label()) => continue,
-            (Err(error), _) => Err(error),
-            (Ok(labels), Ok((snapshot, store))) => {
-                catalogue_status(snapshot, store.as_ref(), &labels).await
-            }
-            (Ok(_), Err(error)) => Err(error),
-        };
-        match status {
-            Ok(None) => {}
-            Ok(Some(status)) => entries.push(CatalogueEntry {
-                id,
-                status: Ok(status),
-            }),
-            Err(error) => entries.push(CatalogueEntry {
-                id,
-                status: Err(error),
-            }),
-        }
-    }
-    Ok(entries)
-}
-
-async fn catalogue_status(
-    snapshot: Result<Map<String, Value>, StateError>,
-    store: &dyn StateStore,
-    labels: &[gremlins_state::Label],
-) -> Result<Option<CatalogueStatus>, StateError> {
-    let snapshot = snapshot?;
-    if snapshot.is_empty() {
-        return Ok(None);
-    }
-    let finished_marker_absent = !labels.contains(&super::finished_label());
-    let bail_info = super::stage_errors::observe(&snapshot, store).await?;
-    Ok(Some(CatalogueStatus {
-        snapshot,
-        display_state_dir: store.state_uri_display(),
-        display_artifact_dir: store.artifact_uri_display(),
-        display_blob: store.blob_uri_display(crate::executor::run_log::RUN_LOG),
-        finished_marker_absent,
-        bail_info,
-    }))
 }
 
 #[cfg(test)]

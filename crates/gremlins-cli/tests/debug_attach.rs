@@ -16,6 +16,7 @@ async fn debug(args: &[&str]) -> std::process::Output {
             .env_clear()
             .env("HOME", root.path())
             .env("GREMLINS_SANDBOX_ROOT", root.path())
+            .env_remove("GREMLINS_PROJECT_ROOT")
             .current_dir(root.path())
             .stdin(Stdio::null())
             .kill_on_drop(true)

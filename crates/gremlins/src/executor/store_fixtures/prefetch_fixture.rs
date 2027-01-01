@@ -8,10 +8,10 @@ fn entry(id: &str, n: u32) -> RawAttempt {
 pub(crate) fn seed_chat_prefetch_deduplicates_and_caps(checkpoint: &[u8], hyphenated: &[u8]) {
     let attempt = entry("local-abc1", 1);
     attempt.create();
-    attempt.write_checkpoint(checkpoint);
+    super::write_fixture_checkpoint(&attempt, checkpoint);
     let attempt = entry("drag-optimizer-ab12", 1);
     attempt.ensure();
-    attempt.write_checkpoint(hyphenated);
+    super::write_fixture_checkpoint(&attempt, hyphenated);
 }
 
 pub(crate) fn seed_chat_prefetch_degraded_by_bad_entry(
@@ -24,15 +24,15 @@ pub(crate) fn seed_chat_prefetch_degraded_by_bad_entry(
     let attempt = entry("local-c789", 1);
     attempt.create();
     attempt.write_blob(diagnostic_name, diagnostic);
-    attempt.write_checkpoint(checkpoint);
+    super::write_fixture_checkpoint(&attempt, checkpoint);
 
     let lower_attempt = entry("local-c789", 0);
     lower_attempt.create();
-    lower_attempt.write_checkpoint(lower);
+    super::write_fixture_checkpoint(&lower_attempt, lower);
 
     entry("local-c789", 2).create();
 
     let mismatched_attempt = entry("local-c789", 3);
     mismatched_attempt.create();
-    mismatched_attempt.write_checkpoint(mismatched);
+    super::write_fixture_checkpoint(&mismatched_attempt, mismatched);
 }

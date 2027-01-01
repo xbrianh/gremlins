@@ -25,8 +25,8 @@ overrides it, followed by `paths.project-root` in the user's
 **To work on a different repo: `cd` to its root, then `gremlins launch`.**
 Alternatively, configure one of the project-root overrides above.
 
-**Fleet view** (`gremlins`) opens the TUI across repos. `gremlins ls --here`
-filters the plain run listing to runs whose `project_root` is the current directory.
+**Fleet view** (`gremlins`) opens the TUI across repos. `gremlins ls` lists the
+current project's runs; `gremlins ls --all` lists runs across projects.
 
 **Definition discovery** checks only the selected overlay and
 `<project_root>/.gremlins/`. It does not walk parent directories. Launching from
@@ -389,7 +389,7 @@ description lives in the CLI dispatch table.
 | `info <run>` | Show run details |
 | `watch <run> [--stage PATH] [--stage-run-id ID]` | Live-only, read-only JSONL observation; stage filter includes the path's subtree |
 | `debug <run-id> <stage-run-id>` | Send stdin input to an exact agent invocation |
-| `ls [--here]` | List runs as a plain-column table; optionally filter by current directory |
+| `ls [--all]` | List the current project's runs as a plain-column table; `--all` includes every project |
 | `artifact <id>` | Read or write artifacts, list keys, or check existence |
 | `list-models <backend>` | Print model URIs offered by a backend |
 | `auth` | Manage provider authentication |
@@ -407,7 +407,8 @@ physical failures are best-effort and reported as warnings in the daemon log.
 Cleanup commands are acquired only from a safely confirmed attempt. Connection
 failures and unconfirmed replies are errors: neither
 command cleans up locally or reports success without daemon confirmation.
-`rm --all` continues past ineligible runs and individual removal errors.
+`rm --all` removes only the current project's terminal runs and continues past
+ineligible runs and individual removal errors.
 
 For example, filter log history to a stage subtree:
 

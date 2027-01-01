@@ -95,6 +95,7 @@ pub fn shared_store_from_path(
 ) -> std::sync::Arc<dyn StateStore> {
     if let Some(checkpoint) = initial_checkpoint {
         let bytes = serde_json::to_vec(&checkpoint).expect("serialize initial fixture checkpoint");
+        filesystem::write_summary(&directory, &Map::new()).expect("seed initial fixture summary");
         std::fs::write(directory.join("state.json"), bytes)
             .expect("seed initial fixture checkpoint");
     }
@@ -205,7 +206,11 @@ mod tests {
         let bytes = serde_json::to_vec(&candidate).expect("encode initial checkpoint");
         assert_eq!(
             store
-                .replace_checkpoint(snapshot.version().clone(), bytes.clone())
+                .replace_checkpoint(
+                    snapshot.version().clone(),
+                    bytes.clone(),
+                    &serde_json::Map::new()
+                )
                 .await
                 .expect("seed replacement scenario"),
             CheckpointWrite::Applied
@@ -214,7 +219,11 @@ mod tests {
         let stale = store.read_checkpoint().await.unwrap();
         assert_eq!(first.bytes(), stale.bytes());
         assert!(store
-            .replace_checkpoint(first.version().clone(), b"[]".to_vec())
+            .replace_checkpoint(
+                first.version().clone(),
+                b"[]".to_vec(),
+                &serde_json::Map::new()
+            )
             .await
             .is_err());
         assert_eq!(
@@ -226,14 +235,22 @@ mod tests {
         let bytes = serde_json::to_vec(&changed).unwrap();
         assert_eq!(
             sibling
-                .replace_checkpoint(first.version().clone(), bytes.clone())
+                .replace_checkpoint(
+                    first.version().clone(),
+                    bytes.clone(),
+                    &serde_json::Map::new()
+                )
                 .await
                 .unwrap(),
             CheckpointWrite::Applied
         );
         assert_eq!(
             store
-                .replace_checkpoint(stale.version().clone(), (stale.bytes()).to_vec())
+                .replace_checkpoint(
+                    stale.version().clone(),
+                    (stale.bytes()).to_vec(),
+                    &serde_json::Map::new()
+                )
                 .await
                 .unwrap(),
             CheckpointWrite::Conflict
@@ -247,7 +264,8 @@ mod tests {
             store
                 .replace_checkpoint(
                     fresh.version().clone(),
-                    serde_json::to_vec(&merged).unwrap()
+                    serde_json::to_vec(&merged).unwrap(),
+                    &serde_json::Map::new()
                 )
                 .await
                 .unwrap(),
@@ -269,14 +287,22 @@ mod tests {
         let current = store.read_checkpoint().await.unwrap();
         assert_eq!(
             store
-                .replace_checkpoint(current.version().clone(), (stale.bytes()).to_vec())
+                .replace_checkpoint(
+                    current.version().clone(),
+                    (stale.bytes()).to_vec(),
+                    &serde_json::Map::new()
+                )
                 .await
                 .unwrap(),
             CheckpointWrite::Applied
         );
         assert_eq!(
             store
-                .replace_checkpoint(stale.version().clone(), (stale.bytes()).to_vec())
+                .replace_checkpoint(
+                    stale.version().clone(),
+                    (stale.bytes()).to_vec(),
+                    &serde_json::Map::new()
+                )
                 .await
                 .unwrap(),
             CheckpointWrite::Applied
@@ -305,9 +331,13 @@ mod tests {
             let store = FileSystemStateStore::from_path(dir.path().to_path_buf());
             let old = store.read_checkpoint().await.unwrap();
             let replacement = b"{\"new\":true}";
-            let result = with_replace_fault(dir.path(), fault, async {
+            let result = with_replace_fault(&path, fault, async {
                 store
-                    .replace_checkpoint(old.version().clone(), replacement.to_vec())
+                    .replace_checkpoint(
+                        old.version().clone(),
+                        replacement.to_vec(),
+                        &serde_json::Map::new(),
+                    )
                     .await
             })
             .await;
@@ -322,7 +352,11 @@ mod tests {
             let visible = store.read_checkpoint().await.unwrap();
             assert_eq!(
                 store
-                    .replace_checkpoint(visible.version().clone(), replacement.to_vec())
+                    .replace_checkpoint(
+                        visible.version().clone(),
+                        replacement.to_vec(),
+                        &serde_json::Map::new()
+                    )
                     .await
                     .unwrap(),
                 CheckpointWrite::Applied
@@ -379,6 +413,7 @@ mod native_storage_tests {
                 .replace_checkpoint_with_replacements(
                     stale.version().clone(),
                     b"{}".to_vec(),
+                    &serde_json::Map::new(),
                     vec![CheckpointReplacement::new(ROWS, b"rows".to_vec())],
                 )
                 .await
@@ -397,6 +432,7 @@ mod native_storage_tests {
                 .replace_checkpoint_with_replacements(
                     current.version().clone(),
                     b"{}".to_vec(),
+                    &serde_json::Map::new(),
                     vec![CheckpointReplacement::new(ROWS, b"rows".to_vec())],
                 )
                 .await

@@ -8,6 +8,7 @@ use std::path::PathBuf;
 #[derive(Clone, Copy, Debug)]
 pub enum StoredObject<'a> {
     Checkpoint,
+    Summary,
     Blob(&'a str),
     /// Fail reading the key's label set.
     Labels,
@@ -93,6 +94,7 @@ fn object_path(
     let root = super::raw_fixture::existing_directory(attempt);
     match object {
         StoredObject::Checkpoint => Ok(root.join(super::blob_names::CHECKPOINT)),
+        StoredObject::Summary => Ok(root.join(super::filesystem::SUMMARY_NAME)),
         StoredObject::Labels => Ok(root.join(super::labels::STORAGE_NAME)),
         StoredObject::Blob(name) => {
             super::blob_names::validate_blob_name(name)?;

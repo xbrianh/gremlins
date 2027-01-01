@@ -13,6 +13,7 @@ fn invalid_config_is_not_a_missing_artifact() {
         .env_clear()
         .env("HOME", root.path())
         .env("GREMLINS_SANDBOX_ROOT", root.path())
+        .env_remove("GREMLINS_PROJECT_ROOT")
         .current_dir(root.path())
         .output()
         .unwrap();

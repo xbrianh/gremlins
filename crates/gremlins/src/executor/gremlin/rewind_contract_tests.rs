@@ -39,7 +39,8 @@ async fn recorded_rewind_retains_published_child_artifact() {
                 predecessor.version().clone(),
                 serde_json::to_vec(snapshot.as_object().unwrap())
                     .unwrap()
-                    .to_vec()
+                    .to_vec(),
+                &super::checkpoint_summary(snapshot.as_object().unwrap())
             )
             .await
             .unwrap(),

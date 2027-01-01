@@ -3,7 +3,7 @@ use std::collections::HashMap;
 
 use gremlins::definition::StaticDefinition;
 use gremlins::events::CorrId;
-use gremlins::executor::gremlin::RunListing;
+use gremlins::executor::gremlin::GremlinStatus;
 
 mod conversations;
 pub(super) mod lifecycle;
@@ -376,19 +376,15 @@ impl App {
         self.active_runs.get_mut(id).expect("run was inserted")
     }
 
+    pub(super) fn mark_run_listing_error(&mut self, id: &str, error: &str) {
+        let run = self.run_with_retained_usage(id);
+        run.status = "error".into();
+        run.listing_error = Some(error.to_owned());
+    }
+
     /// Insert or merge a persisted run, retaining its metadata when reads fail.
-    pub fn upsert_run_from_listing(&mut self, listing: &RunListing) {
-        let status = match listing {
-            RunListing::Readable(status) => status,
-            RunListing::Unreadable { error, .. } => {
-                let run = self.run_with_retained_usage(listing.id());
-                run.status = "error".into();
-                run.listing_error = Some(error.clone());
-                return;
-            }
-        };
-        let view = &status.view;
-        let run = self.run_with_retained_usage(listing.id());
+    pub(super) fn upsert_run_from_listing(&mut self, view: &GremlinStatus) {
+        let run = self.run_with_retained_usage(&view.id);
         run.listing_error = None;
         for (target, value) in [
             (&mut run.status, &view.status),
@@ -406,13 +402,8 @@ impl App {
         run.merge_usage(&view.usage);
     }
 
-    pub fn refresh_run_from_listing(&mut self, listing: &RunListing) {
-        let RunListing::Readable(status) = listing else {
-            self.upsert_run_from_listing(listing);
-            return;
-        };
-        let view = &status.view;
-        let run = if let Some(run) = self.active_runs.get_mut(listing.id()) {
+    pub(super) fn refresh_run_from_listing(&mut self, view: &GremlinStatus) {
+        let run = if let Some(run) = self.active_runs.get_mut(&view.id) {
             if run.project_root.is_none() && !view.project_root.as_os_str().is_empty() {
                 run.project_root = Some(view.project_root.clone());
             }
@@ -428,9 +419,9 @@ impl App {
             run.replace_timing(view);
             run
         } else {
-            self.upsert_run_from_listing(listing);
+            self.upsert_run_from_listing(view);
             self.active_runs
-                .get_mut(listing.id())
+                .get_mut(&view.id)
                 .expect("successful listing")
         };
         run.replace_usage(&view.usage);
@@ -1296,9 +1287,9 @@ mod tests {
         assert_eq!(retained.cache_creation_input_tokens, Some(2));
         assert_eq!(retained.turns, Some(3));
         let mut unrelated = listing().await;
-        listing_view(&mut unrelated).definition = "renamed".into();
+        unrelated.definition = "renamed".into();
         app.upsert_run_from_listing(&unrelated);
-        app.on_run_removed(unrelated.id());
+        app.on_run_removed(&unrelated.id);
         assert_eq!(
             app.retained_chat_usage.as_ref().unwrap().completion_tokens,
             Some(20)
@@ -1310,7 +1301,7 @@ mod tests {
         assert!(app.retained_chat_usage.is_none());
     }
 
-    async fn listing() -> super::RunListing {
+    async fn listing() -> super::GremlinStatus {
         use gremlins::definition::StaticDefinition;
         use gremlins::executor::gremlin::{Gremlin, GremlinConfig};
         let dir = tempfile::tempdir().unwrap();
@@ -1340,27 +1331,14 @@ mod tests {
         view.definition.clear();
         view.project_root.clear();
         view.usage = Default::default();
-        super::RunListing::Readable(Box::new(gremlins::executor::gremlin::RunListingStatus {
-            root_stage: String::new(),
-            view,
-            launch_cmd: String::new(),
-        }))
-    }
-
-    fn listing_view(
-        listing: &mut super::RunListing,
-    ) -> &mut gremlins::executor::gremlin::GremlinStatus {
-        let super::RunListing::Readable(status) = listing else {
-            panic!("expected readable listing");
-        };
-        &mut status.view
+        view
     }
 
     #[tokio::test]
     async fn project_name_matches_target() {
         let mut app = App::new("gremlins".into());
         let mut listing = listing().await;
-        listing_view(&mut listing).project_root = "/work/liminal-ds".into();
+        listing.project_root = "/work/liminal-ds".into();
         app.upsert_run_from_listing(&listing);
         app.on_run_started("live".into(), "demo".into(), "work".into());
 
@@ -1376,8 +1354,8 @@ mod tests {
             assert_eq!(app.project_name_for_target(&target), expected, "{target:?}");
         }
 
-        listing_view(&mut listing).id = "live".into();
-        listing_view(&mut listing).project_root = "/work/live-project".into();
+        listing.id = "live".into();
+        listing.project_root = "/work/live-project".into();
         app.refresh_run_from_listing(&listing);
         assert_eq!(
             app.project_name_for_target(&Target::from_run("live")),
@@ -1391,11 +1369,11 @@ mod tests {
         let mut app = super::App::new("test-project".to_owned());
         app.project_name = "fallback".into();
         let mut listing = listing().await;
-        listing_view(&mut listing).status = "running".into();
-        listing_view(&mut listing).stage = "work".into();
-        listing_view(&mut listing).definition = "demo".into();
-        listing_view(&mut listing).project_root = "/listed/project".into();
-        listing_view(&mut listing).usage = RunUsage {
+        listing.status = "running".into();
+        listing.stage = "work".into();
+        listing.definition = "demo".into();
+        listing.project_root = "/listed/project".into();
+        listing.usage = RunUsage {
             prompt_tokens: Some(100),
             completion_tokens: Some(50),
             reasoning_tokens: Some(20),
@@ -1409,11 +1387,11 @@ mod tests {
         run.sub_stage = "live-substage".into();
         run.last_prompt_tokens = Some(40);
         run.last_cached_input_tokens = Some(15);
-        listing_view(&mut listing).status.clear();
-        listing_view(&mut listing).stage.clear();
-        listing_view(&mut listing).definition.clear();
-        listing_view(&mut listing).project_root.clear();
-        listing_view(&mut listing).usage = RunUsage {
+        listing.status.clear();
+        listing.stage.clear();
+        listing.definition.clear();
+        listing.project_root.clear();
+        listing.usage = RunUsage {
             completion_tokens: Some(0),
             ..Default::default()
         };
@@ -1452,11 +1430,11 @@ mod tests {
                 },
             );
         for (revision, tokens, expected) in [(1, 100, 12800), (2, 900, 900)] {
-            listing_view(&mut listing).status = "done".into();
-            listing_view(&mut listing).stage = "B".into();
-            listing_view(&mut listing).definition = "updated".into();
-            listing_view(&mut listing).project_root = "/new/project".into();
-            listing_view(&mut listing).usage = RunUsage {
+            listing.status = "done".into();
+            listing.stage = "B".into();
+            listing.definition = "updated".into();
+            listing.project_root = "/new/project".into();
+            listing.usage = RunUsage {
                 revision,
                 prompt_tokens: Some(tokens),
                 ..Default::default()
@@ -1471,17 +1449,13 @@ mod tests {
             assert_eq!(run.definition, "updated");
             assert_eq!(run.project_root, Some("/new/project".into()));
         }
-        listing_view(&mut listing).status = "stopped".into();
-        listing_view(&mut listing).usage.revision = 1;
-        let removed = crate::tui::store_queries::reconcile_store_snapshot(
-            &mut app,
-            std::slice::from_ref(&listing),
-        );
-        assert!(removed.is_empty());
+        listing.status = "stopped".into();
+        listing.usage.revision = 1;
+        app.refresh_run_from_listing(&listing);
         assert_eq!(app.active_runs["listed"].status, "stopped");
         assert_eq!(app.active_runs["listed"].prompt_tokens, Some(900));
         assert_eq!(app.active_runs["listed"].usage_revision, Some(2));
-        listing_view(&mut listing).usage.revision = 3;
+        listing.usage.revision = 3;
         app.upsert_run_from_listing(&listing);
         assert_eq!(app.active_runs["listed"].prompt_tokens, Some(900));
         assert_eq!(app.active_runs["listed"].usage_revision, Some(3));
@@ -1500,10 +1474,10 @@ mod tests {
         assert_eq!(run.cached_input_tokens, None);
         assert_eq!(run.cache_creation_input_tokens, None);
         assert_eq!(run.turns, None);
-        listing_view(&mut listing).status = "done".into();
-        listing_view(&mut listing).stage = "finish".into();
-        listing_view(&mut listing).definition = "updated".into();
-        listing_view(&mut listing).project_root = "/new/project".into();
+        listing.status = "done".into();
+        listing.stage = "finish".into();
+        listing.definition = "updated".into();
+        listing.project_root = "/new/project".into();
         app.upsert_run_from_listing(&listing);
         let run = &app.active_runs["listed"];
         assert_eq!(run.status, "done");

@@ -1,8 +1,9 @@
 //! Home run accounting is independent of the reasoning band's TurnComplete totals.
+use super::store_queries::RunSnapshot;
 use super::{app::App, screen::LiveArea, screen_app, store_queries};
 use gremlins::{
     definition::StaticDefinition,
-    executor::gremlin::{Gremlin, GremlinConfig, RunListing, RunUsage},
+    executor::gremlin::{Gremlin, GremlinConfig, RunUsage},
 };
 use ratatui::backend::TestBackend;
 
@@ -21,7 +22,7 @@ fn cumulative_usage() -> RunUsage {
     usage(2, 1000, 260, 36, 5)
 }
 
-async fn listing(id: &str, usage: RunUsage) -> RunListing {
+async fn listing(id: &str, usage: RunUsage) -> RunSnapshot {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("home.json");
     std::fs::write(&path, r#"{"default_model": "openai/true", "stages": []}"#).unwrap();
@@ -45,8 +46,7 @@ async fn listing(id: &str, usage: RunUsage) -> RunListing {
     view.id = id.into();
     view.status = "running".into();
     view.usage = usage;
-    RunListing::Readable(Box::new(gremlins::executor::gremlin::RunListingStatus {
-        root_stage: String::new(),
+    RunSnapshot::Readable(Box::new(crate::tui::store_queries::RunSnapshotStatus {
         view,
         launch_cmd: String::new(),
     }))

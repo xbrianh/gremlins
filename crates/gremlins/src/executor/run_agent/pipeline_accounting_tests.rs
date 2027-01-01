@@ -54,7 +54,7 @@ impl Backend for PipelineBackend {
 async fn assert_totals(id: &str, tokens: u64) {
     let usage = GremlinView::from(id).await.unwrap().status_view().usage;
     assert_eq!(usage.prompt_tokens, Some(tokens));
-    let RunListing::Readable(listing) = list_runs()
+    let RunListing::Readable(listing) = list_runs(None)
         .await
         .unwrap()
         .into_iter()
@@ -63,7 +63,7 @@ async fn assert_totals(id: &str, tokens: u64) {
     else {
         panic!("expected readable listing");
     };
-    assert_eq!(listing.view.usage.prompt_tokens, Some(tokens));
+    assert_eq!(listing.usage.prompt_tokens, Some(tokens));
 }
 
 #[tokio::test]

@@ -5,8 +5,8 @@ use std::sync::Arc;
 use serde_json::{Map, Value};
 
 use super::{
-    project_root_for, validate_gremlin_id, Gremlin, GremlinConfig, GremlinId, RuntimeConfig,
-    WorkDir,
+    project_label, project_root_for, validate_gremlin_id, Gremlin, GremlinConfig, GremlinId,
+    RuntimeConfig, WorkDir,
 };
 use crate::clients::client::Client as ModelClient;
 use crate::clients::execution_input::InputRegistry;
@@ -557,11 +557,13 @@ async fn create_initial_state(
 ) -> Result<Arc<dyn StateStore + Send + Sync>, gremlins_state::CreateError> {
     let created = if ephemeral {
         namespace
-            .create_ephemeral(key, initial, labels)
+            .create_ephemeral(key, initial, &super::checkpoint_summary(initial), labels)
             .await
             .map_err(gremlins_state::CreateError::from)
     } else {
-        namespace.create(key, initial, labels).await
+        namespace
+            .create(key, initial, &super::checkpoint_summary(initial), labels)
+            .await
     };
     created.map(Arc::from)
 }
@@ -637,6 +639,7 @@ impl Gremlin {
                 .create_ephemeral(
                     &id,
                     initial.as_object().unwrap(),
+                    &super::checkpoint_summary(initial.as_object().unwrap()),
                     &[project_label("test").unwrap()],
                 )
                 .await
@@ -718,12 +721,6 @@ impl Gremlin {
             })
         }
     }
-}
-
-fn project_label(
-    project: &str,
-) -> Result<gremlins_state::Label, gremlins_state::contracts::StateError> {
-    gremlins_state::Label::new(format!("p-{project}"))
 }
 
 #[cfg(test)]

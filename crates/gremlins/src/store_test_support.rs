@@ -358,10 +358,13 @@ impl CliCrashedEvidence<'_> {
 /// Seed the crashed observation using the test's reaped child PID.
 pub fn seed_cli_crashed(root: &TempDir, pid: u32) -> CliCrashedEvidence<'_> {
     CliCrashedEvidence {
-        location: seed_cli_checkpoint(
-            root,
-            "gr-crashed-fixture",
-            json!({"status": "running", "pid": pid, "exit_code": null}),
+        location: Gremlin::project_cli_fixture(
+            seed_cli_checkpoint(
+                root,
+                "gr-crashed-fixture",
+                json!({"status": "running", "pid": pid, "exit_code": null}),
+            ),
+            root.path(),
         )
         .into_location(),
     }
@@ -369,38 +372,53 @@ pub fn seed_cli_crashed(root: &TempDir, pid: u32) -> CliCrashedEvidence<'_> {
 
 /// Seed the ordered listing observations, including the closed run.
 pub fn seed_cli_listing(root: &TempDir) {
-    seed_cli_checkpoint(
-        root,
-        "gr-local-fixture",
-        json!({
-            "started_at": "2026-01-01T10:00:00Z",
-            "ended_at": "2026-01-01T10:01:34Z",
-            "metadata": {"cli": {"launch_cmd": "gremlins launch fixture"}},
-            "token_usage": {"prompt_tokens": 60000, "completion_tokens": 2000, "reasoning_tokens": 500, "cached_input_tokens": 40000, "cache_creation_input_tokens": 10000, "turns": 3}
-        }),
+    Gremlin::project_cli_fixture(
+        seed_cli_checkpoint(
+            root,
+            "gr-local-fixture",
+            json!({
+                "started_at": "2026-01-01T10:00:00Z",
+                "ended_at": "2026-01-01T10:01:34Z",
+                "metadata": {"cli": {"launch_cmd": "gremlins launch fixture"}},
+                "token_usage": {"prompt_tokens": 60000, "completion_tokens": 2000, "reasoning_tokens": 500, "cached_input_tokens": 40000, "cache_creation_input_tokens": 10000, "turns": 3}
+            }),
+        ),
+        root.path(),
     );
-    seed_cli_checkpoint(
-        root,
-        "gr-other-fixture",
-        json!({"project_root": root.path().join("other"), "started_at": "2026-01-01T09:00:00Z"}),
+    Gremlin::project_cli_fixture(
+        seed_cli_checkpoint(
+            root,
+            "gr-other-fixture",
+            json!({"project_root": root.path().join("other"), "started_at": "2026-01-01T09:00:00Z"}),
+        ),
+        &root.path().join("other"),
     );
-    seed_cli_checkpoint(
-        root,
-        "gr-second-fixture",
-        json!({
-            "started_at": "2026-01-01T11:00:00Z",
-            "token_usage": {"prompt_tokens": 60000, "cached_input_tokens": 40000}
-        }),
+    Gremlin::project_cli_fixture(
+        seed_cli_checkpoint(
+            root,
+            "gr-second-fixture",
+            json!({
+                "started_at": "2026-01-01T11:00:00Z",
+                "token_usage": {"prompt_tokens": 60000, "cached_input_tokens": 40000}
+            }),
+        ),
+        root.path(),
     );
-    seed_cli_checkpoint(
-        root,
-        "gr-zero-fixture",
-        json!({
-            "started_at": "2026-01-01T08:00:00Z",
-            "token_usage": {"prompt_tokens": 0, "completion_tokens": 0, "reasoning_tokens": 0, "cached_input_tokens": 0, "cache_creation_input_tokens": 0, "turns": 0}
-        }),
+    Gremlin::project_cli_fixture(
+        seed_cli_checkpoint(
+            root,
+            "gr-zero-fixture",
+            json!({
+                "started_at": "2026-01-01T08:00:00Z",
+                "token_usage": {"prompt_tokens": 0, "completion_tokens": 0, "reasoning_tokens": 0, "cached_input_tokens": 0, "cache_creation_input_tokens": 0, "turns": 0}
+            }),
+        ),
+        root.path(),
     );
-    Gremlin::close_cli_fixture(seed_cli_checkpoint(root, "gr-closed-fixture", json!({})));
+    Gremlin::close_cli_fixture(Gremlin::project_cli_fixture(
+        seed_cli_checkpoint(root, "gr-closed-fixture", json!({})),
+        root.path(),
+    ));
 }
 
 /// Seed a finished run whose definition has a Land command.

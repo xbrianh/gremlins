@@ -108,6 +108,7 @@ pub(in crate::executor) async fn publish_rewind(
             snapshot.version(),
             keys,
             checkpoint,
+            &super::checkpoint_summary(&serde_json::from_slice(checkpoint)?),
             &copies,
             &labels,
         )
@@ -140,7 +141,11 @@ pub(super) async fn publish_resume(
         .await
         .map_err(|error| error.to_string())?;
     match store
-        .replace_checkpoint(snapshot.version().clone(), bytes.to_vec())
+        .replace_checkpoint(
+            snapshot.version().clone(),
+            bytes.to_vec(),
+            &crate::executor::gremlin::checkpoint_summary(&destination),
+        )
         .await
         .map_err(|error| error.to_string())?
     {
@@ -541,6 +546,7 @@ mod snapshot_tests {
             .replace_checkpoint(
                 empty.version().clone(),
                 serde_json::to_vec(&snapshot).unwrap(),
+                &crate::executor::gremlin::checkpoint_summary(&snapshot),
             )
             .await
             .unwrap();
@@ -572,6 +578,7 @@ mod snapshot_tests {
             .replace_checkpoint(
                 empty.version().clone(),
                 serde_json::to_vec(&snapshot).unwrap(),
+                &crate::executor::gremlin::checkpoint_summary(&snapshot),
             )
             .await
             .unwrap();
@@ -606,6 +613,7 @@ mod snapshot_tests {
             .replace_checkpoint(
                 empty.version().clone(),
                 serde_json::to_vec(&original).unwrap(),
+                &crate::executor::gremlin::checkpoint_summary(&original),
             )
             .await
             .unwrap();
@@ -631,7 +639,8 @@ mod snapshot_tests {
             store
                 .replace_checkpoint(
                     predecessor.version().clone(),
-                    serde_json::to_vec(&changed).unwrap()
+                    serde_json::to_vec(&changed).unwrap(),
+                    &crate::executor::gremlin::checkpoint_summary(&changed)
                 )
                 .await
                 .unwrap(),

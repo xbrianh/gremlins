@@ -57,6 +57,7 @@ async fn append_lands_only_with_its_checkpoint() {
             .replace_checkpoint_with_append(
                 first.version().clone(),
                 br#"{"n":1}"#.to_vec(),
+                &serde_json::Map::new(),
                 winner.clone()
             )
             .await
@@ -69,6 +70,7 @@ async fn append_lands_only_with_its_checkpoint() {
             .replace_checkpoint_with_append(
                 stale.version().clone(),
                 br#"{"n":0}"#.to_vec(),
+                &serde_json::Map::new(),
                 append(b"", b"loser\n").clone()
             )
             .await
@@ -88,6 +90,7 @@ async fn append_lands_only_with_its_checkpoint() {
             .replace_checkpoint_with_append(
                 fresh.version().clone(),
                 br#"{"n":2}"#.to_vec(),
+                &serde_json::Map::new(),
                 next.clone()
             )
             .await
@@ -119,6 +122,7 @@ async fn append_lands_only_with_its_checkpoint() {
         .replace_checkpoint_with_append(
             before.version().clone(),
             br#"{"n":3}"#.to_vec(),
+            &serde_json::Map::new(),
             beyond.clone()
         )
         .await
@@ -146,6 +150,7 @@ async fn failed_append_leaves_a_replaceable_uncommitted_suffix() {
                 .replace_checkpoint_with_append(
                     initial.version().clone(),
                     br#"{"n":1}"#.to_vec(),
+                    &serde_json::Map::new(),
                     first.clone()
                 )
                 .await
@@ -154,11 +159,16 @@ async fn failed_append_leaves_a_replaceable_uncommitted_suffix() {
         );
         let old = store.read_checkpoint().await.unwrap();
         let failed = append(b"first\n", b"failed-successor\n");
-        assert!(with_replace_fault(directory.path(), fault, async {
+        let target = directory.path().join(match fault {
+            ReplaceFault::DuringAppend | ReplaceFault::AfterAppendDirectorySync => HISTORY_STREAM,
+            _ => super::blob_names::CHECKPOINT,
+        });
+        assert!(with_replace_fault(&target, fault, async {
             store
                 .replace_checkpoint_with_append(
                     old.version().clone(),
                     br#"{"n":2}"#.to_vec(),
+                    &serde_json::Map::new(),
                     failed.clone(),
                 )
                 .await
@@ -188,6 +198,7 @@ async fn failed_append_leaves_a_replaceable_uncommitted_suffix() {
                     .replace_checkpoint_with_append(
                         old.version().clone(),
                         br#"{"n":3}"#.to_vec(),
+                        &serde_json::Map::new(),
                         retry.clone()
                     )
                     .await
@@ -202,6 +213,7 @@ async fn failed_append_leaves_a_replaceable_uncommitted_suffix() {
                 .replace_checkpoint_with_append(
                     old.version().clone(),
                     br#"{"n":2}"#.to_vec(),
+                    &serde_json::Map::new(),
                     failed.clone()
                 )
                 .await

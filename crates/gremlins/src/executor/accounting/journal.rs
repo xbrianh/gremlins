@@ -204,8 +204,9 @@ impl NativeJournal {
         store: Store,
         checkpoint: bool,
         durable_request: Option<&str>,
+        summary: super::Summary,
     ) -> Result<RunUsage, AccountingError> {
-        self.project_with_outcome(store, checkpoint, durable_request)
+        self.project_with_outcome(store, checkpoint, durable_request, summary)
             .await
             .map_err(AccountingError::from)
     }
@@ -216,6 +217,7 @@ impl NativeJournal {
         store: Store,
         checkpoint: bool,
         durable_request: Option<&str>,
+        summary: super::Summary,
     ) -> Result<RunUsage, ProjectionError> {
         self.fold_log(store.as_ref(), durable_request)
             .await
@@ -223,7 +225,7 @@ impl NativeJournal {
         let prepared = self
             .project_sync(checkpoint)
             .map_err(ProjectionError::Fold)?;
-        let usage = Self::publish(&store, prepared)
+        let usage = Self::publish(&store, prepared, summary)
             .await
             .map_err(ProjectionError::Publish)?;
         self.checkpoint_exists = true;
@@ -233,6 +235,7 @@ impl NativeJournal {
     async fn publish(
         store: &Store,
         prepared: PreparedProjection,
+        summary: super::Summary,
     ) -> Result<RunUsage, AccountingError> {
         let mut replacements = Vec::new();
         if let Some(checkpoint) = prepared.checkpoint {
@@ -252,6 +255,7 @@ impl NativeJournal {
                 .replace_checkpoint_with_replacements(
                     snapshot.version().clone(),
                     bytes,
+                    &summary(&candidate),
                     replacements.clone(),
                 )
                 .await?
@@ -290,9 +294,12 @@ impl NativeJournal {
     }
 }
 
-pub(crate) async fn recover(store: Store) -> Result<RunUsage, AccountingError> {
+pub(crate) async fn recover(
+    store: Store,
+    summary: super::Summary,
+) -> Result<RunUsage, AccountingError> {
     NativeJournal::load(store.clone())
         .await?
-        .project(store, true, None)
+        .project(store, true, None, summary)
         .await
 }

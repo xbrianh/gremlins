@@ -40,12 +40,9 @@ impl<'a> Seeded<'a> {
         self.0
     }
 
-    pub(crate) fn finish(self, name: &str) {
+    pub(crate) fn with_label(self, name: &str) -> Self {
         self.0.attempt.add_label(name);
-    }
-
-    pub(crate) fn close(self, name: &str) {
-        self.0.attempt.add_label(name);
+        self
     }
 
     pub(crate) fn install_definition(self, name: &str, bytes: &[u8]) {
@@ -82,7 +79,7 @@ impl fmt::Debug for CheckpointDiagnostic {
 pub(crate) fn seed_checkpoint<'a>(root: &'a TempDir, id: &str, bytes: &[u8]) -> Seeded<'a> {
     let location = Location::first(root, id);
     location.attempt.ensure();
-    location.attempt.write_checkpoint(bytes);
+    super::write_fixture_checkpoint(&location.attempt, bytes);
     Seeded(location)
 }
 

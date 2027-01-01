@@ -154,6 +154,7 @@ fn replace_checkpoint_locked(
     lease: &WriterLease,
     expected: &CheckpointVersion,
     replacement: &[u8],
+    summary: &Map<String, Value>,
     replacements: &[CheckpointReplacement],
 ) -> Result<CheckpointWrite, StateError> {
     let sf = root.path().join("state.json");
@@ -186,6 +187,7 @@ fn replace_checkpoint_locked(
         prepare_blob_parent(root.path(), &path)?;
         durable_replace(&path, companion.bytes())?;
     }
+    write_summary(root.path(), summary)?;
     durable_replace(&sf, replacement)?;
     Ok(CheckpointWrite::Applied)
 }
@@ -245,6 +247,7 @@ impl FileSystemStateStore {
     pub(super) fn persisted(
         self,
         initial: &Map<String, Value>,
+        summary: &Map<String, Value>,
         labels: &[Label],
         lease: &WriterLease,
     ) -> Result<Self, CreateError> {
@@ -278,6 +281,7 @@ impl FileSystemStateStore {
             store.root.path().parent().expect("attempt has a parent"),
         )?)?;
         super::labels::write(store.root.path(), labels)?;
+        write_summary(store.root.path(), summary)?;
         match durable_replace_phased(&checkpoint, &bytes) {
             Ok(()) => Ok(store),
             Err(ReplaceError::BeforeRename(error)) => Err(error.into()),
@@ -295,6 +299,7 @@ impl FileSystemStateStore {
     /// Seed a private temporary backing, retaining its lifetime with the store.
     pub(super) fn ephemeral(
         initial: &Map<String, Value>,
+        summary: &Map<String, Value>,
         labels: &[Label],
         writers: BlockingWriters,
     ) -> Result<Self, StateError> {
@@ -303,6 +308,7 @@ impl FileSystemStateStore {
         std::fs::create_dir(root.path().join("artifacts"))?;
         let store = Self { writers, root };
         super::labels::write(store.root.path(), labels)?;
+        write_summary(store.root.path(), summary)?;
         durable_replace(&store.state_file(), &serde_json::to_vec(initial)?)?;
         Ok(store)
     }
@@ -310,7 +316,8 @@ impl FileSystemStateStore {
     /// A private temporary backing seeded with `{}`, removed with its last clone.
     #[cfg(any(test, feature = "test-support"))]
     pub(super) fn temporary() -> Self {
-        Self::ephemeral(&Map::new(), &[], Default::default()).expect("temporary state store")
+        Self::ephemeral(&Map::new(), &Map::new(), &[], Default::default())
+            .expect("temporary state store")
     }
 
     /// Open an explicit backing for internal storage tests.
@@ -383,8 +390,13 @@ impl StateStore for FileSystemStateStore {
             .await
     }
 
-    async fn create_checkpoint(&self, bytes: Vec<u8>) -> Result<CheckpointWrite, StateError> {
+    async fn create_checkpoint(
+        &self,
+        bytes: Vec<u8>,
+        summary: &Map<String, Value>,
+    ) -> Result<CheckpointWrite, StateError> {
         let root = self.root.clone();
+        let summary = summary.clone();
         self.writers
             .run(move |lease| {
                 let _: Map<String, Value> = serde_json::from_slice(&bytes)?;
@@ -396,6 +408,7 @@ impl StateStore for FileSystemStateStore {
                 if path.try_exists()? {
                     return Ok(CheckpointWrite::Conflict);
                 }
+                write_summary(root.path(), &summary)?;
                 durable_replace(&path, &bytes)?;
                 Ok(CheckpointWrite::Applied)
             })
@@ -452,12 +465,24 @@ impl StateStore for FileSystemStateStore {
             .map_err(|error| StateError::Other(error.to_string()))?
     }
 
+    async fn read_checkpoint_summary(&self) -> Result<Map<String, Value>, StateError> {
+        let root = self.root.clone();
+        tokio::task::spawn_blocking(move || {
+            let bytes = std::fs::read(root.path().join(SUMMARY_NAME))?;
+            Ok(serde_json::from_slice(&bytes)?)
+        })
+        .await
+        .map_err(|error| StateError::Other(error.to_string()))?
+    }
+
     async fn replace_checkpoint(
         &self,
         expected: CheckpointVersion,
         replacement: Vec<u8>,
+        summary: &Map<String, Value>,
     ) -> Result<CheckpointWrite, StateError> {
         let root = self.root.clone();
+        let summary = summary.clone();
         self.writers
             .run(move |lease| {
                 let path = root.checkpoint_path();
@@ -468,6 +493,7 @@ impl StateStore for FileSystemStateStore {
                 if !checkpoint_matches(&path, &expected, &replacement)? {
                     return Ok(CheckpointWrite::Conflict);
                 }
+                write_summary(root.path(), &summary)?;
                 durable_replace(&path, &replacement)?;
                 Ok(CheckpointWrite::Applied)
             })
@@ -478,9 +504,11 @@ impl StateStore for FileSystemStateStore {
         &self,
         expected: CheckpointVersion,
         replacement: Vec<u8>,
+        summary: &Map<String, Value>,
         append: CheckpointAppend,
     ) -> Result<CheckpointWrite, StateError> {
         let root = self.root.clone();
+        let summary = summary.clone();
         self.writers
             .run(move |lease| {
                 append.checked_end()?;
@@ -493,6 +521,7 @@ impl StateStore for FileSystemStateStore {
                     return Ok(CheckpointWrite::Conflict);
                 }
                 super::durable::durable_append(&root.path().join(HISTORY_STREAM), &append)?;
+                write_summary(root.path(), &summary)?;
                 durable_replace(&path, &replacement)?;
                 Ok(CheckpointWrite::Applied)
             })
@@ -608,12 +637,21 @@ impl StateStore for FileSystemStateStore {
         &self,
         expected: CheckpointVersion,
         replacement: Vec<u8>,
+        summary: &Map<String, Value>,
         replacements: Vec<CheckpointReplacement>,
     ) -> Result<CheckpointWrite, StateError> {
         let root = self.root.clone();
+        let summary = summary.clone();
         self.writers
             .run(move |lease| {
-                replace_checkpoint_locked(&root, lease, &expected, &replacement, &replacements)
+                replace_checkpoint_locked(
+                    &root,
+                    lease,
+                    &expected,
+                    &replacement,
+                    &summary,
+                    &replacements,
+                )
             })
             .await
     }
@@ -708,12 +746,14 @@ impl StateStore for FileSystemStateStore {
         Ok(Box::new(child))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn publish_successor(
         &self,
         destination_key: &str,
         expected: &CheckpointVersion,
         keys: &[String],
         checkpoint: &[u8],
+        summary: &Map<String, Value>,
         copies: &[&str],
         labels: &[Label],
     ) -> Result<SuccessorWrite, Box<dyn std::error::Error>> {
@@ -732,6 +772,7 @@ impl StateStore for FileSystemStateStore {
         let expected = expected.clone();
         let keys = keys.to_vec();
         let checkpoint = checkpoint.to_vec();
+        let summary = summary.clone();
         let copies: Vec<String> = copies.iter().map(|name| (*name).to_owned()).collect();
         let result = self
             .writers
@@ -754,7 +795,7 @@ impl StateStore for FileSystemStateStore {
                         let child = source.hidden_fork(&child_dir)?;
                         let copies: Vec<&str> = copies.iter().map(String::as_str).collect();
                         super::labels::write(child.root.path(), &labels)?;
-                        source.stage_successor(&child, &keys, &checkpoint, &copies)?;
+                        source.stage_successor(&child, &keys, &checkpoint, &summary, &copies)?;
                         let _lock = acquire_lock(&source.state_file())?;
                         if read_checkpoint_snapshot(&source.root)?.version() != &expected {
                             return Ok(SuccessorWrite::Conflict);
@@ -820,6 +861,7 @@ impl FileSystemStateStore {
         child: &FileSystemStateStore,
         keys: &[String],
         checkpoint: &[u8],
+        summary: &Map<String, Value>,
         copies: &[&str],
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         std::fs::create_dir_all(child.artifact_dir())?;
@@ -829,6 +871,7 @@ impl FileSystemStateStore {
         for name in copies {
             self.copy_successor_blob(child, name)?;
         }
+        write_summary(child.root.path(), summary)?;
         durable_replace(&child.root.path().join("state.json"), checkpoint)?;
         Ok(())
     }
@@ -895,6 +938,12 @@ fn collect_blob_names(
     Ok(())
 }
 
+pub(super) const SUMMARY_NAME: &str = ".summary..";
+
+pub(super) fn write_summary(root: &Path, summary: &Map<String, Value>) -> Result<(), StateError> {
+    durable_replace(&root.join(SUMMARY_NAME), &serde_json::to_vec(summary)?)
+}
+
 #[cfg(test)]
 mod replacement_durability_tests {
     use super::super::durable::{with_replace_probe, ReplaceFault};
@@ -945,7 +994,8 @@ mod replacement_durability_tests {
     async fn probe_case(reverse: bool, failure: Option<(&'static str, ReplaceFault)>) -> ProbeCase {
         tokio::task::spawn_blocking(move || {
             let store =
-                FileSystemStateStore::ephemeral(&Map::new(), &[], Default::default()).unwrap();
+                FileSystemStateStore::ephemeral(&Map::new(), &Map::new(), &[], Default::default())
+                    .unwrap();
             std::fs::write(store.state_file(), OLD).unwrap();
             let ordered = names(reverse);
             for name in &ordered[..2] {
@@ -959,6 +1009,9 @@ mod replacement_durability_tests {
             let result = with_replace_probe(
                 Box::new(move |path, point| {
                     assert_eq!(path.parent().unwrap(), root);
+                    if path.file_name().unwrap() == SUMMARY_NAME {
+                        return Ok(());
+                    }
                     let name = ordered
                         .iter()
                         .copied()
@@ -983,6 +1036,7 @@ mod replacement_durability_tests {
                         &lease,
                         &expected,
                         NEW,
+                        &Map::new(),
                         &companions(reverse),
                     )
                 },
@@ -1012,9 +1066,11 @@ mod replacement_durability_tests {
         let lock = acquire_lock(&state).unwrap();
         let expected = CheckpointSnapshot::from_bytes(OLD).version().clone();
         let started = super::super::durable::signal_lock_attempt(&state);
+        let summary = Map::new();
         let mut write = Box::pin(store.replace_checkpoint_with_replacements(
             expected,
             NEW.to_vec(),
+            &summary,
             companions(false),
         ));
         assert!(futures::poll!(write.as_mut()).is_pending());
@@ -1056,7 +1112,11 @@ mod replacement_durability_tests {
                 match mutation {
                     "replace" => {
                         store
-                            .replace_checkpoint(snapshot.version().clone(), NEW.to_vec())
+                            .replace_checkpoint(
+                                snapshot.version().clone(),
+                                NEW.to_vec(),
+                                &serde_json::Map::new(),
+                            )
                             .await
                             .unwrap();
                     }
@@ -1065,13 +1125,17 @@ mod replacement_durability_tests {
                             .replace_checkpoint_with_append(
                                 snapshot.version().clone(),
                                 NEW.to_vec(),
+                                &serde_json::Map::new(),
                                 CheckpointAppend::new(0, b"history\n".to_vec()),
                             )
                             .await
                             .unwrap();
                     }
                     "create" => {
-                        store.create_checkpoint(NEW.to_vec()).await.unwrap();
+                        store
+                            .create_checkpoint(NEW.to_vec(), &serde_json::Map::new())
+                            .await
+                            .unwrap();
                     }
                     "publish" => {
                         store
@@ -1176,6 +1240,7 @@ mod replacement_durability_tests {
                 .replace_checkpoint_with_replacements(
                     case.expected.clone(),
                     NEW.to_vec(),
+                    &serde_json::Map::new(),
                     companions(false),
                 )
                 .await

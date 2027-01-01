@@ -42,12 +42,21 @@ pub(super) async fn try_edit_checkpoint<T, E: From<StateError>>(
     let written = match append {
         None => {
             store
-                .replace_checkpoint(snapshot.version().clone(), bytes)
+                .replace_checkpoint(
+                    snapshot.version().clone(),
+                    bytes,
+                    &crate::executor::gremlin::checkpoint_summary(&tree),
+                )
                 .await?
         }
         Some(append) => {
             store
-                .replace_checkpoint_with_append(snapshot.version().clone(), bytes, append)
+                .replace_checkpoint_with_append(
+                    snapshot.version().clone(),
+                    bytes,
+                    &crate::executor::gremlin::checkpoint_summary(&tree),
+                    append,
+                )
                 .await?
         }
     };
@@ -79,9 +88,11 @@ mod tests {
                                 .enable_all()
                                 .build()
                                 .unwrap()
-                                .block_on(
-                                    store.replace_checkpoint(snapshot.version().clone(), bytes),
-                                )
+                                .block_on(store.replace_checkpoint(
+                                    snapshot.version().clone(),
+                                    bytes,
+                                    &crate::executor::gremlin::checkpoint_summary(&sibling),
+                                ))
                         })
                         .join()
                         .unwrap()

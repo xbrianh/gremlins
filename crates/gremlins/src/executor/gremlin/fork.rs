@@ -343,7 +343,11 @@ impl Gremlin {
                     .map_err(RunError::from)?;
             }
             match forked_store
-                .replace_checkpoint(existing.version().clone(), bytes.to_vec())
+                .replace_checkpoint(
+                    existing.version().clone(),
+                    bytes.to_vec(),
+                    &crate::executor::gremlin::checkpoint_summary(&child),
+                )
                 .await
             {
                 Ok(CheckpointWrite::Applied) => {}
@@ -353,7 +357,13 @@ impl Gremlin {
                 Err(error) => return Err(failed(&error).into()),
             }
         } else {
-            match forked_store.create_checkpoint(bytes.to_vec()).await {
+            match forked_store
+                .create_checkpoint(
+                    bytes.to_vec(),
+                    &crate::executor::gremlin::checkpoint_summary(&child),
+                )
+                .await
+            {
                 Ok(CheckpointWrite::Conflict) => {
                     return Err(failed(&"checkpoint changed during fork").into());
                 }

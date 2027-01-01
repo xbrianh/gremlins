@@ -54,6 +54,7 @@ pub(crate) fn accounting_run() -> (
         &run,
         store.clone(),
         RunLog::start(store.clone(), run.clone(), None),
+        crate::executor::gremlin::checkpoint_summary,
     );
     (store, run, collector)
 }
@@ -146,7 +147,13 @@ impl PinnedAccounting {
                     .expect("read accounting checkpoint before interruption");
                 assert_eq!(
                     self.store
-                        .replace_checkpoint(current.version().clone(), original.clone())
+                        .replace_checkpoint(
+                            current.version().clone(),
+                            original.clone(),
+                            &crate::executor::gremlin::checkpoint_summary(
+                                &serde_json::from_slice(&original).unwrap(),
+                            ),
+                        )
                         .await
                         .expect("restore original accounting checkpoint bytes"),
                     CheckpointWrite::Applied,
@@ -359,7 +366,8 @@ impl LedgerFixture {
             self.writer
                 .replace_checkpoint(
                     checkpoint.version().clone(),
-                    serde_json::to_vec(&initial).unwrap()
+                    serde_json::to_vec(&initial).unwrap(),
+                    &crate::executor::gremlin::checkpoint_summary(initial.as_object().unwrap()),
                 )
                 .await
                 .unwrap(),
@@ -379,11 +387,15 @@ impl LedgerFixture {
     }
 
     pub(in crate::executor) fn account_event(&self, entry: &UsageRecord) -> crate::usage::RunUsage {
-        self.writer.account_event(entry).unwrap()
+        self.writer
+            .account_event(entry, super::checkpoint_summary)
+            .unwrap()
     }
 
     pub(in crate::executor) fn recover_usage(&self) {
-        self.writer.recover_usage().unwrap();
+        self.writer
+            .recover_usage(super::checkpoint_summary)
+            .unwrap();
     }
 
     pub(in crate::executor) async fn log_bytes(&self) -> Vec<u8> {
@@ -517,7 +529,13 @@ impl SeededLedger {
         let current = self.store.read_checkpoint().await.unwrap();
         let write = self
             .store
-            .replace_checkpoint(current.version().clone(), bytes.to_vec())
+            .replace_checkpoint(
+                current.version().clone(),
+                bytes.to_vec(),
+                &crate::executor::gremlin::checkpoint_summary(
+                    &serde_json::from_slice(bytes).unwrap(),
+                ),
+            )
             .await;
         assert!(matches!(write, Ok(CheckpointWrite::Applied)));
     }
@@ -607,4 +625,9 @@ impl SeededLedger {
             self.log().await.ok(),
         ]
     }
+}
+
+pub(in crate::executor) fn summary(
+) -> fn(&serde_json::Map<String, Value>) -> serde_json::Map<String, Value> {
+    super::checkpoint_summary
 }

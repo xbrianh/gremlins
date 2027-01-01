@@ -150,6 +150,7 @@ async fn artifact_key_lookups_reject_malformed_publication_list() {
         .replace_checkpoint(
             snapshot.version().clone(),
             serde_json::to_vec(&state).unwrap(),
+            &crate::executor::gremlin::checkpoint_summary(&state),
         )
         .await
         .unwrap();
