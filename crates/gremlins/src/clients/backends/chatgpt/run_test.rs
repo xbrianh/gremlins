@@ -402,6 +402,7 @@ async fn run_producer(
             ..Default::default()
         },
         Arc::new(crate::config::Config::default()),
+        "test",
     )
     .await
     .unwrap();
@@ -524,6 +525,7 @@ async fn init_gremlin(
             ..Default::default()
         },
         Arc::new(crate::config::Config::default()),
+        "test",
     )
     .await
     .unwrap();

@@ -200,8 +200,22 @@ use gremlins_state::contracts::CheckpointWrite;
 use gremlins_state::contracts::{ArtifactRead, StateError, StateStore};
 use gremlins_state::Uri;
 
-pub(in crate::executor) const FINISHED: &str = "finished";
-pub(in crate::executor) const CLOSED: &str = "closed";
+fn finished_label() -> gremlins_state::Label {
+    gremlins_state::Label::new("finished").expect("valid finished label")
+}
+
+fn closed_label() -> gremlins_state::Label {
+    gremlins_state::Label::new("closed").expect("valid closed label")
+}
+
+async fn project_labels(store: &dyn StateStore) -> Result<Vec<gremlins_state::Label>, StateError> {
+    Ok(store
+        .labels()
+        .await?
+        .into_iter()
+        .filter(|label| label.as_str().starts_with("p-"))
+        .collect())
+}
 
 async fn strict_checkpoint(store: &dyn StateStore) -> Result<Map<String, Value>, StateError> {
     store.read_checkpoint().await?.decode_object()
@@ -1073,9 +1087,10 @@ impl Gremlin {
         exit_code: i32,
     ) -> Result<(), StateError> {
         if store
-            .exists(FINISHED)
+            .labels()
             .await
             .map_err(|error| terminal_error("terminal publication preflight", error))?
+            .contains(&finished_label())
         {
             return Err(StateError::Other(format!(
                 "terminal publication preflight: run {id} already has a finished marker"
@@ -1094,15 +1109,10 @@ impl Gremlin {
         })
         .await
         .map_err(|error| terminal_error("terminal state patch", error))?;
-        let published = store
-            .publish_blob_if_absent(FINISHED, b"".to_vec())
+        store
+            .update_labels(&[finished_label()], &[])
             .await
-            .map_err(|error| terminal_error("terminal marker publication", error))?;
-        if !published {
-            return Err(StateError::Other(
-                "terminal marker publication: finished marker collision".into(),
-            ));
-        }
+            .map_err(|error| terminal_error("terminal label publication", error))?;
         Ok(())
     }
 
@@ -1273,7 +1283,7 @@ impl Gremlin {
 }
 
 async fn is_finished(store: &dyn StateStore) -> Result<bool, StateError> {
-    store.exists(FINISHED).await
+    Ok(store.labels().await?.contains(&finished_label()))
 }
 
 async fn stored_exit_code(store: &dyn StateStore) -> Result<Option<i64>, StateError> {
@@ -1349,14 +1359,7 @@ impl Gremlin {
 
     /// Successful recovery requires publication, not merely terminal fields.
     pub(in crate::executor) async fn has_published_success(&self) -> Result<bool, StateError> {
-        let marker = match self.state.read_blob(FINISHED).await {
-            Ok(marker) => marker,
-            Err(StateError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(false);
-            }
-            Err(error) => return Err(error),
-        };
-        Ok(marker.is_empty() && self.exit_code().await? == Some(0))
+        Ok(self.is_finished().await? && self.exit_code().await? == Some(0))
     }
 
     pub(in crate::executor) fn install_registered_run_log(
@@ -1426,7 +1429,7 @@ impl Gremlin {
     pub(in crate::executor) async fn admit_relaunch(&mut self) -> Result<(), RunError> {
         self.state
             .as_ref()
-            .delete_blob(FINISHED)
+            .update_labels(&[], &[finished_label()])
             .await
             .map_err(RunError::State)
     }
@@ -1646,7 +1649,7 @@ impl Gremlin {
 /// Walks up from the definition path looking for the nearest ancestor
 /// `.gremlins` directory; the parent of that directory is the project root.
 /// Falls back to the definition's own parent when no overlay is found.
-fn project_root_for(definition_path: &Path) -> PathBuf {
+pub(super) fn project_root_for(definition_path: &Path) -> PathBuf {
     let canonical = definition_path
         .canonicalize()
         .unwrap_or_else(|_| definition_path.to_path_buf());
@@ -1968,14 +1971,24 @@ mod tests {
     #[tokio::test]
     async fn finished_marker_lookup_errors_surface_in_run_reads() {
         let _sandbox = Sandbox::new();
+        let healthy_id = "gr-finished";
+        let healthy = serde_json::json!({"id": healthy_id, "status": "running"});
+        let _healthy_store = persistent_fixture(healthy_id, healthy.as_object().unwrap()).await;
         let id = "gr-finished-probe";
         let checkpoint = serde_json::json!({"id": id, "status": "running"});
         let _store = persistent_fixture(id, checkpoint.as_object().unwrap()).await;
         let view = GremlinView::from(id).await.unwrap();
-        let _obstruction = obstruct(id, gremlins_state::StoredObject::BlobPresence(FINISHED)).await;
+        let _obstruction = obstruct(id, gremlins_state::StoredObject::Labels).await;
 
         assert!(view.is_finished().await.is_err());
         assert!(GremlinView::from(id).await.is_err());
+        assert!(GremlinView::from(healthy_id).await.is_ok());
+        let runs = list_runs().await.unwrap();
+        assert_eq!(runs.len(), 2);
+        assert!(runs.iter().any(|run| matches!(run, RunListing::Readable(status) if status.view.id == healthy_id && status.view.status == "running")));
+        assert!(runs.iter().any(
+            |run| matches!(run, RunListing::Unreadable { id: unreadable, .. } if unreadable == id)
+        ));
     }
 
     #[tokio::test]
@@ -2269,6 +2282,7 @@ mod tests {
                 ..Default::default()
             },
             Arc::new(config::Config::default()),
+            "test",
         )
         .await
     }
@@ -2600,6 +2614,10 @@ mod tests {
         let (fx, parent) = git_fixture!(false);
 
         let store = parent.state.as_ref();
+        store
+            .update_labels(&[finished_label(), closed_label()], &[])
+            .await
+            .unwrap();
         let checkpoint = store.read_checkpoint().await.unwrap();
         let mut candidate = checkpoint.decode_object().unwrap();
         candidate.remove("definition_args");
@@ -2629,6 +2647,10 @@ mod tests {
             .fork_with_context("gr-child", "", "", "", None, child_provider)
             .await
             .unwrap();
+        assert_eq!(
+            child.state.labels().await.unwrap(),
+            vec![gremlins_state::Label::new("p-test").unwrap()]
+        );
         assert_ne!(child.scratchpad.path(), parent.scratchpad.path());
         assert!(child
             .state
@@ -2725,7 +2747,7 @@ mod tests {
             let sandbox = Sandbox::new();
             let initial = serde_json::json!({"id": id});
             let state = namespace()
-                .create(&format!("{id}-0001"), initial.as_object().unwrap())
+                .create(&format!("{id}-0001"), initial.as_object().unwrap(), &[])
                 .await
                 .unwrap();
             let workdir = sandbox.path().join(workspace.unwrap_or("unused"));
@@ -2770,9 +2792,14 @@ mod tests {
         assert!(!fx.workdir.exists(), "workspace should be gone");
         assert!(state_exists(fx.state.as_ref()).await, "state should remain");
         assert!(
-            fx.state.as_ref().exists(CLOSED).await.unwrap(),
-            "closed marker should be present"
+            fx.state.labels().await.unwrap().contains(&closed_label()),
+            "closed label should be present"
         );
+        assert!(!discovery::catalogue()
+            .await
+            .unwrap()
+            .iter()
+            .any(|entry| entry.id == "gr-clean-keep"));
     }
 
     #[tokio::test]

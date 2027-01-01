@@ -120,6 +120,7 @@ async fn registered_watch(sandbox: &crate::test_support::Sandbox) -> (Arc<RunReg
         sandbox.path(),
         &Default::default(),
         std::sync::Arc::new(crate::config::Config::default()),
+        "test",
     )
     .await
     .unwrap();

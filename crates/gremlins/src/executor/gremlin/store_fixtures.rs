@@ -38,28 +38,23 @@ impl super::Gremlin {
     }
 
     pub(crate) fn capture_reconnect_fixture() -> replay_fixture::ReplayLog {
-        replay_fixture::capture_reconnect(crate::executor::run_log::RUN_LOG, super::FINISHED)
+        replay_fixture::capture_reconnect(crate::executor::run_log::RUN_LOG, "finished")
     }
 
     pub(crate) fn seed_deleted_fixture(
         bytes: &[u8],
     ) -> (replay_fixture::ReplayLog, replay_fixture::ReplayCleanup) {
-        replay_fixture::seed_deleted(crate::executor::run_log::RUN_LOG, super::FINISHED, bytes)
+        replay_fixture::seed_deleted(crate::executor::run_log::RUN_LOG, "finished", bytes)
     }
 
     pub(crate) fn seed_replay_run_fixture(
         bytes: &[u8],
     ) -> (replay_fixture::ReplayLog, replay_fixture::ReplayCleanup) {
-        replay_fixture::seed_replay_run(crate::executor::run_log::RUN_LOG, super::FINISHED, bytes)
+        replay_fixture::seed_replay_run(crate::executor::run_log::RUN_LOG, "finished", bytes)
     }
 
     pub(crate) fn seed_replay_fixture(id: &str, bytes: &[u8]) -> replay_fixture::ReplayLog {
-        replay_fixture::seed(
-            id,
-            crate::executor::run_log::RUN_LOG,
-            super::FINISHED,
-            bytes,
-        )
+        replay_fixture::seed(id, crate::executor::run_log::RUN_LOG, "finished", bytes)
     }
 
     pub(crate) fn capture_run_fixture(id: &str) -> replay_fixture::RunReplayLog {
@@ -102,15 +97,15 @@ impl super::Gremlin {
     }
 
     pub(crate) fn write_listing_fixture_finished(id: &str) {
-        write_first_entry_finished_marker(id, super::FINISHED);
+        write_first_entry_finished_marker(id, "finished");
     }
 
     pub(crate) fn finish_cli_fixture(seed: cli_fixture::Seeded<'_>) {
-        seed.finish(super::FINISHED);
+        seed.finish("finished");
     }
 
     pub(crate) fn close_cli_fixture(seed: cli_fixture::Seeded<'_>) {
-        seed.close(super::CLOSED);
+        seed.close("closed");
     }
 
     pub(crate) fn install_cli_fixture_definition(seed: cli_fixture::Seeded<'_>, bytes: &[u8]) {
@@ -122,13 +117,13 @@ impl super::Gremlin {
     }
 
     pub(crate) fn cli_fixture_finished(location: &cli_fixture::Location<'_>) -> bool {
-        location.finished(super::FINISHED)
+        location.finished("finished")
     }
 
     pub(crate) fn poll_cli_fixture_finished_log(
         root: &tempfile::TempDir,
     ) -> Option<cli_fixture::FinishedLog<'_>> {
-        cli_fixture::poll_finished_log(root, super::FINISHED)
+        cli_fixture::poll_finished_log(root, "finished")
     }
 
     pub(crate) fn append_cli_fixture_log(

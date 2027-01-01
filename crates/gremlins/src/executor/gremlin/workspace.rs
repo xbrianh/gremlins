@@ -497,7 +497,7 @@ impl WorkspaceTeardown {
         if let Err(error) = self
             .store
             .as_ref()
-            .publish_blob_if_absent(crate::executor::gremlin::CLOSED, Vec::new())
+            .update_labels(&[super::closed_label()], &[])
             .await
         {
             log::warn!("clean: could not touch closed marker: {error}");

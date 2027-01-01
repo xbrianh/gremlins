@@ -262,6 +262,7 @@ async fn stop_waits_for_resume_launch_and_stops_the_resumed_run() {
         None,
         &GremlinConfig::default(),
         std::sync::Arc::new(crate::config::Config::default()),
+        "test",
     )
     .await
     .unwrap();

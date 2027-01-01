@@ -101,6 +101,7 @@ pub(in crate::executor) async fn publish_rewind(
         .into_iter()
         .chain(scripts.iter().map(String::as_str))
         .collect();
+    let labels = super::project_labels(source).await?;
     match source
         .publish_successor(
             destination_key,
@@ -108,6 +109,7 @@ pub(in crate::executor) async fn publish_rewind(
             keys,
             checkpoint,
             &copies,
+            &labels,
         )
         .await?
     {
@@ -134,7 +136,7 @@ pub(super) async fn publish_resume(
     destination.extend(fields.clone());
     let bytes = serde_json::to_vec(&destination).map_err(|e| e.to_string())?;
     store
-        .delete_blob(crate::executor::gremlin::FINISHED)
+        .update_labels(&[], &[super::finished_label()])
         .await
         .map_err(|error| error.to_string())?;
     match store

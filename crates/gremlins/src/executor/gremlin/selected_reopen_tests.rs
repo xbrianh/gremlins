@@ -55,11 +55,11 @@ fn failed_self_copy_preserves_source_through_state_store() {
                     .expect("seed terminal checkpoint"),
                 CheckpointWrite::Applied
             );
-            assert!(store
+            store
                 .as_ref()
-                .publish_blob_if_absent(crate::executor::gremlin::FINISHED, b"".to_vec())
+                .update_labels(&[crate::executor::gremlin::finished_label()], &[])
                 .await
-                .unwrap());
+                .unwrap();
             let before = materialize_history(store.as_ref()).await.unwrap();
             let blobs = blob_image(store.as_ref()).await;
 
@@ -112,7 +112,7 @@ fn successor_success_cases() {
             );
             initial.insert("status".into(), Value::String("stopped".into()));
             let store = crate::executor::gremlin::namespace()
-                .create(&format!("{id}-0001"), &initial)
+                .create(&format!("{id}-0001"), &initial, &[])
                 .await
                 .unwrap();
 

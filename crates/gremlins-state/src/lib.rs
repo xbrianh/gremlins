@@ -23,6 +23,8 @@ use std::path::PathBuf;
 #[cfg(any(test, feature = "test-support"))]
 use serde_json::{Map, Value};
 
+mod labels;
+pub use labels::Label;
 mod namespace;
 pub use namespace::{CreateError, Namespace};
 mod blob_names;

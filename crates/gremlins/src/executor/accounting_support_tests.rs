@@ -218,12 +218,12 @@ impl PinnedAccounting {
             .as_object()
             .expect("run checkpoint object")
             .contains_key(ACTIVE_INVOCATIONS));
-        assert!(!self
-            .store
-            .as_ref()
-            .exists(crate::executor::gremlin::FINISHED)
+        assert!(!GremlinView::from(self.id.as_str())
             .await
-            .expect("look up finished marker after startup failure"));
+            .expect("open run after startup failure")
+            .is_finished()
+            .await
+            .expect("read finished label after startup failure"));
     }
 
     #[must_use]

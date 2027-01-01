@@ -161,6 +161,12 @@ async fn handle_launch_inner(
         .get("ephemeral")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let project = match config::resolve_project_identifier(
+        &crate::executor::gremlin::project_root_for(&definition_path),
+    ) {
+        Ok(project) => project,
+        Err(error) => return error_response(&error.to_string()),
+    };
     let preparation = match Gremlin::prepare_daemon(
         registry,
         &definition_name,
@@ -173,6 +179,7 @@ async fn handle_launch_inner(
             extra_sandbox_roots: Vec::new(),
         },
         cfg,
+        &project,
     )
     .await
     {
@@ -438,6 +445,7 @@ mod tests {
             &sandbox.join("project"),
             &HashMap::new(),
             std::sync::Arc::new(crate::config::Config::default()),
+            "test",
         )
         .await
         .unwrap();

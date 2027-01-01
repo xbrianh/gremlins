@@ -23,7 +23,7 @@ pub(in crate::executor) async fn status_query_fixture(
 
 impl QueryDiskEvidence {
     pub(in crate::executor) fn write_finished(&self, name: &str) {
-        self.attempt.write_blob(name, b"");
+        self.attempt.add_label(name);
     }
 
     pub(in crate::executor) fn checkpoint_bytes(&self) -> Vec<u8> {
@@ -40,7 +40,7 @@ impl QueryDiskEvidence {
     }
 
     pub(in crate::executor) fn write_closed(&self, name: &str) {
-        self.attempt.write_blob(name, b"");
+        self.attempt.add_label(name);
     }
 }
 

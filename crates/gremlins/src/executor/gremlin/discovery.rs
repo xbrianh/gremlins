@@ -96,6 +96,7 @@ pub(super) async fn attempt_keys(
         .list(&format!("{id}-"))
         .await?
         .into_iter()
+        .map(|(key, _)| key)
         .filter(|key| attempt_base(key) == Some(id))
         .collect())
 }
@@ -311,7 +312,7 @@ pub(super) async fn catalogue() -> Result<Vec<CatalogueEntry>, StateError> {
     let namespace = crate::executor::gremlin::namespace();
     let keys = namespace.list("").await?;
     let mut latest = HashMap::new();
-    for key in keys {
+    for (key, labels) in keys {
         let checkpoint = match namespace.open(&key).await {
             Ok(store) => {
                 let snapshot = store
@@ -332,14 +333,18 @@ pub(super) async fn catalogue() -> Result<Vec<CatalogueEntry>, StateError> {
         .or_else(|| attempt_base(&key).map(str::to_owned))
         .unwrap_or_else(|| key.clone());
         if latest.get(&id).is_none_or(|(previous, _)| key > *previous) {
-            latest.insert(id, (key, checkpoint));
+            latest.insert(id, (key, (checkpoint, labels)));
         }
     }
     let mut entries = Vec::new();
-    for (id, (_, checkpoint)) in latest {
-        let status = match checkpoint {
-            Ok((snapshot, store)) => catalogue_status(snapshot, store.as_ref()).await,
-            Err(error) => Err(error),
+    for (id, (_, (checkpoint, labels))) in latest {
+        let status = match (labels, checkpoint) {
+            (Ok(labels), _) if labels.contains(&super::closed_label()) => continue,
+            (Err(error), _) => Err(error),
+            (Ok(labels), Ok((snapshot, store))) => {
+                catalogue_status(snapshot, store.as_ref(), &labels).await
+            }
+            (Ok(_), Err(error)) => Err(error),
         };
         match status {
             Ok(None) => {}
@@ -359,15 +364,13 @@ pub(super) async fn catalogue() -> Result<Vec<CatalogueEntry>, StateError> {
 async fn catalogue_status(
     snapshot: Result<Map<String, Value>, StateError>,
     store: &dyn StateStore,
+    labels: &[gremlins_state::Label],
 ) -> Result<Option<CatalogueStatus>, StateError> {
-    if store.exists(super::CLOSED).await? {
-        return Ok(None);
-    }
     let snapshot = snapshot?;
     if snapshot.is_empty() {
         return Ok(None);
     }
-    let finished_marker_absent = !store.exists(super::FINISHED).await?;
+    let finished_marker_absent = !labels.contains(&super::finished_label());
     let bail_info = super::stage_errors::observe(&snapshot, store).await?;
     Ok(Some(CatalogueStatus {
         snapshot,

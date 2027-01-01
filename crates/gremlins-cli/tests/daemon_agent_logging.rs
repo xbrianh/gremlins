@@ -160,6 +160,7 @@ fn exercise_agent_level(root: &Path, phase: usize, level: log::LevelFilter) {
             None,
             &GremlinConfig::default(),
             std::sync::Arc::new(gremlins::config::Config::default()),
+            "test",
         )
         .await
         .unwrap();

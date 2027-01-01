@@ -101,6 +101,7 @@ async fn race(stop: bool) {
         sandbox.path(),
         &Default::default(),
         Arc::new(crate::config::Config::default()),
+        "test",
     )
     .await
     .unwrap();
@@ -214,6 +215,7 @@ async fn stop_joins_background_command_before_drain_and_finished_marker() {
             sandbox.path(),
             &Default::default(),
             Arc::new(crate::config::Config::default()),
+            "test",
         )
         .await
         .unwrap();

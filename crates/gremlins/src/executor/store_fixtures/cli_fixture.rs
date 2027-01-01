@@ -17,7 +17,7 @@ impl<'a> Location<'a> {
     }
 
     pub(crate) fn finished(&self, name: &str) -> bool {
-        self.attempt.blob_exists(name)
+        self.attempt.has_label(name)
     }
 
     pub(crate) fn log(&self, name: &str) -> io::Result<String> {
@@ -41,11 +41,11 @@ impl<'a> Seeded<'a> {
     }
 
     pub(crate) fn finish(self, name: &str) {
-        self.0.attempt.write_blob(name, b"");
+        self.0.attempt.add_label(name);
     }
 
     pub(crate) fn close(self, name: &str) {
-        self.0.attempt.write_blob(name, b"");
+        self.0.attempt.add_label(name);
     }
 
     pub(crate) fn install_definition(self, name: &str, bytes: &[u8]) {

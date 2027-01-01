@@ -269,12 +269,24 @@ impl Attempt {
         assert_eq!(self.store.read_blob("final").await.unwrap(), b"complete");
     }
 
+    pub(in crate::executor) async fn assert_labels(&self, expected: &[&str]) {
+        let actual = self.store.labels().await.expect("read key labels");
+        assert_eq!(
+            actual
+                .iter()
+                .map(|label| label.as_str())
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+
     pub(in crate::executor) async fn has_finished_marker(&self) -> bool {
         self.store
             .as_ref()
-            .exists(crate::executor::gremlin::FINISHED)
+            .labels()
             .await
-            .expect("look up finished marker")
+            .expect("look up finished label")
+            .contains(&super::finished_label())
     }
 
     pub(in crate::executor) async fn assert_closed_checkpoint(&self) {
@@ -282,9 +294,10 @@ impl Attempt {
         assert!(self
             .store
             .as_ref()
-            .exists(crate::executor::gremlin::CLOSED)
+            .labels()
             .await
-            .expect("look up closed marker"));
+            .expect("look up closed label")
+            .contains(&super::closed_label()));
     }
 
     pub(in crate::executor) async fn exec_log_text(&self, stem: &str) -> String {
@@ -305,11 +318,11 @@ impl Attempt {
     }
 
     pub(in crate::executor) fn observe_terminal(&self) -> TerminalObservation {
-        terminal::observe_terminal(&self.key, super::FINISHED)
+        terminal::observe_terminal(&self.key, "finished")
     }
 
     pub(in crate::executor) fn gate_command_close(&self) -> TerminalObservation {
-        terminal::gate_command_close(&self.key, super::FINISHED)
+        terminal::gate_command_close(&self.key, "finished")
     }
 
     pub(in crate::executor) async fn assert_terminal(&self, status: &str, exit: i64) {

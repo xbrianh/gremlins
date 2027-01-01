@@ -101,7 +101,7 @@ async fn active_invocations_filter_terminal_and_orphan_status() {
         )
         .await;
         if finished {
-            evidence.write_finished(crate::executor::gremlin::FINISHED);
+            evidence.write_finished("finished");
         }
         let before = history::materialize(store.as_ref()).await.unwrap();
         let gremlin = GremlinView::from(&id).await.unwrap();
@@ -130,11 +130,11 @@ async fn active_invocations_filter_terminal_and_orphan_status() {
         .unwrap();
     let view = GremlinView::from(id).await.unwrap();
     assert!(view.active_invocations().await.unwrap().is_empty());
-    assert!(store
+    store
         .as_ref()
-        .publish_blob_if_absent(crate::executor::gremlin::FINISHED, b"".to_vec())
+        .update_labels(&[crate::executor::gremlin::finished_label()], &[])
         .await
-        .unwrap());
+        .unwrap();
     assert_eq!(
         view.active_invocations().await.unwrap(),
         vec![ActiveInvocation {
@@ -166,7 +166,7 @@ async fn status_view_is_typed_and_preserves_output_keys() {
         "gr-status",
         json!({"definition_path": "/gone/pipeline.json", "project_root": "/project", "workdir": "/work", "exit_code": 7, "pid": 123, "ended_at": "end", "attempt": "0002", "token_usage": {"prompt_tokens": 5}}),
     ).await;
-    evidence.write_finished(crate::executor::gremlin::FINISHED);
+    evidence.write_finished("finished");
     let view = GremlinView::from("gr-status").await.unwrap().status_view();
     assert_eq!(view.definition, "pipeline");
     assert_eq!(view.project_root, std::path::Path::new("/project"));
@@ -202,7 +202,7 @@ async fn status_view_is_typed_and_preserves_output_keys() {
             gremlins_state::contracts::CheckpointWrite::Applied,
         );
     }
-    evidence.write_finished(crate::executor::gremlin::FINISHED);
+    evidence.write_finished("finished");
     let terminal = GremlinView::from("gr-status").await.unwrap().status_view();
     assert_eq!(terminal.status, "done");
 }
@@ -253,7 +253,7 @@ async fn persisted_status_reports_only_unfinished_abandoned_processes_as_orphan(
         let id = format!("gr-process-{index}");
         let (store, evidence) = create(&id, extra).await;
         if finished {
-            evidence.write_finished(crate::executor::gremlin::FINISHED);
+            evidence.write_finished("finished");
         }
         let before = history::materialize(store.as_ref()).await.unwrap();
         assert_eq!(
@@ -367,7 +367,7 @@ async fn listings_select_latest_and_skip_closed_and_empty() {
         let (_store, old) = create(id, json!({})).await;
         let winner = old.second_sibling(contents.as_bytes());
         if closed {
-            winner.write_closed(crate::executor::gremlin::CLOSED);
+            winner.write_closed("closed");
         }
     }
     let runs = list_runs().await.unwrap();

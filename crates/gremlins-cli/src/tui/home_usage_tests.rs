@@ -37,6 +37,7 @@ async fn listing(id: &str, usage: RunUsage) -> RunListing {
             ..Default::default()
         },
         std::sync::Arc::new(gremlins::config::Config::default()),
+        "test",
     )
     .await
     .unwrap();

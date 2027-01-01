@@ -48,5 +48,5 @@ pub(crate) fn write_first_entry_record(
 
 #[cfg(feature = "store-test-support")]
 pub(crate) fn write_first_entry_finished_marker(id: &str, name: &str) {
-    numbered_attempt(crate::config::state_root(), id, 1).write_blob(name, b"");
+    numbered_attempt(crate::config::state_root(), id, 1).add_label(name);
 }

@@ -71,7 +71,7 @@ impl GremlinBuilder {
         let namespace = crate::executor::gremlin::namespace();
         let key = super::discovery::first_key(&self.id);
         let state = namespace
-            .create(&key, initial.as_object().unwrap())
+            .create(&key, initial.as_object().unwrap(), &[])
             .await
             .unwrap();
         let workdir = self.worktree.then(|| {
@@ -248,7 +248,7 @@ pub(super) async fn log_reader(_sandbox: &Sandbox) -> Gremlin {
     let namespace = crate::executor::gremlin::namespace();
     let key = super::discovery::first_key("gr-log-reader");
     let state = namespace
-        .create(&key, initial.as_object().unwrap())
+        .create(&key, initial.as_object().unwrap(), &[])
         .await
         .unwrap();
     GremlinBuilder::new([]).stub().id("gr-log-reader").assemble(
@@ -395,23 +395,14 @@ impl ResumeFixture {
         }
     }
 
-    pub(in crate::executor) async fn write_finished(&self, bytes: &[u8]) -> Result<(), StateError> {
+    pub(in crate::executor) async fn write_finished(&self) -> Result<(), StateError> {
         self.store
-            .as_ref()
-            .delete_blob(crate::executor::gremlin::FINISHED)
-            .await?;
-        self.store
-            .as_ref()
-            .publish_blob_if_absent(crate::executor::gremlin::FINISHED, bytes.to_vec())
+            .update_labels(&[super::finished_label()], &[])
             .await
-            .map(drop)
     }
 
-    pub(in crate::executor) async fn read_finished(&self) -> Result<Vec<u8>, StateError> {
-        self.store
-            .as_ref()
-            .read_blob(crate::executor::gremlin::FINISHED)
-            .await
+    pub(in crate::executor) async fn has_finished(&self) -> Result<bool, StateError> {
+        super::is_finished(self.store.as_ref()).await
     }
 
     pub(in crate::executor) async fn write_diagnostic(

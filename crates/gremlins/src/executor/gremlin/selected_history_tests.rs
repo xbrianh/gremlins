@@ -134,6 +134,18 @@ impl CommittedHistory {
     }
 
     async fn restore_and_publish(&self, store: &dyn StateStore) {
+        let project = gremlins_state::Label::new("p-history").unwrap();
+        store
+            .update_labels(
+                &[
+                    project.clone(),
+                    super::finished_label(),
+                    super::closed_label(),
+                ],
+                &[],
+            )
+            .await
+            .unwrap();
         install_history_bytes(store, &self.raw, 0, &self.original).await;
         install_history_bytes(store, &self.raw, self.end, Self::IGNORED).await;
         let successor = publish_rewind(
@@ -145,6 +157,7 @@ impl CommittedHistory {
         )
         .await
         .unwrap();
+        assert_eq!(successor.labels().await.unwrap(), vec![project]);
         assert_eq!(
             successor.read_checkpoint().await.unwrap().bytes(),
             self.padded
@@ -171,6 +184,7 @@ fn committed_history_publication_rejects_stale_observations() {
                 .create(
                     &format!("{id}-0001"),
                     filesystem_initial.as_object().unwrap(),
+                    &[],
                 )
                 .await
                 .unwrap();

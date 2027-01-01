@@ -61,7 +61,8 @@ pub(in crate::executor) async fn prepare_binding_namespace(
     destination_key: &str,
 ) -> Result<Box<dyn StateStore>, Box<dyn std::error::Error>> {
     super::check_gremlin_id(destination_key)?;
+    let labels = super::project_labels(source).await?;
     source
-        .stage_binding_namespace(destination_key, crate::executor::gremlin::FINISHED)
+        .stage_binding_namespace(destination_key, &labels)
         .await
 }

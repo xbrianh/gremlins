@@ -3,7 +3,7 @@ use std::io::Write;
 
 use gremlins_state::{reserve_entry, RawAttempt};
 
-/// Authority over only one fixture's operational log and completion marker.
+/// Authority over only one fixture's operational log and completion label.
 pub struct ReplayLog {
     attempt: RawAttempt,
     log_name: String,
@@ -32,7 +32,7 @@ impl ReplayLog {
     }
 
     pub fn finish(&self) {
-        self.attempt.write_blob(&self.finished_name, b"");
+        self.attempt.add_label(&self.finished_name);
     }
 
     pub fn append_existing(&self) -> impl Write {

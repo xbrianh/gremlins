@@ -427,6 +427,8 @@ macro_rules! settings_schemas {
         #[derive(Debug, Clone, Default, Deserialize)]
         #[serde(deny_unknown_fields)]
         struct ProjectConfigFile {
+            #[serde(default, deserialize_with = "project_identifier")]
+            project: Option<String>,
             $( $(#[$project_attr])* $project: $project_type, )*
         }
 
@@ -448,6 +450,7 @@ macro_rules! settings_schemas {
                 let user = UserConfigFile::deserialize(deserializer)?;
                 Ok(Self {
                     project: ProjectConfigFile {
+                        project: None,
                         $( $project: user.$project, )*
                     },
                     daemon: DaemonConfigFile {
@@ -492,6 +495,22 @@ settings_schemas! {
     daemon {
         paths: Option<PathsSection>,
     }
+}
+
+fn project_identifier<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    let project = String::deserialize(deserializer)?;
+    if project.len() > 38
+        || !project.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_')
+        })
+    {
+        return Err(serde::de::Error::custom(format!(
+            "invalid project identifier {project:?}: expected at most 38 ASCII lowercase letters, digits, '-' or '_'"
+        )));
+    }
+    Ok(Some(project))
 }
 
 fn merge_settings_map<T>(
@@ -1680,6 +1699,152 @@ pub(crate) fn overlay_dirname() -> &'static str {
     OVERLAY_DIRNAME
 }
 
+/// Resolve the project's identifier, recording its default only when absent.
+/// Call this at launch; ordinary settings reads never modify the project.
+pub(crate) fn resolve_project_identifier(project_root: &Path) -> Result<String, ConfigError> {
+    let path = project_overlay_dir(project_root).join("settings.yaml");
+    resolve_project_identifier_at(project_root, &path).map_err(|error| error.at_path(&path))
+}
+
+fn resolve_project_identifier_at(project_root: &Path, path: &Path) -> Result<String, ConfigError> {
+    use std::io::Write;
+
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "settings has no parent")
+    })?;
+    std::fs::create_dir_all(parent)?;
+    let directory = std::fs::File::open(parent)?;
+    directory.lock()?;
+
+    let content = match std::fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(error.into()),
+    };
+    let settings: ProjectConfigFile = serde_yaml::from_str(&content)?;
+    if let Some(project) = settings.project {
+        return Ok(project);
+    }
+    let project = default_project_identifier(project_root);
+    let updated = insert_project_identifier(&content, &project)?;
+    let target = match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => std::fs::canonicalize(path)?,
+        Ok(_) => path.to_path_buf(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => path.to_path_buf(),
+        Err(error) => return Err(error.into()),
+    };
+    let target_parent = target.parent().unwrap_or(parent);
+    let mut file = tempfile::NamedTempFile::new_in(target_parent)?;
+    match std::fs::metadata(&target) {
+        Ok(metadata) => file.as_file().set_permissions(metadata.permissions())?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    file.write_all(updated.as_bytes())?;
+    file.as_file().sync_all()?;
+    file.persist(&target).map_err(|error| error.error)?;
+    std::fs::File::open(target_parent)?.sync_all()?;
+    directory.sync_all()?;
+    Ok(project)
+}
+
+fn insert_project_identifier(content: &str, project: &str) -> Result<String, ConfigError> {
+    let mut expected: serde_yaml::Value = serde_yaml::from_str(content)?;
+    if expected.is_null() {
+        expected = serde_yaml::Value::Mapping(Default::default());
+    }
+    let invalid = || {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "cannot safely insert project identifier into settings",
+        )
+    };
+    expected
+        .as_mapping_mut()
+        .ok_or_else(invalid)?
+        .insert("project".into(), project.into());
+    let valid = |candidate: &str| {
+        serde_yaml::from_str::<serde_yaml::Value>(candidate).is_ok_and(|value| value == expected)
+            && serde_yaml::from_str::<ProjectConfigFile>(candidate)
+                .is_ok_and(|settings| settings.project.as_deref() == Some(project))
+    };
+    let entry = serde_yaml::to_string(&HashMap::from([("project", project)]))?;
+    let candidate = insert_block_project(content, &entry);
+    if valid(&candidate) {
+        return Ok(candidate);
+    }
+    for (position, _) in content.rmatch_indices('}') {
+        for separator in [",", ""] {
+            let insertion = format!("{separator} project: '{project}'");
+            let mut candidate = content.to_owned();
+            candidate.insert_str(position, &insertion);
+            if valid(&candidate) {
+                return Ok(candidate);
+            }
+        }
+    }
+    Err(invalid().into())
+}
+
+fn insert_block_project(content: &str, entry: &str) -> String {
+    let indentation = content
+        .lines()
+        .find(|line| {
+            let trimmed = line.trim();
+            !trimmed.is_empty()
+                && !trimmed.starts_with('#')
+                && !trimmed.starts_with('%')
+                && !trimmed.starts_with("---")
+                && !trimmed.starts_with("...")
+        })
+        .map_or(0, |line| line.len() - line.trim_start_matches(' ').len());
+    let mut position = content.len();
+    let mut offset = 0;
+    for line in content.split_inclusive('\n') {
+        if line.strip_prefix("...").is_some_and(|suffix| {
+            suffix.is_empty()
+                || suffix
+                    .starts_with(|character: char| character.is_whitespace() || character == '#')
+        }) {
+            position = offset;
+            break;
+        }
+        offset += line.len();
+    }
+    let separator = if position == 0 || content[..position].ends_with('\n') {
+        ""
+    } else {
+        "\n"
+    };
+    let mut candidate = content.to_owned();
+    candidate.insert_str(
+        position,
+        &format!("{separator}{}{entry}", " ".repeat(indentation)),
+    );
+    candidate
+}
+
+fn default_project_identifier(project_root: &Path) -> String {
+    project_root
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_lowercase()
+        .chars()
+        .map(|character| {
+            if character.is_ascii_lowercase()
+                || character.is_ascii_digit()
+                || matches!(character, '-' | '_')
+            {
+                character
+            } else {
+                '-'
+            }
+        })
+        .take(38)
+        .collect()
+}
+
 pub fn project_overlay_dir(project_root: &Path) -> PathBuf {
     let overrides = get_global().map(|c| c.path_overrides().clone());
     resolve_project_overlay_dir(overrides.as_ref(), project_root)
@@ -1695,6 +1860,75 @@ mod tests {
     use std::fs;
 
     use crate::test_support::{EnvGuard, Sandbox};
+
+    #[test]
+    fn project_identifiers_are_resolved_and_recorded_at_launch() {
+        let sandbox = Sandbox::new();
+        let long_basename = "Ab".repeat(30);
+        for (basename, initial, expected) in [
+            ("Missing", None, Some("missing")),
+            (
+                "My.Project!",
+                Some("# retain this comment\nmodel: test:model"),
+                Some("my-project-"),
+            ),
+            (
+                "Configured",
+                Some("project: chosen_name-2\n"),
+                Some("chosen_name-2"),
+            ),
+            ("Invalid", Some("project: Not.Valid\n"), None),
+            (
+                "Flow",
+                Some("{model: 'test:model',} # retain\n"),
+                Some("flow"),
+            ),
+            (
+                "Terminated",
+                Some("---\n  model: test:model\n...\n# retain trailing text\n"),
+                Some("terminated"),
+            ),
+            (
+                long_basename.as_str(),
+                None,
+                Some("ababababababababababababababababababab"),
+            ),
+        ] {
+            let root = sandbox.path().join(basename);
+            let path = project_overlay_dir(&root).join("settings.yaml");
+            if let Some(initial) = initial {
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(&path, initial).unwrap();
+            }
+            let result = resolve_project_identifier(&root);
+            let Some(expected) = expected else {
+                assert!(result
+                    .unwrap_err()
+                    .to_string()
+                    .contains(&path.display().to_string()));
+                assert_eq!(fs::read_to_string(&path).unwrap(), initial.unwrap());
+                continue;
+            };
+            assert_eq!(result.unwrap(), expected);
+            let content = fs::read_to_string(&path).unwrap();
+            if let Some(initial) = initial {
+                let prefix = initial
+                    .bytes()
+                    .zip(content.bytes())
+                    .take_while(|(left, right)| left == right)
+                    .count();
+                let inserted = content.len() - initial.len();
+                let mut recovered = content.clone();
+                recovered.replace_range(prefix..prefix + inserted, "");
+                assert_eq!(recovered, initial);
+            }
+            let settings: ProjectConfigFile = serde_yaml::from_str(&content).unwrap();
+            assert_eq!(settings.project.as_deref(), Some(expected));
+            assert!(Config::load_for_overlay(path.parent().unwrap()).is_ok());
+            assert_eq!(resolve_project_identifier(&root).unwrap(), expected);
+            assert_eq!(fs::read_to_string(&path).unwrap(), content);
+        }
+    }
 
     #[test]
     fn hook_filters_accept_every_hookable_catalog_name() {
@@ -1977,11 +2211,10 @@ hooks:
 
     #[test]
     fn test_config_denies_unknown_top_level_key() {
-        let _sandbox = Sandbox::with_config(Some(
-            r#"model: "a:b"
-not-a-key: 1"#,
-        ));
-        assert_user_settings_error(Config::load().unwrap_err());
+        for content in ["model: a:b\nnot-a-key: 1", "project: project-only"] {
+            let _sandbox = Sandbox::with_config(Some(content));
+            assert_user_settings_error(Config::load().unwrap_err());
+        }
     }
 
     #[test]

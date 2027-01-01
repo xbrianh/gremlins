@@ -56,7 +56,7 @@ async fn seed(sandbox: &Sandbox) -> ResumeFixture {
     )
     .await
     .unwrap();
-    dir.write_finished(b"original").await.unwrap();
+    dir.write_finished().await.unwrap();
     dir
 }
 
@@ -150,7 +150,7 @@ async fn stage_resume_validates_the_snapshot() {
     rejected_response(&registry, &json!({"id": ID, "stage": "run"})).await;
     before.assert_unchanged(&dir).await;
     assert_eq!(dir.attempts().await, attempts);
-    assert_eq!(dir.read_finished().await.unwrap(), b"original");
+    assert!(dir.has_finished().await.unwrap());
 }
 
 #[tokio::test]

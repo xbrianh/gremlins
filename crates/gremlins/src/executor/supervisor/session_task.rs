@@ -1666,6 +1666,7 @@ mod retirement_tests {
             root.path(),
             &HashMap::new(),
             std::sync::Arc::new(crate::config::Config::default()),
+            "test",
         )
         .await
         .unwrap();

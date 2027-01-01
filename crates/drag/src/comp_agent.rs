@@ -426,6 +426,7 @@ async fn run_comp_agent(
         Some(model_spec),
         &config,
         settings,
+        "",
     )
     .await
     .map_err(|e| CompAgentError::Fatal(format!("gremlin init: {e}")))?;
