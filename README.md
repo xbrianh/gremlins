@@ -438,7 +438,7 @@ them before the definition name; `--wait` also works after definition arguments:
 
 | Flag | Description |
 |---|---|
-| `--ephemeral` | Use temporary storage with no retained run state after completion |
+| `--ephemeral` | Use an in-memory namespace with no retained run state after completion |
 | `--wait` | Wait for this launched pipeline's first outcome; accepts placement before the definition or after definition arguments. Prints and flushes the run ID immediately, with no further stdout. |
 | `--model <spec>` | `provider/model` string supplying the definition default only when the Markdown header has no `model` |
 | `--log-level LEVEL` | Reserved launch option, not a pipeline argument: save the run threshold from launch (`off`, `error`, `warn`, `info`, `debug`, exact lowercase). Example: `gremlins launch --log-level debug DEFINITION`, where `DEFINITION` is a pipeline name. |

@@ -1,10 +1,10 @@
 //! Structural rewind planning against the persisted, hermetic stage tree.
 use std::collections::HashSet;
+use std::future::Future;
 
 use serde_json::{json, Map, Value};
 
 use super::gremlin::ArtifactReader;
-use super::gremlin::Gremlin;
 use crate::definition::r#static::{resolve_stage_path, StagePathError};
 use crate::stage_spec::node::StageSpec;
 
@@ -166,12 +166,17 @@ fn retained_keys(
     result
 }
 
-pub(in crate::executor) async fn plan(
+pub(in crate::executor) async fn plan<F, Fut>(
+    lookup: &F,
     store: &ArtifactReader<'_>,
     stages: &[StageSpec],
     state: &Map<String, Value>,
     target: &str,
-) -> Result<RewindPlan, String> {
+) -> Result<RewindPlan, String>
+where
+    F: Fn(String) -> Fut + Sync,
+    Fut: Future<Output = Result<(Map<String, Value>, Vec<String>), String>> + Send,
+{
     let path = resolve_stage_path(stages, target).map_err(|error| match error {
         StagePathError::EmptyComponent => "invalid rewind stage path".into(),
         StagePathError::Unknown(name) => {
@@ -186,7 +191,7 @@ pub(in crate::executor) async fn plan(
         return Err("no execution publication provenance to rewind".into());
     }
     let registered = store.keys().await.map_err(|e| e.to_string())?;
-    let cursor = build_cursor(state, &path, &[]).await?;
+    let cursor = build_cursor(lookup, state, &path, &[]).await?;
     crate::executor::run::validate_resume_cursor(stages, &cursor)?;
     let keys = retained_keys(registered, stages, state, &cursor);
     let history = retained_history(stages, state, &cursor);
@@ -197,20 +202,30 @@ pub(in crate::executor) async fn plan(
     })
 }
 
-pub(in crate::executor) async fn start_cursor(
+pub(in crate::executor) async fn start_cursor<F, Fut>(
+    lookup: &F,
     stages: &[StageSpec],
     state: &Map<String, Value>,
     target: &str,
-) -> Result<Value, String> {
+) -> Result<Value, String>
+where
+    F: Fn(String) -> Fut + Sync,
+    Fut: Future<Output = Result<(Map<String, Value>, Vec<String>), String>> + Send,
+{
     let path = resolve_stage_path(stages, target).map_err(|error| error.to_string())?;
-    build_cursor(state, &path, &[]).await
+    build_cursor(lookup, state, &path, &[]).await
 }
 
-async fn build_cursor(
+async fn build_cursor<F, Fut>(
+    lookup: &F,
     state: &Map<String, Value>,
     path: &[&StageSpec],
     ancestors: &[(&str, u64)],
-) -> Result<Value, String> {
+) -> Result<Value, String>
+where
+    F: Fn(String) -> Fut + Sync,
+    Fut: Future<Output = Result<(Map<String, Value>, Vec<String>), String>> + Send,
+{
     let stage = path[0];
     let kind = match stage {
         StageSpec::Agent { .. } => "agent",
@@ -248,7 +263,8 @@ async fn build_cursor(
                 cursor["admitted"] = true.into();
                 let mut nested = ancestors.to_vec();
                 nested.push((stage.name(), iteration));
-                cursor["child"] = Box::pin(build_cursor(state, &path[1..], &nested)).await?;
+                cursor["child"] =
+                    Box::pin(build_cursor(lookup, state, &path[1..], &nested)).await?;
             }
         }
         StageSpec::Parallel { .. } => {
@@ -261,14 +277,23 @@ async fn build_cursor(
                     .and_then(|b| b.get(name))
                     .and_then(|f| f["cursor_run_id"].as_str());
                 let (child_cursor, keys, source_snapshot) = if let Some(id) = source_id {
-                    let (child_cursor, keys, snapshot) =
-                        Box::pin(Gremlin::plan_recorded_child(id, &path[1..]))
-                            .await
-                            .map_err(|e| format!("rewind source child {id}: {e}"))?;
+                    let (snapshot, registered) = lookup(id.to_owned())
+                        .await
+                        .map_err(|e| format!("rewind source child {id}: {e}"))?;
+                    let (child_cursor, keys, snapshot) = Box::pin(recorded_child_seed(
+                        lookup,
+                        id,
+                        snapshot,
+                        registered,
+                        &path[1..],
+                    ))
+                    .await
+                    .map_err(|e| format!("rewind source child {id}: {e}"))?;
                     (child_cursor, keys, Some(snapshot))
                 } else {
                     let empty = Map::new();
-                    let child_cursor = Box::pin(build_cursor(&empty, &path[1..], &[])).await?;
+                    let child_cursor =
+                        Box::pin(build_cursor(lookup, &empty, &path[1..], &[])).await?;
                     // No child has run: the new fork inherits the parent's safe inputs.
                     (child_cursor, Vec::new(), None)
                 };
@@ -285,12 +310,17 @@ async fn build_cursor(
     Ok(cursor)
 }
 
-pub(in crate::executor) async fn recorded_child_seed(
+async fn recorded_child_seed<F, Fut>(
+    lookup: &F,
     source: &str,
     snapshot: Map<String, Value>,
     registered: Vec<String>,
     path: &[&StageSpec],
-) -> Result<(Value, Vec<String>, Value), String> {
+) -> Result<(Value, Vec<String>, Value), String>
+where
+    F: Fn(String) -> Fut + Sync,
+    Fut: Future<Output = Result<(Map<String, Value>, Vec<String>), String>> + Send,
+{
     let stages = std::slice::from_ref(path[0]);
     let existing = snapshot.get("cursor").ok_or("no source execution cursor")?;
     crate::executor::run::validate_resume_cursor(stages, existing)?;
@@ -301,7 +331,7 @@ pub(in crate::executor) async fn recorded_child_seed(
     {
         return Err("no source execution publication provenance".into());
     }
-    let cursor = build_cursor(&snapshot, path, &[]).await?;
+    let cursor = build_cursor(lookup, &snapshot, path, &[]).await?;
     let keys = retained_keys(registered, stages, &snapshot, &cursor);
     let history = retained_history(stages, &snapshot, &cursor);
     Ok((cursor, keys, json!({"source": source, "history": history})))
@@ -529,6 +559,7 @@ mod tests {
             .unwrap();
         }
         let rewind = plan(
+            &|id| async move { Err(format!("unexpected child {id}")) },
             &ArtifactReader::new(store.as_ref()),
             &stages,
             state.as_object().unwrap(),
@@ -562,6 +593,7 @@ mod tests {
             json!({"cursor":null,"progress_history":[]}),
         ] {
             assert!(plan(
+                &|id| async move { Err(format!("unexpected child {id}")) },
                 &ArtifactReader::new(store.as_ref()),
                 &stages,
                 state.as_object().unwrap(),
@@ -572,6 +604,7 @@ mod tests {
         }
         let state = json!({"cursor":cursor,"progress_history":[],"progress_history_complete":true});
         assert!(plan(
+            &|id| async move { Err(format!("unexpected child {id}")) },
             &ArtifactReader::new(store.as_ref()),
             &stages,
             state.as_object().unwrap(),
@@ -581,6 +614,7 @@ mod tests {
         .is_ok());
         for target in ["outer/target", "outer..target", ".outer", "outer.", ""] {
             assert!(plan(
+                &|id| async move { Err(format!("unexpected child {id}")) },
                 &ArtifactReader::new(store.as_ref()),
                 &stages,
                 state.as_object().unwrap(),

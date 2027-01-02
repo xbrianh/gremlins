@@ -2,6 +2,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::error::Error;
 use std::future::Future;
+use std::io::{Read, Write};
 use std::ops::Range;
 use std::path::{Component, Path};
 use std::pin::Pin;
@@ -52,9 +53,15 @@ fn canonical(name: &str) -> String {
         .join("/")
 }
 
+#[derive(Clone, Debug, Default)]
+struct Payload {
+    bytes: Vec<u8>,
+    permissions: Option<std::fs::Permissions>,
+}
+
 #[derive(Debug, Default)]
 struct File {
-    bytes: Mutex<Vec<u8>>,
+    payload: Mutex<Payload>,
     writing: Mutex<bool>,
 }
 
@@ -103,10 +110,20 @@ impl Image {
     }
 
     fn read(&self, name: &str) -> Result<Vec<u8>, StateError> {
-        Ok(lock(&self.file(name)?.bytes).clone())
+        Ok(lock(&self.file(name)?.payload).bytes.clone())
     }
 
     fn put(&mut self, name: &str, bytes: Vec<u8>) -> Result<(), StateError> {
+        self.put_payload(
+            name,
+            Payload {
+                bytes,
+                permissions: None,
+            },
+        )
+    }
+
+    fn put_payload(&mut self, name: &str, payload: Payload) -> Result<(), StateError> {
         if name.is_empty() || self.directories.contains(name) {
             return Err(io(std::io::ErrorKind::IsADirectory, "entry is a namespace"));
         }
@@ -114,21 +131,25 @@ impl Image {
         self.files.insert(
             name.into(),
             Arc::new(File {
-                bytes: Mutex::new(bytes),
+                payload: Mutex::new(payload),
                 writing: Mutex::new(false),
             }),
         );
         Ok(())
     }
 
-    fn write_artifact(&mut self, name: &str, bytes: Vec<u8>) -> Result<(), StateError> {
+    fn write_artifact(&mut self, name: &str, payload: Payload) -> Result<(), StateError> {
         match self.file(name) {
             Ok(file) => {
-                *lock(&file.bytes) = bytes;
+                let mut current = lock(&file.payload);
+                current.bytes = payload.bytes;
+                if payload.permissions.is_some() {
+                    current.permissions = payload.permissions;
+                }
                 Ok(())
             }
             Err(StateError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-                self.put(name, bytes)
+                self.put_payload(name, payload)
             }
             Err(error) => Err(error),
         }
@@ -217,35 +238,45 @@ impl MemoryNamespace {
         let key = key.to_owned();
         let bytes = serde_json::to_vec(initial)?;
         let summary = summary.clone();
-        let keyspace = self.keyspace.clone();
+        let namespace = self.clone();
         self.keyspace
             .writers
-            .run(move |lease| {
-                let mut entries = lock(&keyspace.entries);
-                let backing = entries.get(&key).cloned().unwrap_or_default();
-                let mut image = lock(&backing.image);
-                check_writer(lease)?;
-                if image.files.contains_key(CHECKPOINT) || image.directories.contains(CHECKPOINT) {
-                    return Ok(Err(CreateError::Conflict));
-                }
-                if image.files.contains_key("artifacts") {
-                    return Err(io(
-                        std::io::ErrorKind::AlreadyExists,
-                        "artifact namespace is a blob",
-                    ));
-                }
-                image.directories.insert("artifacts".into());
-                image.checkpoint(bytes, summary)?;
-                drop(image);
-                entries.insert(key.clone(), backing.clone());
-                drop(entries);
-                Ok(Ok(Box::new(MemoryStore {
-                    keyspace,
-                    key,
-                    backing,
-                }) as Store))
-            })
+            .run(move |lease| Ok(namespace.create_backing(key, bytes, summary, lease)))
             .await?
+            .map(|store| Box::new(store) as Store)
+    }
+
+    fn create_backing(
+        &self,
+        key: String,
+        bytes: Vec<u8>,
+        summary: Map<String, Value>,
+        lease: &WriterLease,
+    ) -> Result<MemoryStore, CreateError> {
+        let mut entries = lock(&self.keyspace.entries);
+        let backing = entries.get(&key).cloned().unwrap_or_default();
+        let mut image = lock(&backing.image);
+        check_writer(lease)?;
+        if image.files.contains_key(CHECKPOINT) || image.directories.contains(CHECKPOINT) {
+            return Err(CreateError::Conflict);
+        }
+        if image.files.contains_key("artifacts") {
+            return Err(io(
+                std::io::ErrorKind::AlreadyExists,
+                "artifact namespace is a blob",
+            )
+            .into());
+        }
+        image.directories.insert("artifacts".into());
+        image.checkpoint(bytes, summary)?;
+        drop(image);
+        entries.insert(key.clone(), backing.clone());
+        drop(entries);
+        Ok(MemoryStore {
+            keyspace: self.keyspace.clone(),
+            key,
+            backing,
+        })
     }
 
     pub(super) async fn delete(&self, key: &str) -> Result<(), StateError> {
@@ -262,6 +293,15 @@ impl MemoryNamespace {
             })
             .await
     }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub(super) fn test_store() -> impl StateStore + Clone {
+    let namespace = MemoryNamespace::default();
+    let (lease, _owner) = super::contracts::live_test_lease();
+    namespace
+        .create_backing("test".into(), b"{}".to_vec(), Map::new(), &lease)
+        .expect("create test backing")
 }
 
 #[derive(Clone, Debug)]
@@ -306,16 +346,16 @@ impl MemoryStore {
         }
     }
 
-    fn payload(&self, key: &str) -> Result<Vec<u8>, Box<dyn Error + Send + Sync>> {
+    fn payload(&self, key: &str) -> Result<Payload, Box<dyn Error + Send + Sync>> {
         let uri = Uri::parse(key)?;
         let name = Self::artifact_name(&uri)?;
-        match lock(&self.backing.image).read(&name) {
+        match lock(&self.backing.image).file(&name) {
             Err(StateError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
                 Err(Box::new(MissingArtifact {
                     key: uri.to_string(),
                 }))
             }
-            result => Ok(result?),
+            result => Ok(lock(&result?.payload).clone()),
         }
     }
 }
@@ -530,7 +570,8 @@ impl StateStore for MemoryStore {
             let image = lock(&self.backing.image);
             image.file(&image.resolve(name)?)?
         };
-        let bytes = lock(&file.bytes);
+        let payload = lock(&file.payload);
+        let bytes = &payload.bytes;
         let len = bytes.len() as u64;
         let start = range.start.min(len) as usize;
         let end = range.end.min(len).max(range.start.min(len)) as usize;
@@ -546,24 +587,35 @@ impl StateStore for MemoryStore {
         self.backing
             .writers
             .run(move |lease| {
-                let bytes = match source {
-                    ArtifactSource::Bytes(bytes) => bytes,
-                    ArtifactSource::File(path) => std::fs::read(path)?,
+                let payload = match source {
+                    ArtifactSource::Bytes(bytes) => Payload {
+                        bytes,
+                        permissions: None,
+                    },
+                    ArtifactSource::File(path) => {
+                        let mut file = std::fs::File::open(path)?;
+                        let permissions = Some(file.metadata()?.permissions());
+                        let mut bytes = Vec::new();
+                        file.read_to_end(&mut bytes)?;
+                        Payload { bytes, permissions }
+                    }
                 };
                 let mut image = lock(&store.backing.image);
                 check_writer(lease)?;
-                image.write_artifact(&name, bytes)
+                image.write_artifact(&name, payload)
             })
             .await?;
         Ok(())
     }
 
     async fn read_artifact(&self, key: &str) -> Result<Vec<u8>, BoxError> {
-        self.payload(key).map_err(|error| error as BoxError)
+        self.payload(key)
+            .map(|payload| payload.bytes)
+            .map_err(|error| error as BoxError)
     }
 
     async fn copy_artifact_to(&self, key: &str, destination: &Path) -> Result<(), BoxError> {
-        let bytes = self.payload(key).map_err(|error| error as BoxError)?;
+        let payload = self.payload(key).map_err(|error| error as BoxError)?;
         let destination = destination.to_owned();
         let retained = self.clone();
         self.backing
@@ -571,7 +623,11 @@ impl StateStore for MemoryStore {
             .run(move |lease| {
                 let _retained = retained;
                 check_writer(lease)?;
-                std::fs::write(destination, bytes)?;
+                let mut file = std::fs::File::create(destination)?;
+                file.write_all(&payload.bytes)?;
+                if let Some(permissions) = payload.permissions {
+                    file.set_permissions(permissions)?;
+                }
                 Ok(())
             })
             .await?;
@@ -625,7 +681,7 @@ impl StateStore for MemoryStore {
                 }
                 for (name, file) in &image.files {
                     if name.starts_with("artifacts/") {
-                        target.write_artifact(name, lock(&file.bytes).clone())?;
+                        target.write_artifact(name, lock(&file.payload).clone())?;
                     }
                 }
                 drop(target);
@@ -677,7 +733,7 @@ impl StateStore for MemoryStore {
                     child.directories.insert("artifacts".into());
                     for key in keys {
                         let name = Self::artifact_name(&Uri::parse(&key)?)?;
-                        child.put(&name, source.payload(&key)?)?;
+                        child.put_payload(&name, source.payload(&key)?)?;
                     }
                     let image = lock(&source.backing.image);
                     for name in copies {
@@ -792,9 +848,9 @@ impl StreamWriter for MemoryWriter {
                     .writers
                     .run(move |admission: &WriterLease| {
                         let _retained = retained;
-                        let mut visible = lock(&lease.file.bytes);
+                        let mut visible = lock(&lease.file.payload);
                         check_writer(admission)?;
-                        visible.extend_from_slice(&bytes);
+                        visible.bytes.extend_from_slice(&bytes);
                         Ok(())
                     })
                     .await

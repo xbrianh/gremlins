@@ -80,15 +80,15 @@ fn validate_namespace_key(key: &str) -> Result<(), contracts::StateError> {
     Ok(())
 }
 
-/// Private temporary backing for tests, without exposing its concrete type.
+/// A fresh in-memory namespace seeded with an empty checkpoint and summary.
 #[cfg(any(test, feature = "test-support"))]
 pub fn temporary_store() -> impl StateStore + Clone + 'static {
-    FileSystemStateStore::temporary()
+    memory::test_store()
 }
 
 #[cfg(any(test, feature = "test-support"))]
 pub fn shared_temporary_store() -> std::sync::Arc<dyn StateStore> {
-    std::sync::Arc::new(FileSystemStateStore::temporary())
+    std::sync::Arc::new(temporary_store())
 }
 
 #[cfg(any(test, feature = "test-support"))]

@@ -141,7 +141,7 @@ impl Gremlin {
             .map_err(|e| format!("failed to prepare scratchpad: {e}"))?;
         let namespace = crate::executor::gremlin::namespace();
         let key = super::discovery::first_key(gremlin_id.as_str());
-        let state = create_initial_state(&namespace, &key, &initial, false)
+        let state = create_initial_state(&namespace, &key, &initial)
             .await
             .map_err(|e| format!("failed to write state: {e}"))?;
 
@@ -152,7 +152,7 @@ impl Gremlin {
             env,
             cfg,
             state,
-            Some((namespace, key)),
+            (namespace, key),
             scratchpad,
         )
     }
@@ -165,7 +165,7 @@ impl Gremlin {
         env: &HashMap<String, String>,
         cfg: Arc<config::Config>,
         state: Arc<dyn StateStore + Send + Sync>,
-        location: Option<(gremlins_state::Namespace, String)>,
+        location: (gremlins_state::Namespace, String),
         scratchpad: WorkDir,
     ) -> Result<Gremlin, String> {
         // Chat definitions are never serialized — skip the definition.json blob.
@@ -239,7 +239,7 @@ impl Gremlin {
             &settings,
         )?;
         let (definition_path, project_root) = resolve_launch_paths(definition_path);
-        let namespace = crate::executor::gremlin::namespace();
+        let namespace = launch_namespace(config);
         loop {
             let candidate = generate_launch_candidate(definition_name, config.ephemeral);
             if let Some(worker) = Self::assemble_launch(
@@ -283,7 +283,7 @@ impl Gremlin {
         let (definition_path, project_root) = resolve_launch_paths(definition_path);
         let project = config::resolve_project_identifier(&project_root)
             .map_err(|error| RunError::Message(error.to_string()))?;
-        let namespace = crate::executor::gremlin::namespace();
+        let namespace = launch_namespace(config);
         loop {
             let candidate = generate_launch_candidate(definition_name, config.ephemeral);
             let Some(lock) = registry.lock_inactive(candidate.as_str()).await else {
@@ -341,7 +341,6 @@ impl Gremlin {
             project_root,
             &workdir_str,
             stage_inputs,
-            config,
             project,
         )
         .await
@@ -352,10 +351,7 @@ impl Gremlin {
         };
         if let WorkDir::Persistent(path) = &workdir {
             if let Err(error) = std::fs::create_dir_all(path) {
-                if !config.ephemeral {
-                    super::discovery::remove_exact(namespace, &key, &gremlin_id, Some(&initial))
-                        .await;
-                }
+                super::discovery::remove_exact(namespace, &key, &gremlin_id, Some(&initial)).await;
                 return Err(RunError::Message(format!(
                     "failed to create workdir {}: {error}",
                     path.display()
@@ -372,7 +368,7 @@ impl Gremlin {
             workdir: Some(workdir),
             project_root: project_root.to_path_buf(),
             state,
-            location: (!config.ephemeral).then(|| (namespace.clone(), key)),
+            location: (namespace.clone(), key),
             env: HashMap::new(),
             scripts: None,
             loop_iter: "1".to_string(),
@@ -413,6 +409,14 @@ impl Gremlin {
             return Err(error);
         }
         Ok(Some(gremlin))
+    }
+}
+
+fn launch_namespace(config: &GremlinConfig) -> gremlins_state::Namespace {
+    if config.ephemeral {
+        gremlins_state::Namespace::in_memory()
+    } else {
+        crate::executor::gremlin::namespace()
     }
 }
 
@@ -499,7 +503,6 @@ async fn create_launch_state(
     project_root: &Path,
     workdir_str: &str,
     stage_inputs: &HashMap<String, String>,
-    config: &GremlinConfig,
     project: &str,
 ) -> Result<InitialState, gremlins_state::CreateError> {
     let definition_path_str = definition_path.to_string_lossy().into_owned();
@@ -548,7 +551,7 @@ async fn create_launch_state(
     initial.insert("metadata".to_string(), Value::Object(Map::new()));
 
     Gremlin::initialize_progress(&mut initial);
-    let store = create_initial_state(namespace, key, &initial, config.ephemeral).await?;
+    let store = create_initial_state(namespace, key, &initial).await?;
     Ok((store, initial))
 }
 
@@ -556,19 +559,11 @@ async fn create_initial_state(
     namespace: &gremlins_state::Namespace,
     key: &str,
     initial: &Map<String, Value>,
-    ephemeral: bool,
 ) -> Result<Arc<dyn StateStore + Send + Sync>, gremlins_state::CreateError> {
-    let created = if ephemeral {
-        namespace
-            .create_ephemeral(key, initial, &super::checkpoint_summary(initial))
-            .await
-            .map_err(gremlins_state::CreateError::from)
-    } else {
-        namespace
-            .create(key, initial, &super::checkpoint_summary(initial))
-            .await
-    };
-    created.map(Arc::from)
+    namespace
+        .create(key, initial, &super::checkpoint_summary(initial))
+        .await
+        .map(Arc::from)
 }
 
 /// Save the run's definition snapshot before the handle is returned.
@@ -637,9 +632,10 @@ impl Gremlin {
         .unwrap();
 
         let initial = serde_json::json!({"id": id, "status": "stopped", "model": "openai/echo", "project": "test"});
+        let namespace = gremlins_state::Namespace::in_memory();
         let state: Arc<dyn StateStore + Send + Sync> = Arc::from(
-            crate::executor::gremlin::namespace()
-                .create_ephemeral(
+            namespace
+                .create(
                     &id,
                     initial.as_object().unwrap(),
                     &super::checkpoint_summary(initial.as_object().unwrap()),
@@ -667,7 +663,7 @@ impl Gremlin {
             &env,
             cfg,
             state,
-            None,
+            (namespace, id.clone()),
             super::scratchpad(&validate_gremlin_id(&id).unwrap(), false).unwrap(),
         )
         .unwrap();

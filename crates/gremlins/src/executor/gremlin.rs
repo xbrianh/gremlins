@@ -425,7 +425,7 @@ pub struct Gremlin {
     pub(in crate::executor) project_root: PathBuf,
     state: Arc<dyn StateStore + Send + Sync>,
     invocation_cleanup: InvocationCleanup,
-    location: Option<(gremlins_state::Namespace, String)>,
+    location: (gremlins_state::Namespace, String),
     pub(in crate::executor) env: HashMap<String, String>,
     pub(in crate::executor) scripts: Option<Arc<tempfile::TempDir>>,
     pub(in crate::executor) loop_iter: String,
@@ -1478,6 +1478,36 @@ impl Gremlin {
         Self::assemble_reopened(id, store, location, raw, stage_inputs)
     }
 
+    /// Reopen a recorded child in this run's namespace under the child's ID lock.
+    pub(in crate::executor) async fn open_child(&self, id: &str) -> Result<Gremlin, RunError> {
+        Self::open_in(&self.location.0, id).await
+    }
+
+    async fn open_in(namespace: &gremlins_state::Namespace, id: &str) -> Result<Self, RunError> {
+        let (store, key) = discovery::required_in(namespace, id).await?;
+        let raw = strict_checkpoint(store.as_ref()).await?;
+        let stage_inputs = raw.get("stage_inputs").cloned();
+        Self::assemble_reopened(id, store, (namespace.clone(), key), raw, stage_inputs)
+    }
+
+    async fn related_store(&self, id: &str) -> Result<Box<dyn StateStore + Send + Sync>, RunError> {
+        discovery::required_in(&self.location.0, id)
+            .await
+            .map(|(store, _)| store)
+    }
+
+    async fn materialize_scripts_in(
+        state: &dyn StateStore,
+        namespace: &gremlins_state::Namespace,
+    ) -> Result<Arc<tempfile::TempDir>, RunError> {
+        scripts::materialize_scripts_with(state, |id| async move {
+            discovery::required_in(namespace, &id)
+                .await
+                .map(|(store, _)| store)
+        })
+        .await
+    }
+
     async fn open_confirmed(id: &str) -> Result<Gremlin, RunError> {
         let requested = validate_gremlin_id(id).map_err(RunError::Message)?;
         let (store, location, raw) = discovery::confirmed_store(&requested).await?;
@@ -1493,15 +1523,7 @@ impl Gremlin {
             );
         }
         if !gremlin.clean_cmds().is_empty() {
-            let namespace = &gremlin.location.as_ref().expect("persisted worker").0;
-            match scripts::materialize_scripts_with(gremlin.state.as_ref(), |parent| async move {
-                let id = validate_gremlin_id(&parent).map_err(RunError::Message)?;
-                discovery::required_in(namespace, id.as_str())
-                    .await
-                    .map(|(store, _)| store)
-            })
-            .await
-            {
+            match gremlin.materialize_scripts().await {
                 Ok(scripts) => gremlin.scripts = Some(scripts),
                 Err(error) => {
                     log::warn!("gremlin {requested}: could not load cleanup scripts: {error}");
@@ -1571,7 +1593,7 @@ impl Gremlin {
             project_root,
             state: selected_store,
             invocation_cleanup: Default::default(),
-            location: Some(location),
+            location,
             env: HashMap::new(),
             scripts: None,
             loop_iter: "1".to_string(),
@@ -3135,23 +3157,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ephemeral_fork_propagates_temp_backing() {
+    async fn ephemeral_fork_keeps_temporary_workspaces() {
         let (fx, parent) = git_fixture!(true);
 
         let child = fork_child(&parent, "gr-child", load_definition(&fx)).await;
-
-        // Child state dir is temp-backed (not under config::state_root).
-        let child_state_display = child
-            .status_view()
-            .await
-            .unwrap()
-            .state_dir
-            .display()
-            .to_string();
-        assert!(
-            !child_state_display.starts_with(&config::state_root().to_string_lossy().into_owned()),
-            "child state is temp-backed"
-        );
 
         // Child workdir is temp-backed.
         let child_workdir = workspace_path(&child);

@@ -79,7 +79,7 @@ impl Gremlin {
         if let Some(scripts) = &self.scripts {
             return Ok(scripts.clone());
         }
-        materialize_scripts(self.state.as_ref()).await
+        Self::materialize_scripts_in(self.state.as_ref(), &self.location.0).await
     }
 }
 

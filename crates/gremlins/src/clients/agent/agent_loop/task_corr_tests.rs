@@ -20,7 +20,8 @@ async fn task_terminal_facts_survive_info_suppression_once_with_result_correlati
         let run = format!("gr-test-{}", uuid::Uuid::new_v4());
         let (mut gremlin, store) = crate::executor::test_harness::GremlinBuilder::new([])
             .id(&run)
-            .task_correlation(&dir);
+            .task_correlation(&dir)
+            .await;
         let (_interactive, writer) =
             crate::executor::supervisor::lifecycle::setup_gremlin_channels(&mut gremlin);
         let (_sub, mut events) = crate::events::subscribe_run(&run);

@@ -326,7 +326,7 @@ impl<'a> ParallelGroup<'a> {
         completed: bool,
     ) -> Result<PreparedChild, RunError> {
         let registry = &self.registry;
-        let mut child = Gremlin::open(child_id).await?;
+        let mut child = gremlin.open_child(child_id).await?;
         child.scripts = gremlin.scripts.clone();
         // Successful terminal runs normally have no cursor. Do not
         // initialize runtime or relaunch during publication recovery.

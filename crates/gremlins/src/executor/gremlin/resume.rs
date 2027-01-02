@@ -153,22 +153,45 @@ pub(super) async fn publish_resume(
 
 impl Gremlin {
     pub(super) async fn plan_start_cursor(
+        &self,
         stages: &[StageSpec],
         state: &serde_json::Map<String, Value>,
         target: &str,
     ) -> Result<Value, RunError> {
-        crate::executor::rewind::start_cursor(stages, state, target)
-            .await
-            .map_err(RunError::Message)
+        crate::executor::rewind::start_cursor(
+            &|id| self.read_recorded_child(id),
+            stages,
+            state,
+            target,
+        )
+        .await
+        .map_err(RunError::Message)
     }
 
-    /// Select a recorded child's backing once and capture its read-only rewind seed.
-    pub(in crate::executor) async fn plan_recorded_child(
-        id: &str,
-        path: &[&StageSpec],
-    ) -> Result<(Value, Vec<String>, Value), String> {
-        let id = validate_gremlin_id(id)?;
-        let source = super::discovery::required(id.as_str())
+    pub(super) async fn plan_rewind(
+        &self,
+        stages: &[StageSpec],
+        state: &serde_json::Map<String, Value>,
+        target: &str,
+    ) -> Result<crate::executor::rewind::RewindPlan, String> {
+        crate::executor::rewind::plan(
+            &|id| self.read_recorded_child(id),
+            &super::ArtifactReader::new(self.state.as_ref()),
+            stages,
+            state,
+            target,
+        )
+        .await
+    }
+
+    /// Select a recorded child's backing once and capture its planning inputs.
+    async fn read_recorded_child(
+        &self,
+        id: String,
+    ) -> Result<(serde_json::Map<String, Value>, Vec<String>), String> {
+        let id = validate_gremlin_id(&id)?;
+        let source = self
+            .related_store(id.as_str())
             .await
             .map_err(|e| e.to_string())?;
         let backing = source.as_ref();
@@ -179,7 +202,7 @@ impl Gremlin {
             .keys()
             .await
             .map_err(|e| e.to_string())?;
-        crate::executor::rewind::recorded_child_seed(id.as_str(), snapshot, keys, path).await
+        Ok((snapshot, keys))
     }
 
     /// Consume an unstarted predecessor only after atomic publication selects
@@ -203,13 +226,9 @@ impl Gremlin {
             Ok(destination) => destination,
             Err(error) => return Err((Box::new(self), error)),
         };
-        let next_location = match self
-            .location
-            .as_ref()
-            .ok_or_else(|| "rewind requires persisted state".to_owned())
-            .and_then(|(namespace, key)| {
-                super::discovery::next_key(key).map(|key| (namespace.clone(), key))
-            }) {
+        let next_location = match super::discovery::next_key(&self.location.1)
+            .map(|key| (self.location.0.clone(), key))
+        {
             Ok(location) => location,
             Err(error) => return Err((Box::new(self), error.to_owned())),
         };
@@ -263,7 +282,7 @@ impl Gremlin {
             scratchpad,
             project_root,
             state: Arc::from(backing),
-            location: Some(next_location),
+            location: next_location,
             env,
             scripts,
             loop_iter,
@@ -352,7 +371,8 @@ impl Gremlin {
                 .await?;
             }
             if let Some(source) = seed.source_snapshot {
-                let store = super::discovery::required(&source.source)
+                let store = successor
+                    .related_store(&source.source)
                     .await
                     .map_err(|error| RunError::Message(error.to_string()))?;
                 let reader = super::ArtifactReader::new(store.as_ref());
@@ -427,7 +447,15 @@ impl Gremlin {
                 .map_err(|error| error.to_string())?,
         );
         gremlin.install_config(Arc::clone(&cfg));
+        gremlin.prepare_opened_resume(requested_stage).await
+    }
 
+    async fn prepare_opened_resume(
+        self,
+        requested_stage: Option<String>,
+    ) -> Result<(Gremlin, String, String), String> {
+        let id = self.id().to_string();
+        let mut gremlin = self;
         let expected_state = history::read_planning_state(gremlin.state.as_ref())
             .await
             .map_err(|error| format!("gremlin {id}: failed to read planning state: {error}"))?;
@@ -466,14 +494,10 @@ impl Gremlin {
         }).as_object().unwrap().clone());
 
         let resume_stage = if let Some(target) = requested_stage {
-            let plan = crate::executor::rewind::plan(
-                &crate::executor::gremlin::ArtifactReader::new(gremlin.state.as_ref()),
-                &definition.stages,
-                &expected_state,
-                &target,
-            )
-            .await
-            .map_err(|error| format!("gremlin {id}: {error}"))?;
+            let plan = gremlin
+                .plan_rewind(&definition.stages, &expected_state, &target)
+                .await
+                .map_err(|error| format!("gremlin {id}: {error}"))?;
             let root_stage = plan.cursor["name"]
                 .as_str()
                 .expect("planned root")
@@ -522,6 +546,10 @@ async fn load_definition_snapshot(gremlin: &Gremlin) -> Result<StaticDefinition,
         .await
         .map_err(|error| format!("gremlin {}: {error}", gremlin.id()))
 }
+
+#[cfg(test)]
+#[path = "ephemeral_tests.rs"]
+mod ephemeral_tests;
 
 #[cfg(test)]
 mod snapshot_tests {

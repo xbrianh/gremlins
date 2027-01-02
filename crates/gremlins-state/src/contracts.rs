@@ -462,9 +462,8 @@ pub trait StateStore: Send + Sync + Debug {
     ) -> Result<HashSet<String>, Box<dyn std::error::Error>>;
 
     /// Copy this backing's artifact payloads to an independent child namespace.
-    /// Validate the literal physical destination key before effects. Persisted
-    /// destinations are siblings in the source backing’s parent; private sources
-    /// receive private copies.
+    /// Validate the literal physical destination key before effects. The child
+    /// belongs to the source's namespace and shares its key space.
     /// The child has no checkpoint; callers own inherited publication keys.
     async fn stage_binding_namespace(
         &self,
@@ -474,7 +473,7 @@ pub trait StateStore: Send + Sync + Debug {
     /// Publish an independent successor, copying exactly the requested keys.
     /// A missing payload is an error. Each named blob is carried unchanged if present.
     /// Validate the literal destination key and all copy names before any effects.
-    /// The source must be persisted; the destination is its sibling, independent of config.
+    /// The destination belongs to the source's namespace, independent of config.
     /// Return Conflict without publication if the source checkpoint no longer
     /// matches `expected` when the successor is ready. Checkpoint fields are opaque.
     #[allow(clippy::too_many_arguments)]

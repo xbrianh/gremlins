@@ -147,10 +147,7 @@ impl Gremlin {
             workdir: Some(child_workdir),
             project_root: self.project_root.clone(),
             state: child_state,
-            location: self
-                .location
-                .as_ref()
-                .map(|(namespace, _)| (namespace.clone(), destination_key)),
+            location: (self.location.0.clone(), destination_key),
             env: self.env.clone(),
             scripts: self.scripts.clone(),
             loop_iter: self.loop_iter.clone(),
@@ -183,8 +180,9 @@ impl Gremlin {
         backing: Option<FailedForkBacking>,
     ) {
         workdir.remove_workspace();
-        if let (Some((namespace, _)), Some(proposed)) = (&self.location, backing) {
-            super::discovery::remove_exact(namespace, destination_key, id, Some(&proposed)).await;
+        if let Some(proposed) = backing {
+            super::discovery::remove_exact(&self.location.0, destination_key, id, Some(&proposed))
+                .await;
         }
     }
 

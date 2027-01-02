@@ -219,32 +219,6 @@ impl FilesystemNamespace {
     }
 }
 
-impl Namespace {
-    /// A private filesystem backing removed when its last retained owner is dropped.
-    pub async fn create_ephemeral(
-        &self,
-        id: &str,
-        initial: &Map<String, Value>,
-        summary: &Map<String, Value>,
-    ) -> Result<Store, StateError> {
-        super::validate_namespace_key(id)?;
-        let initial = initial.clone();
-        let summary = summary.clone();
-        let writers = BlockingWriters::default();
-        let backing_writers = writers.clone();
-        writers
-            .run(move |lease| {
-                check_writer(lease)?;
-                Ok(Box::new(FileSystemStateStore::ephemeral(
-                    &initial,
-                    &summary,
-                    backing_writers,
-                )?) as Store)
-            })
-            .await
-    }
-}
-
 impl FilesystemNamespace {
     /// Remove exactly one literal key.
     pub async fn delete(&self, key: &str) -> Result<(), StateError> {

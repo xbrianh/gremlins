@@ -88,26 +88,34 @@ impl GremlinBuilder {
         config.registry = Some(Arc::new(RunRegistry::new(shutdown)));
         let gremlin = self.assemble(
             state,
-            Some((namespace, key)),
+            (namespace, key),
             workdir,
             sandbox.path().to_path_buf(),
             config,
         );
         (sandbox, gremlin)
     }
-    pub(crate) fn task_correlation(
+    pub(crate) async fn task_correlation(
         self,
         workdir: &tempfile::TempDir,
     ) -> (Gremlin, Arc<dyn StateStore + Send + Sync>) {
-        let store = gremlins_state::temporary_store();
+        let namespace = gremlins_state::Namespace::in_memory();
+        let key = super::discovery::first_key(&self.id);
+        let initial = serde_json::json!({"id": self.id});
+        let store: Arc<dyn StateStore + Send + Sync> = Arc::from(
+            namespace
+                .create(&key, initial.as_object().unwrap(), &serde_json::Map::new())
+                .await
+                .unwrap(),
+        );
         let gremlin = self.assemble(
-            Box::new(store.clone()),
-            None,
+            namespace.open(&key).await.unwrap(),
+            (namespace, key),
             None,
             workdir.path().to_path_buf(),
             RuntimeConfig::default(),
         );
-        (gremlin, Arc::new(store))
+        (gremlin, store)
     }
 
     pub(in crate::executor) async fn failed_boundary(
@@ -141,7 +149,7 @@ impl GremlinBuilder {
         };
         let worker = self.assemble(
             selected,
-            Some(location),
+            location,
             None,
             workdir.path().to_path_buf(),
             RuntimeConfig::default(),
@@ -159,7 +167,7 @@ impl GremlinBuilder {
     ) -> Gremlin {
         self.assemble(
             state,
-            Some(location),
+            location,
             workdir,
             PathBuf::new(),
             RuntimeConfig::default(),
@@ -183,7 +191,7 @@ impl GremlinBuilder {
             .expect("fixture checkpoint must be an object");
         let mut gremlin = self.assemble(
             store,
-            Some(location),
+            location,
             None,
             project_root,
             RuntimeConfig::default(),
@@ -216,7 +224,7 @@ impl GremlinBuilder {
     fn assemble(
         mut self,
         state: Box<dyn StateStore + Send + Sync>,
-        location: Option<(gremlins_state::Namespace, String)>,
+        location: (gremlins_state::Namespace, String),
         workdir: Option<WorkDir>,
         project_root: PathBuf,
         runtime_config: RuntimeConfig,
@@ -268,7 +276,7 @@ pub(super) async fn log_reader(_sandbox: &Sandbox) -> Gremlin {
         .unwrap();
     GremlinBuilder::new([]).stub().id("gr-log-reader").assemble(
         state,
-        Some((namespace, key)),
+        (namespace, key),
         None,
         crate::config::project_root(),
         RuntimeConfig::default(),
@@ -278,29 +286,31 @@ pub(super) async fn log_reader(_sandbox: &Sandbox) -> Gremlin {
 pub(in crate::executor) struct LargeLimits<'a> {
     sandbox: &'a Sandbox,
     store: Box<dyn StateStore + Send + Sync>,
+    location: (gremlins_state::Namespace, String),
 }
 pub(in crate::executor) async fn prepare_large_limits(sandbox: &Sandbox) -> LargeLimits<'_> {
     let initial = serde_json::json!({"id": "gr-large-limits", "attempt": "test-0001"});
-    let store = gremlins_state::temporary_store();
-    let empty = store.read_checkpoint().await.unwrap();
-    store
-        .replace_checkpoint(
-            empty.version().clone(),
-            serde_json::to_vec(&initial).unwrap(),
+    let namespace = gremlins_state::Namespace::in_memory();
+    let key = super::discovery::first_key("gr-large-limits");
+    let store = namespace
+        .create(
+            &key,
+            initial.as_object().unwrap(),
             &crate::executor::gremlin::checkpoint_summary(initial.as_object().unwrap()),
         )
         .await
         .unwrap();
     LargeLimits {
         sandbox,
-        store: Box::new(store),
+        store,
+        location: (namespace, key),
     }
 }
 impl LargeLimits<'_> {
     pub(in crate::executor) fn finish(self) -> Gremlin {
         GremlinBuilder::new([]).id("gr-large-limits").assemble(
             self.store,
-            None,
+            self.location,
             None,
             self.sandbox.path().to_path_buf(),
             RuntimeConfig::default(),

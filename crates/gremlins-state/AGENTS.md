@@ -14,7 +14,8 @@ lock and use Gremlin's observation operations.
 
 The crate boundary hides filesystem implementations from consumers; Clippy
 restricts namespace acquisition to Gremlin. The filesystem is the production
-implementation; `Namespace::in_memory()` supplies a private in-memory backend.
+implementation; ephemeral gremlins use `Namespace::in_memory()` and otherwise
+operate as normal gremlins.
 Stores created or opened from one namespace share its key space, including
 successors and staged bindings. In-memory key spaces live until their last
 namespace handle or store is dropped. Write every rule here as if an object

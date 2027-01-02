@@ -213,10 +213,6 @@ impl StateRoot {
     fn checkpoint_path(&self) -> PathBuf {
         self.path().join(super::blob_names::CHECKPOINT)
     }
-
-    fn is_temp(&self) -> bool {
-        matches!(self, StateRoot::Temp(_))
-    }
 }
 
 impl std::fmt::Debug for StateRoot {
@@ -293,27 +289,6 @@ impl FileSystemStateStore {
         }
     }
 
-    /// Seed a private temporary backing, retaining its lifetime with the store.
-    pub(super) fn ephemeral(
-        initial: &Map<String, Value>,
-        summary: &Map<String, Value>,
-        writers: BlockingWriters,
-    ) -> Result<Self, StateError> {
-        let root = StateRoot::Temp(Arc::new(tempfile::TempDir::new()?));
-        std::fs::create_dir(root.path().join("artifacts"))?;
-        let store = Self { writers, root };
-        write_summary(store.root.path(), summary)?;
-        durable_replace(&store.state_file(), &serde_json::to_vec(initial)?)?;
-        Ok(store)
-    }
-
-    /// A private temporary backing seeded with `{}`, removed with its last clone.
-    #[cfg(any(test, feature = "test-support"))]
-    pub(super) fn temporary() -> Self {
-        Self::ephemeral(&Map::new(), &Map::new(), Default::default())
-            .expect("temporary state store")
-    }
-
     /// Open an explicit backing for internal storage tests.
     #[cfg(any(test, feature = "test-support"))]
     pub(super) fn from_path(state_dir: PathBuf) -> Self {
@@ -374,10 +349,6 @@ impl StateStore for FileSystemStateStore {
         #[cfg(any(test, feature = "test-support"))]
         let observation = super::probe::stream_close(self.root.path(), name);
         let root = self.root.path().to_owned();
-        let owner = match &self.root {
-            StateRoot::Temp(owner) => Some(owner.clone()),
-            StateRoot::Path(_) => None,
-        };
         let name = name.to_owned();
         let writers = self.writers.clone();
         let writer = self
@@ -385,7 +356,7 @@ impl StateStore for FileSystemStateStore {
             .run(move |lease| {
                 check_writer(lease)?;
                 let path = root.join(&name);
-                super::streams::AppendWriter::new_owned(path, root, writers, owner)
+                super::streams::AppendWriter::new(path, root, writers)
             })
             .await?;
         #[cfg(any(test, feature = "test-support"))]
@@ -652,23 +623,19 @@ impl StateStore for FileSystemStateStore {
         let writers = source.writers.clone();
         let mut child = writers
             .run(move |lease| {
-                let root = if source.root.is_temp() {
-                    StateRoot::Temp(Arc::new(tempfile::TempDir::new()?))
-                } else {
-                    let destination = source
-                        .root
-                        .path()
-                        .parent()
-                        .ok_or_else(|| {
-                            std::io::Error::new(
-                                std::io::ErrorKind::InvalidInput,
-                                "source has no parent",
-                            )
-                        })?
-                        .join(&name);
-                    reject_source_alias(source.root.path(), &destination)?;
-                    StateRoot::Path(destination)
-                };
+                let destination = source
+                    .root
+                    .path()
+                    .parent()
+                    .ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "source has no parent",
+                        )
+                    })?
+                    .join(&name);
+                reject_source_alias(source.root.path(), &destination)?;
+                let root = StateRoot::Path(destination);
                 check_writer(lease)?;
                 #[cfg(any(test, feature = "test-support"))]
                 let copy_observation = super::parallel_fixture::pause_staging_copy(root.path());
@@ -709,9 +676,6 @@ impl StateStore for FileSystemStateStore {
             validate_blob_name(name)?;
         }
         super::validate_namespace_key(destination_key)?;
-        if self.root.is_temp() {
-            return Err("namespace source must be persisted".into());
-        }
         let source = self.clone();
         let destination_key = destination_key.to_owned();
         let expected = expected.clone();
@@ -919,6 +883,7 @@ mod replacement_durability_tests {
 
     struct ProbeCase {
         store: FileSystemStateStore,
+        _directory: tempfile::TempDir,
         expected: CheckpointVersion,
         events: Vec<(&'static str, ReplaceFault)>,
         result: Result<CheckpointWrite, StateError>,
@@ -937,9 +902,8 @@ mod replacement_durability_tests {
 
     async fn probe_case(reverse: bool, failure: Option<(&'static str, ReplaceFault)>) -> ProbeCase {
         tokio::task::spawn_blocking(move || {
-            let store =
-                FileSystemStateStore::ephemeral(&Map::new(), &Map::new(), Default::default())
-                    .unwrap();
+            let directory = tempfile::tempdir().unwrap();
+            let store = FileSystemStateStore::from_path(directory.path().to_owned());
             std::fs::write(store.state_file(), OLD).unwrap();
             let ordered = names(reverse);
             for name in &ordered[..2] {
@@ -988,6 +952,7 @@ mod replacement_durability_tests {
             let events = events.lock().unwrap().clone();
             ProbeCase {
                 store,
+                _directory: directory,
                 expected,
                 events,
                 result,
@@ -1034,7 +999,13 @@ mod replacement_durability_tests {
     #[tokio::test]
     async fn admitted_mutations_finish_after_cancellation_and_drain() {
         for mutation in ["replace", "append", "create", "publish", "delete"] {
-            let store = FileSystemStateStore::temporary();
+            let directory = tempfile::tempdir().unwrap();
+            let namespace = crate::Namespace::new(directory.path().to_owned());
+            namespace
+                .create("run", &Map::new(), &Map::new())
+                .await
+                .unwrap();
+            let store = FileSystemStateStore::from_path(directory.path().join("run"));
             let snapshot = store.read_checkpoint().await.unwrap();
             if mutation == "create" {
                 std::fs::remove_file(store.state_file()).unwrap();

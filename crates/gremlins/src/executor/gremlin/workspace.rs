@@ -62,7 +62,7 @@ pub(in crate::executor) struct ChildResult {
 struct WorkspaceTeardown {
     id: GremlinId,
     store: Arc<dyn StateStore + Send + Sync>,
-    location: Option<(gremlins_state::Namespace, String)>,
+    location: (gremlins_state::Namespace, String),
     workdir: Option<WorkDir>,
     scratchpad: WorkDir,
     project_root: PathBuf,
@@ -523,9 +523,7 @@ impl WorkspaceTeardown {
         }
 
         if remove_state_dir {
-            if let Some((namespace, _)) = &self.location {
-                super::discovery::purge(namespace, &self.id).await;
-            }
+            super::discovery::purge(&self.location.0, &self.id).await;
         }
     }
 
@@ -536,17 +534,7 @@ impl WorkspaceTeardown {
         let (substituted, substitution_env) = Self::substitute_clean_commands(cmds, &subst_vars);
         let materialized = match &self.scripts {
             Some(scripts) => Ok(scripts.clone()),
-            None => {
-                super::scripts::materialize_scripts_with(self.store.as_ref(), |parent| async move {
-                    let (namespace, _) = self.location.as_ref().ok_or_else(|| {
-                        RunError::Message("private cleanup has no persisted ancestry".into())
-                    })?;
-                    super::discovery::required_in(namespace, &parent)
-                        .await
-                        .map(|(store, _)| store)
-                })
-                .await
-            }
+            None => Gremlin::materialize_scripts_in(self.store.as_ref(), &self.location.0).await,
         };
         let scripts = match materialized {
             Ok(scripts) => scripts,

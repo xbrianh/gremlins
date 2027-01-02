@@ -1289,8 +1289,12 @@ or closes the session.
 
 A chat gremlin's definition is built programmatically at creation time and
 grows with every user message — each turn appends a new Agent stage to the
-chain. The definition is never written to `.gremlins/`; it lives in the
-ephemeral gremlin's state directory as an internal execution snapshot.
+chain. The live chat definition is held in memory and is never serialized.
+
+An ephemeral pipeline gremlin uses a private `Namespace::in_memory()` and is
+otherwise a normal gremlin: children and rewind successor attempts share that
+namespace, and cleanup uses the same lifecycle operations. ID-only entry points
+use the filesystem namespace, so they cannot discover ephemeral runs.
 
 ### 9.2 Daemon owns context; front-ends are thin
 

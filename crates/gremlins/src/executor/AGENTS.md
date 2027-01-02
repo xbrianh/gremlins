@@ -125,6 +125,11 @@ tries, definition, active-invocation and usage reads are live. Per-run reads
 propagate presence-probe failures instead of reporting a running or absent run.
 Display locations are rendered by the backing for people; never parse or probe them.
 
+Ephemeral pipeline launches create a private `Namespace::in_memory()` and are
+otherwise normal gremlins. Every worker retains its namespace and key; forks,
+rewinds, ancestry lookups and cleanup stay in that namespace. ID-only entry
+points use the global filesystem namespace and cannot discover ephemeral runs.
+
 ### Discovery
 
 Private `gremlin/discovery.rs` owns which attempt of a run is used. Namespace
