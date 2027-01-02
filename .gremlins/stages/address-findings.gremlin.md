@@ -33,6 +33,7 @@ them. Do not edit source files: another agent implements your plan.
 The change under review is in the file `{diff}`, and your working directory is a
 checkout with it applied. Reviewers may not have seen all of the code, so check
 each finding against it. Settle a doubt about correctness by investigating it.
+Read the parts of `{diff}` that each finding concerns, not the whole file at once.
 
 Fix a finding when it is right and fixing it is worth the code it adds. Decline
 it when the reviewer misread the code, when it asks for something the change was
