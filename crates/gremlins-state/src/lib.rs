@@ -10,7 +10,9 @@
 //! alphanumeric, `_`, `-`, `.` allowlist, reserving leading dots for hidden
 //! entries, and interprets no hierarchy. It enumerates physical observations and
 //! creates stores; run selection and every checkpoint field's meaning belong to
-//! Gremlin.
+//! Gremlin. [`Namespace::in_memory`] supplies a private in-memory backend alongside
+//! the filesystem backend. Stores from one namespace share its key space;
+//! in-memory keys live as long as any namespace handle or store retains them.
 //!
 //! `namespace` lists, opens, creates and deletes attempts. `filesystem`
 //! implements [`contracts::StateStore`] over `durable` persistence primitives and
@@ -42,6 +44,7 @@ pub use raw_fixture::{list_attempt_keys, reserve_entry, RawAttempt};
 mod artifacts;
 mod durable;
 mod filesystem;
+mod memory;
 mod streams;
 
 #[cfg(any(test, feature = "test-support"))]
@@ -56,6 +59,8 @@ mod journal_tests;
 mod parallel_fixture;
 #[cfg(test)]
 mod stream_tests;
+#[cfg(test)]
+mod test_backends;
 #[cfg(any(test, feature = "test-support"))]
 pub use parallel_fixture::PreparationCopyBarrier;
 #[cfg(any(test, feature = "test-support"))]
@@ -146,11 +151,21 @@ mod tests {
         );
     }
 
+    use crate::test_backends::{test_backends, Backend};
+
+    test_backends!(blob_mutation_contract, checkpoint_replace_contract);
+
+    async fn blob_mutation_contract(backend: Backend) {
+        let fixture = backend.fixture();
+        let store = fixture.empty().await;
+        blob_mutation_scenario(store.as_ref()).await;
+    }
+
     #[tokio::test]
-    async fn blob_mutation_contract() {
+    async fn deleting_missing_blob_does_not_create_parent_directory() {
         let dir = tempfile::tempdir().unwrap();
         let store = FileSystemStateStore::from_path(dir.path().to_path_buf());
-        blob_mutation_scenario(&store).await;
+        store.delete_blob("missing/parent/data").await.unwrap();
         assert!(!dir.path().join("missing").exists());
     }
 
@@ -307,13 +322,10 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn checkpoint_replace_contract() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("state.json"), b"{}").unwrap();
-        let store = FileSystemStateStore::from_path(dir.path().to_path_buf());
-        let sibling = FileSystemStateStore::from_path(dir.path().to_path_buf());
-        checkpoint_replace_scenario(&store, &sibling).await;
+    async fn checkpoint_replace_contract(backend: Backend) {
+        let fixture = backend.fixture();
+        let (store, sibling) = fixture.seeded_pair().await;
+        checkpoint_replace_scenario(store.as_ref(), sibling.as_ref()).await;
     }
 
     #[tokio::test]

@@ -22,6 +22,10 @@ pub(super) fn artifact_dir_in(root: &Path) -> PathBuf {
 }
 
 pub(super) fn artifact_path_in(dir: &Path, uri: &Uri) -> Result<PathBuf, StateError> {
+    Ok(dir.join(artifact_name(uri)?))
+}
+
+pub(super) fn artifact_name(uri: &Uri) -> Result<&str, StateError> {
     if uri.scheme != "artifact" {
         return Err(StateError::Other(format!("expected artifact URI: {uri}")));
     }
@@ -35,7 +39,7 @@ pub(super) fn artifact_path_in(dir: &Path, uri: &Uri) -> Result<PathBuf, StateEr
             "artifact URI has an empty or dot component: {uri}"
         )));
     }
-    Ok(dir.join(name))
+    Ok(name)
 }
 
 impl FileSystemStateStore {

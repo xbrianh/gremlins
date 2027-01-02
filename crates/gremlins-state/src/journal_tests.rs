@@ -3,6 +3,12 @@ use super::contracts::HISTORY_STREAM;
 use super::contracts::{CheckpointAppend, CheckpointWrite, StateStore};
 use super::durable::{with_replace_fault, ReplaceFault};
 use super::filesystem::FileSystemStateStore;
+use crate::test_backends::{test_backends, Backend};
+
+test_backends!(
+    reserved_entries_reject_generic_mutation,
+    append_lands_only_with_its_checkpoint
+);
 
 async fn journal(store: &dyn StateStore) -> Vec<u8> {
     store.read_blob(HISTORY_STREAM).await.unwrap()
@@ -19,9 +25,9 @@ fn seeded() -> (tempfile::TempDir, FileSystemStateStore) {
     (directory, store)
 }
 
-#[tokio::test]
-async fn reserved_entries_reject_generic_mutation() {
-    let (_directory, store) = seeded();
+async fn reserved_entries_reject_generic_mutation(backend: Backend) {
+    let fixture = backend.fixture();
+    let store = fixture.seeded().await;
     for name in [
         "progress-history.jsonl",
         "./progress-history.jsonl",
@@ -45,10 +51,9 @@ async fn reserved_entries_reject_generic_mutation() {
     assert!(!store.exists(HISTORY_STREAM).await.unwrap());
 }
 
-#[tokio::test]
-async fn append_lands_only_with_its_checkpoint() {
-    let (directory, store) = seeded();
-    let sibling = FileSystemStateStore::from_path(directory.path().to_owned());
+async fn append_lands_only_with_its_checkpoint(backend: Backend) {
+    let fixture = backend.fixture();
+    let (store, sibling) = fixture.seeded_pair().await;
     let first = store.read_checkpoint().await.unwrap();
     let stale = sibling.read_checkpoint().await.unwrap();
     let winner = append(b"", b"winner\n");
@@ -64,7 +69,7 @@ async fn append_lands_only_with_its_checkpoint() {
             .unwrap(),
         CheckpointWrite::Applied
     );
-    assert_eq!(journal(&sibling).await, b"winner\n");
+    assert_eq!(journal(sibling.as_ref()).await, b"winner\n");
     assert_eq!(
         sibling
             .replace_checkpoint_with_append(
@@ -81,7 +86,7 @@ async fn append_lands_only_with_its_checkpoint() {
         store.read_checkpoint().await.unwrap().bytes(),
         br#"{"n":1}"#
     );
-    assert_eq!(journal(&store).await, b"winner\n");
+    assert_eq!(journal(store.as_ref()).await, b"winner\n");
 
     let fresh = sibling.read_checkpoint().await.unwrap();
     let next = append(b"winner\n", b"next\n");
@@ -131,7 +136,7 @@ async fn append_lands_only_with_its_checkpoint() {
         store.read_checkpoint().await.unwrap().bytes(),
         before.bytes()
     );
-    assert_eq!(journal(&store).await, b"winner\nnext\n");
+    assert_eq!(journal(store.as_ref()).await, b"winner\nnext\n");
 }
 
 #[tokio::test]
