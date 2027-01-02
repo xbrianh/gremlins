@@ -2,6 +2,8 @@
 
 Review the changes in the diff provided below.
 
+The full diff is already in this prompt, so don't print it again with `git diff` or `git show`; to see a file in its final state, read the file.
+
 These commits make up the change under QA. Start from the diff, then read the code around it. The working directory is a checkout with the change applied. When you suspect a defect, read what you need to confirm it or rule it out: the callers of changed code, the state it touches, and the code that runs before and after it. Don't leave a doubt open that reading the code would settle.
 
 Report only defects that this change causes, or that it set out to fix and didn't. Leave out older problems you notice along the way.
