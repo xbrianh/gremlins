@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::io;
 use std::path::Path;
 
 use log::warn;
@@ -221,7 +222,7 @@ fn env_value(env_var_name: &str) -> Option<String> {
 }
 
 fn parse_api_keys(path: &Path) -> Result<Providers, ProvidersError> {
-    let content = std::fs::read_to_string(path)?;
+    let content = read_providers_text(path)?;
     let providers_file: ProvidersFile = serde_yaml::from_str(&content)?;
     let mut api_keys = HashMap::new();
     let mut base_urls = HashMap::new();
@@ -347,18 +348,39 @@ pub fn providers_path() -> std::path::PathBuf {
 #[derive(PartialEq, Eq, Hash)]
 pub(crate) struct ProvidersRevision(Option<[u8; 32]>);
 
-pub(crate) fn providers_revision() -> Result<ProvidersRevision, String> {
+tokio::task_local! {
+    static PROVIDERS_SNAPSHOT: Option<Vec<u8>>;
+}
+
+pub(crate) fn with_providers_revision<T>(
+    f: impl FnOnce(ProvidersRevision) -> Result<T, String>,
+) -> Result<T, String> {
     let path = providers_path();
-    match std::fs::read(&path) {
-        Ok(bytes) => Ok(ProvidersRevision(Some(Sha256::digest(bytes).into()))),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(ProvidersRevision(None)),
-        Err(error) => Err(format!("failed to read {}: {error}", path.display())),
-    }
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(format!("failed to read {}: {error}", path.display())),
+    };
+    let revision = ProvidersRevision(bytes.as_deref().map(|bytes| Sha256::digest(bytes).into()));
+    PROVIDERS_SNAPSHOT.sync_scope(bytes, || f(revision))
+}
+
+fn read_providers_text(path: &Path) -> io::Result<String> {
+    PROVIDERS_SNAPSHOT
+        .try_with(|bytes| {
+            let bytes = bytes
+                .as_deref()
+                .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+            std::str::from_utf8(bytes)
+                .map(str::to_owned)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+        })
+        .unwrap_or_else(|_| std::fs::read_to_string(path))
 }
 
 /// Read the reserved Foundry section without interpreting its contents.
 pub(crate) fn read_foundry_section() -> Result<Option<serde_yaml::Value>, ProvidersError> {
-    let content = match std::fs::read_to_string(providers_path()) {
+    let content = match read_providers_text(&providers_path()) {
         Ok(content) => content,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),

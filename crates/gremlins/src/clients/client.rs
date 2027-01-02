@@ -23,7 +23,7 @@ use crate::events::CorrId;
 
 use super::agent::agent_loop::{run_agent_loop, LoopOpts, RunContext};
 use super::cancel::CancelToken;
-use super::config::{providers_revision, ProvidersRevision};
+use super::config::{with_providers_revision, ProvidersRevision};
 use super::conversation::Conversation;
 
 /// The seven tools every native agent may call.
@@ -61,21 +61,17 @@ fn backend_pool() -> &'static Mutex<BackendPool> {
 }
 
 #[cfg(test)]
-fn test_backends() -> &'static Mutex<HashMap<String, Arc<dyn Backend>>> {
-    static BACKENDS: OnceLock<Mutex<HashMap<String, Arc<dyn Backend>>>> = OnceLock::new();
-    BACKENDS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-/// Override a model's backend independently of provider configuration, so tests
-/// can install a scripted backend before setting up their sandbox.
-#[cfg(test)]
 pub(crate) fn install_test_backend(spec: &str, backend: Arc<dyn Backend>) {
-    test_backends().lock().unwrap().insert(spec.into(), backend);
-}
-
-#[cfg(test)]
-fn test_backend(spec: &str) -> Option<Arc<dyn Backend>> {
-    test_backends().lock().unwrap().get(spec).cloned()
+    with_providers_revision(|revision| {
+        backend_pool()
+            .lock()
+            .expect("backend pool poisoned")
+            .entry(spec.to_owned())
+            .or_default()
+            .insert(revision, backend);
+        Ok(())
+    })
+    .expect("failed to read providers revision");
 }
 
 /// A resolved model reference plus the harness-side runtime handle.
@@ -159,36 +155,32 @@ impl Client {
     /// boundary.
     pub fn get_or_build_backend(&self) -> Result<Arc<dyn Backend>, String> {
         let spec = self.to_string();
-        #[cfg(test)]
-        if let Some(backend) = test_backend(&spec) {
-            return Ok(backend);
-        }
+        with_providers_revision(|revision| {
+            let mut pool = backend_pool().lock().expect("backend pool poisoned");
+            let backends = pool.entry(spec.clone()).or_default();
+            if let Some(backend) = backends.get(&revision) {
+                log::debug!("Backend cache hit for spec {spec}");
+                return Ok(backend.clone());
+            }
 
-        let revision = providers_revision()?;
-        let mut pool = backend_pool().lock().expect("backend pool poisoned");
-        let backends = pool.entry(spec.clone()).or_default();
-        if let Some(backend) = backends.get(&revision) {
-            log::debug!("Backend cache hit for spec {spec}");
-            return Ok(backend.clone());
-        }
+            // Build under the lock so concurrent callers cannot duplicate a backend.
+            let backend = self.build_backend()?;
 
-        // Build under the lock so concurrent callers cannot duplicate a backend.
-        let backend = self.build_backend()?;
+            let base_url = match self.uri.provider() {
+                "openai" => "https://api.openai.com/v1",
+                "xai" => "https://api.x.ai/v1",
+                "openrouter" => "https://openrouter.ai/api/v1",
+                _ => "(unknown)",
+            };
+            log::info!(
+                "Built new backend: provider={}, model={}, base_url={base_url}",
+                self.uri.provider(),
+                self.uri.model(),
+            );
 
-        let base_url = match self.uri.provider() {
-            "openai" => "https://api.openai.com/v1",
-            "xai" => "https://api.x.ai/v1",
-            "openrouter" => "https://openrouter.ai/api/v1",
-            _ => "(unknown)",
-        };
-        log::info!(
-            "Built new backend: provider={}, model={}, base_url={base_url}",
-            self.uri.provider(),
-            self.uri.model(),
-        );
-
-        backends.insert(revision, backend.clone());
-        Ok(backend)
+            backends.insert(revision, backend.clone());
+            Ok(backend)
+        })
     }
 
     /// Construct the backend this client's spec names, without memoising it.
@@ -219,11 +211,6 @@ impl Client {
             self.uri.model(),
         );
         let spec = self.to_string();
-        #[cfg(test)]
-        if let Some(backend) = test_backend(&spec) {
-            backend.reap_all(gremlin_id);
-        }
-
         let pool = backend_pool().lock().expect("backend pool poisoned");
         if let Some(backends) = pool.get(&spec) {
             for backend in backends.values() {
@@ -529,20 +516,63 @@ mod tests {
     }
 
     #[test]
-    fn provider_rotation_builds_a_new_backend() {
-        use crate::clients::config::save_providers_file;
+    fn selects_and_reaps_backends_across_provider_revisions() {
         use crate::test_support::Sandbox;
 
-        let _sandbox = Sandbox::with_providers("openai:\n  api-key: before\n");
+        #[derive(Default)]
+        struct RecordingBackend {
+            reaped: Mutex<Vec<String>>,
+        }
+
+        #[async_trait::async_trait]
+        impl Backend for RecordingBackend {
+            fn model(&self) -> &str {
+                "pool-rotation"
+            }
+
+            async fn run(
+                &self,
+                _: RunParams,
+                _: InteractiveSession,
+            ) -> Result<CompletedRun, ClientError> {
+                unreachable!("backend selection does not run a task")
+            }
+
+            fn reap_all(&self, gremlin_id: &str) {
+                self.reaped.lock().unwrap().push(gremlin_id.to_owned());
+            }
+        }
+
+        const ORIGINAL: &str = "openai:\n  api-key: before\n";
+        let sandbox = Sandbox::with_providers(ORIGINAL);
         let client = Client::parse("openai/pool-rotation").unwrap();
-        let before = client.get_or_build_backend().unwrap();
+        let spec = client.to_string();
+        let first = Arc::new(RecordingBackend::default());
+        let second = Arc::new(RecordingBackend::default());
+        let first_backend: Arc<dyn Backend> = first.clone();
+        let second_backend: Arc<dyn Backend> = second.clone();
 
-        let updated = serde_yaml::from_str("openai:\n  api-key: after\n").unwrap();
-        save_providers_file(&updated).unwrap();
-        let after = client.get_or_build_backend().unwrap();
+        install_test_backend(&spec, first_backend.clone());
+        let assert_selected = |expected: &Arc<dyn Backend>| {
+            assert!(Arc::ptr_eq(
+                expected,
+                &client.get_or_build_backend().unwrap()
+            ));
+        };
+        assert_selected(&first_backend);
+        assert_selected(&first_backend);
 
-        assert!(!Arc::ptr_eq(&before, &after));
-        assert!(Arc::ptr_eq(&after, &client.get_or_build_backend().unwrap()));
+        let path = sandbox.join("config/providers.yaml");
+        std::fs::write(&path, "openai:\n  api-key: after\n").unwrap();
+        install_test_backend(&spec, second_backend.clone());
+        assert_selected(&second_backend);
+
+        std::fs::write(&path, ORIGINAL).unwrap();
+        assert_selected(&first_backend);
+
+        client.reap_all("rotation-run");
+        assert_eq!(*first.reaped.lock().unwrap(), ["rotation-run"]);
+        assert_eq!(*second.reaped.lock().unwrap(), ["rotation-run"]);
     }
 
     #[test]
