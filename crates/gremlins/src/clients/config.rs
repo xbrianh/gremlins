@@ -3,6 +3,7 @@ use std::path::Path;
 
 use log::warn;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
@@ -140,7 +141,7 @@ impl ProviderEntry {
 impl Providers {
     /// Load from `user_config_root() / "providers.yaml"`.
     pub(crate) fn load() -> Self {
-        let path = crate::config::user_config_root().join("providers.yaml");
+        let path = providers_path();
         match parse_api_keys(&path) {
             Ok(providers) => providers,
             Err(e) => {
@@ -340,6 +341,19 @@ pub(crate) fn static_token(env_var_name: &str, provider_name: &str) -> Option<St
 /// Path to `providers.yaml` under the user config root.
 pub fn providers_path() -> std::path::PathBuf {
     crate::config::user_config_root().join("providers.yaml")
+}
+
+/// Content identity of `providers.yaml`, or a distinct identity when absent.
+#[derive(PartialEq, Eq, Hash)]
+pub(crate) struct ProvidersRevision(Option<[u8; 32]>);
+
+pub(crate) fn providers_revision() -> Result<ProvidersRevision, String> {
+    let path = providers_path();
+    match std::fs::read(&path) {
+        Ok(bytes) => Ok(ProvidersRevision(Some(Sha256::digest(bytes).into()))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(ProvidersRevision(None)),
+        Err(error) => Err(format!("failed to read {}: {error}", path.display())),
+    }
 }
 
 /// Read the reserved Foundry section without interpreting its contents.

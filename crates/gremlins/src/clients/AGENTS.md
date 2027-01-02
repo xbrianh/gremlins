@@ -53,11 +53,13 @@ here). `is_known_provider` just checks membership in
 enforcement separate from the shape-only `ModelURI::parse`.
 
 **Lazy, memoised construction.** `Client::get_or_build_backend` builds the
-`Arc<dyn Backend>` for a spec on first use and caches it behind a
-`OnceLock`/`Mutex`. This means parsing and validating a pipeline definition
-never touches credentials or the network — only the process that actually
-runs a stage pays the cost of resolving an API key, and repeated runs reuse
-the same backend instance.
+`Arc<dyn Backend>` on first use per spec and `providers.yaml` revision and
+caches it behind a `OnceLock`/`Mutex`. Parsing and validating a pipeline
+definition still never touches credentials or the network. A change to
+`providers.yaml` takes effect at the next `Client::run` without restarting the
+daemon, and older backends stay pooled so in-flight tasks can still be reaped.
+Environment variables are read by the daemon process; changing them requires
+restarting the daemon.
 
 **Shared OpenAI-protocol state.** `openai_protocol.rs::OpenAiRunState` holds
 everything duplicated between OpenAI-compatible backends: the
