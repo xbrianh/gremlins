@@ -116,3 +116,16 @@ pub(crate) use settings::handle_config;
 // Model ops
 pub(crate) use model::{handle_chat_model, handle_compact, handle_model};
 pub(super) use oneshot::handle_oneshot;
+
+fn project_config(
+    request: &Value,
+) -> Result<(std::path::PathBuf, config::Config), config::ConfigError> {
+    let project_root = request
+        .get("project_root")
+        .and_then(Value::as_str)
+        .filter(|root| !root.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(config::project_root);
+    let cfg = config::Config::load_for_overlay(&config::project_overlay_dir(&project_root))?;
+    Ok((project_root, cfg))
+}

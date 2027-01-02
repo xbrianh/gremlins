@@ -336,9 +336,18 @@ pub(crate) async fn resolve_model(spec: &str) -> Result<super::agent::task::Task
 #[derive(Debug)]
 pub(crate) struct NakedResponse {
     pub text: String,
-    pub truncated: bool,
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
+    finish_reason: Option<rig_core::completion::FinishReason>,
+}
+
+impl NakedResponse {
+    pub(crate) fn is_truncated(&self) -> bool {
+        matches!(
+            self.finish_reason,
+            Some(rig_core::completion::FinishReason::Length)
+        )
+    }
 }
 
 /// A single-turn completion with no tools.
@@ -408,10 +417,7 @@ pub(crate) async fn run_naked(
 
     Ok(NakedResponse {
         text: completed.text_result.unwrap_or_default(),
-        truncated: matches!(
-            completed.finish_reason,
-            Some(rig_core::completion::FinishReason::Length)
-        ),
+        finish_reason: completed.finish_reason,
         input_tokens: completed.token_usage.as_ref().and_then(|u| u.prompt_tokens),
         output_tokens: completed
             .token_usage

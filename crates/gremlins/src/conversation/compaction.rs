@@ -338,7 +338,7 @@ pub(crate) async fn run_local_compaction(
         }
     };
 
-    if response.truncated {
+    if response.is_truncated() {
         return Err(LocalCompactionReason::Truncated);
     }
     let summary_text = response.text;

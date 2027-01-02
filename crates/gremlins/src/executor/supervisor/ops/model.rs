@@ -15,14 +15,8 @@ pub(crate) async fn handle_model(request: &Value) -> Value {
         Err(e) => return error_response(&format!("config init: {e}")),
     };
 
-    let project_root = request
-        .get("project_root")
-        .and_then(Value::as_str)
-        .filter(|root| !root.is_empty())
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(config::project_root);
-    let cfg = match config::Config::load_for_overlay(&config::project_overlay_dir(&project_root)) {
-        Ok(cfg) => cfg,
+    let (project_root, cfg) = match super::project_config(request) {
+        Ok(project) => project,
         Err(error) => return error_response(&error.to_string()),
     };
 

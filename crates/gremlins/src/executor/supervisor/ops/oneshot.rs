@@ -1,7 +1,5 @@
 //! A single model completion outside any run or chat.
 
-use std::path::PathBuf;
-
 use serde_json::{json, Value};
 
 use super::super::{error_response, ok_response};
@@ -19,7 +17,9 @@ pub(in crate::executor::supervisor) async fn handle_oneshot(request: &Value) -> 
 async fn complete(request: &Value) -> Result<Value, String> {
     let model = required_text(request, "model")?.trim();
     let message = required_text(request, "message")?;
-    let cfg = project_config(request)?;
+    config::init_global().map_err(|error| format!("config init: {error}"))?;
+    let (_, cfg) =
+        super::project_config(request).map_err(|error| format!("project config: {error}"))?;
     let model = config::resolve_model_reference(model, &cfg)
         .map_err(|error| format!("invalid model: {error}"))?;
 
@@ -35,7 +35,7 @@ async fn complete(request: &Value) -> Result<Value, String> {
         "text": answer.text,
         "input_tokens": answer.input_tokens,
         "output_tokens": answer.output_tokens,
-        "truncated": answer.truncated,
+        "truncated": answer.is_truncated(),
     }))
 }
 
@@ -45,16 +45,4 @@ fn required_text<'a>(request: &'a Value, field: &str) -> Result<&'a str, String>
         .and_then(Value::as_str)
         .filter(|text| !text.trim().is_empty())
         .ok_or_else(|| format!("missing or blank '{field}' field"))
-}
-
-fn project_config(request: &Value) -> Result<config::Config, String> {
-    config::init_global().map_err(|error| format!("config init: {error}"))?;
-    let project_root = request
-        .get("project_root")
-        .and_then(Value::as_str)
-        .filter(|root| !root.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(config::project_root);
-    config::Config::load_for_overlay(&config::project_overlay_dir(&project_root))
-        .map_err(|error| format!("project config: {error}"))
 }
