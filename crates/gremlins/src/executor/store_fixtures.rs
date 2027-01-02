@@ -15,7 +15,6 @@ mod attempt_fixture;
 #[cfg(test)]
 pub(in crate::executor) use attempt_fixture::{
     copy_attempt, overwrite_checkpoint, seed_attempt, seed_checkpoint_attempt, seed_empty_attempt,
-    seed_listing_extra_attempt,
 };
 #[cfg(test)]
 mod query_fixture;
@@ -43,10 +42,32 @@ pub(crate) fn write_first_entry_record(
 ) {
     let attempt = numbered_attempt(crate::config::state_root(), id, 1);
     attempt.ensure();
-    attempt.write_checkpoint_map(record);
+    write_fixture_checkpoint_map(&attempt, record);
 }
 
 #[cfg(feature = "store-test-support")]
-pub(crate) fn write_first_entry_finished_marker(id: &str, name: &str) {
-    numbered_attempt(crate::config::state_root(), id, 1).write_blob(name, b"");
+pub(crate) fn write_first_entry_finished(id: &str) {
+    finish_fixture(&numbered_attempt(crate::config::state_root(), id, 1));
+}
+
+#[cfg(feature = "store-test-support")]
+fn finish_fixture(attempt: &gremlins_state::RawAttempt) {
+    let mut checkpoint: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_slice(&attempt.read_checkpoint()).expect("decode fixture checkpoint");
+    checkpoint.insert("finished".into(), serde_json::Value::Bool(true));
+    write_fixture_checkpoint_map(attempt, &checkpoint);
+}
+
+fn write_fixture_checkpoint(attempt: &gremlins_state::RawAttempt, checkpoint: &[u8]) {
+    let summary = serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(checkpoint)
+        .map(|tree| super::gremlin::checkpoint_summary(&tree))
+        .unwrap_or_default();
+    attempt.write_checkpoint(checkpoint, &summary);
+}
+
+fn write_fixture_checkpoint_map(
+    attempt: &gremlins_state::RawAttempt,
+    checkpoint: &serde_json::Map<String, serde_json::Value>,
+) {
+    attempt.write_checkpoint_map(checkpoint, &super::gremlin::checkpoint_summary(checkpoint));
 }

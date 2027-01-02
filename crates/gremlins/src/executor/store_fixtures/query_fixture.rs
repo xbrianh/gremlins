@@ -22,25 +22,17 @@ pub(in crate::executor) async fn status_query_fixture(
 }
 
 impl QueryDiskEvidence {
-    pub(in crate::executor) fn write_finished(&self, name: &str) {
-        self.attempt.write_blob(name, b"");
-    }
-
     pub(in crate::executor) fn checkpoint_bytes(&self) -> Vec<u8> {
         self.attempt.read_checkpoint()
     }
 
     pub(in crate::executor) fn second_sibling(&self, checkpoint: &[u8]) -> Self {
         self.second.ensure();
-        self.second.write_checkpoint(checkpoint);
+        super::write_fixture_checkpoint(&self.second, checkpoint);
         Self {
             attempt: self.second.clone(),
             second: self.second.clone(),
         }
-    }
-
-    pub(in crate::executor) fn write_closed(&self, name: &str) {
-        self.attempt.write_blob(name, b"");
     }
 }
 
@@ -58,7 +50,7 @@ pub(in crate::executor) fn invalid_state_fixture(case: InvalidStateCase) -> impl
         InvalidStateCase::Array => b"[]",
         InvalidStateCase::EmptyObject => b"{}",
     };
-    attempt.write_checkpoint(bytes);
+    super::write_fixture_checkpoint(&attempt, bytes);
     struct Cleanup(RawAttempt);
     impl Drop for Cleanup {
         fn drop(&mut self) {

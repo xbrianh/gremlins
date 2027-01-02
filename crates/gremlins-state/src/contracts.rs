@@ -284,6 +284,12 @@ pub trait ArtifactRead: Send + Sync {
 /// append streams and prefix listing. Callers must not assume paths, directories,
 /// renames, links, locks or file modes behind it; a caller that needs more gets a
 /// new operation here, never a workaround (see "Storage seam" in executor/AGENTS.md).
+///
+/// Checkpoint writes also store an opaque JSON object summary. After a write succeeds,
+/// reading the summary returns that write's supplied summary. A `Conflict` changes
+/// neither checkpoint nor summary. An error may leave the new summary visible beside
+/// the old checkpoint; no rollback is promised. Summaries are not blobs and are never
+/// interpreted by storage.
 #[async_trait::async_trait]
 pub trait StateStore: Send + Sync + Debug {
     /// Wait for registered backing jobs, including queued writes whose calling
@@ -314,6 +320,10 @@ pub trait StateStore: Send + Sync + Debug {
     /// Missing or unreadable checkpoints are errors.
     async fn read_checkpoint(&self) -> Result<CheckpointSnapshot, StateError>;
 
+    /// Read the latest checkpoint's opaque summary without reading checkpoint bytes.
+    /// A missing summary is an `Io` error of kind `NotFound`.
+    async fn read_checkpoint_summary(&self) -> Result<Map<String, Value>, StateError>;
+
     /// Validate and atomically replace the object checkpoint.
     /// A stale version returns Conflict without writing; errors are not conflicts.
     /// Never creates a missing checkpoint or merges fields. A successful replacement
@@ -324,6 +334,7 @@ pub trait StateStore: Send + Sync + Debug {
         &self,
         expected: CheckpointVersion,
         replacement: Vec<u8>,
+        summary: &Map<String, Value>,
     ) -> Result<CheckpointWrite, StateError>;
 
     /// Compare the version before touching the reserved stream.
@@ -339,13 +350,18 @@ pub trait StateStore: Send + Sync + Debug {
         &self,
         expected: CheckpointVersion,
         replacement: Vec<u8>,
+        summary: &Map<String, Value>,
         append: CheckpointAppend,
     ) -> Result<CheckpointWrite, StateError>;
 
     /// Create the checkpoint if this backing has none; `Conflict` if one exists.
     /// The bytes must encode a JSON object. Success is durable.
     /// Obeys the registration, admission and drain rule in [`StateStore::drain_writers`].
-    async fn create_checkpoint(&self, bytes: Vec<u8>) -> Result<CheckpointWrite, StateError>;
+    async fn create_checkpoint(
+        &self,
+        bytes: Vec<u8>,
+        summary: &Map<String, Value>,
+    ) -> Result<CheckpointWrite, StateError>;
 
     /// Read a whole blob without mutating the store.
     /// A missing blob is an `Io` error of kind `NotFound`.
@@ -409,6 +425,7 @@ pub trait StateStore: Send + Sync + Debug {
         &self,
         expected: CheckpointVersion,
         replacement: Vec<u8>,
+        summary: &Map<String, Value>,
         replacements: Vec<CheckpointReplacement>,
     ) -> Result<CheckpointWrite, StateError>;
 
@@ -445,27 +462,28 @@ pub trait StateStore: Send + Sync + Debug {
     ) -> Result<HashSet<String>, Box<dyn std::error::Error>>;
 
     /// Copy this backing's artifact payloads to an independent child namespace.
-    /// Validate the literal physical destination key and removable blob name before
-    /// effects. Persisted destinations are siblings in the source backing’s parent;
-    /// private sources receive private copies. The child has no checkpoint; callers own inherited publication keys.
+    /// Validate the literal physical destination key before effects. The child
+    /// belongs to the source's namespace and shares its key space.
+    /// The child has no checkpoint; callers own inherited publication keys.
     async fn stage_binding_namespace(
         &self,
         name: &str,
-        remove_blob: &str,
     ) -> Result<Box<dyn StateStore>, Box<dyn std::error::Error>>;
 
     /// Publish an independent successor, copying exactly the requested keys.
     /// A missing payload is an error. Each named blob is carried unchanged if present.
     /// Validate the literal destination key and all copy names before any effects.
-    /// The source must be persisted; the destination is its sibling, independent of config.
+    /// The destination belongs to the source's namespace, independent of config.
     /// Return Conflict without publication if the source checkpoint no longer
     /// matches `expected` when the successor is ready. Checkpoint fields are opaque.
+    #[allow(clippy::too_many_arguments)]
     async fn publish_successor(
         &self,
         destination_key: &str,
         expected: &CheckpointVersion,
         keys: &[String],
         checkpoint: &[u8],
+        summary: &Map<String, Value>,
         copies: &[&str],
     ) -> Result<SuccessorWrite, Box<dyn std::error::Error>>;
 

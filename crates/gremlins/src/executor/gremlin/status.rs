@@ -12,12 +12,9 @@ use gremlins_state::contracts::{StateError, StateStore};
 
 mod process;
 
-async fn persisted_status(
-    tree: &Map<String, Value>,
-    finished_marker_absent: bool,
-) -> Result<String, StateError> {
+async fn persisted_status(tree: &Map<String, Value>) -> Result<String, StateError> {
     let status = str_field(tree, "status");
-    if status != "running" || !finished_marker_absent {
+    if status != "running" || tree.get("finished").and_then(Value::as_bool) == Some(true) {
         return Ok(status);
     }
     let Some(pid) = tree.get("pid").and_then(Value::as_u64) else {
@@ -30,13 +27,6 @@ async fn persisted_status(
     Ok(if gone { "orphan".into() } else { status })
 }
 
-/// Classify recorded status using only confirmed absence on the selected backing.
-/// Marker presence suppresses PID checks; lookup failures are returned.
-async fn classify(tree: &Map<String, Value>, store: &dyn StateStore) -> Result<String, StateError> {
-    let absent = str_field(tree, "status") == "running" && !super::is_finished(store).await?;
-    persisted_status(tree, absent).await
-}
-
 /// A recorded stage invocation in a running gremlin.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActiveInvocation {
@@ -47,12 +37,8 @@ pub struct ActiveInvocation {
 
 pub(super) async fn active_invocations(
     tree: &Map<String, Value>,
-    store: &dyn StateStore,
 ) -> Result<Vec<ActiveInvocation>, StateError> {
-    // Reuse status semantics, including the marker's suppression of orphan detection.
-    // Terminal writes atomically set status and remove active_invocations before
-    // writing the marker, so a separate marker filter is unnecessary.
-    if classify(tree, store).await? != "running" {
+    if persisted_status(tree).await? != "running" {
         return Ok(Vec::new());
     }
     let Some(entries) = tree.get(ACTIVE_INVOCATIONS).and_then(Value::as_object) else {
@@ -157,7 +143,7 @@ impl GremlinStatus {
             store
                 .blob_uri_display(crate::executor::run_log::RUN_LOG)
                 .into(),
-            classify(tree, store).await?,
+            persisted_status(tree).await?,
             super::stage_errors::current(store).await?,
         ))
     }
@@ -196,7 +182,7 @@ impl GremlinStatus {
             bail_info,
             usage: RunUsage::from_tree(tree),
             token_usage: tree.get("token_usage").cloned(),
-            recorded: ["ended_at", "exit_code", "pid"]
+            recorded: ["ended_at", "exit_code", "pid", "metadata"]
                 .into_iter()
                 .map(|key| {
                     (
@@ -251,6 +237,16 @@ impl GremlinStatus {
         display_recorded(&self.recorded["pid"])
     }
 
+    /// Launch command recorded in this checkpoint, with absent metadata rendered empty.
+    pub fn launch_command_display(&self) -> String {
+        self.recorded["metadata"]
+            .get("cli")
+            .and_then(|cli| cli.get("launch_cmd"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    }
+
     /// Fields shared by CLI and daemon status/info output.
     pub fn common_json(&self) -> Map<String, Value> {
         let value = serde_json::json!({
@@ -293,7 +289,7 @@ pub enum RunListing {
 impl RunListing {
     pub fn id(&self) -> &str {
         match self {
-            Self::Readable(status) => &status.view.id,
+            Self::Readable(status) => &status.id,
             Self::Unreadable { id, .. } => id,
         }
     }
@@ -301,11 +297,9 @@ impl RunListing {
     /// Order readable runs oldest first, followed by unreadable runs by ID.
     pub fn compare(&self, other: &Self) -> std::cmp::Ordering {
         match (self, other) {
-            (Self::Readable(a), Self::Readable(b)) => a
-                .view
-                .started_at
-                .cmp(&b.view.started_at)
-                .then(a.view.id.cmp(&b.view.id)),
+            (Self::Readable(a), Self::Readable(b)) => {
+                a.started_at.cmp(&b.started_at).then(a.id.cmp(&b.id))
+            }
             (Self::Readable(_), Self::Unreadable { .. }) => std::cmp::Ordering::Less,
             (Self::Unreadable { .. }, Self::Readable(_)) => std::cmp::Ordering::Greater,
             (Self::Unreadable { id: a, .. }, Self::Unreadable { id: b, .. }) => a.cmp(b),
@@ -313,64 +307,115 @@ impl RunListing {
     }
 }
 
-/// Metadata read from one persisted run snapshot.
+/// Row metadata decoded from a checkpoint summary.
 #[derive(Debug, Clone)]
 pub struct RunListingStatus {
-    pub view: GremlinStatus,
-    /// Root cursor stage from the same snapshot as the status view.
+    pub id: String,
+    pub status: String,
     pub root_stage: String,
+    pub started_at: String,
+    pub ended_at: String,
+    pub project_root: PathBuf,
+    pub usage: RunUsage,
     pub launch_cmd: String,
 }
 
-/// List the latest attempt of each open persisted run, oldest first.
-/// Closed and empty-object checkpoints are omitted; unreadable runs carry their errors.
-/// Only a failure to enumerate the store fails the listing. Errored runs sort last by ID.
-pub async fn list_runs() -> Result<Vec<RunListing>, StateError> {
-    let mut runs = Vec::new();
-    for attempt in super::discovery::catalogue().await? {
-        let status = match attempt.status {
-            Ok(status) => listing_status(&attempt.id, status).await,
-            Err(error) => Err(error),
-        };
-        runs.push(match status {
-            Ok(status) => RunListing::Readable(Box::new(status)),
-            Err(error) => RunListing::Unreadable {
-                id: attempt.id,
-                error: error.to_string(),
-            },
-        });
-    }
+type ListedAttempt =
+    Result<(RunListingStatus, Box<dyn StateStore + Send + Sync>), (String, String)>;
+
+async fn listed_attempts(project: Option<&str>) -> Result<Vec<ListedAttempt>, StateError> {
+    let namespace = super::namespace();
+    let latest = super::discovery::latest_listing_attempts(&namespace).await?;
+    Ok(
+        futures::future::join_all(latest.into_iter().map(|(id, key)| {
+            let namespace = &namespace;
+            async move {
+                let result = async {
+                    let store = namespace.open(&key).await?;
+                    let summary = store.read_checkpoint_summary().await?;
+                    let status = decode_listing(&id, &summary).await?;
+                    if summary.get("closed").and_then(Value::as_bool) == Some(true)
+                        || project.is_some_and(|project| {
+                            summary.get("project").and_then(Value::as_str) != Some(project)
+                        })
+                    {
+                        return Ok(None);
+                    }
+                    Ok::<_, StateError>(Some((status, store)))
+                }
+                .await;
+                result.map_err(|error| (id, error.to_string())).transpose()
+            }
+        }))
+        .await
+        .into_iter()
+        .flatten()
+        .collect(),
+    )
+}
+
+/// List open runs from summaries, optionally scoped to a project.
+/// Only enumeration failures fail the listing; per-key errors sort last by ID.
+pub async fn list_runs(project: Option<&str>) -> Result<Vec<RunListing>, StateError> {
+    let mut runs: Vec<_> = listed_attempts(project)
+        .await?
+        .into_iter()
+        .map(|entry| match entry {
+            Ok((status, _)) => RunListing::Readable(Box::new(status)),
+            Err((id, error)) => RunListing::Unreadable { id, error },
+        })
+        .collect();
     runs.sort_by(RunListing::compare);
     Ok(runs)
 }
 
-async fn listing_status(
+type FleetStatus = Result<GremlinStatus, (String, String)>;
+
+/// Read fleet statuses on the attempts selected by one summary enumeration.
+/// Unreadable summaries remain per-run errors without reading their checkpoints.
+pub async fn list_fleet_statuses() -> Result<Vec<FleetStatus>, StateError> {
+    let attempts = listed_attempts(None).await?;
+    Ok(
+        futures::future::join_all(attempts.into_iter().map(|entry| async move {
+            let (listing, store) = entry?;
+            let id = listing.id;
+            let result = async {
+                let requested = super::validate_gremlin_id(&id)?;
+                let snapshot = store
+                    .read_checkpoint()
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let tree = super::discovery::confirmed_checkpoint(&requested, &snapshot)?;
+                GremlinStatus::persisted(&id, &tree, store.as_ref())
+                    .await
+                    .map_err(|error| error.to_string())
+            }
+            .await;
+            result.map_err(|error| (id, error))
+        }))
+        .await,
+    )
+}
+
+async fn decode_listing(
     id: &str,
-    attempt: super::discovery::CatalogueStatus,
+    summary: &Map<String, Value>,
 ) -> Result<RunListingStatus, StateError> {
-    let tree = attempt.snapshot;
-    let status = persisted_status(&tree, attempt.finished_marker_absent).await?;
-    let view = GremlinStatus::project(
-        id,
-        &tree,
-        attempt.display_state_dir.into(),
-        attempt.display_artifact_dir.into(),
-        attempt.display_blob.into(),
-        status,
-        attempt.bail_info,
-    );
-    let launch_cmd = tree
-        .get("metadata")
-        .and_then(|v| v.get("cli"))
-        .and_then(|v| v.get("launch_cmd"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
-    let root_stage = projection::root_stage(&tree).unwrap_or_default().to_owned();
+    super::check_gremlin_id(id)?;
+    if summary.get("id").and_then(Value::as_str) != Some(id) {
+        return Err(StateError::Other(format!(
+            "checkpoint summary does not identify selected gremlin {id:?}"
+        )));
+    }
     Ok(RunListingStatus {
-        view,
-        root_stage,
-        launch_cmd,
+        id: id.to_owned(),
+        status: persisted_status(summary).await?,
+        root_stage: str_field(summary, "root_stage"),
+        started_at: str_field(summary, "started_at"),
+        ended_at: display_recorded(summary.get("ended_at").unwrap_or(&Value::Null)),
+        project_root: project_root(summary),
+        usage: RunUsage::from_tree(summary),
+        launch_cmd: str_field(summary, "launch_cmd"),
     })
 }
 

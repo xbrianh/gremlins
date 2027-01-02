@@ -23,6 +23,7 @@ fn cli(root: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_gremlins"))
         .env("HOME", root)
         .env("GREMLINS_SANDBOX_ROOT", root)
+        .env_remove("GREMLINS_PROJECT_ROOT")
         .current_dir(root)
         .args(args)
         .output()
@@ -32,7 +33,9 @@ fn cli(root: &Path, args: &[&str]) -> Output {
 fn success(output: Output) -> String {
     assert!(
         output.status.success(),
-        "{}",
+        "status: {}\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
     String::from_utf8(output.stdout).unwrap()
@@ -222,13 +225,18 @@ fn persisted_running_remains_running_without_socket() {
     assert_eq!(fields(&status)["status"], "running");
 }
 
-#[test]
-fn listing_filters_closed_and_other_projects_and_displays_launch_and_usage() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn listing_filters_closed_and_other_projects_and_displays_launch_and_usage() {
+    const REMOVE_CHILD: &str = "GREMLINS_PERSISTED_LISTING_REMOVE_CHILD";
+    if let Some(root) = std::env::var_os(REMOVE_CHILD) {
+        remove_project_and_verify(Path::new(&root)).await;
+        return;
+    }
     let root = tempfile::tempdir().unwrap();
     let other = root.path().join("other");
     fs::create_dir(&other).unwrap();
     seed_cli_listing(&root);
-    let all = success(cli(root.path(), &["ls"]));
+    let all = success(cli(root.path(), &["ls", "--all"]));
     fn cells(line: &str) -> Vec<&str> {
         line.split("  ")
             .map(str::trim)
@@ -254,10 +262,10 @@ fn listing_filters_closed_and_other_projects_and_displays_launch_and_usage() {
     );
     assert_eq!(rows[1][4], "other");
     assert!(!all.contains("gr-closed-fixture"));
-    let here = success(cli(root.path(), &["ls", "--here"]));
-    assert!(!here.contains("gr-other-fixture"));
-    assert!(!here.contains("gr-closed-fixture"));
-    let rows: Vec<_> = here.lines().skip(1).map(cells).collect();
+    let local = success(cli(root.path(), &["ls"]));
+    assert!(!local.contains("gr-other-fixture"));
+    assert!(!local.contains("gr-closed-fixture"));
+    let rows: Vec<_> = local.lines().skip(1).map(cells).collect();
     assert_eq!(
         rows.iter().map(|row| row[0]).collect::<Vec<_>>(),
         ["gr-zero-fixture", "gr-local-fixture", "gr-second-fixture"]
@@ -285,6 +293,55 @@ fn listing_filters_closed_and_other_projects_and_displays_launch_and_usage() {
     assert_eq!(&rows[0][5..12], ["-", "0", "0", "0", "-", "0", "0"]);
     assert_eq!(rows[2][4], project);
     assert_eq!(&rows[2][5..12], ["-", "20k", "-", "-", "67%", "60k", "-"]);
+    let child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "listing_filters_closed_and_other_projects_and_displays_launch_and_usage",
+        ])
+        .env(REMOVE_CHILD, root.path())
+        .env("HOME", root.path())
+        .env("GREMLINS_SANDBOX_ROOT", root.path())
+        .env_remove("GREMLINS_PROJECT_ROOT")
+        .current_dir(root.path())
+        .output()
+        .unwrap();
+    success(child);
+}
+
+async fn remove_project_and_verify(root: &Path) {
+    use gremlins::{
+        config,
+        executor::{socket, supervisor},
+    };
+
+    config::init_global().unwrap();
+    let state_root = config::state_root();
+    let _lock = socket::GremlinsDaemonLock::try_acquire(&state_root)
+        .unwrap()
+        .expect("isolated removal supervisor");
+    let listener = socket::bind_socket(&state_root).unwrap();
+    let mut connection = socket::connect_socket(&state_root).await.unwrap();
+    let daemon = tokio::spawn(supervisor::run_supervisor(listener, state_root));
+    // Keep this fixture's daemon alive between the separate removal requests.
+    socket::write_json_line(&mut connection, &json!({"op": "version"}))
+        .await
+        .unwrap();
+    let mut connection = tokio::io::BufReader::new(connection);
+    socket::read_json_line(&mut connection)
+        .await
+        .unwrap()
+        .expect("supervisor ready");
+    success(cli(root, &["rm", "--all"]));
+    let listing = success(cli(root, &["ls", "--all"]));
+    drop(connection);
+    daemon.abort();
+    let _ = daemon.await;
+    let ids: Vec<_> = listing
+        .lines()
+        .skip(1)
+        .map(|row| row.split_whitespace().next().unwrap())
+        .collect();
+    assert_eq!(ids, ["gr-other-fixture"]);
 }
 
 #[test]

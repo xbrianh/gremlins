@@ -657,6 +657,7 @@ mod tests {
             tmp.path(),
             &Default::default(),
             std::sync::Arc::new(crate::config::Config::default()),
+            "test",
         )
         .await
         .unwrap();
@@ -711,6 +712,7 @@ mod tests {
             tmp.path(),
             &Default::default(),
             std::sync::Arc::new(crate::config::Config::default()),
+            "test",
         )
         .await
         .unwrap();
@@ -824,6 +826,7 @@ mod tests {
             tmp.path(),
             &Default::default(),
             std::sync::Arc::new(crate::config::Config::default()),
+            "test",
         )
         .await
         .unwrap();
@@ -879,6 +882,7 @@ mod tests {
             tmp.path(),
             &Default::default(),
             std::sync::Arc::new(crate::config::Config::default()),
+            "test",
         )
         .await
         .unwrap();

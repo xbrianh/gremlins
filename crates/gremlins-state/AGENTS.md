@@ -14,8 +14,12 @@ lock and use Gremlin's observation operations.
 
 The crate boundary hides filesystem implementations from consumers; Clippy
 restricts namespace acquisition to Gremlin. The filesystem is the production
-implementation. Write every rule here as if an object store such as S3 were
-the backing:
+implementation; ephemeral gremlins use `Namespace::in_memory()` and otherwise
+operate as normal gremlins.
+Stores created or opened from one namespace share its key space, including
+successors and staged bindings. In-memory key spaces live until their last
+namespace handle or store is dropped. Write every rule here as if an object
+store such as S3 were the backing:
 
 - **Contract terms only.** Callers deal in opaque keys, blob names, byte images,
   checkpoint versions, append streams and prefix listings. Outside
@@ -44,3 +48,11 @@ the backing:
   Selected-backing tests use `StateStore`. Physical setup and fault injection
   that need the filesystem stay in `gremlins-state` behind test-support hooks
   keyed by run ID and attempt key, never paths.
+
+## Checkpoint summaries
+
+Every checkpoint publication carries an opaque JSON summary, readable without
+the checkpoint payload. Namespace lists sorted keys holding checkpoints, not
+run metadata. Gremlin owns the meaning and projection of checkpoint `project`,
+`finished` and `closed` into summaries, latest-attempt selection and listing
+filters. Storage interprets none of these fields.

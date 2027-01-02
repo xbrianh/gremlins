@@ -154,6 +154,7 @@ fn replace_checkpoint_locked(
     lease: &WriterLease,
     expected: &CheckpointVersion,
     replacement: &[u8],
+    summary: &Map<String, Value>,
     replacements: &[CheckpointReplacement],
 ) -> Result<CheckpointWrite, StateError> {
     let sf = root.path().join("state.json");
@@ -186,6 +187,7 @@ fn replace_checkpoint_locked(
         prepare_blob_parent(root.path(), &path)?;
         durable_replace(&path, companion.bytes())?;
     }
+    write_summary(root.path(), summary)?;
     durable_replace(&sf, replacement)?;
     Ok(CheckpointWrite::Applied)
 }
@@ -210,10 +212,6 @@ impl StateRoot {
 
     fn checkpoint_path(&self) -> PathBuf {
         self.path().join(super::blob_names::CHECKPOINT)
-    }
-
-    fn is_temp(&self) -> bool {
-        matches!(self, StateRoot::Temp(_))
     }
 }
 
@@ -245,6 +243,7 @@ impl FileSystemStateStore {
     pub(super) fn persisted(
         self,
         initial: &Map<String, Value>,
+        summary: &Map<String, Value>,
         lease: &WriterLease,
     ) -> Result<Self, CreateError> {
         use super::durable::sync;
@@ -275,6 +274,7 @@ impl FileSystemStateStore {
         sync(&File::open(
             store.root.path().parent().expect("attempt has a parent"),
         )?)?;
+        write_summary(store.root.path(), summary)?;
         match durable_replace_phased(&checkpoint, &bytes) {
             Ok(()) => Ok(store),
             Err(ReplaceError::BeforeRename(error)) => Err(error.into()),
@@ -287,24 +287,6 @@ impl FileSystemStateStore {
                 Err(error.into())
             }
         }
-    }
-
-    /// Seed a private temporary backing, retaining its lifetime with the store.
-    pub(super) fn ephemeral(
-        initial: &Map<String, Value>,
-        writers: BlockingWriters,
-    ) -> Result<Self, StateError> {
-        let root = StateRoot::Temp(Arc::new(tempfile::TempDir::new()?));
-        std::fs::create_dir(root.path().join("artifacts"))?;
-        let store = Self { writers, root };
-        durable_replace(&store.state_file(), &serde_json::to_vec(initial)?)?;
-        Ok(store)
-    }
-
-    /// A private temporary backing seeded with `{}`, removed with its last clone.
-    #[cfg(any(test, feature = "test-support"))]
-    pub(super) fn temporary() -> Self {
-        Self::ephemeral(&Map::new(), Default::default()).expect("temporary state store")
     }
 
     /// Open an explicit backing for internal storage tests.
@@ -337,8 +319,13 @@ impl FileSystemStateStore {
 
 #[async_trait::async_trait]
 impl StateStore for FileSystemStateStore {
-    async fn create_checkpoint(&self, bytes: Vec<u8>) -> Result<CheckpointWrite, StateError> {
+    async fn create_checkpoint(
+        &self,
+        bytes: Vec<u8>,
+        summary: &Map<String, Value>,
+    ) -> Result<CheckpointWrite, StateError> {
         let root = self.root.clone();
+        let summary = summary.clone();
         self.writers
             .run(move |lease| {
                 let _: Map<String, Value> = serde_json::from_slice(&bytes)?;
@@ -350,6 +337,7 @@ impl StateStore for FileSystemStateStore {
                 if path.try_exists()? {
                     return Ok(CheckpointWrite::Conflict);
                 }
+                write_summary(root.path(), &summary)?;
                 durable_replace(&path, &bytes)?;
                 Ok(CheckpointWrite::Applied)
             })
@@ -361,10 +349,6 @@ impl StateStore for FileSystemStateStore {
         #[cfg(any(test, feature = "test-support"))]
         let observation = super::probe::stream_close(self.root.path(), name);
         let root = self.root.path().to_owned();
-        let owner = match &self.root {
-            StateRoot::Temp(owner) => Some(owner.clone()),
-            StateRoot::Path(_) => None,
-        };
         let name = name.to_owned();
         let writers = self.writers.clone();
         let writer = self
@@ -372,7 +356,7 @@ impl StateStore for FileSystemStateStore {
             .run(move |lease| {
                 check_writer(lease)?;
                 let path = root.join(&name);
-                super::streams::AppendWriter::new_owned(path, root, writers, owner)
+                super::streams::AppendWriter::new(path, root, writers)
             })
             .await?;
         #[cfg(any(test, feature = "test-support"))]
@@ -406,12 +390,24 @@ impl StateStore for FileSystemStateStore {
             .map_err(|error| StateError::Other(error.to_string()))?
     }
 
+    async fn read_checkpoint_summary(&self) -> Result<Map<String, Value>, StateError> {
+        let root = self.root.clone();
+        tokio::task::spawn_blocking(move || {
+            let bytes = std::fs::read(root.path().join(SUMMARY_NAME))?;
+            Ok(serde_json::from_slice(&bytes)?)
+        })
+        .await
+        .map_err(|error| StateError::Other(error.to_string()))?
+    }
+
     async fn replace_checkpoint(
         &self,
         expected: CheckpointVersion,
         replacement: Vec<u8>,
+        summary: &Map<String, Value>,
     ) -> Result<CheckpointWrite, StateError> {
         let root = self.root.clone();
+        let summary = summary.clone();
         self.writers
             .run(move |lease| {
                 let path = root.checkpoint_path();
@@ -422,6 +418,7 @@ impl StateStore for FileSystemStateStore {
                 if !checkpoint_matches(&path, &expected, &replacement)? {
                     return Ok(CheckpointWrite::Conflict);
                 }
+                write_summary(root.path(), &summary)?;
                 durable_replace(&path, &replacement)?;
                 Ok(CheckpointWrite::Applied)
             })
@@ -432,9 +429,11 @@ impl StateStore for FileSystemStateStore {
         &self,
         expected: CheckpointVersion,
         replacement: Vec<u8>,
+        summary: &Map<String, Value>,
         append: CheckpointAppend,
     ) -> Result<CheckpointWrite, StateError> {
         let root = self.root.clone();
+        let summary = summary.clone();
         self.writers
             .run(move |lease| {
                 append.checked_end()?;
@@ -447,6 +446,7 @@ impl StateStore for FileSystemStateStore {
                     return Ok(CheckpointWrite::Conflict);
                 }
                 super::durable::durable_append(&root.path().join(HISTORY_STREAM), &append)?;
+                write_summary(root.path(), &summary)?;
                 durable_replace(&path, &replacement)?;
                 Ok(CheckpointWrite::Applied)
             })
@@ -499,8 +499,6 @@ impl StateStore for FileSystemStateStore {
                 check_writer(lease)?;
                 #[cfg(any(test, feature = "test-support"))]
                 pause_admitted_mutation(root.path());
-                #[cfg(any(test, feature = "test-support"))]
-                super::probe::observe_publication(root.path(), &name);
                 let path = root.path().join(&name);
                 let parent = path
                     .parent()
@@ -562,12 +560,21 @@ impl StateStore for FileSystemStateStore {
         &self,
         expected: CheckpointVersion,
         replacement: Vec<u8>,
+        summary: &Map<String, Value>,
         replacements: Vec<CheckpointReplacement>,
     ) -> Result<CheckpointWrite, StateError> {
         let root = self.root.clone();
+        let summary = summary.clone();
         self.writers
             .run(move |lease| {
-                replace_checkpoint_locked(&root, lease, &expected, &replacement, &replacements)
+                replace_checkpoint_locked(
+                    &root,
+                    lease,
+                    &expected,
+                    &replacement,
+                    &summary,
+                    &replacements,
+                )
             })
             .await
     }
@@ -606,36 +613,29 @@ impl StateStore for FileSystemStateStore {
     async fn stage_binding_namespace(
         &self,
         name: &str,
-        remove_blob: &str,
     ) -> Result<Box<dyn StateStore>, Box<dyn std::error::Error>> {
         super::validate_namespace_key(name)?;
-        validate_blob_write_name(remove_blob)?;
         let source = Self {
             root: self.root.clone(),
             writers: self.writers.clone(),
         };
         let name = name.to_owned();
-        let remove_blob = remove_blob.to_owned();
         let writers = source.writers.clone();
         let mut child = writers
             .run(move |lease| {
-                let root = if source.root.is_temp() {
-                    StateRoot::Temp(Arc::new(tempfile::TempDir::new()?))
-                } else {
-                    let destination = source
-                        .root
-                        .path()
-                        .parent()
-                        .ok_or_else(|| {
-                            std::io::Error::new(
-                                std::io::ErrorKind::InvalidInput,
-                                "source has no parent",
-                            )
-                        })?
-                        .join(&name);
-                    reject_source_alias(source.root.path(), &destination)?;
-                    StateRoot::Path(destination)
-                };
+                let destination = source
+                    .root
+                    .path()
+                    .parent()
+                    .ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "source has no parent",
+                        )
+                    })?
+                    .join(&name);
+                reject_source_alias(source.root.path(), &destination)?;
+                let root = StateRoot::Path(destination);
                 check_writer(lease)?;
                 #[cfg(any(test, feature = "test-support"))]
                 let copy_observation = super::parallel_fixture::pause_staging_copy(root.path());
@@ -644,7 +644,6 @@ impl StateStore for FileSystemStateStore {
                     writers: source.writers.clone(),
                     root,
                 };
-                delete_blob_file(&child.root, &remove_blob)?;
                 let parent_ad = source.artifact_dir();
                 let child_ad = child.artifact_dir();
                 std::fs::create_dir_all(&child_ad)?;
@@ -662,12 +661,14 @@ impl StateStore for FileSystemStateStore {
         Ok(Box::new(child))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn publish_successor(
         &self,
         destination_key: &str,
         expected: &CheckpointVersion,
         keys: &[String],
         checkpoint: &[u8],
+        summary: &Map<String, Value>,
         copies: &[&str],
     ) -> Result<SuccessorWrite, Box<dyn std::error::Error>> {
         serde_json::from_slice::<Map<String, Value>>(checkpoint)?;
@@ -675,14 +676,12 @@ impl StateStore for FileSystemStateStore {
             validate_blob_name(name)?;
         }
         super::validate_namespace_key(destination_key)?;
-        if self.root.is_temp() {
-            return Err("namespace source must be persisted".into());
-        }
         let source = self.clone();
         let destination_key = destination_key.to_owned();
         let expected = expected.clone();
         let keys = keys.to_vec();
         let checkpoint = checkpoint.to_vec();
+        let summary = summary.clone();
         let copies: Vec<String> = copies.iter().map(|name| (*name).to_owned()).collect();
         let result = self
             .writers
@@ -704,7 +703,7 @@ impl StateStore for FileSystemStateStore {
                         check_writer(lease)?;
                         let child = source.hidden_fork(&child_dir)?;
                         let copies: Vec<&str> = copies.iter().map(String::as_str).collect();
-                        source.stage_successor(&child, &keys, &checkpoint, &copies)?;
+                        source.stage_successor(&child, &keys, &checkpoint, &summary, &copies)?;
                         let _lock = acquire_lock(&source.state_file())?;
                         if read_checkpoint_snapshot(&source.root)?.version() != &expected {
                             return Ok(SuccessorWrite::Conflict);
@@ -770,6 +769,7 @@ impl FileSystemStateStore {
         child: &FileSystemStateStore,
         keys: &[String],
         checkpoint: &[u8],
+        summary: &Map<String, Value>,
         copies: &[&str],
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         std::fs::create_dir_all(child.artifact_dir())?;
@@ -779,6 +779,7 @@ impl FileSystemStateStore {
         for name in copies {
             self.copy_successor_blob(child, name)?;
         }
+        write_summary(child.root.path(), summary)?;
         durable_replace(&child.root.path().join("state.json"), checkpoint)?;
         Ok(())
     }
@@ -829,7 +830,7 @@ fn collect_blob_names(
             continue;
         };
         let name = format!("{directory}{file_name}");
-        if is_publish_temp_blob(file_name) {
+        if file_name.contains("..") || is_publish_temp_blob(file_name) {
             continue;
         }
         let kind = entry.file_type()?;
@@ -843,6 +844,12 @@ fn collect_blob_names(
         }
     }
     Ok(())
+}
+
+pub(super) const SUMMARY_NAME: &str = ".summary..";
+
+pub(super) fn write_summary(root: &Path, summary: &Map<String, Value>) -> Result<(), StateError> {
+    durable_replace(&root.join(SUMMARY_NAME), &serde_json::to_vec(summary)?)
 }
 
 #[cfg(test)]
@@ -876,6 +883,7 @@ mod replacement_durability_tests {
 
     struct ProbeCase {
         store: FileSystemStateStore,
+        _directory: tempfile::TempDir,
         expected: CheckpointVersion,
         events: Vec<(&'static str, ReplaceFault)>,
         result: Result<CheckpointWrite, StateError>,
@@ -894,7 +902,8 @@ mod replacement_durability_tests {
 
     async fn probe_case(reverse: bool, failure: Option<(&'static str, ReplaceFault)>) -> ProbeCase {
         tokio::task::spawn_blocking(move || {
-            let store = FileSystemStateStore::ephemeral(&Map::new(), Default::default()).unwrap();
+            let directory = tempfile::tempdir().unwrap();
+            let store = FileSystemStateStore::from_path(directory.path().to_owned());
             std::fs::write(store.state_file(), OLD).unwrap();
             let ordered = names(reverse);
             for name in &ordered[..2] {
@@ -908,6 +917,9 @@ mod replacement_durability_tests {
             let result = with_replace_probe(
                 Box::new(move |path, point| {
                     assert_eq!(path.parent().unwrap(), root);
+                    if path.file_name().unwrap() == SUMMARY_NAME {
+                        return Ok(());
+                    }
                     let name = ordered
                         .iter()
                         .copied()
@@ -932,6 +944,7 @@ mod replacement_durability_tests {
                         &lease,
                         &expected,
                         NEW,
+                        &Map::new(),
                         &companions(reverse),
                     )
                 },
@@ -939,6 +952,7 @@ mod replacement_durability_tests {
             let events = events.lock().unwrap().clone();
             ProbeCase {
                 store,
+                _directory: directory,
                 expected,
                 events,
                 result,
@@ -961,9 +975,11 @@ mod replacement_durability_tests {
         let lock = acquire_lock(&state).unwrap();
         let expected = CheckpointSnapshot::from_bytes(OLD).version().clone();
         let started = super::super::durable::signal_lock_attempt(&state);
+        let summary = Map::new();
         let mut write = Box::pin(store.replace_checkpoint_with_replacements(
             expected,
             NEW.to_vec(),
+            &summary,
             companions(false),
         ));
         assert!(futures::poll!(write.as_mut()).is_pending());
@@ -983,7 +999,13 @@ mod replacement_durability_tests {
     #[tokio::test]
     async fn admitted_mutations_finish_after_cancellation_and_drain() {
         for mutation in ["replace", "append", "create", "publish", "delete"] {
-            let store = FileSystemStateStore::temporary();
+            let directory = tempfile::tempdir().unwrap();
+            let namespace = crate::Namespace::new(directory.path().to_owned());
+            namespace
+                .create("run", &Map::new(), &Map::new())
+                .await
+                .unwrap();
+            let store = FileSystemStateStore::from_path(directory.path().join("run"));
             let snapshot = store.read_checkpoint().await.unwrap();
             if mutation == "create" {
                 std::fs::remove_file(store.state_file()).unwrap();
@@ -1005,7 +1027,11 @@ mod replacement_durability_tests {
                 match mutation {
                     "replace" => {
                         store
-                            .replace_checkpoint(snapshot.version().clone(), NEW.to_vec())
+                            .replace_checkpoint(
+                                snapshot.version().clone(),
+                                NEW.to_vec(),
+                                &serde_json::Map::new(),
+                            )
                             .await
                             .unwrap();
                     }
@@ -1014,13 +1040,17 @@ mod replacement_durability_tests {
                             .replace_checkpoint_with_append(
                                 snapshot.version().clone(),
                                 NEW.to_vec(),
+                                &serde_json::Map::new(),
                                 CheckpointAppend::new(0, b"history\n".to_vec()),
                             )
                             .await
                             .unwrap();
                     }
                     "create" => {
-                        store.create_checkpoint(NEW.to_vec()).await.unwrap();
+                        store
+                            .create_checkpoint(NEW.to_vec(), &serde_json::Map::new())
+                            .await
+                            .unwrap();
                     }
                     "publish" => {
                         store
@@ -1115,6 +1145,7 @@ mod replacement_durability_tests {
                 .replace_checkpoint_with_replacements(
                     case.expected.clone(),
                     NEW.to_vec(),
+                    &serde_json::Map::new(),
                     companions(false),
                 )
                 .await

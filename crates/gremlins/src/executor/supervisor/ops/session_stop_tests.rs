@@ -28,6 +28,7 @@ async fn stopping_owned_chat_ends_its_persistent_task() {
         root.path(),
         &HashMap::new(),
         Arc::new(crate::config::Config::default()),
+        "test",
     )
     .await
     .unwrap();

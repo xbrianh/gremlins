@@ -1,12 +1,14 @@
 use super::contracts::{StateStore, STREAM_PART_SIZE};
 use super::filesystem::FileSystemStateStore;
+use crate::test_backends::{test_backends, Backend};
 
-#[tokio::test]
-async fn blob_listing() {
-    let dir = tempfile::tempdir().unwrap();
-    let filesystem = FileSystemStateStore::from_path(dir.path().to_path_buf());
+test_backends!(blob_listing, stream_writes_publish_a_part, stream_contract);
+
+async fn blob_listing(backend: Backend) {
+    let fixture = backend.fixture();
+    let backing = fixture.empty().await;
     {
-        let store = &filesystem as &dyn StateStore;
+        let store = backing.as_ref();
         let descriptions = [
             store.state_uri_display(),
             store.artifact_uri_display(),
@@ -104,12 +106,11 @@ async fn filesystem_blob_listing_skips_in_flight_publications() {
     assert!(store.list_blobs("bin/nested/").await.unwrap().is_empty());
 }
 
-#[tokio::test]
-async fn stream_writes_publish_a_part() {
-    let dir = tempfile::tempdir().unwrap();
-    let filesystem = FileSystemStateStore::from_path(dir.path().to_path_buf());
+async fn stream_writes_publish_a_part(backend: Backend) {
+    let fixture = backend.fixture();
+    let backing = fixture.empty().await;
     {
-        let store = &filesystem as &dyn StateStore;
+        let store = backing.as_ref();
         let name = "command_logs/output.log";
         let mut writer = store.append_stream(name).await.unwrap();
         let mut expected = vec![b'a'; STREAM_PART_SIZE - 1];
@@ -130,12 +131,11 @@ async fn stream_writes_publish_a_part() {
     }
 }
 
-#[tokio::test]
-async fn stream_contract() {
-    let dir = tempfile::tempdir().unwrap();
-    let filesystem = FileSystemStateStore::from_path(dir.path().to_path_buf());
+async fn stream_contract(backend: Backend) {
+    let fixture = backend.fixture();
+    let backing = fixture.empty().await;
     {
-        let store = &filesystem as &dyn StateStore;
+        let store = backing.as_ref();
         let name = "command_logs/output.log";
         let mut writer = store.append_stream(name).await.unwrap();
         writer.write(b"first line\n").await.unwrap();

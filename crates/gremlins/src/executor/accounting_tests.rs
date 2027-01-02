@@ -351,11 +351,13 @@ async fn descendant_capture_is_live_isolated_and_resume_stable() {
         run,
         store.clone(),
         RunLog::start(store, run.to_string(), None),
+        crate::executor::accounting_test_support::summary(),
     );
     let own = AccountingCollector::start(
         child,
         child_store.clone(),
         RunLog::start(child_store, child.to_string(), None),
+        crate::executor::accounting_test_support::summary(),
     );
     let (_subscriber, mut receiver) = crate::events::subscribe_run(run);
     let request = record(child, "execution", "child-request", 10);
@@ -381,6 +383,10 @@ async fn descendant_capture_is_live_isolated_and_resume_stable() {
     .await
     .unwrap();
     assert_eq!(totals(&dir).await["prompt_tokens"], 10);
+    assert_eq!(
+        dir.store().read_checkpoint_summary().await.unwrap()["token_usage"]["prompt_tokens"],
+        10
+    );
     own.flush().await.unwrap();
     assert_eq!(totals(&child_dir).await["prompt_tokens"], 10);
     let unrelated = record("gr-ab", "unrelated", "unrelated-request", 99);
@@ -431,6 +437,7 @@ async fn descendant_capture_is_live_isolated_and_resume_stable() {
         run,
         dir.reopen().await.clone(),
         RunLog::start(dir.reopen().await, run.to_string(), None),
+        crate::executor::accounting_test_support::summary(),
     );
     emit_corr_event(
         &request.corr_id,
@@ -467,11 +474,20 @@ async fn recovery_ignores_torn_log_tail_without_truncation() {
     let mut partial = log_line(&pending);
     partial.pop();
     dir.overwrite_log(&partial).await.unwrap();
-    store.recover_usage().unwrap();
+    store
+        .recover_usage(crate::executor::accounting_test_support::summary())
+        .unwrap();
     assert_eq!(dir.log().await.unwrap(), partial);
-    store.account_event(&pending).unwrap();
+    store
+        .account_event(
+            &pending,
+            crate::executor::accounting_test_support::summary(),
+        )
+        .unwrap();
     assert!(dir.log().await.unwrap().starts_with(&partial));
-    store.recover_usage().unwrap();
+    store
+        .recover_usage(crate::executor::accounting_test_support::summary())
+        .unwrap();
     assert_eq!(totals(&dir).await, json!({"prompt_tokens": 9, "turns": 1}));
     assert_eq!(rows(&dir).await[0]["prompt_tokens"], 9);
 }
@@ -480,7 +496,10 @@ async fn recovery_ignores_torn_log_tail_without_truncation() {
 async fn malformed_usage_log_record_does_not_rewrite_projections() {
     let (dir, store) = seed(json!({"cmd": "keep"})).await;
     store
-        .account_event(&record("malformed", "execution", "first", 3))
+        .account_event(
+            &record("malformed", "execution", "first", 3),
+            crate::executor::accounting_test_support::summary(),
+        )
         .unwrap();
     let before = dir.projections().await;
     let mut log = dir.log().await.unwrap();
@@ -488,7 +507,9 @@ async fn malformed_usage_log_record_does_not_rewrite_projections() {
     malformed.usage.request_id.clear();
     log.extend_from_slice(&log_line(&malformed));
     dir.overwrite_log(&log).await.unwrap();
-    assert!(store.recover_usage().is_err());
+    assert!(store
+        .recover_usage(crate::executor::accounting_test_support::summary())
+        .is_err());
     assert_eq!(dir.projections().await, before);
     assert_eq!(dir.log().await.unwrap(), log);
 }
@@ -497,7 +518,9 @@ async fn malformed_usage_log_record_does_not_rewrite_projections() {
 async fn recovery_preserves_usage_after_loss_of_a_flushed_display_tail() {
     let (dir, store) = seed(json!({})).await;
     let first = record("offset", "execution", "first", 3);
-    store.account_event(&first).unwrap();
+    store
+        .account_event(&first, crate::executor::accounting_test_support::summary())
+        .unwrap();
     let prefix = dir.log().await.unwrap();
     async {
         let mut stream = store.as_ref().append_stream(RUN_LOG).await.unwrap();
@@ -508,7 +531,15 @@ async fn recovery_preserves_usage_after_loss_of_a_flushed_display_tail() {
             .unwrap();
         stream.flush().await.unwrap();
         let mut journal = NativeJournal::load(store.clone()).await.unwrap();
-        journal.project(store.clone(), true, None).await.unwrap();
+        journal
+            .project(
+                store.clone(),
+                true,
+                None,
+                crate::executor::accounting_test_support::summary(),
+            )
+            .await
+            .unwrap();
         stream.close().await.unwrap();
     }
     .await;
@@ -521,7 +552,9 @@ async fn recovery_preserves_usage_after_loss_of_a_flushed_display_tail() {
     drop(store);
     for _ in 0..2 {
         let reopened = dir.reopen().await;
-        reopened.recover_usage().unwrap();
+        reopened
+            .recover_usage(crate::executor::accounting_test_support::summary())
+            .unwrap();
         assert_eq!(totals(&dir).await, json!({"prompt_tokens": 12, "turns": 2}));
         assert_eq!(checkpoint_records(&dir).await, 2);
         let checkpoint = serde_json::from_slice::<Value>(&dir.journal().await.unwrap()).unwrap();
@@ -538,7 +571,9 @@ async fn recovery_preserves_usage_after_loss_of_a_flushed_display_tail() {
 #[tokio::test]
 async fn crash_window_recovery_preserves_log_bytes_and_descendant_corr_path() {
     let (dir, store) = seed(json!({"cmd": "keep"})).await;
-    store.recover_usage().unwrap();
+    store
+        .recover_usage(crate::executor::accounting_test_support::summary())
+        .unwrap();
     let mut pending = record("parent.group.1.child", "execution", "pending", 9);
     pending.corr_id = pending.corr_id.with_stage("inspect.plan");
     let log = log_line(&pending);
@@ -548,7 +583,9 @@ async fn crash_window_recovery_preserves_log_bytes_and_descendant_corr_path() {
         // Simulate a crash after projections but before advancing the checkpoint.
         dir.overwrite_journal(&checkpoint).await.unwrap();
         let reopened = dir.reopen().await;
-        reopened.recover_usage().unwrap();
+        reopened
+            .recover_usage(crate::executor::accounting_test_support::summary())
+            .unwrap();
         assert_eq!(totals(&dir).await, json!({"prompt_tokens": 9, "turns": 1}));
         let projected = rows(&dir).await;
         assert_eq!(projected.len(), 1);
@@ -558,8 +595,15 @@ async fn crash_window_recovery_preserves_log_bytes_and_descendant_corr_path() {
         assert_eq!(checkpoint_records(&dir).await, 1);
         assert_eq!(dir.log().await.unwrap(), log);
         let before = dir.ledger().await;
-        reopened.account_event(&pending).unwrap();
-        reopened.recover_usage().unwrap();
+        reopened
+            .account_event(
+                &pending,
+                crate::executor::accounting_test_support::summary(),
+            )
+            .unwrap();
+        reopened
+            .recover_usage(crate::executor::accounting_test_support::summary())
+            .unwrap();
         assert_eq!(dir.ledger().await, before);
     }
 }
@@ -614,7 +658,9 @@ async fn request_id_conflicts_across_envelopes_without_charging_again() {
     let (dir, store) = seed(json!({})).await;
     let root = uuid::Uuid::new_v4().to_string();
     let first = record(&root, "execution", "unique-request", 11);
-    store.account_event(&first).unwrap();
+    store
+        .account_event(&first, crate::executor::accounting_test_support::summary())
+        .unwrap();
     drop(store);
     let store = dir.reopen().await;
     let before = dir.ledger().await;
@@ -626,7 +672,12 @@ async fn request_id_conflicts_across_envelopes_without_charging_again() {
         record(&root, "execution", "unique-request", 12),
         changed_path,
     ] {
-        let error = store.account_event(&conflict).unwrap_err();
+        let error = store
+            .account_event(
+                &conflict,
+                crate::executor::accounting_test_support::summary(),
+            )
+            .unwrap_err();
         assert!(error.to_string().contains("conflicting duplicate"));
         assert_eq!(
             error.accounting_conflict_request_id(),
@@ -634,7 +685,9 @@ async fn request_id_conflicts_across_envelopes_without_charging_again() {
         );
         assert_eq!(dir.ledger().await, before);
     }
-    store.account_event(&first).unwrap();
+    store
+        .account_event(&first, crate::executor::accounting_test_support::summary())
+        .unwrap();
     assert_eq!(totals(&dir).await["prompt_tokens"], 11);
 }
 
@@ -644,21 +697,32 @@ async fn completed_unreported_request_counts_turn_without_inventing_tokens() {
     let mut entry = record("unreported", "execution", "request", 100);
     entry.usage.reported = false;
     entry.usage.usage.turns = 42;
-    store.account_event(&entry).unwrap();
+    store
+        .account_event(&entry, crate::executor::accounting_test_support::summary())
+        .unwrap();
     assert_eq!(totals(&dir).await, json!({"turns": 1}));
     assert!(rows(&dir).await[0].get("prompt_tokens").is_none());
     let mut failed = record("unreported", "execution", "failed", 3);
     failed.usage.completed = false;
     failed.usage.usage.turns = 99;
-    store.account_event(&failed).unwrap();
+    store
+        .account_event(&failed, crate::executor::accounting_test_support::summary())
+        .unwrap();
     let mut unreported_failure = record("unreported", "execution", "unreported-failure", 100);
     unreported_failure.usage.reported = false;
     unreported_failure.usage.completed = false;
     unreported_failure.usage.usage.turns = 99;
-    store.account_event(&unreported_failure).unwrap();
+    store
+        .account_event(
+            &unreported_failure,
+            crate::executor::accounting_test_support::summary(),
+        )
+        .unwrap();
     drop(store);
     let store = dir.reopen().await;
-    store.account_event(&entry).unwrap();
+    store
+        .account_event(&entry, crate::executor::accounting_test_support::summary())
+        .unwrap();
     assert_eq!(totals(&dir).await, json!({"prompt_tokens": 3, "turns": 1}));
     let rows = rows(&dir).await;
     assert_eq!(rows.len(), 1);
@@ -680,11 +744,18 @@ async fn interrupted_projection_duplicate_then_next_request_fresh_and_legacy() {
     .await
     .unwrap();
     // Replay the duplicate directly, with neither projection committed.
-    store.account_event(&first).unwrap();
     store
-        .account_event(&record("interrupted", "execution", "next", 3))
+        .account_event(&first, crate::executor::accounting_test_support::summary())
         .unwrap();
-    store.recover_usage().unwrap();
+    store
+        .account_event(
+            &record("interrupted", "execution", "next", 3),
+            crate::executor::accounting_test_support::summary(),
+        )
+        .unwrap();
+    store
+        .recover_usage(crate::executor::accounting_test_support::summary())
+        .unwrap();
     let summary = read_summary(dir.store()).await;
     assert_eq!(
         summary["token_usage"],
@@ -710,6 +781,7 @@ async fn missing_corr_segments_fail_stickily_without_committing() {
             &run,
             store.clone(),
             RunLog::start(store, run.to_string(), None),
+            crate::executor::accounting_test_support::summary(),
         );
         let (_subscriber, mut receiver) = crate::events::subscribe_run(&run);
         let corr = format!("r:{run}:{suffix}").parse::<CorrId>().unwrap();
@@ -739,6 +811,7 @@ async fn committed_notification_follows_durable_projection_and_not_recovery() {
         run,
         store.clone(),
         RunLog::start(store, run.to_string(), None),
+        crate::executor::accounting_test_support::summary(),
     );
 
     collector.flush().await.unwrap();
@@ -786,6 +859,7 @@ async fn accounting_projection_recovers_at_flush() {
         "accounting-write-failure",
         store.clone(),
         RunLog::start(store, "accounting-write-failure".to_string(), None),
+        crate::executor::accounting_test_support::summary(),
     );
 
     collector.flush().await.unwrap();
@@ -842,6 +916,7 @@ async fn accounting_append_recovers_before_new_usage_at_flush() {
         run,
         store.clone(),
         RunLog::start(store, run.to_string(), None),
+        crate::executor::accounting_test_support::summary(),
     );
     let (_subscriber, mut receiver) = crate::events::subscribe_run(run);
     let first = record(run, "first-execution", "first", 5);
@@ -890,6 +965,7 @@ async fn corrupt_journal_failure_is_visible_at_barrier() {
         "accounting-corrupt-start",
         store.clone(),
         RunLog::start(store, "accounting-corrupt-start".to_string(), None),
+        crate::executor::accounting_test_support::summary(),
     );
     assert!(collector.flush().await.is_err());
     assert_eq!(read_summary(dir.store()).await, json!({"cmd": "unchanged"}));
@@ -904,6 +980,7 @@ async fn interleaved_executions_keep_paths_and_preserve_cmd_state() {
         "accounting-interleaving",
         store.clone(),
         RunLog::start(store.clone(), "accounting-interleaving".to_string(), None),
+        crate::executor::accounting_test_support::summary(),
     );
     for (execution, request, tokens) in [
         ("left", "left-request", 2),
@@ -1060,8 +1137,12 @@ async fn usage_revision_recovers_log_ahead_and_lost_projections_without_advancin
     for checkpoint in [false, true] {
         let (dir, store) = seed(json!({})).await;
         let first = record("revision-recovery", "execution", "first", 9);
-        store.account_event(&first).unwrap();
-        store.recover_usage().unwrap();
+        store
+            .account_event(&first, crate::executor::accounting_test_support::summary())
+            .unwrap();
+        store
+            .recover_usage(crate::executor::accounting_test_support::summary())
+            .unwrap();
         let second = record("revision-recovery", "execution", "second", 3);
         dir.append_log(&log_line(&second)).await;
         drop(store);
@@ -1078,7 +1159,12 @@ async fn usage_revision_recovers_log_ahead_and_lost_projections_without_advancin
             assert!(NativeJournal::load(reopened.clone())
                 .await
                 .unwrap()
-                .project(reopened.clone(), checkpoint, None)
+                .project(
+                    reopened.clone(),
+                    checkpoint,
+                    None,
+                    crate::executor::accounting_test_support::summary()
+                )
                 .await
                 .is_err());
         }
@@ -1095,7 +1181,9 @@ async fn usage_revision_recovers_log_ahead_and_lost_projections_without_advancin
         }
 
         drop(blocked);
-        reopened.recover_usage().unwrap();
+        reopened
+            .recover_usage(crate::executor::accounting_test_support::summary())
+            .unwrap();
         assert_eq!(dir.log().await.unwrap(), log_before);
         let recovered = store_snapshot(&dir).await;
         assert_eq!(recovered.revision, 2);
@@ -1107,12 +1195,30 @@ async fn usage_revision_recovers_log_ahead_and_lost_projections_without_advancin
         assert_eq!(projected[0]["turns"], 2);
 
         let recovered_files = dir.ledger().await;
-        reopened.recover_usage().unwrap();
-        assert_eq!(reopened.account_event(&first).unwrap(), recovered);
-        assert_eq!(reopened.account_event(&second).unwrap(), recovered);
+        reopened
+            .recover_usage(crate::executor::accounting_test_support::summary())
+            .unwrap();
+        assert_eq!(
+            reopened
+                .account_event(&first, crate::executor::accounting_test_support::summary())
+                .unwrap(),
+            recovered
+        );
+        assert_eq!(
+            reopened
+                .account_event(&second, crate::executor::accounting_test_support::summary())
+                .unwrap(),
+            recovered
+        );
         assert_eq!(dir.ledger().await, recovered_files);
         let third = record("revision-recovery", "execution", "third", 1);
-        assert_eq!(reopened.account_event(&third).unwrap().revision, 3);
+        assert_eq!(
+            reopened
+                .account_event(&third, crate::executor::accounting_test_support::summary())
+                .unwrap()
+                .revision,
+            3
+        );
     }
 }
 
@@ -1133,6 +1239,7 @@ async fn committed_payload_tracks_each_projection_and_duplicate() {
         run,
         store.clone(),
         RunLog::start(store, run.to_string(), None),
+        crate::executor::accounting_test_support::summary(),
     );
     let (_subscriber, mut receiver) = crate::events::subscribe_run(run);
     for (request, tokens, revision, total) in [

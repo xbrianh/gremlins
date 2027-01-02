@@ -13,6 +13,7 @@ fn status_validates_optional_token_strings_without_printing_them() {
         let output = Command::new(env!("CARGO_BIN_EXE_gremlins"))
             .args(["auth", "chatgpt", "status"])
             .env("GREMLINS_SANDBOX_ROOT", root.path())
+            .env_remove("GREMLINS_PROJECT_ROOT")
             .env_remove("CHATGPT_ACCESS_TOKEN")
             .output()
             .unwrap();

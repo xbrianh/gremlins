@@ -45,21 +45,21 @@ fn failed_self_copy_preserves_source_through_state_store() {
             let mut candidate = snapshot
                 .decode_object()
                 .expect("decode terminal checkpoint");
+            candidate.insert("finished".into(), Value::Bool(true));
             candidate.insert("status".into(), Value::from("done"));
             candidate.insert("exit_code".into(), Value::from(0));
             let bytes = serde_json::to_vec(&candidate).expect("encode terminal checkpoint");
             assert_eq!(
                 store
-                    .replace_checkpoint(snapshot.version().clone(), bytes.to_vec())
+                    .replace_checkpoint(
+                        snapshot.version().clone(),
+                        bytes.to_vec(),
+                        &crate::executor::gremlin::checkpoint_summary(&candidate)
+                    )
                     .await
                     .expect("seed terminal checkpoint"),
                 CheckpointWrite::Applied
             );
-            assert!(store
-                .as_ref()
-                .publish_blob_if_absent(crate::executor::gremlin::FINISHED, b"".to_vec())
-                .await
-                .unwrap());
             let before = materialize_history(store.as_ref()).await.unwrap();
             let blobs = blob_image(store.as_ref()).await;
 
@@ -112,7 +112,11 @@ fn successor_success_cases() {
             );
             initial.insert("status".into(), Value::String("stopped".into()));
             let store = crate::executor::gremlin::namespace()
-                .create(&format!("{id}-0001"), &initial)
+                .create(
+                    &format!("{id}-0001"),
+                    &initial,
+                    &crate::executor::gremlin::checkpoint_summary(&initial),
+                )
                 .await
                 .unwrap();
 
@@ -127,7 +131,11 @@ fn successor_success_cases() {
             let bytes = serde_json::to_vec(&candidate).expect("encode fork checkpoint");
             assert_eq!(
                 store
-                    .replace_checkpoint(snapshot.version().clone(), bytes.to_vec())
+                    .replace_checkpoint(
+                        snapshot.version().clone(),
+                        bytes.to_vec(),
+                        &crate::executor::gremlin::checkpoint_summary(&candidate)
+                    )
                     .await
                     .expect("seed fork checkpoint"),
                 CheckpointWrite::Applied

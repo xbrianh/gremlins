@@ -10,6 +10,7 @@ fn list_models(backend: &str) -> Output {
         .env("HOME", root.path())
         .current_dir(root.path())
         .env("GREMLINS_SANDBOX_ROOT", root.path())
+        .env_remove("GREMLINS_PROJECT_ROOT")
         .output()
         .unwrap()
 }

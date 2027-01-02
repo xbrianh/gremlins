@@ -36,7 +36,8 @@ async fn cursor_stage_changes_persist_timestamps() {
     assert_eq!(
         main.replace_checkpoint(
             predecessor.version().clone(),
-            serde_json::to_vec(&snapshot).unwrap()
+            serde_json::to_vec(&snapshot).unwrap(),
+            &crate::executor::gremlin::checkpoint_summary(&snapshot)
         )
         .await
         .unwrap(),
@@ -55,7 +56,8 @@ async fn cursor_stage_changes_persist_timestamps() {
     assert_eq!(
         main.replace_checkpoint(
             predecessor.version().clone(),
-            serde_json::to_vec(&snapshot).unwrap()
+            serde_json::to_vec(&snapshot).unwrap(),
+            &crate::executor::gremlin::checkpoint_summary(&snapshot)
         )
         .await
         .unwrap(),
@@ -80,7 +82,8 @@ async fn cursor_stage_changes_persist_timestamps() {
     assert_eq!(
         main.replace_checkpoint(
             predecessor.version().clone(),
-            serde_json::to_vec(&snapshot).unwrap()
+            serde_json::to_vec(&snapshot).unwrap(),
+            &crate::executor::gremlin::checkpoint_summary(&snapshot)
         )
         .await
         .unwrap(),
@@ -103,7 +106,8 @@ async fn history_retains_completed_nested_iteration_and_repeat_enters() {
     assert_eq!(
         main.replace_checkpoint(
             predecessor.version().clone(),
-            serde_json::to_vec(&state).unwrap()
+            serde_json::to_vec(&state).unwrap(),
+            &crate::executor::gremlin::checkpoint_summary(&state)
         )
         .await
         .unwrap(),

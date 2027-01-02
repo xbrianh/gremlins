@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value};
 
-use super::{system_env, Gremlin, GremlinId, WorkDir};
+use super::{system_env, Gremlin, GremlinId, WorkDir, WorkRoot};
 use crate::core::proc::{run_logged_commands, ProcError};
 use crate::executor::{vars, RunError};
 use crate::interpolation::{placeholder_keys, resolve_key};
@@ -62,7 +62,8 @@ pub(in crate::executor) struct ChildResult {
 struct WorkspaceTeardown {
     id: GremlinId,
     store: Arc<dyn StateStore + Send + Sync>,
-    location: Option<(gremlins_state::Namespace, String)>,
+    location: (gremlins_state::Namespace, String),
+    _work_root: WorkRoot,
     workdir: Option<WorkDir>,
     scratchpad: WorkDir,
     project_root: PathBuf,
@@ -228,6 +229,7 @@ impl Gremlin {
             id: self.id,
             store: self.state.clone(),
             location: self.location,
+            _work_root: self.work_root,
             workdir: self.workdir,
             scratchpad: self.scratchpad,
             project_root: self.project_root,
@@ -479,7 +481,7 @@ impl Gremlin {
     /// the handle points at paths that no longer exist, so any use after a
     /// `clean` is a compile error rather than a silent read of a dead run.
     ///
-    /// Two ordering rules carry the meaning. The `closed` marker is touched
+    /// Two ordering rules carry the meaning. The checkpoint records `closed: true`
     /// *first*, so fleet viewers (`liveness_of_state_file`) see the gremlin as
     /// closed even if filesystem removal fails part-way. The state directory
     /// is removed *last*, so a partial cleanup never strands a workspace
@@ -492,15 +494,16 @@ impl Gremlin {
 
 impl WorkspaceTeardown {
     pub(super) async fn clean(self, remove_state_dir: bool) {
-        // Mark closed before touching anything: a run that vanished without a
-        // marker reads as a crash, not an intentional cleanup.
-        if let Err(error) = self
-            .store
-            .as_ref()
-            .publish_blob_if_absent(crate::executor::gremlin::CLOSED, Vec::new())
-            .await
+        // Record intentional cleanup before attempting any removal.
+        if let Err(error) = super::checkpoint_edit::edit_checkpoint(self.store.as_ref(), |tree| {
+            tree.insert("closed".into(), true.into());
+            Ok::<_, gremlins_state::contracts::StateError>(
+                super::checkpoint_edit::Change::Write(()),
+            )
+        })
+        .await
         {
-            log::warn!("clean: could not touch closed marker: {error}");
+            log::warn!("clean: could not record closed checkpoint: {error}");
         }
 
         if !self.clean_cmds.is_empty() {
@@ -510,21 +513,17 @@ impl WorkspaceTeardown {
         if let Some(workdir) = &self.workdir {
             workdir.remove_workspace();
         }
-        if let super::WorkDir::Persistent(path) = &self.scratchpad {
-            if let Err(error) = super::scratchpad::remove(&self.scratchpad) {
-                if error.kind() != std::io::ErrorKind::NotFound {
-                    log::warn!(
-                        "clean: could not remove scratchpad {}: {error}",
-                        path.display()
-                    );
-                }
+        if let Err(error) = super::scratchpad::remove(&self.scratchpad) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                log::warn!(
+                    "clean: could not remove scratchpad {}: {error}",
+                    self.scratchpad.path().display()
+                );
             }
         }
 
         if remove_state_dir {
-            if let Some((namespace, _)) = &self.location {
-                super::discovery::purge(namespace, &self.id).await;
-            }
+            super::discovery::purge(&self.location.0, &self.id).await;
         }
     }
 
@@ -535,17 +534,7 @@ impl WorkspaceTeardown {
         let (substituted, substitution_env) = Self::substitute_clean_commands(cmds, &subst_vars);
         let materialized = match &self.scripts {
             Some(scripts) => Ok(scripts.clone()),
-            None => {
-                super::scripts::materialize_scripts_with(self.store.as_ref(), |parent| async move {
-                    let (namespace, _) = self.location.as_ref().ok_or_else(|| {
-                        RunError::Message("private cleanup has no persisted ancestry".into())
-                    })?;
-                    super::discovery::required_in(namespace, &parent)
-                        .await
-                        .map(|(store, _)| store)
-                })
-                .await
-            }
+            None => Gremlin::materialize_scripts_in(self.store.as_ref(), &self.location.0).await,
         };
         let scripts = match materialized {
             Ok(scripts) => scripts,

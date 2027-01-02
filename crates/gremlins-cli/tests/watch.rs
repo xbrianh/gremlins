@@ -21,6 +21,7 @@ fn cli(root: &Path) -> Command {
     cmd.current_dir(root)
         .env("HOME", root)
         .env("GREMLINS_SANDBOX_ROOT", root)
+        .env_remove("GREMLINS_PROJECT_ROOT")
         .env_remove("GREMLINS_LOG_LEVEL")
         .stdin(Stdio::null())
         .kill_on_drop(true);
@@ -206,6 +207,7 @@ async fn malformed_filters_fail_before_connecting() {
                 .env_clear()
                 .env("HOME", root.path())
                 .env("GREMLINS_SANDBOX_ROOT", root.path())
+                .env_remove("GREMLINS_PROJECT_ROOT")
                 .current_dir(root.path())
                 .stdin(Stdio::null())
                 .kill_on_drop(true)

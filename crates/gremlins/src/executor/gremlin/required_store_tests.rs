@@ -15,7 +15,11 @@ async fn assert_checkpoint_replaced(
 ) {
     assert_eq!(
         store
-            .replace_checkpoint(version.clone(), serde_json::to_vec(value).unwrap())
+            .replace_checkpoint(
+                version.clone(),
+                serde_json::to_vec(value).unwrap(),
+                &super::checkpoint_summary(value)
+            )
             .await
             .unwrap(),
         CheckpointWrite::Applied
@@ -25,7 +29,11 @@ async fn assert_checkpoint_replaced(
 async fn seed_test() {
     let initial = serde_json::from_str(SEED).unwrap();
     crate::executor::gremlin::namespace()
-        .create("gr-test-0001", &initial)
+        .create(
+            "gr-test-0001",
+            &initial,
+            &crate::executor::gremlin::checkpoint_summary(&initial),
+        )
         .await
         .unwrap();
 }
@@ -64,7 +72,11 @@ async fn record_stage_error_requires_attempt() {
         let bytes = serde_json::to_vec(&candidate).expect("encode fixture checkpoint");
         assert_eq!(
             store
-                .replace_checkpoint(snapshot.version().clone(), bytes.to_vec())
+                .replace_checkpoint(
+                    snapshot.version().clone(),
+                    bytes.to_vec(),
+                    &crate::executor::gremlin::checkpoint_summary(&candidate)
+                )
                 .await
                 .expect("seed fixture checkpoint"),
             CheckpointWrite::Applied

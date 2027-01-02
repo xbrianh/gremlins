@@ -75,8 +75,8 @@ use crossterm::event::{Event, KeyCode, KeyEventKind};
 use tokio::sync::mpsc;
 
 mod reasoning_band;
-use gremlins::executor::gremlin::RunListing;
 use reasoning_band::new_reasoning_band;
+use store_queries::RunSnapshot;
 
 use app::{App, ComposerAction, ConversationStatus, Screen, Target};
 use commands::{dispatch, CommandResult};
@@ -1135,7 +1135,7 @@ fn apply_store_snapshot<B: ratatui::backend::Backend>(
     watch_follow: &mut WatchFollow,
     generation: u64,
     status_reads: &mut store_queries::StatusReads,
-    runs: &[RunListing],
+    runs: &[RunSnapshot],
 ) {
     let watched = app.watch_following.clone();
     let removed = status_reads.apply_snapshot(app, generation, runs);

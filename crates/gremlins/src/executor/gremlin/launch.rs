@@ -6,7 +6,7 @@ use serde_json::{Map, Value};
 
 use super::{
     project_root_for, validate_gremlin_id, Gremlin, GremlinConfig, GremlinId, RuntimeConfig,
-    WorkDir,
+    WorkDir, WorkRoot,
 };
 use crate::clients::client::Client as ModelClient;
 use crate::clients::execution_input::InputRegistry;
@@ -70,6 +70,7 @@ impl ReadyPipeline {
 
 impl Gremlin {
     /// Create chat `id`. The caller holds its ID lock through registration.
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::executor) async fn init_chat(
         id: &str,
         default_model: &ModelURI,
@@ -77,9 +78,11 @@ impl Gremlin {
         project_root: &Path,
         env: &HashMap<String, String>,
         cfg: Arc<config::Config>,
+        project: &str,
     ) -> Result<Gremlin, String> {
         let gremlin_id = validate_gremlin_id(id).map_err(|e| format!("invalid id: {e}"))?;
-        Self::initialize_chat_worker(gremlin_id, default_model, project_root, env, cfg).await
+        Self::initialize_chat_worker(gremlin_id, default_model, project_root, env, cfg, project)
+            .await
     }
 
     async fn initialize_chat_worker(
@@ -88,10 +91,11 @@ impl Gremlin {
         project_root: &Path,
         env: &HashMap<String, String>,
         cfg: Arc<config::Config>,
+        project: &str,
     ) -> Result<Gremlin, String> {
         ModelClient::from_uri(default_model.clone())
             .map_err(|e| format!("invalid default model '{default_model}': {e}"))?;
-        Self::create_chat_worker(gremlin_id, default_model, project_root, env, cfg).await
+        Self::create_chat_worker(gremlin_id, default_model, project_root, env, cfg, project).await
     }
 
     async fn create_chat_worker(
@@ -100,6 +104,7 @@ impl Gremlin {
         project_root: &Path,
         env: &HashMap<String, String>,
         cfg: Arc<config::Config>,
+        project: &str,
     ) -> Result<Gremlin, String> {
         let project_root = project_root.to_path_buf();
 
@@ -107,6 +112,7 @@ impl Gremlin {
         let mut initial: Map<String, Value> = serde_json::json!({
             "id": gremlin_id.as_str(),
             "kind": "chat",
+            "project": project,
             "project_root": project_root.to_string_lossy(),
             "workdir": "",
             "status": "running",
@@ -131,11 +137,11 @@ impl Gremlin {
         .clone();
 
         Gremlin::initialize_progress(&mut initial);
-        let scratchpad = super::scratchpad(&gremlin_id, false)
-            .map_err(|e| format!("failed to prepare scratchpad: {e}"))?;
+        let work_root = WorkRoot::Persistent(config::work_root());
+        let scratchpad = super::scratchpad(&gremlin_id, work_root.path());
         let namespace = crate::executor::gremlin::namespace();
         let key = super::discovery::first_key(gremlin_id.as_str());
-        let state = create_initial_state(&namespace, &key, &initial, false)
+        let state = create_initial_state(&namespace, &key, &initial)
             .await
             .map_err(|e| format!("failed to write state: {e}"))?;
 
@@ -146,7 +152,8 @@ impl Gremlin {
             env,
             cfg,
             state,
-            Some((namespace, key)),
+            (namespace, key),
+            work_root,
             scratchpad,
         )
     }
@@ -159,7 +166,8 @@ impl Gremlin {
         env: &HashMap<String, String>,
         cfg: Arc<config::Config>,
         state: Arc<dyn StateStore + Send + Sync>,
-        location: Option<(gremlins_state::Namespace, String)>,
+        location: (gremlins_state::Namespace, String),
+        work_root: WorkRoot,
         scratchpad: WorkDir,
     ) -> Result<Gremlin, String> {
         // Chat definitions are never serialized — skip the definition.json blob.
@@ -179,6 +187,7 @@ impl Gremlin {
             project_root,
             state,
             location,
+            work_root,
             env: env.clone(),
             scripts: None,
             loop_iter: "1".to_string(),
@@ -214,6 +223,7 @@ impl Gremlin {
     /// snapshot and loaded by [`Gremlin::init_runtime`] when [`Gremlin::run`] is
     /// called. Ephemeral definitions with native stages are retained in memory
     /// instead; the handle carries a stub until runtime initialization.
+    #[allow(clippy::too_many_arguments)]
     pub async fn init(
         definition_name: &str,
         definition_path: &Path,
@@ -222,6 +232,7 @@ impl Gremlin {
         model_override: Option<&str>,
         config: &GremlinConfig,
         settings: std::sync::Arc<config::Config>,
+        project: &str,
     ) -> Result<Gremlin, RunError> {
         let (definition, has_native_stage) = validate_launch(
             definition_name,
@@ -230,18 +241,22 @@ impl Gremlin {
             config,
             &settings,
         )?;
-        let namespace = crate::executor::gremlin::namespace();
+        let (definition_path, project_root) = resolve_launch_paths(definition_path);
+        let (namespace, work_root) = launch_backing(config)?;
         loop {
             let candidate = generate_launch_candidate(definition_name, config.ephemeral);
             if let Some(worker) = Self::assemble_launch(
                 &namespace,
+                &work_root,
                 candidate,
-                definition_path,
+                &definition_path,
+                &project_root,
                 &definition,
                 stage_inputs,
                 config,
                 settings.clone(),
                 has_native_stage,
+                project,
             )
             .await?
             {
@@ -269,7 +284,13 @@ impl Gremlin {
             config,
             &settings,
         )?;
-        let namespace = crate::executor::gremlin::namespace();
+        let (definition_path, project_root) = resolve_launch_paths(definition_path);
+        let project = config::resolve_project_identifier(
+            &project_root,
+            &StaticDefinition::overlay_for(&definition_path),
+        )
+        .map_err(|error| RunError::Message(error.to_string()))?;
+        let (namespace, work_root) = launch_backing(config)?;
         loop {
             let candidate = generate_launch_candidate(definition_name, config.ephemeral);
             let Some(lock) = registry.lock_inactive(candidate.as_str()).await else {
@@ -280,13 +301,16 @@ impl Gremlin {
                 lock.clone(),
                 Self::assemble_launch(
                     &namespace,
+                    &work_root,
                     candidate,
-                    definition_path,
+                    &definition_path,
+                    &project_root,
                     &definition,
                     stage_inputs,
                     config,
                     settings.clone(),
                     has_native_stage,
+                    &project,
                 ),
             )
             .await?
@@ -300,24 +324,19 @@ impl Gremlin {
     #[allow(clippy::too_many_arguments)]
     async fn assemble_launch(
         namespace: &gremlins_state::Namespace,
+        work_root: &WorkRoot,
         gremlin_id: GremlinId,
         definition_path: &Path,
+        project_root: &Path,
         definition: &StaticDefinition,
         stage_inputs: &HashMap<String, String>,
         config: &GremlinConfig,
         settings: Arc<config::Config>,
         has_native_stage: bool,
+        project: &str,
     ) -> Result<Option<Gremlin>, RunError> {
-        let definition_path = definition_path
-            .canonicalize()
-            .unwrap_or_else(|_| definition_path.to_path_buf());
-
-        let project_root = project_root_for(&definition_path);
-
-        let scratchpad = super::scratchpad(&gremlin_id, config.ephemeral).map_err(|error| {
-            RunError::Message(format!("failed to allocate scratchpad: {error}"))
-        })?;
-        let workdir = create_launch_workspace(&gremlin_id, config)?;
+        let scratchpad = super::scratchpad(&gremlin_id, work_root.path());
+        let workdir = create_launch_workspace(&gremlin_id, work_root.path());
         let workdir_str = workdir.path().to_string_lossy().into_owned();
 
         let key = super::discovery::first_key(gremlin_id.as_str());
@@ -325,11 +344,11 @@ impl Gremlin {
             namespace,
             &key,
             &gremlin_id,
-            &definition_path,
-            &project_root,
+            definition_path,
+            project_root,
             &workdir_str,
             stage_inputs,
-            config,
+            project,
         )
         .await
         {
@@ -337,12 +356,10 @@ impl Gremlin {
             Err(gremlins_state::CreateError::Conflict) => return Ok(None),
             Err(gremlins_state::CreateError::Storage(error)) => return Err(error.into()),
         };
-        if let WorkDir::Persistent(path) = &workdir {
+        {
+            let path = workdir.path();
             if let Err(error) = std::fs::create_dir_all(path) {
-                if !config.ephemeral {
-                    super::discovery::remove_exact(namespace, &key, &gremlin_id, Some(&initial))
-                        .await;
-                }
+                super::discovery::remove_exact(namespace, &key, &gremlin_id, Some(&initial)).await;
                 return Err(RunError::Message(format!(
                     "failed to create workdir {}: {error}",
                     path.display()
@@ -350,16 +367,17 @@ impl Gremlin {
             }
         }
         let mut stub = StaticDefinition::stub();
-        stub.path = definition_path.clone();
+        stub.path = definition_path.to_path_buf();
         let gremlin = Gremlin {
             scratchpad,
             id: gremlin_id,
-            definition_path: Some(definition_path),
+            definition_path: Some(definition_path.to_path_buf()),
             definition: Box::new(stub),
             workdir: Some(workdir),
             project_root: project_root.to_path_buf(),
             state,
-            location: (!config.ephemeral).then(|| (namespace.clone(), key)),
+            location: (namespace.clone(), key),
+            work_root: work_root.clone(),
             env: HashMap::new(),
             scripts: None,
             loop_iter: "1".to_string(),
@@ -401,6 +419,31 @@ impl Gremlin {
         }
         Ok(Some(gremlin))
     }
+}
+
+fn launch_backing(
+    config: &GremlinConfig,
+) -> Result<(gremlins_state::Namespace, WorkRoot), RunError> {
+    if config.ephemeral {
+        let root = tempfile::TempDir::new()?;
+        Ok((
+            gremlins_state::Namespace::in_memory(),
+            WorkRoot::Temporary(Arc::new(root)),
+        ))
+    } else {
+        Ok((
+            crate::executor::gremlin::namespace(),
+            WorkRoot::Persistent(config::work_root()),
+        ))
+    }
+}
+
+fn resolve_launch_paths(definition_path: &Path) -> (PathBuf, PathBuf) {
+    let definition_path = definition_path
+        .canonicalize()
+        .unwrap_or_else(|_| definition_path.to_path_buf());
+    let project_root = project_root_for(&definition_path);
+    (definition_path, project_root)
 }
 
 fn validate_launch(
@@ -452,19 +495,8 @@ fn generate_launch_candidate(definition_name: &str, ephemeral: bool) -> GremlinI
     }
 }
 
-fn create_launch_workspace(
-    gremlin_id: &GremlinId,
-    config: &GremlinConfig,
-) -> Result<WorkDir, RunError> {
-    let workdir = if config.ephemeral {
-        let temp = tempfile::TempDir::new()
-            .map_err(|e| RunError::Message(format!("failed to create temp workdir: {e}")))?;
-        WorkDir::Temp(temp)
-    } else {
-        let path = config::work_root().join(gremlin_id.as_str());
-        WorkDir::Persistent(path)
-    };
-    Ok(workdir)
+fn create_launch_workspace(gremlin_id: &GremlinId, work_root: &Path) -> WorkDir {
+    WorkDir(work_root.join(gremlin_id.as_str()))
 }
 
 type InitialState = (Arc<dyn StateStore + Send + Sync>, Map<String, Value>);
@@ -478,7 +510,7 @@ async fn create_launch_state(
     project_root: &Path,
     workdir_str: &str,
     stage_inputs: &HashMap<String, String>,
-    config: &GremlinConfig,
+    project: &str,
 ) -> Result<InitialState, gremlins_state::CreateError> {
     let definition_path_str = definition_path.to_string_lossy().into_owned();
 
@@ -489,6 +521,7 @@ async fn create_launch_state(
 
     let mut initial = Map::new();
     initial.insert("id".to_string(), Value::String(gremlin_id.to_string()));
+    initial.insert("project".to_string(), project.into());
     initial.insert("kind".to_string(), Value::String(String::new()));
     initial.insert(
         "project_root".to_string(),
@@ -525,7 +558,7 @@ async fn create_launch_state(
     initial.insert("metadata".to_string(), Value::Object(Map::new()));
 
     Gremlin::initialize_progress(&mut initial);
-    let store = create_initial_state(namespace, key, &initial, config.ephemeral).await?;
+    let store = create_initial_state(namespace, key, &initial).await?;
     Ok((store, initial))
 }
 
@@ -533,17 +566,11 @@ async fn create_initial_state(
     namespace: &gremlins_state::Namespace,
     key: &str,
     initial: &Map<String, Value>,
-    ephemeral: bool,
 ) -> Result<Arc<dyn StateStore + Send + Sync>, gremlins_state::CreateError> {
-    let created = if ephemeral {
-        namespace
-            .create_ephemeral(key, initial)
-            .await
-            .map_err(gremlins_state::CreateError::from)
-    } else {
-        namespace.create(key, initial).await
-    };
-    created.map(Arc::from)
+    namespace
+        .create(key, initial, &super::checkpoint_summary(initial))
+        .await
+        .map(Arc::from)
 }
 
 /// Save the run's definition snapshot before the handle is returned.
@@ -582,9 +609,17 @@ impl Gremlin {
         let model = ModelURI::parse("openai/echo").unwrap();
         let cfg = Arc::new(config::Config::default());
         let env = HashMap::new();
-        let disk = Self::init_chat(id, &model, "helpful", project_root, &env, cfg.clone())
-            .await
-            .unwrap();
+        let disk = Self::init_chat(
+            id,
+            &model,
+            "helpful",
+            project_root,
+            &env,
+            cfg.clone(),
+            "test",
+        )
+        .await
+        .unwrap();
         let id = disk.id().to_string();
         let definition = serde_json::json!({"default_model": "openai/echo", "stages": [
             {"name": "persisted-only", "type": "exec", "options": {"cmds": ["true"]}}
@@ -603,10 +638,15 @@ impl Gremlin {
         .await
         .unwrap();
 
-        let initial = serde_json::json!({"id": id, "status": "stopped", "model": "openai/echo"});
+        let initial = serde_json::json!({"id": id, "status": "stopped", "model": "openai/echo", "project": "test"});
+        let namespace = gremlins_state::Namespace::in_memory();
         let state: Arc<dyn StateStore + Send + Sync> = Arc::from(
-            crate::executor::gremlin::namespace()
-                .create_ephemeral(&id, initial.as_object().unwrap())
+            namespace
+                .create(
+                    &id,
+                    initial.as_object().unwrap(),
+                    &super::checkpoint_summary(initial.as_object().unwrap()),
+                )
                 .await
                 .unwrap(),
         );
@@ -630,8 +670,9 @@ impl Gremlin {
             &env,
             cfg,
             state,
-            None,
-            super::scratchpad(&validate_gremlin_id(&id).unwrap(), false).unwrap(),
+            (namespace, id.clone()),
+            WorkRoot::Persistent(config::work_root()),
+            super::scratchpad(&validate_gremlin_id(&id).unwrap(), &config::work_root()),
         )
         .unwrap();
         (worker, disk)
@@ -650,6 +691,7 @@ impl Gremlin {
             project_root,
             &HashMap::new(),
             Arc::new(config::Config::default()),
+            "test",
         )
         .await
         .unwrap()
@@ -695,6 +737,63 @@ mod tests {
 
     fn registry() -> Arc<RunRegistry> {
         Arc::new(RunRegistry::new(tokio::sync::watch::channel(false).0))
+    }
+
+    #[tokio::test]
+    async fn pipeline_launch_uses_the_definitions_project_settings() {
+        let sandbox = Sandbox::new();
+        let shared_overlay = sandbox.join("shared-overlay");
+        std::fs::create_dir_all(&shared_overlay).unwrap();
+        let shared_settings = "# shared recipe settings\nproject: shared\nmodel: openai/echo\n";
+        std::fs::write(shared_overlay.join("settings.yaml"), shared_settings).unwrap();
+        std::fs::create_dir_all(sandbox.join("config")).unwrap();
+        std::fs::write(
+            sandbox.join("config/settings.yaml"),
+            format!("paths:\n  overlay-dir: {}\n", shared_overlay.display()),
+        )
+        .unwrap();
+        config::init_global().unwrap();
+
+        let project_root = sandbox.join("another-project");
+        let overlay = project_root.join(".gremlins");
+        std::fs::create_dir_all(&overlay).unwrap();
+        std::fs::write(
+            overlay.join("settings.yaml"),
+            "project: owning-project\nmodel: openai/echo\n",
+        )
+        .unwrap();
+        let definition_path = overlay.join("demo.json");
+        std::fs::write(&definition_path, r#"{"stages": []}"#).unwrap();
+        let settings = Arc::new(
+            config::Config::load_for_overlay(&StaticDefinition::overlay_for(&definition_path))
+                .unwrap(),
+        );
+        let definition =
+            StaticDefinition::from_source_file(&definition_path, None, &settings).unwrap();
+        let registry = registry();
+        let prepared = Gremlin::prepare_daemon(
+            &registry,
+            "project-settings",
+            &definition_path,
+            &definition,
+            &HashMap::new(),
+            None,
+            &GremlinConfig::default(),
+            settings,
+        )
+        .await
+        .unwrap();
+        let ready = prepared.save_options("test launch", None).await.unwrap();
+        let (gremlin, _lock) = ready.into_parts();
+        let checkpoint = super::super::strict_checkpoint(gremlin.state.as_ref())
+            .await
+            .unwrap();
+        assert_eq!(checkpoint["project"], "owning-project");
+        assert_eq!(
+            std::fs::read_to_string(shared_overlay.join("settings.yaml")).unwrap(),
+            shared_settings
+        );
+        gremlin.clean(true).await;
     }
 
     async fn assert_no_launch_remains(prefix: &str) {
@@ -744,6 +843,7 @@ mod tests {
                     None,
                     &config,
                     settings.clone(),
+                    "test",
                 )
                 .await
                 .map(|_| ())

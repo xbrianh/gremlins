@@ -125,6 +125,11 @@ tries, definition, active-invocation and usage reads are live. Per-run reads
 propagate presence-probe failures instead of reporting a running or absent run.
 Display locations are rendered by the backing for people; never parse or probe them.
 
+Ephemeral pipeline launches create a private `Namespace::in_memory()` and are
+otherwise normal gremlins. Every worker retains its namespace and key; forks,
+rewinds, ancestry lookups and cleanup stay in that namespace. ID-only entry
+points use the global filesystem namespace and cannot discover ephemeral runs.
+
 ### Discovery
 
 Private `gremlin/discovery.rs` owns which attempt of a run is used. Namespace
@@ -134,9 +139,12 @@ requested ID, and picks the greatest key. Attempt fields, timestamps and markers
 don't affect the choice. If the winner can't be opened, discovery fails; it
 never falls back to a runner-up.
 
-The catalogue (`gremlins ls`/status) groups attempts by recorded ID, else the
-key's base, else the key. It keeps the greatest key per run and omits closed or
-empty runs. It opens no store and does no writes.
+The catalogue (`gremlins ls`/status) picks the greatest attempt key per run,
+then reads only that key's checkpoint summary. It omits `closed: true` runs and,
+when a project is selected, summaries whose `project` differs. Summary read
+errors remain visible on the affected run regardless of the project filter.
+Summaries carry `project`, `finished` and `closed` when present, alongside the
+other listing fields. Listings open no writable store and do no writes.
 
 Purge confirms each attempt's checkpoint names the run before removing it.
 Ambiguous, foreign or unreadable attempts are retained with a warning.
@@ -157,20 +165,20 @@ Resume never changes the definition snapshot. `definition.json` is written at
 creation and replaced only when a retried fork recreates its child.
 
 Ordinary resume publishes on the same worker and backing: it rereads the
-checkpoint, fails if it no longer matches the planned snapshot, deletes the
-finished marker and then conditionally replaces the checkpoint. An explicit-stage
+checkpoint, fails if it no longer matches the planned snapshot, and removes
+`finished` in the conditional checkpoint replacement. An explicit-stage
 rewind instead publishes a successor attempt through `publish_rewind`: Gremlin
 rereads the source, checks it still matches the planned snapshot and selects
 which artifact keys to carry. `publish_successor` stages the successor fully and
 promotes it atomically only if the source checkpoint still has the version
 Gremlin read. A mismatch returns `Conflict`, which Gremlin reports as a resume
 conflict; nothing replans or retries. The successor
-carries the run log, token usage and definition snapshot, and no completion
-marker.
+carries the run log, token usage, definition snapshot and checkpoint `project`,
+but neither `finished` nor `closed`.
 
 Parallel child restoration reopens each recorded child and only after runtime
-initialization calls `Gremlin::admit_relaunch`, which deletes the finished
-marker. Any failure blocks the launch.
+initialization calls `Gremlin::admit_relaunch`, which removes `finished` in one
+checkpoint edit. Any failure blocks the launch.
 
 Rewind seeds for parallel children are parsed by Gremlin before scheduling;
 parallel carries them without interpreting them. Importing retained inputs into
@@ -209,7 +217,7 @@ conditionally; a version conflict rereads and applies the edit again. Edits don'
 compare against an earlier observation: run-ID exclusion leaves only this run's
 own writers, and an edit stays correct when reapplied to whatever they wrote.
 Terminal publication runs after those writers drain and refuses a run that
-already has a finished marker.
+already has `finished: true` in its checkpoint, without writing anything.
 
 ### Worker metadata and stage attempts
 
@@ -281,6 +289,10 @@ eligibility and reinsertion.
 Storage seam: see [the storage crate's rules](../../../gremlins-state/AGENTS.md#storage-seam).
 
 ### Checkpoints
+
+Gremlin records the resolved `project` identifier in both pipeline and chat
+launch checkpoints; children inherit it. `finished` records terminal publication
+and `closed` records teardown. Nothing removes `closed` from an existing attempt.
 
 - `read_checkpoint()` returns bytes and an exact-content version.
   `replace_checkpoint(&version, bytes)` replaces only if the contents still
@@ -394,13 +406,13 @@ Cleanup covers only checkpoint temporaries and companions named in that request.
 Successor publication copies only explicitly requested blob names; the caller
 selects saved scripts and other inherited data.
 
-### Finished-marker guarantee
+### Finished-checkpoint guarantee
 
-If the completion marker exists, the attempt is done: every blob publication
+If the checkpoint has `finished: true`, the attempt is done: every blob publication
 has completed, every stream the run started is flushed and closed, and its
 terminal fields are set. This holds for success, failure, stop and kill, but
-persistence is not infallible. Clients check the marker, read once and trust
-it. Never add sleeps, retries or length checks; incomplete data behind a marker
+persistence is not infallible. Clients check `finished`, read once and trust
+it. Never add sleeps, retries or length checks; incomplete data behind `finished: true`
 is a writer-side ordering bug.
 
 To keep it:
@@ -410,15 +422,15 @@ To keep it:
   and run log, so abort can destroy the worker without losing terminal
   authority.
 - `TerminalOwner::finish` drains writers, releases accounting, closes the log,
-  then publishes terminal fields and the marker, marker last.
+  then publishes `finished: true` together with terminal fields in one checkpoint
+  replacement.
 - Never detach store-writing tasks. Stop and kill wait for the run task, its
   producers, background commands and log writer.
 
-Terminal publication is a conditional replacement guarding `attempt`, `status`,
-`exit_code`, `ended_at` and `active_invocations`, followed by the marker. The
-writes are not atomic: terminal fields can be committed without a marker. On
-failure the registry produces a failed receipt, stopped watch state and one
-failure event.
+Terminal publication conditionally replaces the checkpoint with `status`,
+`exit_code`, `ended_at` and `finished: true` together, updating the summary in the
+same publication. On failure the registry produces a failed receipt, stopped
+watch state and one failure event.
 
 `Gremlin::run(self, …)` consumes the worker and returns a `DirectRunResult`
 that can only read its own backing. Preparation and root-cursor completion
@@ -481,7 +493,8 @@ Lock ordering:
   the run ID, so a stale request can't stop a successor. Parallel children use a
   launch-bound `ChildStop` and track launches by key, not ID.
 - Persisted stop constructs no worker and does no marker, replay or reap.
-- Teardown marks `closed`, runs best-effort cleanup commands, removes the
+- Teardown first writes checkpoint `closed: true` (warning and continuing if
+  publication fails), runs best-effort cleanup commands, removes the
   workspace and scratchpad, and on purge removes confirmed attempts. The ID lock
   is held through teardown and the single `RunRemoved` notification.
 - The daemon is idle only with zero connections, an empty run map and zero

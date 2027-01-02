@@ -101,6 +101,15 @@ inserts their stages in place. Recipe headers declare typed options. See
 
 ## State and bail bookkeeping
 
+Run identity and lifecycle metadata belong to the checkpoint: launches record
+`project`, children inherit it, terminal publication atomically writes
+`finished: true` with terminal fields, and teardown first writes `closed: true`.
+Resume and relaunch remove `finished` in their checkpoint edit; new attempts
+start without `finished` or `closed`. Existing attempts never clear `closed`.
+Gremlin copies these fields into opaque checkpoint summaries so `ls`, `rm --all`
+and the TUI fleet view can filter summaries alone after selecting latest keys.
+Unreadable summaries remain visible as per-run errors regardless of project.
+
 Stage info in `state.json` is projected from the execution cursor.
 Gremlin owns stage-error record policy in private `gremlin/stage_errors.rs`; state supplies physical storage operations only. Records keep the `bail_{attempt}.json` convention and first-writer-wins publication of `class`, `detail` and `ts`. Recording errors fail the executing run, combined with its original error; a bail whose record cannot be written becomes a failure, not a bail completion. Other runs keep going, and terminal publication is still attempted.
 Current-attempt selection reads a fresh checkpoint: a literal nonempty string or any JSON number (including `0`) is a suffix; missing, null or empty strings select nothing. Recording propagates checkpoint read and decode errors, invalid attempt types and publication errors; an empty class records nothing. Per-run status displays surface storage and decode errors on the affected run; listings show these errors on the affected run without failing other runs. Run decisions propagate checkpoint read and decode errors. Resume uses strict reads with the explicit suffix from its planning snapshot: absence is allowed, but storage and decode errors propagate.

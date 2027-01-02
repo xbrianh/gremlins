@@ -8,21 +8,9 @@ use std::sync::{
 
 use tokio::sync::Notify;
 
-/// Observe terminal publication of attempt `key`.
-pub(in crate::executor) fn observe_terminal(key: &str, marker: &str) -> TerminalObservation {
-    register(key, marker, false)
-}
-
 /// Hold each command-log close of attempt `key` until the test releases it.
-pub(in crate::executor) fn gate_command_close(key: &str, marker: &str) -> TerminalObservation {
-    register(key, marker, true)
-}
-
-fn register(key: &str, marker: &str, gate: bool) -> TerminalObservation {
+pub(in crate::executor) fn gate_command_close(key: &str) -> TerminalObservation {
     let state = Arc::new(TerminalState {
-        gate,
-        marker: marker.to_owned(),
-        marker_attempts: AtomicUsize::new(0),
         pid: AtomicUsize::new(0),
         closing: Notify::new(),
         release_close: Notify::new(),
@@ -38,9 +26,6 @@ fn register(key: &str, marker: &str, gate: bool) -> TerminalObservation {
 }
 
 struct TerminalState {
-    gate: bool,
-    marker: String,
-    marker_attempts: AtomicUsize,
     pid: AtomicUsize,
     closing: Notify,
     release_close: Notify,
@@ -62,10 +47,6 @@ impl Drop for TerminalObservation {
 }
 
 impl TerminalObservation {
-    pub(in crate::executor) fn marker_attempts(&self) -> usize {
-        self.state.marker_attempts.load(Ordering::SeqCst)
-    }
-
     pub(in crate::executor) fn record_command_pid(&self, pid: usize) {
         assert!(
             pid > 0 && libc::pid_t::try_from(pid).is_ok(),
@@ -113,30 +94,20 @@ impl TerminalState {
 
 impl TerminalState {
     fn gates_stream(&self, name: &str) -> bool {
-        self.gate
-            && name
-                .strip_prefix("command_logs/")
-                .is_some_and(|rest| !rest.is_empty())
+        name.strip_prefix("command_logs/")
+            .is_some_and(|rest| !rest.is_empty())
     }
 }
 
 impl StoreProbe for TerminalState {
-    fn publication_admitted(&self, name: &str) {
-        if name == self.marker {
-            self.marker_attempts.fetch_add(1, Ordering::SeqCst);
-        }
-    }
-
     fn draining(&self) {
-        if self.gate {
-            self.assert_command_reaped();
-            assert_eq!(
-                self.closed.load(Ordering::SeqCst),
-                1,
-                "pump not joined before drain"
-            );
-            self.drains.fetch_add(1, Ordering::SeqCst);
-        }
+        self.assert_command_reaped();
+        assert_eq!(
+            self.closed.load(Ordering::SeqCst),
+            1,
+            "pump not joined before drain"
+        );
+        self.drains.fetch_add(1, Ordering::SeqCst);
     }
 
     fn stream_closing(self: Arc<Self>, name: &str) -> CloseWait {

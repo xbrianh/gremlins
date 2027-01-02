@@ -28,6 +28,7 @@ async fn launch_wait_immediate_executor_result_is_retained() {
             extra_sandbox_roots: Vec::new(),
         },
         std::sync::Arc::new(crate::config::Config::default()),
+        "test",
     )
     .await
     .unwrap();

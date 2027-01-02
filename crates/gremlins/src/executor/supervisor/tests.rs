@@ -3,6 +3,7 @@
 mod idle_shutdown;
 mod markdown_launch;
 mod orphan_stop_contract_tests;
+mod project_checkpoint;
 mod resume_context;
 mod resume_history;
 mod resume_snapshot;
@@ -85,6 +86,7 @@ async fn reusable_chat_gremlin_id_returns_none_when_done_turn_has_no_gremlin() {
         sandbox.path(),
         &HashMap::new(),
         Arc::new(crate::config::Config::default()),
+        "test",
     )
     .await
     .unwrap();
@@ -536,6 +538,7 @@ async fn removal_waits_for_id_lock_runs_cleanup_and_publishes_once() {
         sandbox.path(),
         &HashMap::new(),
         Arc::new(crate::config::Config::default()),
+        "test",
     )
     .await
     .unwrap();
@@ -738,6 +741,7 @@ async fn stop_session_chat_gremlin_removes_ownership_and_cancels_turn() {
         sandbox.path(),
         &HashMap::new(),
         Arc::new(crate::config::Config::default()),
+        "test",
     )
     .await
     .unwrap();
@@ -793,6 +797,7 @@ async fn chat_launch_seeds_project_root() {
         &project_root,
         &HashMap::new(),
         std::sync::Arc::new(crate::config::Config::default()),
+        "test",
     )
     .await
     .unwrap();
@@ -824,6 +829,7 @@ async fn chat_launch_persists_state_log_and_artifacts_after_drop() {
         sandbox.path(),
         &HashMap::new(),
         std::sync::Arc::new(crate::config::Config::default()),
+        "test",
     )
     .await
     .unwrap();
@@ -849,6 +855,7 @@ async fn reserve_chat_id_skips_disk_state_after_registry_restart() {
         _sandbox.path(),
         &HashMap::new(),
         Arc::new(crate::config::Config::default()),
+        "test",
     )
     .await
     .unwrap();
@@ -916,6 +923,7 @@ async fn handle_compact_parked_gremlin_no_history_returns_nothing_to_compact() {
         &project_root,
         &HashMap::new(),
         std::sync::Arc::new(crate::config::Config::default()),
+        "test",
     )
     .await
     .unwrap();
@@ -1005,6 +1013,7 @@ async fn compact_short_chat(summary: &str, succeeds: bool) {
         sandbox.path(),
         &HashMap::new(),
         Arc::new(crate::config::Config::default()),
+        "test",
     )
     .await
     .unwrap();

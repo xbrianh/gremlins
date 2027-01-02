@@ -71,6 +71,8 @@ pub(in crate::executor) fn prepare_rewind_destination(
 ) -> Result<Vec<u8>, String> {
     let mut destination = planned.clone();
     destination.remove(super::ACTIVE_INVOCATIONS);
+    destination.remove("finished");
+    destination.remove("closed");
     super::artifact_reads::set_listed_keys(&mut destination, keys.iter().cloned().collect());
     serde_json::to_vec(&destination).map_err(|error| error.to_string())
 }
@@ -107,6 +109,7 @@ pub(in crate::executor) async fn publish_rewind(
             snapshot.version(),
             keys,
             checkpoint,
+            &super::checkpoint_summary(&serde_json::from_slice(checkpoint)?),
             &copies,
         )
         .await?
@@ -117,7 +120,7 @@ pub(in crate::executor) async fn publish_rewind(
 }
 
 /// Publish `fields` over the planned state if it is unchanged since planning.
-/// The finished marker goes first: a crash between the two leaves a stopped run.
+/// Completion is cleared in the same checkpoint replacement.
 pub(super) async fn publish_resume(
     store: &dyn gremlins_state::contracts::StateStore,
     expected: &serde_json::Map<String, Value>,
@@ -132,13 +135,14 @@ pub(super) async fn publish_resume(
     }
     let mut destination = snapshot.decode_object().map_err(|e| e.to_string())?;
     destination.extend(fields.clone());
+    destination.remove("finished");
     let bytes = serde_json::to_vec(&destination).map_err(|e| e.to_string())?;
-    store
-        .delete_blob(crate::executor::gremlin::FINISHED)
-        .await
-        .map_err(|error| error.to_string())?;
     match store
-        .replace_checkpoint(snapshot.version().clone(), bytes.to_vec())
+        .replace_checkpoint(
+            snapshot.version().clone(),
+            bytes.to_vec(),
+            &crate::executor::gremlin::checkpoint_summary(&destination),
+        )
         .await
         .map_err(|error| error.to_string())?
     {
@@ -149,22 +153,45 @@ pub(super) async fn publish_resume(
 
 impl Gremlin {
     pub(super) async fn plan_start_cursor(
+        &self,
         stages: &[StageSpec],
         state: &serde_json::Map<String, Value>,
         target: &str,
     ) -> Result<Value, RunError> {
-        crate::executor::rewind::start_cursor(stages, state, target)
-            .await
-            .map_err(RunError::Message)
+        crate::executor::rewind::start_cursor(
+            &|id| self.read_recorded_child(id),
+            stages,
+            state,
+            target,
+        )
+        .await
+        .map_err(RunError::Message)
     }
 
-    /// Select a recorded child's backing once and capture its read-only rewind seed.
-    pub(in crate::executor) async fn plan_recorded_child(
-        id: &str,
-        path: &[&StageSpec],
-    ) -> Result<(Value, Vec<String>, Value), String> {
-        let id = validate_gremlin_id(id)?;
-        let source = super::discovery::required(id.as_str())
+    pub(super) async fn plan_rewind(
+        &self,
+        stages: &[StageSpec],
+        state: &serde_json::Map<String, Value>,
+        target: &str,
+    ) -> Result<crate::executor::rewind::RewindPlan, String> {
+        crate::executor::rewind::plan(
+            &|id| self.read_recorded_child(id),
+            &super::ArtifactReader::new(self.state.as_ref()),
+            stages,
+            state,
+            target,
+        )
+        .await
+    }
+
+    /// Select a recorded child's backing once and capture its planning inputs.
+    async fn read_recorded_child(
+        &self,
+        id: String,
+    ) -> Result<(serde_json::Map<String, Value>, Vec<String>), String> {
+        let id = validate_gremlin_id(&id)?;
+        let source = self
+            .related_store(id.as_str())
             .await
             .map_err(|e| e.to_string())?;
         let backing = source.as_ref();
@@ -175,7 +202,7 @@ impl Gremlin {
             .keys()
             .await
             .map_err(|e| e.to_string())?;
-        crate::executor::rewind::recorded_child_seed(id.as_str(), snapshot, keys, path).await
+        Ok((snapshot, keys))
     }
 
     /// Consume an unstarted predecessor only after atomic publication selects
@@ -199,13 +226,9 @@ impl Gremlin {
             Ok(destination) => destination,
             Err(error) => return Err((Box::new(self), error)),
         };
-        let next_location = match self
-            .location
-            .as_ref()
-            .ok_or_else(|| "rewind requires persisted state".to_owned())
-            .and_then(|(namespace, key)| {
-                super::discovery::next_key(key).map(|key| (namespace.clone(), key))
-            }) {
+        let next_location = match super::discovery::next_key(&self.location.1)
+            .map(|key| (self.location.0.clone(), key))
+        {
             Ok(location) => location,
             Err(error) => return Err((Box::new(self), error.to_owned())),
         };
@@ -230,6 +253,7 @@ impl Gremlin {
             project_root,
             state: predecessor,
             location: _,
+            work_root,
             env,
             scripts,
             loop_iter,
@@ -259,7 +283,8 @@ impl Gremlin {
             scratchpad,
             project_root,
             state: Arc::from(backing),
-            location: Some(next_location),
+            location: next_location,
+            work_root,
             env,
             scripts,
             loop_iter,
@@ -348,7 +373,8 @@ impl Gremlin {
                 .await?;
             }
             if let Some(source) = seed.source_snapshot {
-                let store = super::discovery::required(&source.source)
+                let store = successor
+                    .related_store(&source.source)
                     .await
                     .map_err(|error| RunError::Message(error.to_string()))?;
                 let reader = super::ArtifactReader::new(store.as_ref());
@@ -423,7 +449,15 @@ impl Gremlin {
                 .map_err(|error| error.to_string())?,
         );
         gremlin.install_config(Arc::clone(&cfg));
+        gremlin.prepare_opened_resume(requested_stage).await
+    }
 
+    async fn prepare_opened_resume(
+        self,
+        requested_stage: Option<String>,
+    ) -> Result<(Gremlin, String, String), String> {
+        let id = self.id().to_string();
+        let mut gremlin = self;
         let expected_state = history::read_planning_state(gremlin.state.as_ref())
             .await
             .map_err(|error| format!("gremlin {id}: failed to read planning state: {error}"))?;
@@ -462,14 +496,10 @@ impl Gremlin {
         }).as_object().unwrap().clone());
 
         let resume_stage = if let Some(target) = requested_stage {
-            let plan = crate::executor::rewind::plan(
-                &crate::executor::gremlin::ArtifactReader::new(gremlin.state.as_ref()),
-                &definition.stages,
-                &expected_state,
-                &target,
-            )
-            .await
-            .map_err(|error| format!("gremlin {id}: {error}"))?;
+            let plan = gremlin
+                .plan_rewind(&definition.stages, &expected_state, &target)
+                .await
+                .map_err(|error| format!("gremlin {id}: {error}"))?;
             let root_stage = plan.cursor["name"]
                 .as_str()
                 .expect("planned root")
@@ -539,6 +569,7 @@ mod snapshot_tests {
             .replace_checkpoint(
                 empty.version().clone(),
                 serde_json::to_vec(&snapshot).unwrap(),
+                &crate::executor::gremlin::checkpoint_summary(&snapshot),
             )
             .await
             .unwrap();
@@ -570,6 +601,7 @@ mod snapshot_tests {
             .replace_checkpoint(
                 empty.version().clone(),
                 serde_json::to_vec(&snapshot).unwrap(),
+                &crate::executor::gremlin::checkpoint_summary(&snapshot),
             )
             .await
             .unwrap();
@@ -594,7 +626,8 @@ mod snapshot_tests {
     async fn stale_resume_snapshot_is_rejected_at_publication_boundary() {
         let store: Box<dyn StateStore + Send + Sync> = Box::new(gremlins_state::temporary_store());
         let original = serde_json::json!({
-            "status": "stopped", "stage": "review", "attempt": 1, "kind": "pipeline"
+            "status": "stopped", "stage": "review", "attempt": 1, "kind": "pipeline",
+            "finished": true
         })
         .as_object()
         .unwrap()
@@ -604,6 +637,7 @@ mod snapshot_tests {
             .replace_checkpoint(
                 empty.version().clone(),
                 serde_json::to_vec(&original).unwrap(),
+                &crate::executor::gremlin::checkpoint_summary(&original),
             )
             .await
             .unwrap();
@@ -620,7 +654,8 @@ mod snapshot_tests {
         assert!(has_bail);
         let predecessor = store.read_checkpoint().await.unwrap();
         let changed = serde_json::json!({
-            "status": "running", "stage": "implement", "attempt": 2, "kind": "changed"
+            "status": "running", "stage": "implement", "attempt": 2, "kind": "changed",
+            "finished": true
         })
         .as_object()
         .unwrap()
@@ -629,7 +664,8 @@ mod snapshot_tests {
             store
                 .replace_checkpoint(
                     predecessor.version().clone(),
-                    serde_json::to_vec(&changed).unwrap()
+                    serde_json::to_vec(&changed).unwrap(),
+                    &crate::executor::gremlin::checkpoint_summary(&changed)
                 )
                 .await
                 .unwrap(),
@@ -662,5 +698,21 @@ mod snapshot_tests {
             .unwrap_err();
         assert_eq!(error.to_string(), RESUME_CONFLICT);
         assert_eq!(history::materialize(store.as_ref()).await.unwrap(), changed);
+        let current = history::read_planning_state(store.as_ref()).await.unwrap();
+        publish_resume(store.as_ref(), &current, &fields)
+            .await
+            .unwrap();
+        assert!(!store
+            .read_checkpoint()
+            .await
+            .unwrap()
+            .decode_object()
+            .unwrap()
+            .contains_key("finished"));
+        assert!(!store
+            .read_checkpoint_summary()
+            .await
+            .unwrap()
+            .contains_key("finished"));
     }
 }

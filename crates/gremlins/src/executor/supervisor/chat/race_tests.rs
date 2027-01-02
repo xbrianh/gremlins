@@ -90,6 +90,7 @@ async fn previous_turn_cancel_leaves_next_turn_running_and_not_hard() {
         sandbox.path(),
         &HashMap::new(),
         Arc::new(config::Config::default()),
+        "test",
     )
     .await
     .unwrap();

@@ -50,6 +50,7 @@ async fn init(fixture: &GitSandbox) -> Gremlin {
         None,
         &GremlinConfig::default(),
         settings,
+        "test",
     )
     .await
     .unwrap()

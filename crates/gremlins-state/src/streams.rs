@@ -33,7 +33,6 @@ pub(super) struct AppendWriter {
     directory: PathBuf,
     root: PathBuf,
     directory_synced: bool,
-    owner: Option<Arc<tempfile::TempDir>>,
     #[cfg(any(test, feature = "test-support"))]
     hook: Option<WriteHook>,
     #[cfg(any(test, feature = "test-support"))]
@@ -68,7 +67,6 @@ impl AppendWriter {
             close_observation: None,
             root,
             directory_synced: false,
-            owner: None,
             #[cfg(any(test, feature = "test-support"))]
             hook: None,
         })
@@ -81,17 +79,6 @@ impl AppendWriter {
     ) -> Self {
         self.close_observation = observation;
         self
-    }
-
-    pub(super) fn new_owned(
-        path: PathBuf,
-        root: PathBuf,
-        writers: BlockingWriters,
-        owner: Option<Arc<tempfile::TempDir>>,
-    ) -> Result<Self, StateError> {
-        let mut writer = Self::new(path, root, writers)?;
-        writer.owner = owner;
-        Ok(writer)
     }
 
     fn check(&self) -> Result<(), StateError> {
@@ -130,13 +117,11 @@ impl StreamWriter for AppendWriter {
             let bytes = std::mem::take(&mut self.pending);
             let file = self.file.clone();
             let writers = self.writers.clone();
-            let owner = self.owner.clone();
             #[cfg(any(test, feature = "test-support"))]
             let hook = self.hook.take();
             self.flushing = Some(Box::pin(async move {
                 writers
                     .run(move |lease| {
-                        let _owner = owner;
                         let result = (|| {
                             check_writer(lease)?;
                             let mut file = &file.0;
@@ -175,11 +160,9 @@ impl StreamWriter for AppendWriter {
         let directories =
             (!self.directory_synced).then(|| (self.directory.clone(), self.root.clone()));
         let writers = self.writers.clone();
-        let owner = self.owner.clone();
         self.flushing = Some(Box::pin(async move {
             writers
                 .run(move |lease| {
-                    let _owner = owner;
                     check_writer(lease)?;
                     super::durable::sync(&file.0)?;
                     if let Some((directory, root)) = directories {

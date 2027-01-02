@@ -1,5 +1,5 @@
 //! Shared seeded executor fixtures.
-use super::{validate_gremlin_id, Gremlin, RuntimeConfig, WorkDir};
+use super::{validate_gremlin_id, Gremlin, RuntimeConfig, WorkDir, WorkRoot};
 use crate::executor::supervisor::run_registry::RunRegistry;
 use crate::{
     definition::{GremlinDefinition, StageSpec, StaticDefinition},
@@ -71,39 +71,51 @@ impl GremlinBuilder {
         let namespace = crate::executor::gremlin::namespace();
         let key = super::discovery::first_key(&self.id);
         let state = namespace
-            .create(&key, initial.as_object().unwrap())
+            .create(
+                &key,
+                initial.as_object().unwrap(),
+                &crate::executor::gremlin::checkpoint_summary(initial.as_object().unwrap()),
+            )
             .await
             .unwrap();
         let workdir = self.worktree.then(|| {
             let path = sandbox.path().join("worktree");
             std::fs::create_dir_all(&path).unwrap();
-            WorkDir::Persistent(path)
+            WorkDir(path)
         });
         let (shutdown, _) = tokio::sync::watch::channel(false);
         let mut config = RuntimeConfig::snapshot(Arc::new(crate::config::Config::default()));
         config.registry = Some(Arc::new(RunRegistry::new(shutdown)));
         let gremlin = self.assemble(
             state,
-            Some((namespace, key)),
+            (namespace, key),
             workdir,
             sandbox.path().to_path_buf(),
             config,
         );
         (sandbox, gremlin)
     }
-    pub(crate) fn task_correlation(
+    pub(crate) async fn task_correlation(
         self,
         workdir: &tempfile::TempDir,
     ) -> (Gremlin, Arc<dyn StateStore + Send + Sync>) {
-        let store = gremlins_state::temporary_store();
+        let namespace = gremlins_state::Namespace::in_memory();
+        let key = super::discovery::first_key(&self.id);
+        let initial = serde_json::json!({"id": self.id});
+        let store: Arc<dyn StateStore + Send + Sync> = Arc::from(
+            namespace
+                .create(&key, initial.as_object().unwrap(), &serde_json::Map::new())
+                .await
+                .unwrap(),
+        );
         let gremlin = self.assemble(
-            Box::new(store.clone()),
-            None,
+            namespace.open(&key).await.unwrap(),
+            (namespace, key),
             None,
             workdir.path().to_path_buf(),
             RuntimeConfig::default(),
         );
-        (gremlin, Arc::new(store))
+        (gremlin, store)
     }
 
     pub(in crate::executor) async fn failed_boundary(
@@ -120,7 +132,14 @@ impl GremlinBuilder {
         );
         let empty = store.read_checkpoint().await.unwrap();
         store
-            .replace_checkpoint(empty.version().clone(), initial.as_bytes().to_vec())
+            .replace_checkpoint(
+                empty.version().clone(),
+                initial.as_bytes().to_vec(),
+                &crate::executor::gremlin::checkpoint_summary(
+                    &serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&initial)
+                        .unwrap(),
+                ),
+            )
             .await
             .unwrap();
         let (selected, location) = super::discovery::required_location(&self.id).await.unwrap();
@@ -130,7 +149,7 @@ impl GremlinBuilder {
         };
         let worker = self.assemble(
             selected,
-            Some(location),
+            location,
             None,
             workdir.path().to_path_buf(),
             RuntimeConfig::default(),
@@ -148,7 +167,7 @@ impl GremlinBuilder {
     ) -> Gremlin {
         self.assemble(
             state,
-            Some(location),
+            location,
             workdir,
             PathBuf::new(),
             RuntimeConfig::default(),
@@ -172,7 +191,7 @@ impl GremlinBuilder {
             .expect("fixture checkpoint must be an object");
         let mut gremlin = self.assemble(
             store,
-            Some(location),
+            location,
             None,
             project_root,
             RuntimeConfig::default(),
@@ -205,14 +224,19 @@ impl GremlinBuilder {
     fn assemble(
         mut self,
         state: Box<dyn StateStore + Send + Sync>,
-        location: Option<(gremlins_state::Namespace, String)>,
+        location: (gremlins_state::Namespace, String),
         workdir: Option<WorkDir>,
         project_root: PathBuf,
         runtime_config: RuntimeConfig,
     ) -> Gremlin {
         let definition = self.take_definition();
+        let work_root = WorkRoot::Persistent(crate::config::work_root());
         Gremlin {
-            scratchpad: super::scratchpad(&validate_gremlin_id(&self.id).unwrap(), false).unwrap(),
+            scratchpad: super::scratchpad(
+                &validate_gremlin_id(&self.id).unwrap(),
+                work_root.path(),
+            ),
+            work_root,
             id: validate_gremlin_id(&self.id).unwrap(),
             definition: Box::new(definition),
             definition_path: None,
@@ -248,12 +272,16 @@ pub(super) async fn log_reader(_sandbox: &Sandbox) -> Gremlin {
     let namespace = crate::executor::gremlin::namespace();
     let key = super::discovery::first_key("gr-log-reader");
     let state = namespace
-        .create(&key, initial.as_object().unwrap())
+        .create(
+            &key,
+            initial.as_object().unwrap(),
+            &crate::executor::gremlin::checkpoint_summary(initial.as_object().unwrap()),
+        )
         .await
         .unwrap();
     GremlinBuilder::new([]).stub().id("gr-log-reader").assemble(
         state,
-        Some((namespace, key)),
+        (namespace, key),
         None,
         crate::config::project_root(),
         RuntimeConfig::default(),
@@ -263,28 +291,31 @@ pub(super) async fn log_reader(_sandbox: &Sandbox) -> Gremlin {
 pub(in crate::executor) struct LargeLimits<'a> {
     sandbox: &'a Sandbox,
     store: Box<dyn StateStore + Send + Sync>,
+    location: (gremlins_state::Namespace, String),
 }
 pub(in crate::executor) async fn prepare_large_limits(sandbox: &Sandbox) -> LargeLimits<'_> {
     let initial = serde_json::json!({"id": "gr-large-limits", "attempt": "test-0001"});
-    let store = gremlins_state::temporary_store();
-    let empty = store.read_checkpoint().await.unwrap();
-    store
-        .replace_checkpoint(
-            empty.version().clone(),
-            serde_json::to_vec(&initial).unwrap(),
+    let namespace = gremlins_state::Namespace::in_memory();
+    let key = super::discovery::first_key("gr-large-limits");
+    let store = namespace
+        .create(
+            &key,
+            initial.as_object().unwrap(),
+            &crate::executor::gremlin::checkpoint_summary(initial.as_object().unwrap()),
         )
         .await
         .unwrap();
     LargeLimits {
         sandbox,
-        store: Box::new(store),
+        store,
+        location: (namespace, key),
     }
 }
 impl LargeLimits<'_> {
     pub(in crate::executor) fn finish(self) -> Gremlin {
         GremlinBuilder::new([]).id("gr-large-limits").assemble(
             self.store,
-            None,
+            self.location,
             None,
             self.sandbox.path().to_path_buf(),
             RuntimeConfig::default(),
@@ -387,7 +418,14 @@ impl ResumeFixture {
         let current = self.store.read_checkpoint().await?;
         match self
             .store
-            .replace_checkpoint(current.version().clone(), bytes.to_vec())
+            .replace_checkpoint(
+                current.version().clone(),
+                bytes.to_vec(),
+                &crate::executor::gremlin::checkpoint_summary(
+                    &serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(bytes)
+                        .unwrap(),
+                ),
+            )
             .await?
         {
             CheckpointWrite::Applied => Ok(()),
@@ -395,23 +433,14 @@ impl ResumeFixture {
         }
     }
 
-    pub(in crate::executor) async fn write_finished(&self, bytes: &[u8]) -> Result<(), StateError> {
-        self.store
-            .as_ref()
-            .delete_blob(crate::executor::gremlin::FINISHED)
-            .await?;
-        self.store
-            .as_ref()
-            .publish_blob_if_absent(crate::executor::gremlin::FINISHED, bytes.to_vec())
-            .await
-            .map(drop)
+    pub(in crate::executor) async fn write_finished(&self) -> Result<(), StateError> {
+        let mut tree = super::strict_checkpoint(self.store.as_ref()).await?;
+        tree.insert("finished".into(), serde_json::Value::Bool(true));
+        self.write_checkpoint(&tree).await
     }
 
-    pub(in crate::executor) async fn read_finished(&self) -> Result<Vec<u8>, StateError> {
-        self.store
-            .as_ref()
-            .read_blob(crate::executor::gremlin::FINISHED)
-            .await
+    pub(in crate::executor) async fn has_finished(&self) -> Result<bool, StateError> {
+        super::is_finished(self.store.as_ref()).await
     }
 
     pub(in crate::executor) async fn write_diagnostic(

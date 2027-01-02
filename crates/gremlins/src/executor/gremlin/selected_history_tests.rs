@@ -17,6 +17,7 @@ async fn install_history_bytes(
         .replace_checkpoint_with_append(
             current.version().clone(),
             checkpoint.to_vec(),
+            &super::checkpoint_summary(&serde_json::from_slice(checkpoint).unwrap()),
             append.clone(),
         )
         .await
@@ -33,7 +34,8 @@ async fn initialize_readable_history(store: &dyn StateStore) -> Map<String, Valu
         store
             .replace_checkpoint(
                 predecessor.version().clone(),
-                serde_json::to_vec(&unreadable).unwrap()
+                serde_json::to_vec(&unreadable).unwrap(),
+                &crate::executor::gremlin::checkpoint_summary(&unreadable)
             )
             .await
             .unwrap(),
@@ -62,7 +64,8 @@ async fn initialize_readable_history(store: &dyn StateStore) -> Map<String, Valu
         store
             .replace_checkpoint(
                 before.version().clone(),
-                serde_json::to_vec(&expected).unwrap()
+                serde_json::to_vec(&expected).unwrap(),
+                &crate::executor::gremlin::checkpoint_summary(&expected)
             )
             .await
             .unwrap(),
@@ -145,6 +148,18 @@ impl CommittedHistory {
         )
         .await
         .unwrap();
+        let checkpoint = successor
+            .read_checkpoint()
+            .await
+            .unwrap()
+            .decode_object()
+            .unwrap();
+        assert_eq!(
+            checkpoint.get("project").and_then(Value::as_str),
+            Some("history")
+        );
+        assert!(!checkpoint.contains_key("finished"));
+        assert!(!checkpoint.contains_key("closed"));
         assert_eq!(
             successor.read_checkpoint().await.unwrap().bytes(),
             self.padded
@@ -165,12 +180,14 @@ fn committed_history_publication_rejects_stale_observations() {
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             let id = "publication-stale-fork";
             let filesystem_initial = serde_json::json!({
-                "id": id, "progress_history_complete": true, "progress_history": []
+                "id": id, "project": "history", "finished": true, "closed": true,
+                "progress_history_complete": true, "progress_history": []
             });
             let filesystem = crate::executor::gremlin::namespace()
                 .create(
                     &format!("{id}-0001"),
                     filesystem_initial.as_object().unwrap(),
+                    &super::checkpoint_summary(filesystem_initial.as_object().unwrap()),
                 )
                 .await
                 .unwrap();

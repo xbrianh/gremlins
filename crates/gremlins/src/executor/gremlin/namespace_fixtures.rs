@@ -13,7 +13,11 @@ pub(in crate::executor) async fn persistent_fixture(
     initial: &Map<String, Value>,
 ) -> Box<dyn StateStore + Send + Sync> {
     namespace()
-        .create(&super::discovery::first_key(id), initial)
+        .create(
+            &super::discovery::first_key(id),
+            initial,
+            &crate::executor::gremlin::checkpoint_summary(initial),
+        )
         .await
         .unwrap()
 }

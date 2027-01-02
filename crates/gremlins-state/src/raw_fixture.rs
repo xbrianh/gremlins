@@ -30,11 +30,17 @@ impl RawAttempt {
         fs::create_dir_all(&self.directory).expect("ensure fixture directory");
     }
 
-    pub fn write_checkpoint(&self, bytes: &[u8]) {
+    pub fn write_checkpoint(&self, bytes: &[u8], summary: &Map<String, Value>) {
+        super::filesystem::write_summary(&self.directory, summary).expect("write fixture summary");
         self.write_blob(CHECKPOINT, bytes);
     }
 
-    pub fn write_checkpoint_map(&self, checkpoint: &Map<String, Value>) {
+    pub fn write_checkpoint_map(
+        &self,
+        checkpoint: &Map<String, Value>,
+        summary: &Map<String, Value>,
+    ) {
+        super::filesystem::write_summary(&self.directory, summary).expect("write fixture summary");
         super::durable::write_state(&self.directory, checkpoint)
             .expect("write locked fixture checkpoint");
     }

@@ -139,6 +139,7 @@ async fn chat_background_tasks_outlive_done_and_soft_interrupt_until_run_stop() 
         sandbox.path(),
         &Default::default(),
         Arc::new(crate::config::Config::default()),
+        "test",
     )
     .await
     .unwrap();

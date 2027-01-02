@@ -21,6 +21,7 @@ async fn soft_interrupt_before_stage_emits_interrupted_terminal() {
         sandbox.path(),
         &Default::default(),
         std::sync::Arc::new(crate::config::Config::default()),
+        "test",
     )
     .await
     .unwrap();
@@ -129,6 +130,7 @@ async fn check_background_notice_delivery(soft_interrupt: bool) {
         sandbox.path(),
         &Default::default(),
         std::sync::Arc::new(crate::config::Config::default()),
+        "test",
     )
     .await
     .unwrap();
@@ -351,6 +353,7 @@ async fn background_notices_follow_wake_delivery() {
         sandbox.path(),
         &Default::default(),
         std::sync::Arc::new(crate::config::Config::default()),
+        "test",
     )
     .await
     .unwrap();
@@ -1376,6 +1379,7 @@ async fn cancelled_turn_discard_failure_emits_failed_terminal() {
         sandbox.path(),
         &Default::default(),
         Arc::new(crate::config::Config::default()),
+        "test",
     )
     .await
     .unwrap();
@@ -1520,6 +1524,7 @@ async fn accounting_failure_after_done_keeps_completed_turn() {
         sandbox.path(),
         &Default::default(),
         Arc::new(crate::config::Config::default()),
+        "test",
     )
     .await
     .unwrap();

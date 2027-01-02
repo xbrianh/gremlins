@@ -1329,6 +1329,7 @@ mod lifecycle_event_tests {
                 root.path(),
                 &HashMap::new(),
                 std::sync::Arc::new(crate::config::Config::default()),
+                "test",
             )
             .await
             .unwrap();
@@ -1453,6 +1454,7 @@ mod accounting_barrier_tests {
             root.path(),
             &HashMap::new(),
             std::sync::Arc::new(crate::config::Config::default()),
+            "test",
         )
         .await
         .unwrap();
@@ -1606,6 +1608,7 @@ mod accounting_barrier_tests {
                 root.path(),
                 &HashMap::new(),
                 Arc::new(crate::config::Config::default()),
+                "test",
             )
             .await
             .unwrap();

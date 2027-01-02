@@ -16,6 +16,20 @@ async fn create(id: &str, extra: Value) -> (Box<dyn StateStore>, QueryDiskEviden
     crate::executor::store_fixtures::status_query_fixture(id, &tree).await
 }
 
+async fn finish(store: &dyn StateStore) {
+    let snapshot = store.read_checkpoint().await.unwrap();
+    let mut tree = snapshot.decode_object().unwrap();
+    tree.insert("finished".into(), json!(true));
+    store
+        .replace_checkpoint(
+            snapshot.version().clone(),
+            serde_json::to_vec(&tree).unwrap(),
+            &super::super::checkpoint_summary(&tree),
+        )
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn active_invocations_skip_malformed_entries_and_sort_read_only_after_reopening() {
     let _sandbox = Sandbox::new();
@@ -63,7 +77,11 @@ async fn active_invocations_skip_malformed_entries_and_sort_read_only_after_reop
         let bytes = serde_json::to_vec(&candidate).expect("serialize fixture checkpoint");
         assert_eq!(
             store
-                .replace_checkpoint(snapshot.version().clone(), bytes.to_vec())
+                .replace_checkpoint(
+                    snapshot.version().clone(),
+                    bytes.to_vec(),
+                    &super::super::checkpoint_summary(&candidate)
+                )
                 .await
                 .expect("replace fixture checkpoint"),
             gremlins_state::contracts::CheckpointWrite::Applied,
@@ -92,7 +110,7 @@ async fn active_invocations_filter_terminal_and_orphan_status() {
     .enumerate()
     {
         let id = format!("gr-active-status-{index}");
-        let (store, evidence) = create(
+        let (store, _evidence) = create(
             &id,
             json!({
                 "status": status, "pid": pid,
@@ -101,7 +119,7 @@ async fn active_invocations_filter_terminal_and_orphan_status() {
         )
         .await;
         if finished {
-            evidence.write_finished(crate::executor::gremlin::FINISHED);
+            finish(store.as_ref()).await;
         }
         let before = history::materialize(store.as_ref()).await.unwrap();
         let gremlin = GremlinView::from(&id).await.unwrap();
@@ -125,16 +143,13 @@ async fn active_invocations_filter_terminal_and_orphan_status() {
         .replace_checkpoint(
             empty.version().clone(),
             serde_json::to_vec(&checkpoint).unwrap(),
+            &super::super::checkpoint_summary(checkpoint.as_object().unwrap()),
         )
         .await
         .unwrap();
     let view = GremlinView::from(id).await.unwrap();
     assert!(view.active_invocations().await.unwrap().is_empty());
-    assert!(store
-        .as_ref()
-        .publish_blob_if_absent(crate::executor::gremlin::FINISHED, b"".to_vec())
-        .await
-        .unwrap());
+    finish(store.as_ref()).await;
     assert_eq!(
         view.active_invocations().await.unwrap(),
         vec![ActiveInvocation {
@@ -149,6 +164,7 @@ async fn active_invocations_filter_terminal_and_orphan_status() {
         store.artifact_uri_display(),
         store.blob_uri_display(crate::executor::run_log::RUN_LOG),
     ];
+    assert_eq!(fresh.launch_command_display(), "");
     assert_eq!(fresh.state_dir.display(), displays[0]);
     assert_eq!(fresh.artifact_dir().display(), displays[1]);
     assert_eq!(fresh.log_file().display(), displays[2]);
@@ -162,15 +178,16 @@ async fn active_invocations_filter_terminal_and_orphan_status() {
 #[tokio::test]
 async fn status_view_is_typed_and_preserves_output_keys() {
     let _sandbox = Sandbox::new();
-    let (store, evidence) = create(
+    let (store, _evidence) = create(
         "gr-status",
-        json!({"definition_path": "/gone/pipeline.json", "project_root": "/project", "workdir": "/work", "exit_code": 7, "pid": 123, "ended_at": "end", "attempt": "0002", "token_usage": {"prompt_tokens": 5}}),
+        json!({"definition_path": "/gone/pipeline.json", "project_root": "/project", "workdir": "/work", "exit_code": 7, "pid": 123, "ended_at": "end", "attempt": "0002", "metadata": {"cli": {"launch_cmd": "gremlins launch pipeline"}}, "token_usage": {"prompt_tokens": 5}}),
     ).await;
-    evidence.write_finished(crate::executor::gremlin::FINISHED);
+    finish(store.as_ref()).await;
     let view = GremlinView::from("gr-status").await.unwrap().status_view();
     assert_eq!(view.definition, "pipeline");
+    assert_eq!(view.launch_command_display(), "gremlins launch pipeline");
     assert_eq!(view.project_root, std::path::Path::new("/project"));
-    let RunListing::Readable(listed) = list_runs()
+    let RunListing::Readable(listed) = list_runs(None)
         .await
         .unwrap()
         .into_iter()
@@ -179,7 +196,7 @@ async fn status_view_is_typed_and_preserves_output_keys() {
     else {
         panic!("expected readable listing");
     };
-    assert_eq!(listed.view.project_root, view.project_root);
+    assert_eq!(listed.project_root, view.project_root);
     let log_file = view.log_file();
     assert_eq!(view.info_json()["log_file"], log_file.display());
     let common = view.common_json();
@@ -196,13 +213,17 @@ async fn status_view_is_typed_and_preserves_output_keys() {
         let bytes = serde_json::to_vec(&candidate).expect("serialize fixture checkpoint");
         assert_eq!(
             store
-                .replace_checkpoint(snapshot.version().clone(), bytes.to_vec())
+                .replace_checkpoint(
+                    snapshot.version().clone(),
+                    bytes.to_vec(),
+                    &super::super::checkpoint_summary(&candidate)
+                )
                 .await
                 .expect("replace fixture checkpoint"),
             gremlins_state::contracts::CheckpointWrite::Applied,
         );
     }
-    evidence.write_finished(crate::executor::gremlin::FINISHED);
+    finish(store.as_ref()).await;
     let terminal = GremlinView::from("gr-status").await.unwrap().status_view();
     assert_eq!(terminal.status, "done");
 }
@@ -251,9 +272,9 @@ async fn persisted_status_reports_only_unfinished_abandoned_processes_as_orphan(
     .enumerate()
     {
         let id = format!("gr-process-{index}");
-        let (store, evidence) = create(&id, extra).await;
+        let (store, _evidence) = create(&id, extra).await;
         if finished {
-            evidence.write_finished(crate::executor::gremlin::FINISHED);
+            finish(store.as_ref()).await;
         }
         let before = history::materialize(store.as_ref()).await.unwrap();
         assert_eq!(
@@ -261,7 +282,7 @@ async fn persisted_status_reports_only_unfinished_abandoned_processes_as_orphan(
             expected,
             "{id}"
         );
-        let RunListing::Readable(listing) = list_runs()
+        let RunListing::Readable(listing) = list_runs(None)
             .await
             .unwrap()
             .into_iter()
@@ -270,7 +291,7 @@ async fn persisted_status_reports_only_unfinished_abandoned_processes_as_orphan(
         else {
             panic!("expected readable listing");
         };
-        assert_eq!(listing.view.status, expected, "{id}");
+        assert_eq!(listing.status, expected, "{id}");
         assert_eq!(history::materialize(store.as_ref()).await.unwrap(), before);
     }
 }
@@ -356,84 +377,102 @@ async fn unreadable_successor_prevents_fallback_to_older_view() {
 }
 
 #[tokio::test]
-async fn listings_select_latest_and_skip_closed_and_empty() {
+async fn listings_filter_project_and_closed_from_latest_summaries_without_reading_checkpoints() {
     let _sandbox = Sandbox::new();
-    let (_store, old) = create("gr-list", json!({"stage": "old"})).await;
-    old.second_sibling(json!({"id": "gr-list", "status": "running", "stage": "stale", "cursor": {"name":"new","type":"exec","done":false}, "started_at": "2026", "metadata": {"cli": {"launch_cmd": "gremlins launch test"}}}).to_string().as_bytes());
-    for (id, contents, closed) in [
-        ("gr-closed", r#"{"id":"gr-closed"}"#, true),
-        ("gr-empty", "{}", false),
+    let namespace = super::super::namespace();
+    let mut child = std::process::Command::new("sh")
+        .args(["-c", "exit 0"])
+        .spawn()
+        .unwrap();
+    let dead_pid = child.id();
+    child.wait().unwrap();
+    let mut obstructions = Vec::new();
+    for (key, project, stage, closed, finished) in [
+        ("gr-alpha-0001", "b", "old", false, false),
+        ("gr-alpha-0002", "a", "latest", false, false),
+        ("gr-beta-0001", "a", "old", false, false),
+        ("gr-beta-0002", "b", "other", false, true),
+        ("gr-closed-0001", "a", "open", false, false),
+        ("gr-closed-0002", "a", "closed", true, false),
     ] {
-        let (_store, old) = create(id, json!({})).await;
-        let winner = old.second_sibling(contents.as_bytes());
-        if closed {
-            winner.write_closed(crate::executor::gremlin::CLOSED);
+        let (id, _) = key.rsplit_once('-').unwrap();
+        let tree = json!({
+            "id": id, "status": "running", "started_at": "2026-01-01",
+            "project": project, "closed": closed, "finished": finished,
+            "pid": dead_pid, "project_root": format!("/projects/{project}"),
+            "cursor": {"name": stage, "type": "exec", "done": false},
+            "metadata": {"cli": {"launch_cmd": "gremlins launch test"}},
+            "token_usage": {"prompt_tokens": 5},
+            "usage_revision": 7
+        });
+        let tree = tree.as_object().unwrap();
+        namespace
+            .create(key, tree, &super::super::checkpoint_summary(tree))
+            .await
+            .unwrap();
+        let attempt = gremlins_state::RawAttempt::new(crate::config::state_root(), key);
+        obstructions.push(gremlins_state::obstruct(
+            &attempt,
+            gremlins_state::StoredObject::Checkpoint,
+        ));
+    }
+
+    namespace
+        .create(
+            "gr-invalid-0001",
+            json!({"id": "gr-invalid"}).as_object().unwrap(),
+            &Map::new(),
+        )
+        .await
+        .unwrap();
+
+    for (project, expected) in [
+        (Some("a"), vec!["gr-alpha", "gr-invalid"]),
+        (Some("b"), vec!["gr-beta", "gr-invalid"]),
+        (Some("nonmatching"), vec!["gr-invalid"]),
+        (None, vec!["gr-alpha", "gr-beta", "gr-invalid"]),
+    ] {
+        let runs = list_runs(project).await.unwrap();
+        assert_eq!(
+            runs.iter().map(RunListing::id).collect::<Vec<_>>(),
+            expected
+        );
+        for run in runs {
+            let status = match run {
+                RunListing::Readable(status) => status,
+                RunListing::Unreadable { id, error } => {
+                    assert_eq!(id, "gr-invalid");
+                    assert!(!error.is_empty());
+                    continue;
+                }
+            };
+            assert_eq!(status.launch_cmd, "gremlins launch test");
+            assert_eq!(status.started_at, "2026-01-01");
+            assert_eq!(status.ended_at, "");
+            assert_eq!(status.usage.prompt_tokens, Some(5));
+            assert_eq!(status.usage.revision, 7);
+            let (stage, status_name) = match status.id.as_str() {
+                "gr-alpha" => ("latest", "orphan"),
+                "gr-beta" => ("other", "running"),
+                other => panic!("unexpected readable run: {other}"),
+            };
+            assert_eq!(status.root_stage, stage);
+            assert_eq!(status.status, status_name);
         }
     }
-    let runs = list_runs().await.unwrap();
-    assert_eq!(runs.len(), 1);
-    let RunListing::Readable(status) = &runs[0] else {
-        panic!("expected readable listing");
-    };
-    assert_eq!(status.view.stage, "new");
-    assert_eq!(status.view.status, "running");
-    assert_eq!(status.launch_cmd, "gremlins launch test");
-    assert_eq!(status.root_stage, "new");
 
-    create("gr-z-early", json!({"started_at": "2025"})).await;
-    create("gr-a-early", json!({"started_at": "2025"})).await;
-    assert_eq!(
-        list_runs()
-            .await
-            .unwrap()
-            .iter()
-            .map(|run| run.id())
-            .collect::<Vec<_>>(),
-        ["gr-a-early", "gr-z-early", "gr-list"]
-    );
-
-    crate::executor::store_fixtures::seed_listing_extra_attempt(
-        json!({
-            "id": "", "status": "running", "started_at": "2026",
-            "cursor": {"name": "catalogue-only", "type": "exec", "done": false}
-        })
-        .as_object()
-        .unwrap(),
-    );
-    let required = GremlinView::from("gr-list").await.unwrap().status_view();
-    assert_eq!(required.stage, "new");
-    let runs = list_runs().await.unwrap();
-    let RunListing::Readable(listed) = runs.iter().find(|run| run.id() == "gr-list").unwrap()
-    else {
-        panic!("expected readable listing");
-    };
-    assert_eq!(listed.view.stage, "catalogue-only");
-    assert_eq!(listed.root_stage, "catalogue-only");
-}
-
-#[tokio::test]
-async fn listings_keep_healthy_status_when_another_checkpoint_is_unreadable() {
-    let _sandbox = Sandbox::new();
-    create("gr-healthy", json!({})).await;
-    create("gr-unreadable", json!({})).await;
-    let key = super::super::discovery::fixture_attempt_key("gr-unreadable").await;
-    let _obstruction = gremlins_state::obstruct(
-        &gremlins_state::RawAttempt::new(crate::config::state_root(), &key),
-        gremlins_state::StoredObject::Checkpoint,
-    );
-
-    let runs = list_runs().await.unwrap();
-    assert_eq!(runs.len(), 2);
-    let healthy = runs.iter().find(|run| run.id() == "gr-healthy").unwrap();
-    let RunListing::Readable(status) = healthy else {
-        panic!("expected healthy listing");
-    };
-    assert_eq!(status.view.id, "gr-healthy");
-    assert_eq!(status.view.status, "running");
-    let unreadable = runs.iter().find(|run| run.id() == "gr-unreadable").unwrap();
-    assert!(
-        matches!(unreadable, RunListing::Unreadable { id, error } if id == "gr-unreadable" && !error.is_empty())
-    );
+    let attempt = gremlins_state::RawAttempt::new(crate::config::state_root(), "gr-beta-0002");
+    obstructions.push(gremlins_state::obstruct(
+        &attempt,
+        gremlins_state::StoredObject::Summary,
+    ));
+    for project in [Some("a"), Some("nonmatching"), None] {
+        let runs = list_runs(project).await.unwrap();
+        assert!(runs.iter().any(|run| matches!(
+            run,
+            RunListing::Unreadable { id, error } if id == "gr-beta" && !error.is_empty()
+        )));
+    }
 }
 
 #[tokio::test]
@@ -462,17 +501,15 @@ async fn listings_and_info_project_active_nested_cursor_without_writing_state() 
     assert_eq!(recorded["sub_stage"], "stale-sub-stage");
 
     for _ in 0..2 {
-        let runs = list_runs().await.unwrap();
+        let runs = list_runs(None).await.unwrap();
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].id(), id);
         let RunListing::Readable(status) = &runs[0] else {
             panic!("expected readable listing");
         };
-        assert_eq!(status.view.id, id);
-        assert_eq!(status.view.status, "running");
-        assert_eq!(status.view.stage, "work");
+        assert_eq!(status.id, id);
+        assert_eq!(status.status, "running");
         assert_eq!(status.root_stage, "pipeline");
-        assert_eq!(status.view.info_json()["stage"], "work");
         assert_eq!(evidence.checkpoint_bytes(), before);
 
         let info = GremlinView::from(id)
@@ -571,19 +608,6 @@ async fn live_forces_running_and_preserves_snapshot_and_bail() {
         store
             .as_ref()
             .blob_uri_display(crate::executor::run_log::RUN_LOG)
-    );
-    let RunListing::Readable(listed) = list_runs()
-        .await
-        .unwrap()
-        .into_iter()
-        .find(|run| run.id() == "gr-live")
-        .unwrap()
-    else {
-        panic!("expected readable listing");
-    };
-    assert_eq!(
-        listed.view.info_json()["bail_info"],
-        view.info_json()["bail_info"]
     );
     super::super::stage_errors::clear(store.as_ref(), "live")
         .await

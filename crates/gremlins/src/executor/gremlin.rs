@@ -48,6 +48,39 @@ use binding_edits::publish_file;
 use binding_edits::{prepare_binding_namespace, publish_file};
 mod bootstrap_outputs;
 mod checkpoint_edit;
+
+/// The listing projection written alongside every checkpoint.
+pub(crate) fn checkpoint_summary(tree: &Map<String, Value>) -> Map<String, Value> {
+    let mut summary: Map<String, Value> = [
+        "id",
+        "status",
+        "started_at",
+        "ended_at",
+        "project_root",
+        "project",
+        "finished",
+        "closed",
+        "pid",
+        "pid_recorded_at",
+        "token_usage",
+        "usage_revision",
+    ]
+    .into_iter()
+    .filter_map(|key| tree.get(key).map(|value| (key.into(), value.clone())))
+    .collect();
+    if let Some(stage) = projection::root_stage(tree) {
+        summary.insert("root_stage".into(), stage.into());
+    }
+    if let Some(command) = tree
+        .get("metadata")
+        .and_then(|value| value.get("cli"))
+        .and_then(|value| value.get("launch_cmd"))
+    {
+        summary.insert("launch_cmd".into(), command.clone());
+    }
+    summary
+}
+
 mod definition;
 mod definition_loading;
 pub(in crate::executor) use definition::TurnCheckpoint;
@@ -171,7 +204,9 @@ pub use crate::usage::RunUsage;
 pub use land::{LandPreparation, LandPrepared};
 pub(in crate::executor) use resume::RewindSeed;
 pub use snapshot::DefinitionSnapshotError;
-pub use status::{list_runs, ActiveInvocation, GremlinStatus, RunListing, RunListingStatus};
+pub use status::{
+    list_fleet_statuses, list_runs, ActiveInvocation, GremlinStatus, RunListing, RunListingStatus,
+};
 pub use view::GremlinView;
 pub(in crate::executor) use workspace::ChildResult;
 
@@ -199,9 +234,6 @@ use crate::schemas::bootstrap::Bootstrap;
 use gremlins_state::contracts::CheckpointWrite;
 use gremlins_state::contracts::{ArtifactRead, StateError, StateStore};
 use gremlins_state::Uri;
-
-pub(in crate::executor) const FINISHED: &str = "finished";
-pub(in crate::executor) const CLOSED: &str = "closed";
 
 async fn strict_checkpoint(store: &dyn StateStore) -> Result<Map<String, Value>, StateError> {
     store.read_checkpoint().await?.decode_object()
@@ -234,11 +266,9 @@ async fn recorded_parent_id(store: &dyn StateStore) -> Result<String, StateError
 /// struct existed.
 #[derive(Debug, Clone, Default)]
 pub struct GremlinConfig {
-    /// When `true`, state and workspace are both backed by
-    /// [`tempfile::TempDir`]s. Direct execution transfers their ownership to its
-    /// [`DirectRunResult`]; they vanish when that result is dropped or consumed.
-    /// An unexecuted worker releases them on drop. The runtime operates
-    /// identically regardless of backing.
+    /// When `true`, state lives in memory and the run family shares a temporary
+    /// work root. The root is removed after its last worker or result drops.
+    /// The runtime operates identically regardless of backing.
     pub ephemeral: bool,
     /// Additional filesystem roots to expose to the agent's tools
     /// sandbox beyond the worktree and artifact directory.
@@ -246,30 +276,31 @@ pub struct GremlinConfig {
     pub extra_sandbox_roots: Vec<PathBuf>,
 }
 
-/// Private enum for workspace storage: persistent path or temp dir.
-enum WorkDir {
+#[derive(Clone)]
+enum WorkRoot {
     Persistent(PathBuf),
-    Temp(tempfile::TempDir),
+    Temporary(Arc<tempfile::TempDir>),
 }
 
-impl WorkDir {
+impl WorkRoot {
     fn path(&self) -> &Path {
         match self {
-            WorkDir::Persistent(p) => p.as_path(),
-            WorkDir::Temp(t) => t.path(),
+            Self::Persistent(path) => path,
+            Self::Temporary(directory) => directory.path(),
         }
     }
 }
 
-/// Allocate run-local temporary storage without persisting its location.
-fn scratchpad(id: &GremlinId, ephemeral: bool) -> std::io::Result<WorkDir> {
-    if ephemeral {
-        tempfile::TempDir::new().map(WorkDir::Temp)
-    } else {
-        Ok(WorkDir::Persistent(
-            config::work_root().join("scratchpads").join(id.as_str()),
-        ))
+struct WorkDir(PathBuf);
+
+impl WorkDir {
+    fn path(&self) -> &Path {
+        &self.0
     }
+}
+
+fn scratchpad(id: &GremlinId, work_root: &Path) -> WorkDir {
+    WorkDir(work_root.join("scratchpads").join(id.as_str()))
 }
 
 /// A validated gremlin id.
@@ -393,7 +424,8 @@ pub struct Gremlin {
     pub(in crate::executor) project_root: PathBuf,
     state: Arc<dyn StateStore + Send + Sync>,
     invocation_cleanup: InvocationCleanup,
-    location: Option<(gremlins_state::Namespace, String)>,
+    location: (gremlins_state::Namespace, String),
+    work_root: WorkRoot,
     pub(in crate::executor) env: HashMap<String, String>,
     pub(in crate::executor) scripts: Option<Arc<tempfile::TempDir>>,
     pub(in crate::executor) loop_iter: String,
@@ -443,6 +475,7 @@ pub struct Gremlin {
 pub struct DirectRunResult {
     store: Arc<dyn StateStore + Send + Sync>,
     // Ownership keeps temporary resources alive; they are deliberately not exposed.
+    _work_root: WorkRoot,
     _workdir: Option<WorkDir>,
     _scratchpad: WorkDir,
     _scripts: Option<Arc<tempfile::TempDir>>,
@@ -522,7 +555,11 @@ impl Gremlin {
         let bytes = serde_json::to_vec(&candidate).expect("encode fixture checkpoint");
         assert_eq!(
             store
-                .replace_checkpoint(checkpoint.version().clone(), bytes.to_vec())
+                .replace_checkpoint(
+                    checkpoint.version().clone(),
+                    bytes.to_vec(),
+                    &crate::executor::gremlin::checkpoint_summary(&candidate)
+                )
                 .await
                 .expect("replace fixture checkpoint"),
             CheckpointWrite::Applied
@@ -1059,6 +1096,7 @@ impl Gremlin {
     fn into_direct_result(self, outcome: Result<RunCompletion, RunError>) -> DirectRunResult {
         DirectRunResult {
             store: self.state.clone(),
+            _work_root: self.work_root,
             _workdir: self.workdir,
             _scratchpad: self.scratchpad,
             _scripts: self.scripts,
@@ -1072,17 +1110,12 @@ impl Gremlin {
         store: &dyn StateStore,
         exit_code: i32,
     ) -> Result<(), StateError> {
-        if store
-            .exists(FINISHED)
-            .await
-            .map_err(|error| terminal_error("terminal publication preflight", error))?
-        {
-            return Err(StateError::Other(format!(
-                "terminal publication preflight: run {id} already has a finished marker"
-            )));
-        }
         let ended_at = crate::core::clock::now_stamp();
-        checkpoint_edit::edit_checkpoint(store, |tree| {
+        let published = checkpoint_edit::edit_checkpoint(store, |tree| {
+            if tree.get("finished").and_then(Value::as_bool) == Some(true) {
+                return Ok(checkpoint_edit::Change::Keep(false));
+            }
+            tree.insert("finished".into(), true.into());
             tree.remove(ACTIVE_INVOCATIONS);
             tree.insert(
                 "status".into(),
@@ -1090,18 +1123,14 @@ impl Gremlin {
             );
             tree.insert("exit_code".into(), exit_code.into());
             tree.insert("ended_at".into(), ended_at.clone().into());
-            Ok::<_, StateError>(checkpoint_edit::Change::Write(()))
+            Ok::<_, StateError>(checkpoint_edit::Change::Write(true))
         })
         .await
         .map_err(|error| terminal_error("terminal state patch", error))?;
-        let published = store
-            .publish_blob_if_absent(FINISHED, b"".to_vec())
-            .await
-            .map_err(|error| terminal_error("terminal marker publication", error))?;
         if !published {
-            return Err(StateError::Other(
-                "terminal marker publication: finished marker collision".into(),
-            ));
+            return Err(StateError::Other(format!(
+                "terminal publication preflight: run {id} already has a finished marker"
+            )));
         }
         Ok(())
     }
@@ -1273,7 +1302,11 @@ impl Gremlin {
 }
 
 async fn is_finished(store: &dyn StateStore) -> Result<bool, StateError> {
-    store.exists(FINISHED).await
+    Ok(strict_checkpoint(store)
+        .await?
+        .get("finished")
+        .and_then(Value::as_bool)
+        == Some(true))
 }
 
 async fn stored_exit_code(store: &dyn StateStore) -> Result<Option<i64>, StateError> {
@@ -1335,7 +1368,7 @@ impl Gremlin {
         snapshot::load(self.state.as_ref()).await
     }
 
-    /// True once the finished marker exists. By the finished-marker guarantee,
+    /// True once the checkpoint records `finished: true`. By the completion guarantee,
     /// the log is complete and `exit_code().await` is set when this returns true.
     /// Performs an uncached lookup on every call and returns lookup errors.
     pub async fn is_finished(&self) -> Result<bool, StateError> {
@@ -1349,14 +1382,11 @@ impl Gremlin {
 
     /// Successful recovery requires publication, not merely terminal fields.
     pub(in crate::executor) async fn has_published_success(&self) -> Result<bool, StateError> {
-        let marker = match self.state.read_blob(FINISHED).await {
-            Ok(marker) => marker,
-            Err(StateError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(false);
-            }
-            Err(error) => return Err(error),
-        };
-        Ok(marker.is_empty() && self.exit_code().await? == Some(0))
+        let checkpoint = strict_checkpoint(self.state.as_ref()).await?;
+        Ok(
+            checkpoint.get("finished").and_then(Value::as_bool) == Some(true)
+                && checkpoint_exit_code(&checkpoint) == Some(0),
+        )
     }
 
     pub(in crate::executor) fn install_registered_run_log(
@@ -1398,6 +1428,7 @@ impl Gremlin {
             self.id.as_str(),
             self.state.clone(),
             log,
+            checkpoint_summary,
         );
         let _ = self.accounting.set(collector.clone());
         Ok(collector)
@@ -1424,11 +1455,12 @@ impl Gremlin {
 
     /// Admit relaunch on this retained backing.
     pub(in crate::executor) async fn admit_relaunch(&mut self) -> Result<(), RunError> {
-        self.state
-            .as_ref()
-            .delete_blob(FINISHED)
-            .await
-            .map_err(RunError::State)
+        checkpoint_edit::edit_checkpoint(self.state.as_ref(), |tree| {
+            tree.remove("finished");
+            Ok::<_, StateError>(checkpoint_edit::Change::Write(()))
+        })
+        .await
+        .map_err(RunError::State)
     }
 
     /// Reopen an inactive run. The caller holds its ID lock through preparation
@@ -1445,14 +1477,66 @@ impl Gremlin {
     pub(in crate::executor) async fn open(id: &str) -> Result<Gremlin, RunError> {
         let (_, store, location, raw) = view::open_run_state(id).await?;
         let stage_inputs = raw.get("stage_inputs").cloned();
-        Self::assemble_reopened(id, store, location, raw, stage_inputs)
+        Self::assemble_reopened(
+            id,
+            store,
+            location,
+            WorkRoot::Persistent(config::work_root()),
+            raw,
+            stage_inputs,
+        )
+    }
+
+    /// Reopen a recorded child in this run's namespace under the child's ID lock.
+    pub(in crate::executor) async fn open_child(&self, id: &str) -> Result<Gremlin, RunError> {
+        self.open_in(id).await
+    }
+
+    async fn open_in(&self, id: &str) -> Result<Self, RunError> {
+        let namespace = &self.location.0;
+        let (store, key) = discovery::required_in(namespace, id).await?;
+        let raw = strict_checkpoint(store.as_ref()).await?;
+        let stage_inputs = raw.get("stage_inputs").cloned();
+        Self::assemble_reopened(
+            id,
+            store,
+            (namespace.clone(), key),
+            self.work_root.clone(),
+            raw,
+            stage_inputs,
+        )
+    }
+
+    async fn related_store(&self, id: &str) -> Result<Box<dyn StateStore + Send + Sync>, RunError> {
+        discovery::required_in(&self.location.0, id)
+            .await
+            .map(|(store, _)| store)
+    }
+
+    async fn materialize_scripts_in(
+        state: &dyn StateStore,
+        namespace: &gremlins_state::Namespace,
+    ) -> Result<Arc<tempfile::TempDir>, RunError> {
+        scripts::materialize_scripts_with(state, |id| async move {
+            discovery::required_in(namespace, &id)
+                .await
+                .map(|(store, _)| store)
+        })
+        .await
     }
 
     async fn open_confirmed(id: &str) -> Result<Gremlin, RunError> {
         let requested = validate_gremlin_id(id).map_err(RunError::Message)?;
         let (store, location, raw) = discovery::confirmed_store(&requested).await?;
         let stage_inputs = raw.get("stage_inputs").cloned();
-        let mut gremlin = Self::assemble_reopened(id, store, location, raw.clone(), stage_inputs)?;
+        let mut gremlin = Self::assemble_reopened(
+            id,
+            store,
+            location,
+            WorkRoot::Persistent(config::work_root()),
+            raw.clone(),
+            stage_inputs,
+        )?;
         let attachment = snapshot::read(gremlin.state.as_ref())
             .await
             .map_err(RunError::from)
@@ -1463,15 +1547,7 @@ impl Gremlin {
             );
         }
         if !gremlin.clean_cmds().is_empty() {
-            let namespace = &gremlin.location.as_ref().expect("persisted worker").0;
-            match scripts::materialize_scripts_with(gremlin.state.as_ref(), |parent| async move {
-                let id = validate_gremlin_id(&parent).map_err(RunError::Message)?;
-                discovery::required_in(namespace, id.as_str())
-                    .await
-                    .map(|(store, _)| store)
-            })
-            .await
-            {
+            match gremlin.materialize_scripts().await {
                 Ok(scripts) => gremlin.scripts = Some(scripts),
                 Err(error) => {
                     log::warn!("gremlin {requested}: could not load cleanup scripts: {error}");
@@ -1486,6 +1562,7 @@ impl Gremlin {
         id: &str,
         store: Box<dyn StateStore + Send + Sync>,
         location: (gremlins_state::Namespace, String),
+        work_root: WorkRoot,
         raw: Map<String, Value>,
         stage_inputs: Option<Value>,
     ) -> Result<Gremlin, RunError> {
@@ -1496,7 +1573,7 @@ impl Gremlin {
         let workdir = str_field(&raw, "workdir");
 
         let workdir: Option<WorkDir> =
-            (!workdir.is_empty()).then(|| WorkDir::Persistent(PathBuf::from(&workdir)));
+            (!workdir.is_empty()).then(|| WorkDir(PathBuf::from(&workdir)));
 
         // Runtime loading uses the run's snapshot, never a definition discovered
         // by name. An explicit snapshot refresh still reads the recorded source path.
@@ -1529,9 +1606,7 @@ impl Gremlin {
             ..RuntimeConfig::default()
         };
 
-        let scratchpad = scratchpad(&gremlin_id, false).map_err(|error| {
-            RunError::Message(format!("failed to allocate scratchpad: {error}"))
-        })?;
+        let scratchpad = scratchpad(&gremlin_id, work_root.path());
         Ok(Gremlin {
             scratchpad,
             id: gremlin_id,
@@ -1541,7 +1616,8 @@ impl Gremlin {
             project_root,
             state: selected_store,
             invocation_cleanup: Default::default(),
-            location: Some(location),
+            location,
+            work_root,
             env: HashMap::new(),
             scripts: None,
             loop_iter: "1".to_string(),
@@ -1647,10 +1723,7 @@ impl Gremlin {
 /// `.gremlins` directory; the parent of that directory is the project root.
 /// Falls back to the definition's own parent when no overlay is found.
 fn project_root_for(definition_path: &Path) -> PathBuf {
-    let canonical = definition_path
-        .canonicalize()
-        .unwrap_or_else(|_| definition_path.to_path_buf());
-    let mut current = canonical.parent();
+    let mut current = definition_path.parent();
     while let Some(directory) = current {
         if directory
             .file_name()
@@ -1663,7 +1736,7 @@ fn project_root_for(definition_path: &Path) -> PathBuf {
         }
         current = directory.parent();
     }
-    canonical
+    definition_path
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."))
@@ -1958,24 +2031,30 @@ mod tests {
             .unwrap();
         assert!(view.is_finished().await.unwrap());
         assert_eq!(view.exit_code().await.unwrap(), Some(17));
+        let finished = strict_checkpoint(gremlin.state.as_ref()).await.unwrap();
+        assert_eq!(finished["finished"], true);
+        assert_eq!(
+            gremlin.state.read_checkpoint_summary().await.unwrap()["finished"],
+            true
+        );
+        assert!(
+            Gremlin::publish_terminal_state(gremlin.id().as_str(), gremlin.state.as_ref(), 0)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            strict_checkpoint(gremlin.state.as_ref()).await.unwrap(),
+            finished
+        );
         gremlin.admit_relaunch().await.unwrap();
+        assert!(!strict_checkpoint(gremlin.state.as_ref())
+            .await
+            .unwrap()
+            .contains_key("finished"));
         assert!(
             !view.is_finished().await.unwrap(),
             "finished checks must not be cached"
         );
-    }
-
-    #[tokio::test]
-    async fn finished_marker_lookup_errors_surface_in_run_reads() {
-        let _sandbox = Sandbox::new();
-        let id = "gr-finished-probe";
-        let checkpoint = serde_json::json!({"id": id, "status": "running"});
-        let _store = persistent_fixture(id, checkpoint.as_object().unwrap()).await;
-        let view = GremlinView::from(id).await.unwrap();
-        let _obstruction = obstruct(id, gremlins_state::StoredObject::BlobPresence(FINISHED)).await;
-
-        assert!(view.is_finished().await.is_err());
-        assert!(GremlinView::from(id).await.is_err());
     }
 
     #[tokio::test]
@@ -2269,6 +2348,7 @@ mod tests {
                 ..Default::default()
             },
             Arc::new(config::Config::default()),
+            "test",
         )
         .await
     }
@@ -2602,6 +2682,8 @@ mod tests {
         let store = parent.state.as_ref();
         let checkpoint = store.read_checkpoint().await.unwrap();
         let mut candidate = checkpoint.decode_object().unwrap();
+        candidate.insert("finished".into(), true.into());
+        candidate.insert("closed".into(), true.into());
         candidate.remove("definition_args");
         candidate.insert("metadata".into(), Value::Null);
         candidate.insert(
@@ -2612,7 +2694,8 @@ mod tests {
             store
                 .replace_checkpoint(
                     checkpoint.version().clone(),
-                    serde_json::to_vec(&candidate).unwrap()
+                    serde_json::to_vec(&candidate).unwrap(),
+                    &crate::executor::gremlin::checkpoint_summary(&candidate)
                 )
                 .await
                 .unwrap(),
@@ -2629,6 +2712,10 @@ mod tests {
             .fork_with_context("gr-child", "", "", "", None, child_provider)
             .await
             .unwrap();
+        let checkpoint = strict_checkpoint(child.state.as_ref()).await.unwrap();
+        assert_eq!(checkpoint["project"], "test");
+        assert!(!checkpoint.contains_key("finished"));
+        assert!(!checkpoint.contains_key("closed"));
         assert_ne!(child.scratchpad.path(), parent.scratchpad.path());
         assert!(child
             .state
@@ -2684,6 +2771,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fork_retry_preserves_child_closure() {
+        let (fx, parent) = git_fixture!(false);
+        let child = fork_child(&parent, "gr-child", load_definition(&fx)).await;
+        child.clean(false).await;
+
+        let replacement = fork_child(&parent, "gr-child", load_definition(&fx)).await;
+        let checkpoint = strict_checkpoint(replacement.state.as_ref()).await.unwrap();
+        assert_eq!(checkpoint["closed"], true);
+        assert!(!checkpoint.contains_key("finished"));
+        assert_eq!(
+            replacement.state.read_checkpoint_summary().await.unwrap()["closed"],
+            true
+        );
+    }
+
+    #[tokio::test]
     async fn fork_keeps_parent_id_unless_one_is_given() {
         let (fx, parent) = git_fixture!(false);
 
@@ -2725,7 +2828,11 @@ mod tests {
             let sandbox = Sandbox::new();
             let initial = serde_json::json!({"id": id});
             let state = namespace()
-                .create(&format!("{id}-0001"), initial.as_object().unwrap())
+                .create(
+                    &format!("{id}-0001"),
+                    initial.as_object().unwrap(),
+                    &checkpoint_summary(initial.as_object().unwrap()),
+                )
                 .await
                 .unwrap();
             let workdir = sandbox.path().join(workspace.unwrap_or("unused"));
@@ -2734,7 +2841,7 @@ mod tests {
             }
             let gremlin = GremlinBuilder::new([]).stub().id(id).cleanup(
                 discovery::required_location(id).await.unwrap(),
-                workspace.map(|_| WorkDir::Persistent(workdir.clone())),
+                workspace.map(|_| WorkDir(workdir.clone())),
             );
             Self {
                 _sandbox: sandbox,
@@ -2769,10 +2876,15 @@ mod tests {
 
         assert!(!fx.workdir.exists(), "workspace should be gone");
         assert!(state_exists(fx.state.as_ref()).await, "state should remain");
-        assert!(
-            fx.state.as_ref().exists(CLOSED).await.unwrap(),
-            "closed marker should be present"
+        assert_eq!(
+            strict_checkpoint(fx.state.as_ref()).await.unwrap()["closed"],
+            true
         );
+        assert!(!list_runs(None)
+            .await
+            .unwrap()
+            .iter()
+            .any(|entry| entry.id() == "gr-clean-keep"));
     }
 
     #[tokio::test]
@@ -3063,23 +3175,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ephemeral_fork_propagates_temp_backing() {
+    async fn ephemeral_fork_keeps_temporary_workspaces() {
         let (fx, parent) = git_fixture!(true);
 
         let child = fork_child(&parent, "gr-child", load_definition(&fx)).await;
-
-        // Child state dir is temp-backed (not under config::state_root).
-        let child_state_display = child
-            .status_view()
-            .await
-            .unwrap()
-            .state_dir
-            .display()
-            .to_string();
-        assert!(
-            !child_state_display.starts_with(&config::state_root().to_string_lossy().into_owned()),
-            "child state is temp-backed"
-        );
 
         // Child workdir is temp-backed.
         let child_workdir = workspace_path(&child);

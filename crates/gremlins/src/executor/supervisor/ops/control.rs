@@ -438,6 +438,7 @@ mod tests {
             &sandbox.join("project"),
             &HashMap::new(),
             std::sync::Arc::new(crate::config::Config::default()),
+            "test",
         )
         .await
         .unwrap();

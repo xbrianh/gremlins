@@ -2294,6 +2294,7 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
             None,
             &GremlinConfig::default(),
             std::sync::Arc::new(crate::config::Config::default()),
+            "test",
         )
         .await
         .unwrap();

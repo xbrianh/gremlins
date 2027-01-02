@@ -79,14 +79,16 @@ async fn published_bytes_persist_and_roundtrip() {
 
 #[tokio::test]
 async fn published_file_preserves_payload_and_permissions() {
-    let filesystem = temporary_store();
+    let _sandbox = crate::test_support::Sandbox::new();
+    let filesystem =
+        super::persistent_fixture("artifact-permissions", &serde_json::Map::new()).await;
+    let memory = temporary_store();
     let input = tempfile::tempdir().unwrap();
     let src = input.path().join("src.bin");
     let bytes = [0x00, 0xFF, 0x41, 0x25];
     let uri = Uri::parse("artifact://dst.bin").unwrap();
     let key = "artifact://dst.bin";
-    {
-        let store: &dyn StateStore = &filesystem;
+    for store in [filesystem.as_ref() as &dyn StateStore, &memory] {
         let output = tempfile::tempdir().unwrap();
         let destination = output.path().join("export.bin");
         assert!(!ArtifactReader::new(store)
@@ -150,6 +152,7 @@ async fn artifact_key_lookups_reject_malformed_publication_list() {
         .replace_checkpoint(
             snapshot.version().clone(),
             serde_json::to_vec(&state).unwrap(),
+            &crate::executor::gremlin::checkpoint_summary(&state),
         )
         .await
         .unwrap();

@@ -137,6 +137,7 @@ async fn real_driver_race(panic: bool) {
         sandbox.path(),
         &HashMap::new(),
         Arc::new(crate::config::Config::default()),
+        "test",
     )
     .await
     .unwrap();
@@ -289,6 +290,7 @@ async fn teardown_releases_resources_waits_for_turn_and_reaps_owned_run() {
             dir.path(),
             &HashMap::new(),
             std::sync::Arc::new(crate::config::Config::default()),
+            "test",
         )
         .await
         .unwrap();
@@ -525,6 +527,7 @@ async fn chat_model_prefers_seeded_parked_model_then_live_fallback() {
         dir.path(),
         &HashMap::new(),
         std::sync::Arc::new(crate::config::Config::default()),
+        "test",
     )
     .await
     .unwrap();
@@ -540,6 +543,7 @@ async fn chat_model_prefers_seeded_parked_model_then_live_fallback() {
         dir.path(),
         &HashMap::new(),
         std::sync::Arc::new(crate::config::Config::default()),
+        "test",
     )
     .await
     .unwrap();
@@ -612,6 +616,7 @@ async fn replacement_cancels_waits_and_retires_without_closing_session() {
         dir.path(),
         &HashMap::new(),
         std::sync::Arc::new(crate::config::Config::default()),
+        "test",
     )
     .await
     .unwrap();
@@ -766,6 +771,7 @@ impl AdmissionFixture {
             root,
             &HashMap::new(),
             Arc::new(crate::config::Config::default()),
+            "test",
         )
         .await
         .unwrap();

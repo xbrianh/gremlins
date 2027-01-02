@@ -2,7 +2,7 @@
 use std::{io::IsTerminal, panic::AssertUnwindSafe};
 
 use futures::FutureExt;
-use gremlins::executor::gremlin::{list_runs, GremlinView, ParallelTry, RunListing, RunUsage};
+use gremlins::executor::gremlin::{GremlinView, ParallelTry, RunUsage};
 use serde_json::Value;
 use tokio::sync::mpsc;
 
@@ -18,11 +18,61 @@ use crate::{
     presentation::{self, Usage},
 };
 
+#[derive(Debug, Clone)]
+pub(super) enum RunSnapshot {
+    Readable(Box<RunSnapshotStatus>),
+    Unreadable { id: String, error: String },
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct RunSnapshotStatus {
+    pub view: gremlins::executor::gremlin::GremlinStatus,
+    pub launch_cmd: String,
+}
+
+impl RunSnapshot {
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Readable(status) => &status.view.id,
+            Self::Unreadable { id, .. } => id,
+        }
+    }
+
+    fn compare(&self, other: &Self) -> std::cmp::Ordering {
+        match (self, other) {
+            (Self::Readable(a), Self::Readable(b)) => a
+                .view
+                .started_at
+                .cmp(&b.view.started_at)
+                .then(a.view.id.cmp(&b.view.id)),
+            (Self::Readable(_), Self::Unreadable { .. }) => std::cmp::Ordering::Less,
+            (Self::Unreadable { .. }, Self::Readable(_)) => std::cmp::Ordering::Greater,
+            (Self::Unreadable { id: a, .. }, Self::Unreadable { id: b, .. }) => a.cmp(b),
+        }
+    }
+}
+
+async fn fetch_run_snapshots() -> Result<Vec<RunSnapshot>, gremlins_state::contracts::StateError> {
+    let entries = gremlins::executor::gremlin::list_fleet_statuses().await?;
+    let mut runs: Vec<_> = entries
+        .into_iter()
+        .map(|entry| match entry {
+            Ok(view) => RunSnapshot::Readable(Box::new(RunSnapshotStatus {
+                launch_cmd: view.launch_command_display(),
+                view,
+            })),
+            Err((id, error)) => RunSnapshot::Unreadable { id, error },
+        })
+        .collect();
+    runs.sort_by(RunSnapshot::compare);
+    Ok(runs)
+}
+
 #[derive(Debug)]
 pub(super) enum ResultEvent {
     Snapshot {
         generation: u64,
-        runs: Vec<RunListing>,
+        runs: Vec<RunSnapshot>,
     },
     SnapshotError {
         generation: u64,
@@ -335,14 +385,17 @@ impl StatusReads {
         &mut self,
         app: &mut App,
         generation: u64,
-        runs: &[RunListing],
+        runs: &[RunSnapshot],
     ) -> Vec<String> {
         if generation != self.generation {
             return Vec::new();
         }
         if !matches!(self.phase, SnapshotPhase::Initialized) {
             for run in runs {
-                app.upsert_run_from_listing(run);
+                match run {
+                    RunSnapshot::Readable(status) => app.upsert_run_from_listing(&status.view),
+                    RunSnapshot::Unreadable { id, error } => app.mark_run_listing_error(id, error),
+                }
             }
             let startup = matches!(self.phase, SnapshotPhase::StartupPending);
             self.phase = SnapshotPhase::Initialized;
@@ -376,7 +429,7 @@ impl StatusReads {
 pub(super) fn fetch_runs(sender: &mpsc::UnboundedSender<ResultEvent>, generation: u64) {
     let sender = sender.clone();
     tokio::spawn(async move {
-        let event = match store_read("listing runs", list_runs())
+        let event = match store_read("listing runs", fetch_run_snapshots())
             .await
             .and_then(|result| result.map_err(|error| format!("error: listing runs: {error}")))
         {
@@ -392,8 +445,8 @@ pub(super) fn fetch_runs(sender: &mpsc::UnboundedSender<ResultEvent>, generation
 
 /// Reconcile a current resync.
 /// Return removed IDs so the caller can release their watch subscriptions.
-pub(super) fn reconcile_store_snapshot(app: &mut App, runs: &[RunListing]) -> Vec<String> {
-    let ids: std::collections::HashSet<&str> = runs.iter().map(RunListing::id).collect();
+pub(super) fn reconcile_store_snapshot(app: &mut App, runs: &[RunSnapshot]) -> Vec<String> {
+    let ids: std::collections::HashSet<&str> = runs.iter().map(RunSnapshot::id).collect();
     let removed: Vec<String> = app
         .active_runs
         .keys()
@@ -404,7 +457,10 @@ pub(super) fn reconcile_store_snapshot(app: &mut App, runs: &[RunListing]) -> Ve
         app.on_run_removed(id);
     }
     for run in runs {
-        app.refresh_run_from_listing(run);
+        match run {
+            RunSnapshot::Readable(status) => app.refresh_run_from_listing(&status.view),
+            RunSnapshot::Unreadable { id, error } => app.mark_run_listing_error(id, error),
+        }
     }
     app.ensure_watch_selection();
     removed
@@ -433,7 +489,7 @@ pub(super) fn run(sender: &mpsc::UnboundedSender<ResultEvent>, target: Target, q
         StoreQuery::List => {
             let sender = sender.clone();
             tokio::spawn(async move {
-                let lines = store_read("/ls", list_runs())
+                let lines = store_read("/ls", fetch_run_snapshots())
                     .await
                     .and_then(|result| result.map_err(|error| format!("error: /ls: {error}")))
                     .map(|mut runs| format_listings(&mut runs))
@@ -463,7 +519,7 @@ pub(super) fn run(sender: &mpsc::UnboundedSender<ResultEvent>, target: Target, q
 }
 
 /// Render typed store listings for the transcript.
-pub(super) fn format_listings(runs: &mut [RunListing]) -> Vec<String> {
+pub(super) fn format_listings(runs: &mut [RunSnapshot]) -> Vec<String> {
     format_listings_with_width(runs, transcript_width())
 }
 
@@ -480,15 +536,15 @@ fn transcript_width() -> Option<usize> {
 }
 
 /// `width` is the usable transcript width, excluding its one-cell margin.
-fn format_listings_with_width(runs: &mut [RunListing], width: Option<usize>) -> Vec<String> {
+fn format_listings_with_width(runs: &mut [RunSnapshot], width: Option<usize>) -> Vec<String> {
     let now = chrono::Utc::now();
-    runs.sort_by(RunListing::compare);
+    runs.sort_by(RunSnapshot::compare);
     let mut rows: Vec<Vec<String>> = runs
         .iter()
         .map(|run| {
             let status = match run {
-                RunListing::Readable(status) => status,
-                RunListing::Unreadable { id, error } => {
+                RunSnapshot::Readable(status) => status,
+                RunSnapshot::Unreadable { id, error } => {
                     return presentation::listing_error_row(id, error)
                 }
             };
@@ -924,14 +980,14 @@ mod tests {
         }
     }
 
-    fn listing_view(listing: &mut RunListing) -> &mut gremlins::executor::gremlin::GremlinStatus {
-        let RunListing::Readable(status) = listing else {
+    fn listing_view(listing: &mut RunSnapshot) -> &mut gremlins::executor::gremlin::GremlinStatus {
+        let RunSnapshot::Readable(status) = listing else {
             panic!("expected readable listing");
         };
         &mut status.view
     }
 
-    async fn listing_fixture(resp: &serde_json::Value) -> Vec<super::RunListing> {
+    async fn listing_fixture(resp: &serde_json::Value) -> Vec<super::RunSnapshot> {
         use gremlins::definition::StaticDefinition;
         use gremlins::executor::gremlin::{Gremlin, GremlinConfig, RunUsage};
         let dir = tempfile::tempdir().unwrap();
@@ -950,6 +1006,7 @@ mod tests {
                 ..Default::default()
             },
             std::sync::Arc::new(gremlins::config::Config::default()),
+            "test",
         )
         .await
         .unwrap();
@@ -984,13 +1041,10 @@ mod tests {
                 cache_creation_input_tokens: entry["cache_creation_input_tokens"].as_u64(),
                 turns: entry["turns"].as_u64(),
             };
-            listings.push(super::RunListing::Readable(Box::new(
-                gremlins::executor::gremlin::RunListingStatus {
-                    root_stage: String::new(),
-                    view,
-                    launch_cmd: text("launch"),
-                },
-            )));
+            listings.push(super::RunSnapshot::Readable(Box::new(RunSnapshotStatus {
+                view,
+                launch_cmd: text("launch"),
+            })));
         }
         listings
     }
@@ -1104,12 +1158,12 @@ mod tests {
         for initial in [true, false] {
             let mut app = App::new("test-project".to_owned());
             app.set_chat_run_id("chat".into());
-            let current = listing_fixture(&serde_json::json!({"gremlins":[{
+            let mut current = listing_fixture(&serde_json::json!({"gremlins":[{
                 "id":"chat", "status":"running", "revision":7,
                 "prompt_tokens":12000, "completion_tokens":600, "reasoning_tokens":200
             }]}))
             .await;
-            app.upsert_run_from_listing(&current[0]);
+            app.upsert_run_from_listing(listing_view(&mut current[0]));
             reconcile_store_snapshot(&mut app, &[]);
             assert!(!app.active_runs.contains_key("chat"));
             for revision in [0, 6] {
@@ -1296,7 +1350,7 @@ mod tests {
                 ("repairs_terminal_usage", false),
                 ("clears_missing_counters", true),
             ] {
-                let runs = listing_fixture(&if missing {
+                let mut runs = listing_fixture(&if missing {
                     serde_json::json!({"gremlins":[{"id":"run", "status":status}]})
                 } else {
                     serde_json::json!({"gremlins":[{
@@ -1316,7 +1370,7 @@ mod tests {
                         "{case}/{status}"
                     );
                 } else {
-                    app.upsert_run_from_listing(&runs[0]);
+                    app.upsert_run_from_listing(listing_view(&mut runs[0]));
                     let run = app.active_runs.get_mut("run").unwrap();
                     run.last_prompt_tokens = Some(80);
                     run.last_cached_input_tokens = Some(30);
@@ -1533,7 +1587,7 @@ mod tests {
             },
         );
         gremlins::store_test_support::rewrite_shared_listing_columns();
-        let mut runs = list_runs().await.unwrap();
+        let mut runs = fetch_run_snapshots().await.unwrap();
         runs.reverse(); // Formatting, not discovery, must impose date order.
         let expected = [
             "ID                STATUS  STAGE   DATE                  PROJECT        ◷    ↑   ↓    ∴    %   Σ↑  ↻  LAUNCH                                                  ",

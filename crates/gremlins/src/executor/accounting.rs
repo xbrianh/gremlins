@@ -22,6 +22,9 @@ pub use crate::usage_record::UsageRecord;
 
 use self::journal::NativeJournal;
 
+type Summary =
+    fn(&serde_json::Map<String, serde_json::Value>) -> serde_json::Map<String, serde_json::Value>;
+
 type AccountingEvent = DispatchEvent<EventKind>;
 type Store = Arc<dyn StateStore + Send + Sync>;
 
@@ -33,6 +36,7 @@ enum Pending {
 struct Accounting {
     run: String,
     store: Store,
+    summary: Summary,
     log: RunLog,
     journal: Option<NativeJournal>,
     kept: VecDeque<Pending>,
@@ -41,10 +45,11 @@ struct Accounting {
 }
 
 impl Accounting {
-    fn new(run: String, store: Store, log: RunLog) -> Self {
+    fn new(run: String, store: Store, log: RunLog, summary: Summary) -> Self {
         Self {
             run,
             store,
+            summary,
             log,
             journal: None,
             kept: VecDeque::new(),
@@ -117,11 +122,12 @@ impl Accounting {
         request: Option<&str>,
     ) -> Result<(), AccountingError> {
         let store = self.store.clone();
+        let summary = self.summary;
         let result = self.journal().await;
         let result = match result {
             Ok(journal) => {
                 journal
-                    .project_with_outcome(store, checkpoint, request)
+                    .project_with_outcome(store, checkpoint, request, summary)
                     .await
             }
             Err(error) => return self.fail(error, None),
@@ -222,12 +228,13 @@ impl AccountingCollector {
         run_id: &str,
         store: Arc<dyn StateStore + Send + Sync>,
         log: RunLog,
+        summary: Summary,
     ) -> Arc<Self> {
         let (subscriber, mut receiver) = crate::events::subscribe_run(run_id);
         let (commands, mut requests) = tokio::sync::mpsc::unbounded_channel();
         let run_id = run_id.to_owned();
         let task = tokio::spawn(async move {
-            let mut accounting = Accounting::new(run_id, store, log);
+            let mut accounting = Accounting::new(run_id, store, log, summary);
             let mut subscribed = true;
             loop {
                 tokio::select! {
@@ -307,7 +314,8 @@ async fn subscription_failure_survives_barriers() {
     let run = uuid::Uuid::new_v4().to_string();
     let store = Arc::new(gremlins_state::temporary_store());
     let log = RunLog::start(store.clone(), run.clone(), None);
-    let collector = AccountingCollector::start(&run, store, log.clone());
+    let collector =
+        AccountingCollector::start(&run, store, log.clone(), |_| serde_json::Map::new());
     collector.subscriber.lock().unwrap().take();
     let AccountingError::Shared(first) = collector.flush().await.unwrap_err() else {
         panic!("subscription failure must retain its shared cause");

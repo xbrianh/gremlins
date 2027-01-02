@@ -1,5 +1,5 @@
 use super::journal::NativeJournal;
-use super::{AccountingCollector, AccountingError, UsageRecord};
+use super::{AccountingCollector, AccountingError, Summary, UsageRecord};
 use crate::events::EventKind;
 use crate::executor::run_log::RunLog;
 use gremlins_state::contracts::StateStore;
@@ -15,22 +15,26 @@ pub(super) fn fixture_block_on<T: Send>(future: impl std::future::Future<Output 
 }
 
 pub(in crate::executor) trait AccountingEventFixture {
-    fn account_event(&self, entry: &UsageRecord)
-        -> Result<crate::usage::RunUsage, AccountingError>;
-    fn recover_usage(&self) -> Result<crate::usage::RunUsage, AccountingError>;
+    fn account_event(
+        &self,
+        entry: &UsageRecord,
+        summary: Summary,
+    ) -> Result<crate::usage::RunUsage, AccountingError>;
+    fn recover_usage(&self, summary: Summary) -> Result<crate::usage::RunUsage, AccountingError>;
 }
 
 impl AccountingEventFixture for Arc<dyn StateStore + Send + Sync> {
     fn account_event(
         &self,
         entry: &UsageRecord,
+        summary: Summary,
     ) -> Result<crate::usage::RunUsage, AccountingError> {
         fixture_block_on(async {
             let run = entry.corr_id.run().ok_or_else(|| {
                 AccountingError::Other("accounting fixture requires a run".into())
             })?;
             let log = RunLog::start(self.clone(), run.into(), None);
-            let collector = AccountingCollector::start(run, self.clone(), log.clone());
+            let collector = AccountingCollector::start(run, self.clone(), log.clone(), summary);
             crate::events::emit_corr_event_with_context(
                 &entry.corr_id,
                 gremlins_magic_bus::EventContext {
@@ -51,11 +55,11 @@ impl AccountingEventFixture for Arc<dyn StateStore + Send + Sync> {
         })
     }
 
-    fn recover_usage(&self) -> Result<crate::usage::RunUsage, AccountingError> {
+    fn recover_usage(&self, summary: Summary) -> Result<crate::usage::RunUsage, AccountingError> {
         fixture_block_on(async {
             NativeJournal::load(self.clone())
                 .await?
-                .project(self.clone(), true, None)
+                .project(self.clone(), true, None, summary)
                 .await
         })
     }

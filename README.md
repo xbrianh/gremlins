@@ -20,13 +20,17 @@ When you run `gremlins launch`, the project root defaults to the launching
 current working directory, not the Git repository root. `GREMLINS_PROJECT_ROOT`
 overrides it, followed by `paths.project-root` in the user's
 `~/.config/gremlins/settings.yaml`. The resolved root is stored as
-`project_root` in the gremlin's `state.json`.
+`project_root` in the gremlin's `state.json`. The resolved project identifier is
+stored separately as `project` and inherited by forked children. Set `project`
+in settings to choose it explicitly; otherwise it is derived from the directory
+basename. Identifiers must be nonempty and contain only `a-z`, `0-9`, `-` or `_`,
+with no length limit.
 
 **To work on a different repo: `cd` to its root, then `gremlins launch`.**
 Alternatively, configure one of the project-root overrides above.
 
-**Fleet view** (`gremlins`) opens the TUI across repos. `gremlins ls --here`
-filters the plain run listing to runs whose `project_root` is the current directory.
+**Fleet view** (`gremlins`) opens the TUI across repos. `gremlins ls` lists the
+current project's runs; `gremlins ls --all` lists runs across projects.
 
 **Definition discovery** checks only the selected overlay and
 `<project_root>/.gremlins/`. It does not walk parent directories. Launching from
@@ -389,7 +393,7 @@ description lives in the CLI dispatch table.
 | `info <run>` | Show run details |
 | `watch <run> [--stage PATH] [--stage-run-id ID]` | Live-only, read-only JSONL observation; stage filter includes the path's subtree |
 | `debug <run-id> <stage-run-id>` | Send stdin input to an exact agent invocation |
-| `ls [--here]` | List runs as a plain-column table; optionally filter by current directory |
+| `ls [--all]` | List the current project's runs as a plain-column table; `--all` includes every project |
 | `artifact <id>` | Read or write artifacts, list keys, or check existence |
 | `list-models <backend>` | Print model URIs offered by a backend |
 | `auth` | Manage provider authentication |
@@ -400,14 +404,18 @@ description lives in the CLI dispatch table.
 run first. Both use the same daemon teardown operation, serialized against other
 mutations for that run ID. Clean commands from the recorded definition run before
 the workspace and scratchpad are removed. By default, `rm` retains state with a
-`closed` marker, while `clean` purges state; use `rm --purge` or `clean --keep` to
-change that choice. Purge removes only namespaces whose checkpoint unambiguously
+`closed: true` checkpoint field, while `clean` purges state; use `rm --purge` or `clean --keep` to
+change that choice. Teardown writes `closed: true` before cleanup, so retained
+closed runs are excluded from listings even if later removal fails. Checkpoint
+summaries carry `project`, `finished` and `closed`; `ls`, `rm --all` and the TUI
+fleet view filter from those summaries alone. Purge removes only namespaces whose checkpoint unambiguously
 confirms the requested ID. Ambiguous, unsafe, or changed entries are retained;
 physical failures are best-effort and reported as warnings in the daemon log.
 Cleanup commands are acquired only from a safely confirmed attempt. Connection
 failures and unconfirmed replies are errors: neither
 command cleans up locally or reports success without daemon confirmation.
-`rm --all` continues past ineligible runs and individual removal errors.
+`rm --all` removes only the current project's terminal runs and continues past
+ineligible runs and individual removal errors.
 
 For example, filter log history to a stage subtree:
 
@@ -430,7 +438,7 @@ them before the definition name; `--wait` also works after definition arguments:
 
 | Flag | Description |
 |---|---|
-| `--ephemeral` | Use temporary storage with no retained run state after completion |
+| `--ephemeral` | Use an in-memory namespace with no retained run state after completion |
 | `--wait` | Wait for this launched pipeline's first outcome; accepts placement before the definition or after definition arguments. Prints and flushes the run ID immediately, with no further stdout. |
 | `--model <spec>` | `provider/model` string supplying the definition default only when the Markdown header has no `model` |
 | `--log-level LEVEL` | Reserved launch option, not a pipeline argument: save the run threshold from launch (`off`, `error`, `warn`, `info`, `debug`, exact lowercase). Example: `gremlins launch --log-level debug DEFINITION`, where `DEFINITION` is a pipeline name. |
@@ -578,7 +586,7 @@ settings in effect for the current project, and the files read. Under `runs`,
 `profile-model-by-stage` beats `model-by-stage`; a definition or `--model` can
 choose other models.
 
-The project file accepts `model`, `tui-model`, `model-by-stage`,
+The project file accepts `project`, `model`, `tui-model`, `model-by-stage`,
 `task-models`, `model-profiles`, `skill-overrides`, `max-tool-output-bytes`,
 `max-prompt-bytes`, `compaction`, `done-nudge`, `landscape`, `read`, `backoff`, `hooks`, and `scratchpad`.
 Unknown keys are errors. `paths` configures the daemon and is an error in a project file, with
@@ -1185,10 +1193,14 @@ its file under `bin/` in the run's state directory, then resume; the project's
 scripts are unaffected.
 
 Completed history is immutable. Ordinary resume continues from its execution
-cursor and keeps existing artifacts.
+cursor and keeps existing artifacts. It removes `finished` in the checkpoint
+replacement that admits the resumed run. Terminal publication writes
+`finished: true` atomically with terminal status, exit code and end time, after
+all run writers have drained; publishing completion twice is rejected.
 
 **`gremlins resume <id> --stage <path>`** — Create a new attempt and rerun from
-that stage onward without changing the source attempt or its children.
+that stage onward without changing the source attempt or its children. The new
+attempt retains `project` and starts without `finished` or `closed`.
 Paths are dot-separated and may cross sequences, repeats, and parallel branches:
 
 ```sh

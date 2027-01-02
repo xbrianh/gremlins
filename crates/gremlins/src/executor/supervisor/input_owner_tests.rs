@@ -35,6 +35,7 @@ impl Fixture {
             sandbox.path(),
             &Default::default(),
             std::sync::Arc::new(crate::config::Config::default()),
+            "test",
         )
         .await
         .unwrap();

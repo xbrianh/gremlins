@@ -9,7 +9,6 @@ use std::sync::{Arc, Mutex, OnceLock};
 pub type CloseWait = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 pub trait StoreProbe: Send + Sync {
-    fn publication_admitted(&self, name: &str);
     fn draining(&self);
     fn stream_closing(self: Arc<Self>, name: &str) -> CloseWait;
     fn stream_closed(&self, name: &str);
@@ -50,12 +49,6 @@ fn probes() -> &'static Mutex<BTreeMap<PathBuf, Arc<dyn StoreProbe>>> {
 fn probe(root: &Path) -> Option<Arc<dyn StoreProbe>> {
     let root = std::path::absolute(root).ok()?;
     probes().lock().unwrap().get(&root).cloned()
-}
-
-pub(super) fn observe_publication(root: &Path, name: &str) {
-    if let Some(probe) = probe(root) {
-        probe.publication_admitted(name);
-    }
 }
 
 pub(super) fn observe_drain(root: &Path) {

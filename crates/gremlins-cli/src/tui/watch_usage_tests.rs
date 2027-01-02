@@ -12,7 +12,7 @@ use gremlins::{
     events::{EventKind, TaskOutcome},
     executor::{
         accounting::UsageRecord,
-        gremlin::{Gremlin, GremlinConfig, GremlinView, RunListing},
+        gremlin::{Gremlin, GremlinConfig, GremlinView},
     },
     log_record::LogRecord,
     store_test_support,
@@ -94,6 +94,7 @@ impl Fixture {
             None,
             &GremlinConfig::default(),
             std::sync::Arc::new(gremlins::config::Config::default()),
+            "test",
         )
         .await
         .unwrap();
@@ -705,18 +706,9 @@ async fn live_tree_collapsed_watch_and_ls_agree_at_the_same_ledger_commit() {
         assert!(f.tree().take_usage_request().is_some());
         let snapshot = f.read().await;
         let view = f.gremlin.status_view().await.unwrap();
-        let listing =
-            RunListing::Readable(Box::new(gremlins::executor::gremlin::RunListingStatus {
-                root_stage: String::new(),
-                view,
-                launch_cmd: String::new(),
-            }));
-        let RunListing::Readable(status) = &listing else {
-            panic!("expected readable listing");
-        };
         assert_eq!(snapshot.revision, committed.revision);
-        assert_eq!(snapshot.totals[&RowKey::Root], status.view.usage);
-        assert_eq!(status.view.usage, committed);
+        assert_eq!(snapshot.totals[&RowKey::Root], view.usage);
+        assert_eq!(view.usage, committed);
         f.apply(snapshot);
 
         let rows = rendered_usage(&f.app, 320);
@@ -754,6 +746,12 @@ async fn live_tree_collapsed_watch_and_ls_agree_at_the_same_ledger_commit() {
         f.app.watch_following = None;
         let rows = rendered_usage(&f.app, 200);
         let collapsed = rows.iter().find(|row| row.contains(&id)).unwrap();
+        let listing = gremlins::executor::gremlin::list_runs(None)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|run| run.id() == id)
+            .expect("committed run is listed");
         let ls = crate::ls_row(listing, chrono::Utc::now());
         // ls reports uncached input: 1,000 prompt tokens minus 260 cached tokens.
         assert_eq!(&ls[6..12], ["740", "36", "5", "26%", "1k", "4"]);

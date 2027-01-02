@@ -11,7 +11,11 @@ impl Gremlin {
     ) -> Result<(), RunError> {
         self.ensure_run_log();
         self.clear_stale_active_invocations().await;
-        crate::executor::accounting::journal::recover(self.state.clone()).await?;
+        crate::executor::accounting::journal::recover(
+            self.state.clone(),
+            super::checkpoint_summary,
+        )
+        .await?;
         self.init_runtime(resume_from).await?;
         if resume_from.is_some() {
             let cursor = self
@@ -100,8 +104,10 @@ impl Gremlin {
         let register_inputs = resume_cursor.is_none();
         if !self.is_stub() {
             if let Some(path) = resume_from {
-                resume_cursor =
-                    Some(Self::plan_start_cursor(self.definition.stages(), &state, path).await?);
+                resume_cursor = Some(
+                    self.plan_start_cursor(self.definition.stages(), &state, path)
+                        .await?,
+                );
                 self.goto(path)
                     .map_err(|error| RunError::Message(error.to_string()))?;
             }
@@ -116,7 +122,9 @@ impl Gremlin {
 
         let mut definition = self.load_runtime_definition(resume_cursor.as_ref()).await?;
         if let Some(path) = resume_from {
-            let cursor = Self::plan_start_cursor(definition.stages(), &state, path).await?;
+            let cursor = self
+                .plan_start_cursor(definition.stages(), &state, path)
+                .await?;
             definition
                 .goto(path)
                 .map_err(|error| RunError::Message(error.to_string()))?;

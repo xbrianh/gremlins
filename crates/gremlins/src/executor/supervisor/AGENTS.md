@@ -9,7 +9,7 @@ is spawned by the CLI for every command that needs a daemon (`launch`, `stop`,
 (`ok_response`/`error_response`) and re-exports. `RunHandle`/`RunState` live in
 `run_registry.rs`, and `CurrentTurn` in `chat/mod.rs`.
 
-Run-ID exclusion, stop, terminal publication and the finished-marker guarantee
+Run-ID exclusion, stop, terminal publication and the finished-checkpoint guarantee
 are described in `executor/AGENTS.md`; this file covers what is specific to the
 daemon.
 

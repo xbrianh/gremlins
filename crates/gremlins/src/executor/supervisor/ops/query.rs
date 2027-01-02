@@ -189,6 +189,7 @@ mod query_tests {
             None,
             &GremlinConfig::default(),
             settings,
+            "test",
         )
         .await
         .unwrap()

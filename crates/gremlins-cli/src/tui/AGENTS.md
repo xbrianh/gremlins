@@ -126,7 +126,7 @@ It opens the run once with `GremlinView::from(id)` and uses its typed `open_log`
 `is_finished`, and `exit_code` accessors for tailing and appended lines.
 The TUI only renders returned lines and ending status: it never opens a log
 subscription, store, blob, or file handle. The 200 ms redraw tick drives follow;
-completion comes only from the run's finished marker through `is_finished`, not
+completion comes only from checkpoint `finished: true` through `is_finished`, not
 lifecycle events. A new command or leaving the view drops the owner and closes
 the reader. Completion or a read error also drops the owner and disables its
 timer without dismissing the selected transcript. Missed ticks are skipped,

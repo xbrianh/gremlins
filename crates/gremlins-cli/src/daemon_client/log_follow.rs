@@ -998,6 +998,7 @@ mod tests {
             None,
             &GremlinConfig::default(),
             std::sync::Arc::new(gremlins::config::Config::default()),
+            "test",
         )
         .await
         .unwrap();

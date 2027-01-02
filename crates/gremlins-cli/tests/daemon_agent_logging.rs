@@ -45,6 +45,7 @@ fn scripted_agent_logging_default_debug_and_warn() {
             .env(CHILD, root.path())
             .env("HOME", root.path())
             .env("GREMLINS_SANDBOX_ROOT", root.path())
+            .env_remove("GREMLINS_PROJECT_ROOT")
             .env("GREMLINS_COMPLETION_NUDGE_BUDGET", "0")
             .env_remove("GREMLINS_LOG_LEVEL");
         if let Some(level) = level {
@@ -160,6 +161,7 @@ fn exercise_agent_level(root: &Path, phase: usize, level: log::LevelFilter) {
             None,
             &GremlinConfig::default(),
             std::sync::Arc::new(gremlins::config::Config::default()),
+            "test",
         )
         .await
         .unwrap();

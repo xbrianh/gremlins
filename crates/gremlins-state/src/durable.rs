@@ -70,7 +70,7 @@ static REPLACE_FAULTS: std::sync::Mutex<Vec<(PathBuf, ReplaceFault)>> =
 #[cfg(any(test, feature = "test-support"))]
 #[cfg_attr(feature = "test-support", allow(dead_code))]
 pub(super) async fn with_replace_fault<T>(
-    root: &Path,
+    target: &Path,
     point: ReplaceFault,
     operation: impl std::future::Future<Output = T>,
 ) -> T {
@@ -80,14 +80,14 @@ pub(super) async fn with_replace_fault<T>(
             REPLACE_FAULTS
                 .lock()
                 .unwrap()
-                .retain(|(root, point)| root != &self.0 || point != &self.1);
+                .retain(|(target, point)| target != &self.0 || point != &self.1);
         }
     }
     REPLACE_FAULTS
         .lock()
         .unwrap()
-        .push((root.to_owned(), point));
-    let _restore = Restore(root.to_owned(), point);
+        .push((target.to_owned(), point));
+    let _restore = Restore(target.to_owned(), point);
     operation.await
 }
 
@@ -97,7 +97,7 @@ fn fault_armed(path: &Path, point: ReplaceFault) -> bool {
         .lock()
         .unwrap()
         .iter()
-        .any(|(root, fault)| path.parent() == Some(root.as_path()) && *fault == point)
+        .any(|(target, fault)| path == target && *fault == point)
 }
 
 #[cfg(any(test, feature = "test-support"))]

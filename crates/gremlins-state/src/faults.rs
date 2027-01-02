@@ -8,9 +8,8 @@ use std::path::PathBuf;
 #[derive(Clone, Copy, Debug)]
 pub enum StoredObject<'a> {
     Checkpoint,
+    Summary,
     Blob(&'a str),
-    /// Fail presence probes, rather than atomic replacement writes.
-    BlobPresence(&'a str),
     Artifact(&'a Uri),
 }
 
@@ -54,11 +53,7 @@ pub fn obstruct(attempt: &super::RawAttempt, object: StoredObject<'_>) -> Obstru
     if saved.is_some() {
         std::fs::remove_file(&path).unwrap();
     }
-    if matches!(object, StoredObject::BlobPresence(_)) {
-        std::os::unix::fs::symlink(path.file_name().unwrap(), &path).unwrap();
-    } else {
-        std::fs::create_dir(&path).unwrap();
-    }
+    std::fs::create_dir(&path).unwrap();
     Obstruction { path, saved }
 }
 
@@ -97,7 +92,8 @@ fn object_path(
     let root = super::raw_fixture::existing_directory(attempt);
     match object {
         StoredObject::Checkpoint => Ok(root.join(super::blob_names::CHECKPOINT)),
-        StoredObject::Blob(name) | StoredObject::BlobPresence(name) => {
+        StoredObject::Summary => Ok(root.join(super::filesystem::SUMMARY_NAME)),
+        StoredObject::Blob(name) => {
             super::blob_names::validate_blob_name(name)?;
             Ok(root.join(name))
         }

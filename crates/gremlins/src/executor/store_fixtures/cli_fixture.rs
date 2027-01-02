@@ -17,7 +17,10 @@ impl<'a> Location<'a> {
     }
 
     pub(crate) fn finished(&self, name: &str) -> bool {
-        self.attempt.blob_exists(name)
+        let checkpoint: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_slice(&self.attempt.read_checkpoint())
+                .expect("decode fixture checkpoint");
+        checkpoint.get(name).and_then(serde_json::Value::as_bool) == Some(true)
     }
 
     pub(crate) fn log(&self, name: &str) -> io::Result<String> {
@@ -40,12 +43,13 @@ impl<'a> Seeded<'a> {
         self.0
     }
 
-    pub(crate) fn finish(self, name: &str) {
-        self.0.attempt.write_blob(name, b"");
-    }
-
-    pub(crate) fn close(self, name: &str) {
-        self.0.attempt.write_blob(name, b"");
+    pub(crate) fn with_checkpoint_field(self, name: &str, value: serde_json::Value) -> Self {
+        let mut checkpoint: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_slice(&self.0.attempt.read_checkpoint())
+                .expect("decode fixture checkpoint");
+        checkpoint.insert(name.into(), value);
+        super::write_fixture_checkpoint_map(&self.0.attempt, &checkpoint);
+        self
     }
 
     pub(crate) fn install_definition(self, name: &str, bytes: &[u8]) {
@@ -82,7 +86,7 @@ impl fmt::Debug for CheckpointDiagnostic {
 pub(crate) fn seed_checkpoint<'a>(root: &'a TempDir, id: &str, bytes: &[u8]) -> Seeded<'a> {
     let location = Location::first(root, id);
     location.attempt.ensure();
-    location.attempt.write_checkpoint(bytes);
+    super::write_fixture_checkpoint(&location.attempt, bytes);
     Seeded(location)
 }
 

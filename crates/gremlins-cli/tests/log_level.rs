@@ -14,6 +14,7 @@ fn cli(root: &Path) -> Command {
         .current_dir(root)
         .env("HOME", root)
         .env("GREMLINS_SANDBOX_ROOT", root)
+        .env_remove("GREMLINS_PROJECT_ROOT")
         .env_remove("GREMLINS_LOG_LEVEL");
     command
 }
@@ -169,6 +170,7 @@ fn invalid_levels_fail_before_daemon_startup() {
                 .env_clear()
                 .env("HOME", root.path())
                 .env("GREMLINS_SANDBOX_ROOT", root.path())
+                .env_remove("GREMLINS_PROJECT_ROOT")
                 .current_dir(root.path())
                 .output()
                 .unwrap();

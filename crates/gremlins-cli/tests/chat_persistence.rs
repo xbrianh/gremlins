@@ -25,6 +25,7 @@ fn cli(root: &Path) -> Command {
     command
         .env("HOME", root)
         .env("GREMLINS_SANDBOX_ROOT", root)
+        .env_remove("GREMLINS_PROJECT_ROOT")
         .env_remove("GREMLINS_LOG_LEVEL")
         .current_dir(root);
     command

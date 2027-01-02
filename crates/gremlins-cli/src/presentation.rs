@@ -54,21 +54,63 @@ pub(crate) fn listing_row(
     usage: &Usage,
     now: DateTime<Utc>,
 ) -> Vec<String> {
+    format_listing_cells(
+        ListingCells {
+            id: &view.id,
+            status: &view.status,
+            stage: &view.stage,
+            started: &view.started_at,
+            ended: &view.ended_at_display(),
+            project,
+            usage,
+            launch,
+        },
+        now,
+    )
+}
+
+pub(crate) fn listing_summary_row(
+    status: &gremlins::executor::gremlin::RunListingStatus,
+    project: String,
+    now: DateTime<Utc>,
+) -> Vec<String> {
+    format_listing_cells(
+        ListingCells {
+            id: &status.id,
+            status: &status.status,
+            stage: &status.root_stage,
+            started: &status.started_at,
+            ended: &status.ended_at,
+            project,
+            usage: &Usage::from(status.usage),
+            launch: status.launch_cmd.clone(),
+        },
+        now,
+    )
+}
+
+struct ListingCells<'a> {
+    id: &'a str,
+    status: &'a str,
+    stage: &'a str,
+    started: &'a str,
+    ended: &'a str,
+    project: String,
+    usage: &'a Usage,
+    launch: String,
+}
+
+fn format_listing_cells(cells: ListingCells<'_>, now: DateTime<Utc>) -> Vec<String> {
     let mut row = vec![
-        view.id.clone(),
-        view.status.clone(),
-        view.stage.clone(),
-        view.started_at.clone(),
-        project,
-        listing_duration(
-            &view.started_at,
-            &view.ended_at_display(),
-            view.status == "running",
-            now,
-        ),
+        cells.id.to_owned(),
+        cells.status.to_owned(),
+        cells.stage.to_owned(),
+        cells.started.to_owned(),
+        cells.project,
+        listing_duration(cells.started, cells.ended, cells.status == "running", now),
     ];
-    row.extend(usage.listing_cells());
-    row.push(launch);
+    row.extend(cells.usage.listing_cells());
+    row.push(cells.launch);
     row
 }
 
