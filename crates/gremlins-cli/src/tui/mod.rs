@@ -148,6 +148,19 @@ fn typed_socket_operation(op: &str, payload: &serde_json::Value) -> Result<Sessi
             stage: None,
         }),
         "compact" => Ok(SessionRequest::Compact),
+        "oneshot" => Ok(SessionRequest::Oneshot {
+            model: payload["model"]
+                .as_str()
+                .ok_or("/oneshot requires a model")?
+                .to_owned(),
+            message: payload["message"]
+                .as_str()
+                .ok_or("/oneshot requires a message")?
+                .to_owned(),
+            project_root: gremlins::config::project_root()
+                .to_string_lossy()
+                .into_owned(),
+        }),
         "model" if payload["clear"] == true => Ok(SessionRequest::ClearModel {
             project_root: gremlins::config::project_root()
                 .to_string_lossy()
@@ -2685,8 +2698,12 @@ async fn run_app_loop_inner<B: ratatui::backend::Backend>(
                                                 continue;
                                             }
                                         };
-                                        if op == "compact" {
-                                            show_compacting(live_area, &display_input);
+                                        match &operation {
+                                            SessionRequest::Compact => show_compacting(live_area, &display_input),
+                                            SessionRequest::Oneshot { model, .. } => {
+                                                show_oneshot_waiting(live_area, &display_input, model);
+                                            }
+                                            _ => {}
                                         }
                                         client.request_async(serde_json::json!({"kind":"socket","op":op,
                                             "target":app.selected_target.to_string()}), operation);
@@ -3089,6 +3106,17 @@ fn show_compacting<B: ratatui::backend::Backend>(live: &mut screen::LiveArea<B>,
     live.push_transcript_block(vec![format!("> {input}"), "compacting…".to_owned()]);
 }
 
+fn show_oneshot_waiting<B: ratatui::backend::Backend>(
+    live: &mut screen::LiveArea<B>,
+    input: &str,
+    model: &str,
+) {
+    let echo = format!("> {input}");
+    let mut lines: Vec<_> = echo.split('\n').map(String::from).collect();
+    lines.push(format!("waiting for {model}…"));
+    live.push_transcript_block(lines);
+}
+
 fn format_socket_response(op: &str, resp: &serde_json::Value) -> Vec<String> {
     if resp.get("type").and_then(|v| v.as_str()) == Some("error") {
         let msg = resp
@@ -3128,6 +3156,7 @@ fn format_socket_response(op: &str, resp: &serde_json::Value) -> Vec<String> {
             }
             lines
         }
+        "oneshot" => format_oneshot_response(resp),
         "config" => match resp.get("text").and_then(|v| v.as_str()) {
             Some(text) => text.lines().map(String::from).collect(),
             None => vec!["error: invalid config response: missing text".to_string()],
@@ -3202,6 +3231,28 @@ fn format_socket_response(op: &str, resp: &serde_json::Value) -> Vec<String> {
             vec![serde_json::to_string_pretty(resp).unwrap_or_else(|_| format!("{resp:#?}"))]
         }
     }
+}
+
+fn format_oneshot_response(resp: &serde_json::Value) -> Vec<String> {
+    let (Some(model), Some(text)) = (resp["model"].as_str(), resp["text"].as_str()) else {
+        return vec!["error: invalid oneshot response: missing model or text".to_owned()];
+    };
+    let mut lines = vec![format!("{model}:")];
+    lines.extend(text.lines().map(String::from));
+    if resp["truncated"] == true {
+        lines.push("answer truncated".to_owned());
+    }
+    let tokens = |key: &str| {
+        resp[key]
+            .as_u64()
+            .map_or_else(|| "unknown".to_owned(), |count| count.to_string())
+    };
+    lines.push(format!(
+        "tokens: {} input, {} output",
+        tokens("input_tokens"),
+        tokens("output_tokens")
+    ));
+    lines
 }
 
 #[cfg(test)]

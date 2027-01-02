@@ -397,6 +397,7 @@ description lives in the CLI dispatch table.
 | `artifact <id>` | Read or write artifacts, list keys, or check existence |
 | `list-models <backend>` | Print model URIs offered by a backend |
 | `auth` | Manage provider authentication |
+| `oneshot <model> <message...>` | Send one message to a model or `profile/<name>` without starting a run or using chat context; print the answer to stdout and token counts to stderr |
 | `version` | Print CLI and daemon build versions |
 | `clean` | Ask the daemon to remove a gremlin's filesystem assets; `--keep` preserves closed state |
 

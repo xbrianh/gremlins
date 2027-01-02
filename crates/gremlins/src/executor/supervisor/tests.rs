@@ -2,6 +2,7 @@
 
 mod idle_shutdown;
 mod markdown_launch;
+mod oneshot;
 mod orphan_stop_contract_tests;
 mod project_checkpoint;
 mod resume_context;

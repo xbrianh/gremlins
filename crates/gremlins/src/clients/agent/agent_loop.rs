@@ -1502,6 +1502,12 @@ async fn complete_turn(
 
     emit_turn_stats(state.turn_num, turn.turn_stats.as_ref(), &totals);
 
+    if state.single_turn && !turn.tool_calls.is_empty() {
+        return Err(ClientError::Runtime {
+            message: "unexpected tool call in tool-free completion".into(),
+        });
+    }
+
     turn_flow::emit_turn_artifacts(state, &turn, cancel).await?;
 
     state.turn_num += 1;

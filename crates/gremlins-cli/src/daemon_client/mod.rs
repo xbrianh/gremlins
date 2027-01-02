@@ -122,6 +122,11 @@ pub(crate) enum SessionRequest {
         model: String,
         project_root: String,
     },
+    Oneshot {
+        model: String,
+        message: String,
+        project_root: String,
+    },
     CancelChat {
         turn: Option<String>,
         mode: String,
@@ -526,6 +531,13 @@ impl DaemonSession {
                         model,
                         project_root,
                     } => json!({"op":"model","model":model,"project_root":project_root}),
+                    SessionRequest::Oneshot {
+                        model,
+                        message,
+                        project_root,
+                    } => {
+                        json!({"op":"oneshot","model":model,"message":message,"project_root":project_root})
+                    }
                     SessionRequest::Stop { id } => json!({"op":"stop","id":id}),
                     _ => return Err("request requires session dispatch".into()),
                 };

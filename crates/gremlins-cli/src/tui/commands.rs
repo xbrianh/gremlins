@@ -84,6 +84,10 @@ static COMMAND_DESCRIPTIONS: &[CommandDescription] = &[
         ("clear", "clear the TUI chat model", Always)
     ),
     command!(
+        "oneshot",
+        ("<model> <message...>", "ask a model outside chat", Always)
+    ),
+    command!(
         "config",
         (
             "",
@@ -303,6 +307,20 @@ fn skill_command(rest: &str) -> CommandResult {
     usage_error("skill")
 }
 
+fn oneshot_command(arguments: &str) -> CommandResult {
+    let Some((model, message)) = arguments.split_once(char::is_whitespace) else {
+        return usage_error("oneshot");
+    };
+    let message = message.trim();
+    if message.is_empty() {
+        return usage_error("oneshot");
+    }
+    CommandResult::SocketOp {
+        op: "oneshot".to_owned(),
+        payload: serde_json::json!({"model": model, "message": message}),
+    }
+}
+
 /// Parse slash-command `input` and dispatch.
 ///
 /// Returns `None` when the input is not a slash command (plain text).
@@ -315,6 +333,9 @@ pub fn dispatch(input: &str) -> Option<CommandResult> {
     let raw_body = &input.trim_start()[1..];
     let invocation = skill_invocation(raw_body);
     if let Some(invocation) = invocation.as_ref() {
+        if invocation.name == "oneshot" {
+            return Some(oneshot_command(&invocation.arguments));
+        }
         if !builtin_names().any(|name| name == invocation.name) {
             return Some(CommandResult::RunSkill(invocation.clone()));
         }
@@ -628,6 +649,35 @@ mod tests {
             dispatch("/bg stop"),
             Some(CommandResult::Background(_))
         ));
+    }
+
+    #[test]
+    fn oneshot_dispatch_preserves_raw_message_and_requires_both_arguments() {
+        for (input, expected) in [
+            (
+                " /oneshot\txai/grok-4.7   what's  \"going on\"? \\path\nnext line  ",
+                Some("what's  \"going on\"? \\path\nnext line"),
+            ),
+            ("/oneshot", None),
+            ("/oneshot xai/grok-4.7  \n", None),
+        ] {
+            match (dispatch(input), expected) {
+                (Some(CommandResult::SocketOp { op, payload }), Some(message)) => {
+                    assert_eq!(op, "oneshot");
+                    assert_eq!(
+                        payload,
+                        serde_json::json!({"model": "xai/grok-4.7", "message": message})
+                    );
+                }
+                (Some(CommandResult::Lines(lines)), None) => {
+                    assert_eq!(
+                        lines,
+                        ["> /oneshot", "usage: /oneshot <model> <message...>"]
+                    );
+                }
+                (actual, _) => panic!("unexpected result for {input:?}: {actual:?}"),
+            }
+        }
     }
 
     #[test]

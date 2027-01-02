@@ -325,7 +325,8 @@ pub(crate) async fn run_local_compaction(
         spec,
         truncated,
         LOCAL_COMPACTION_PROMPT,
-        preamble,
+        Some(preamble),
+        true,
         corr_id,
         limits,
     )
@@ -337,10 +338,7 @@ pub(crate) async fn run_local_compaction(
         }
     };
 
-    if matches!(
-        response.finish_reason,
-        Some(rig_core::completion::FinishReason::Length)
-    ) {
+    if response.is_truncated() {
         return Err(LocalCompactionReason::Truncated);
     }
     let summary_text = response.text;
