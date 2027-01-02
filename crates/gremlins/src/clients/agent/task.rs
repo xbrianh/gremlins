@@ -912,6 +912,7 @@ mod tests {
         use crate::clients::InteractiveSession;
         use crate::events::EventKind;
 
+        let _sandbox = crate::test_support::Sandbox::new();
         static NEXT_RUN: AtomicU64 = AtomicU64::new(0);
         let run = format!(
             "test.inherited-effective-identity.{kind}.{}",

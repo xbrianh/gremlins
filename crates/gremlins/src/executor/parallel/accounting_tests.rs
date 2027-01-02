@@ -82,7 +82,12 @@ fn native(tokens: u64) -> Native {
     }
 }
 
-fn agent(name: &str, backend: impl Backend + 'static, command: bool) -> StageSpec {
+fn agent(
+    name: &str,
+    backend: impl Backend + 'static,
+    command: bool,
+    backends: &mut Vec<(String, Arc<dyn Backend>)>,
+) -> StageSpec {
     // A unique spec prevents concurrently running tests replacing each other's backend.
     let spec = format!(
         "{}/parallel-accounting-{}",
@@ -90,7 +95,7 @@ fn agent(name: &str, backend: impl Backend + 'static, command: bool) -> StageSpe
         uuid::Uuid::new_v4()
     );
     let model = ModelURI::parse(&spec).unwrap();
-    install_test_backend(&model.to_string(), Arc::new(backend));
+    backends.push((model.to_string(), Arc::new(backend)));
     AgentBuilder::new(name)
         .model(model)
         .prompt("finish")
@@ -106,8 +111,14 @@ fn group(children: impl IntoIterator<Item = StageSpec>) -> StageSpec {
         .unwrap()
 }
 
-async fn fixture(stage: StageSpec) -> (crate::test_support::Sandbox, Gremlin, ExecutorStage) {
+async fn fixture(
+    stage: StageSpec,
+    backends: Vec<(String, Arc<dyn Backend>)>,
+) -> (crate::test_support::Sandbox, Gremlin, ExecutorStage) {
     let (sandbox, mut gremlin) = GremlinBuilder::new([stage]).random_id().build().await;
+    for (spec, backend) in backends {
+        install_test_backend(&spec, backend);
+    }
     let stage = gremlin.next_stage().await.unwrap();
     gremlin
         .enter_cursor(&[], crate::executor::gremlin::cursor_frame(&stage))
@@ -190,7 +201,9 @@ async fn assert_projection(
 async fn metered_native_child_with_parent_log_writer_preserves_usage_once() {
     use crate::events::{init_bus, CorrId, EventKind, Recv, SubscriberRegistration};
 
-    let (_sandbox, mut gremlin, stage) = fixture(group([agent("a", native(10), false)])).await;
+    let mut backends = Vec::new();
+    let stage = group([agent("a", native(10), false, &mut backends)]);
+    let (_sandbox, mut gremlin, stage) = fixture(stage, backends).await;
     let accounting = PinnedAccounting::open(gremlin.id().as_str()).await;
     let id = gremlin.id().to_string();
     let (_observer, mut observed) = init_bus()
@@ -247,6 +260,7 @@ async fn metered_native_child_with_parent_log_writer_preserves_usage_once() {
 #[tokio::test]
 async fn relaunched_parent_mid_group_preserves_usage_without_replaying_charges() {
     let gate = Gate::default();
+    let mut backends = Vec::new();
     let spec = group([agent(
         "a",
         Native {
@@ -254,13 +268,14 @@ async fn relaunched_parent_mid_group_preserves_usage_without_replaying_charges()
             ..native(10)
         },
         false,
+        &mut backends,
     )]);
     let snapshot = json!({
         "name": "test",
         "default_model": "openai/parallel-accounting-default",
         "stages": [spec.to_json()]
     });
-    let (_sandbox, mut gremlin, stage) = fixture(spec).await;
+    let (_sandbox, mut gremlin, stage) = fixture(spec, backends).await;
     let (shutdown_tx, _rx) = tokio::sync::watch::channel(false);
     let registry = Arc::new(supervisor::run_registry::RunRegistry::new(shutdown_tx));
     gremlin.runtime_config.registry = Some(registry.clone());
@@ -334,15 +349,17 @@ async fn relaunched_parent_mid_group_preserves_usage_without_replaying_charges()
 
 #[tokio::test]
 async fn failing_native_child_keeps_billed_usage_and_stage_row() {
-    let (_sandbox, mut gremlin, stage) = fixture(group([agent(
+    let mut backends = Vec::new();
+    let stage = group([agent(
         "bad",
         Native {
             fail: true,
             ..native(15)
         },
         false,
-    )]))
-    .await;
+        &mut backends,
+    )]);
+    let (_sandbox, mut gremlin, stage) = fixture(stage, backends).await;
     let accounting = PinnedAccounting::open(gremlin.id().as_str()).await;
     assert!(run(&stage, &mut gremlin).await.is_err());
     assert_projection(
@@ -355,11 +372,12 @@ async fn failing_native_child_keeps_billed_usage_and_stage_row() {
 
 #[tokio::test]
 async fn same_named_groups_in_distinct_sequences_preserve_both_children() {
-    let sequence = |name, tokens| {
+    let mut backends = Vec::new();
+    let mut sequence = |name, tokens| {
         SequenceBuilder::new(name)
             .stage(
                 ParallelBuilder::new("g")
-                    .stage(agent("c", native(tokens), false))
+                    .stage(agent("c", native(tokens), false, &mut backends))
                     .build()
                     .unwrap(),
             )
@@ -371,7 +389,7 @@ async fn same_named_groups_in_distinct_sequences_preserve_both_children() {
         .stage(sequence("right", 20))
         .build()
         .unwrap();
-    let (_sandbox, mut gremlin, stage) = fixture(outer).await;
+    let (_sandbox, mut gremlin, stage) = fixture(outer, backends).await;
     let accounting = PinnedAccounting::open(gremlin.id().as_str()).await;
     tokio::time::timeout(
         std::time::Duration::from_secs(20),
@@ -402,6 +420,7 @@ async fn parent_journal_write_failure_is_returned_before_done_marker() {
     let gate = Gate::default();
     let join_dir = tempfile::tempdir().unwrap();
     let join_marker = join_dir.path().join("joined");
+    let mut backends = Vec::new();
     let child = agent(
         "a",
         Native {
@@ -409,13 +428,14 @@ async fn parent_journal_write_failure_is_returned_before_done_marker() {
             ..native(10)
         },
         false,
+        &mut backends,
     );
     let stage = ParallelBuilder::new("group")
         .stage(child)
         .join(vec![format!("touch '{}'", join_marker.display())])
         .build()
         .unwrap();
-    let (_sandbox, mut gremlin, stage) = fixture(stage).await;
+    let (_sandbox, mut gremlin, stage) = fixture(stage, backends).await;
     gremlin.ensure_accounting().unwrap();
     let accounting = PinnedAccounting::open(gremlin.id().as_str()).await;
     let sabotage = async {

@@ -48,7 +48,10 @@ can have running gremlins simultaneously without interference.
 - `git` — [Git](https://git-scm.com/downloads) (pre-installed on most systems)
 
 Hosted providers require credentials. For example, `openai`, `xai`, and `openrouter`
-read `OPENAI_API_KEY`, `XAI_API_KEY`, and `OPENROUTER_API_KEY`, respectively.
+read `OPENAI_API_KEY`, `XAI_API_KEY`, and `OPENROUTER_API_KEY`, respectively,
+with `providers.yaml` as a fallback. Changes to `providers.yaml` take effect on
+the next model run without restarting the daemon, while changes to environment
+variables, which are read by the daemon process, require a restart.
 
 **ChatGPT subscription:** Set `model: chatgpt/gpt-5.4` and supply a ChatGPT access
 token via `CHATGPT_ACCESS_TOKEN` or the `chatgpt.token` field in `providers.yaml`.

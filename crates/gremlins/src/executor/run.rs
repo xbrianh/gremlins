@@ -1370,6 +1370,9 @@ mod tests {
 
     async fn assert_guard_skips_failing_agent(guard: &str) {
         let spec = format!("openai/guard-skips-{}", crate::core::entropy::token_hex(8));
+        let child = agent("writer-inner", &spec, "hi").build().unwrap();
+        let stages = [guarded_sequence("writer", 1, guard, child).build().unwrap()];
+        let (_sandbox, mut gremlin) = stage_fixture(stages).await;
         crate::clients::client::install_test_backend(
             &model(&spec).to_string(),
             std::sync::Arc::new(crate::test_support::ClosureBackend::new(
@@ -1381,9 +1384,6 @@ mod tests {
                 },
             )),
         );
-        let child = agent("writer-inner", &spec, "hi").build().unwrap();
-        let stages = [guarded_sequence("writer", 1, guard, child).build().unwrap()];
-        let (_sandbox, mut gremlin) = stage_fixture(stages).await;
         gremlin.seed_run_failing_agent_guard_artifact().await;
         // The backend fails if either spelling misses the registered artifact.
         assert!(dispatch_first(&mut gremlin).await.is_ok(), "guard {guard}");
@@ -1397,6 +1397,13 @@ mod tests {
     #[tokio::test]
     async fn agent_commits_a_produced_bound_artifact() {
         let spec = "openai/agent-commits-produced-bound-artifact";
+        let stages = vec![AgentBuilder::new("writer")
+            .model(model(spec))
+            .output("out?", output("artifact://{name}.md"))
+            .prompt("write {out}")
+            .build()
+            .unwrap()];
+        let (_sandbox, mut gremlin) = stage_fixture(stages).await;
         crate::clients::client::install_test_backend(
             &model(spec).to_string(),
             std::sync::Arc::new(crate::test_support::ClosureBackend::new(
@@ -1411,13 +1418,6 @@ mod tests {
                 },
             )),
         );
-        let stages = vec![AgentBuilder::new("writer")
-            .model(model(spec))
-            .output("out?", output("artifact://{name}.md"))
-            .prompt("write {out}")
-            .build()
-            .unwrap()];
-        let (_sandbox, mut gremlin) = stage_fixture(stages).await;
         dispatch_first(&mut gremlin).await.unwrap();
         gremlin
             .assert_artifact_registered("artifact://writer.md", true)
@@ -1426,7 +1426,7 @@ mod tests {
 
     #[tokio::test]
     async fn agent_missing_artifact_bails() {
-        let (_sandbox, mut gremlin) = stage_fixture([missing_output_agent("write {out}")]).await;
+        let (_sandbox, mut gremlin) = missing_output_fixture("write {out}").await;
         match dispatch_first(&mut gremlin).await {
             Err(RunError::Bail { .. }) => {}
             other => panic!("expected Bail, got {other:?}"),
@@ -1906,11 +1906,16 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
         stage_fixture([broken_exec("broken")]).await
     }
 
-    fn missing_output_agent(prompt: &str) -> StageSpec {
+    async fn missing_output_fixture(prompt: &str) -> Fixture {
         let spec = format!(
             "openai/missing-output-{}",
             crate::core::entropy::token_hex(8)
         );
+        let stage = agent("writer", &spec, prompt)
+            .output("out", output("artifact://out.md"))
+            .build()
+            .unwrap();
+        let fixture = stage_fixture([stage]).await;
         crate::clients::client::install_test_backend(
             &model(&spec).to_string(),
             std::sync::Arc::new(crate::test_support::ClosureBackend::new(
@@ -1918,15 +1923,12 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
                 |_| Ok(serde_json::from_value(serde_json::json!({"exit_code": 0})).unwrap()),
             )),
         );
-        agent("writer", &spec, prompt)
-            .output("out", output("artifact://out.md"))
-            .build()
-            .unwrap()
+        fixture
     }
 
     #[tokio::test]
     async fn run_records_a_bail_and_returns_one() {
-        let (_sandbox, gremlin) = stage_fixture([missing_output_agent("hi {out}")]).await;
+        let (_sandbox, gremlin) = missing_output_fixture("hi {out}").await;
         let id = gremlin.id().clone();
         let pin = Attempt::select(id.as_str()).await;
         assert_eq!(gremlin.run(None).await.into_outcome().unwrap(), 1);
@@ -1942,7 +1944,7 @@ printf '%s\n' "{previous}" >> {fixture_root}/feedback.trace
     async fn run_bail_logs_artifact_key_in_child_log_and_parent_relay() {
         // A missing non-optional artifact causes a Bail. The artifact key
         // must appear in the child's own log and in the parent relay channel.
-        let (_sandbox, gremlin) = stage_fixture([missing_output_agent("hi {out}")]).await;
+        let (_sandbox, gremlin) = missing_output_fixture("hi {out}").await;
 
         let id = gremlin.id().clone();
         let pin = Attempt::select(id.as_str()).await;

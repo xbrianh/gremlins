@@ -428,7 +428,6 @@ async fn nested_stage_input_requires_exact_path() {
         "model://anthropic/nested-input-{}",
         crate::core::entropy::token_hex(8)
     );
-    install_test_backend(&model, Arc::new(InputBackend));
     let agent = AgentBuilder::new("plan")
         .model(ModelURI::parse(&model).unwrap())
         .prompt("wait for input")
@@ -439,6 +438,7 @@ async fn nested_stage_input_requires_exact_path() {
         .build()
         .unwrap();
     let (_sandbox, gremlin) = GremlinBuilder::new([nested]).random_id().build().await;
+    install_test_backend(&model, Arc::new(InputBackend));
     let mut bus = Subscription::for_run(&gremlin);
     let dir = tempfile::tempdir().unwrap();
     let (shutdown, _) = watch::channel(false);

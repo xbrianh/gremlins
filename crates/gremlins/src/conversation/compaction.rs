@@ -399,6 +399,8 @@ mod tests {
     #[tokio::test]
     async fn real_local_compaction_usage_retains_caller_corr_id() {
         use crate::events::{CorrId, EventKind};
+
+        let _sandbox = crate::test_support::Sandbox::new();
         let corr_id = CorrId::new()
             .with_run(uuid::Uuid::new_v4().to_string())
             .with_stage("implement")
@@ -451,6 +453,8 @@ mod tests {
     #[tokio::test]
     async fn local_compaction_rejects_length_finish_even_with_sentence_punctuation() {
         use rig_core::completion::FinishReason;
+
+        let _sandbox = crate::test_support::Sandbox::new();
         let corr_id = CorrId::new().with_run(uuid::Uuid::new_v4().to_string());
         let spec = format!("model://anthropic/{}", corr_id.run().unwrap());
         let mut final_event = MockStreamEvent::final_response_with_default_usage();

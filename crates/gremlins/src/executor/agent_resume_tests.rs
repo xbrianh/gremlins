@@ -82,10 +82,6 @@ async fn interrupted_pipeline_resume(save: bool, scoped: bool, stale: bool) {
         save,
         requests: Mutex::new(Vec::new()),
     });
-    install_test_backend(
-        &ModelURI::parse(&spec).unwrap().to_string(),
-        backend.clone(),
-    );
     let stage = AgentBuilder::new("check")
         .prompt("Review the same cobalt lighthouse input")
         .build()
@@ -94,6 +90,10 @@ async fn interrupted_pipeline_resume(save: bool, scoped: bool, stale: bool) {
         .model(&spec)
         .build()
         .await;
+    install_test_backend(
+        &ModelURI::parse(&spec).unwrap().to_string(),
+        backend.clone(),
+    );
     let node = StaticDefinition::stub().convert_stage(stage.clone());
     gremlin
         .arrange_agent_attempt_cursor("review-old", "1~outer~2~inner~3", stage_path)
