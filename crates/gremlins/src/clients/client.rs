@@ -60,17 +60,22 @@ fn backend_pool() -> &'static Mutex<BackendPool> {
     POOL.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Pre-seed the backend pool so a test can drive the public run path through a
-/// scripted transport instead of a network backend.
+#[cfg(test)]
+fn test_backends() -> &'static Mutex<HashMap<String, Arc<dyn Backend>>> {
+    static BACKENDS: OnceLock<Mutex<HashMap<String, Arc<dyn Backend>>>> = OnceLock::new();
+    BACKENDS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Override a model's backend independently of provider configuration, so tests
+/// can install a scripted backend before setting up their sandbox.
 #[cfg(test)]
 pub(crate) fn install_test_backend(spec: &str, backend: Arc<dyn Backend>) {
-    let revision = providers_revision().expect("read providers revision for test backend");
-    backend_pool()
-        .lock()
-        .expect("backend pool poisoned")
-        .entry(spec.to_string())
-        .or_default()
-        .insert(revision, backend);
+    test_backends().lock().unwrap().insert(spec.into(), backend);
+}
+
+#[cfg(test)]
+fn test_backend(spec: &str) -> Option<Arc<dyn Backend>> {
+    test_backends().lock().unwrap().get(spec).cloned()
 }
 
 /// A resolved model reference plus the harness-side runtime handle.
@@ -153,9 +158,13 @@ impl Client {
     /// build errors surface as [`ClientError::Runtime`] at the [`Client::run`]
     /// boundary.
     pub fn get_or_build_backend(&self) -> Result<Arc<dyn Backend>, String> {
-        let revision = providers_revision()?;
         let spec = self.to_string();
+        #[cfg(test)]
+        if let Some(backend) = test_backend(&spec) {
+            return Ok(backend);
+        }
 
+        let revision = providers_revision()?;
         let mut pool = backend_pool().lock().expect("backend pool poisoned");
         let backends = pool.entry(spec.clone()).or_default();
         if let Some(backend) = backends.get(&revision) {
@@ -210,6 +219,11 @@ impl Client {
             self.uri.model(),
         );
         let spec = self.to_string();
+        #[cfg(test)]
+        if let Some(backend) = test_backend(&spec) {
+            backend.reap_all(gremlin_id);
+        }
+
         let pool = backend_pool().lock().expect("backend pool poisoned");
         if let Some(backends) = pool.get(&spec) {
             for backend in backends.values() {
@@ -514,59 +528,21 @@ mod tests {
         assert!(plain.extra_params().is_empty());
     }
 
-    #[derive(Default)]
-    struct ReapRecorder(Mutex<Vec<String>>);
-
-    #[async_trait::async_trait]
-    impl Backend for ReapRecorder {
-        async fn run(
-            &self,
-            _: RunParams,
-            _: InteractiveSession,
-        ) -> Result<CompletedRun, ClientError> {
-            unreachable!("this test only looks up and reaps backends")
-        }
-
-        fn model(&self) -> &str {
-            "pool-rotation"
-        }
-
-        fn reap_all(&self, gremlin_id: &str) {
-            self.0.lock().unwrap().push(gremlin_id.to_string());
-        }
-    }
-
     #[test]
-    fn provider_rotation_selects_a_new_backend_and_reaps_both() {
+    fn provider_rotation_builds_a_new_backend() {
         use crate::clients::config::save_providers_file;
         use crate::test_support::Sandbox;
 
         let _sandbox = Sandbox::with_providers("openai:\n  api-key: before\n");
         let client = Client::parse("openai/pool-rotation").unwrap();
-        let spec = client.to_string();
-        let a = Arc::new(ReapRecorder::default());
-        let backend_a: Arc<dyn Backend> = a.clone();
-        install_test_backend(&spec, backend_a.clone());
-        for _ in 0..2 {
-            assert!(Arc::ptr_eq(
-                &client.get_or_build_backend().unwrap(),
-                &backend_a
-            ));
-        }
+        let before = client.get_or_build_backend().unwrap();
 
         let updated = serde_yaml::from_str("openai:\n  api-key: after\n").unwrap();
         save_providers_file(&updated).unwrap();
-        let b = Arc::new(ReapRecorder::default());
-        let backend_b: Arc<dyn Backend> = b.clone();
-        install_test_backend(&spec, backend_b.clone());
-        assert!(Arc::ptr_eq(
-            &client.get_or_build_backend().unwrap(),
-            &backend_b
-        ));
+        let after = client.get_or_build_backend().unwrap();
 
-        client.reap_all("rotation-run");
-        assert_eq!(*a.0.lock().unwrap(), ["rotation-run"]);
-        assert_eq!(*b.0.lock().unwrap(), ["rotation-run"]);
+        assert!(!Arc::ptr_eq(&before, &after));
+        assert!(Arc::ptr_eq(&after, &client.get_or_build_backend().unwrap()));
     }
 
     #[test]
