@@ -1716,10 +1716,13 @@ pub fn read_project_identifier(project_root: &Path) -> Result<String, ConfigErro
     read().map_err(|error| error.at_path(&path))
 }
 
-/// Resolve the project's identifier, recording its default only when absent.
+/// Resolve the identifier in the owning settings directory, recording its default only when absent.
 /// Call this at launch; ordinary settings reads never modify the project.
-pub(crate) fn resolve_project_identifier(project_root: &Path) -> Result<String, ConfigError> {
-    let path = project_overlay_dir(project_root).join("settings.yaml");
+pub(crate) fn resolve_project_identifier(
+    project_root: &Path,
+    settings_dir: &Path,
+) -> Result<String, ConfigError> {
+    let path = settings_dir.join("settings.yaml");
     resolve_project_identifier_at(project_root, &path).map_err(|error| error.at_path(&path))
 }
 
@@ -1739,10 +1742,10 @@ fn resolve_project_identifier_at(project_root: &Path, path: &Path) -> Result<Str
         Err(error) => return Err(error.into()),
     };
     let settings: ProjectConfigFile = serde_yaml::from_str(&content)?;
-    let project = read_project_identifier(project_root)?;
-    if settings.project.is_some() {
+    if let Some(project) = settings.project {
         return Ok(project);
     }
+    let project = default_project_identifier(project_root);
     let updated = insert_project_identifier(&content, &project)?;
     let target = match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() => std::fs::canonicalize(path)?,
@@ -1927,7 +1930,7 @@ mod tests {
             } else {
                 assert!(read_only.is_err());
             }
-            let result = resolve_project_identifier(&root);
+            let result = resolve_project_identifier(&root, path.parent().unwrap());
             let Some(expected) = expected else {
                 assert!(result
                     .unwrap_err()
@@ -1952,7 +1955,10 @@ mod tests {
             let settings: ProjectConfigFile = serde_yaml::from_str(&content).unwrap();
             assert_eq!(settings.project.as_deref(), Some(expected));
             assert!(Config::load_for_overlay(path.parent().unwrap()).is_ok());
-            assert_eq!(resolve_project_identifier(&root).unwrap(), expected);
+            assert_eq!(
+                resolve_project_identifier(&root, path.parent().unwrap()).unwrap(),
+                expected
+            );
             assert_eq!(fs::read_to_string(&path).unwrap(), content);
         }
     }

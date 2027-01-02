@@ -477,8 +477,11 @@ async fn spawn_fresh_chat_gremlin(
         .await
         .ok_or_else(|| error_response("session closed"))?;
     let lock = Arc::new(lock);
-    let project = config::resolve_project_identifier(project_root)
-        .map_err(|error| error_response(&error.to_string()))?;
+    let project = config::resolve_project_identifier(
+        project_root,
+        &config::project_overlay_dir(project_root),
+    )
+    .map_err(|error| error_response(&error.to_string()))?;
     let gremlin = gremlins_state::contracts::storage_work_scope(
         lock.clone(),
         Gremlin::init_chat(

@@ -12,12 +12,10 @@ const DIRECTORY: OFlags = OFlags::RDONLY
 type OpenComponent = fn(&OwnedFd, &OsStr) -> io::Result<OwnedFd>;
 
 pub(super) fn ensure(storage: &WorkDir) -> io::Result<()> {
-    if let WorkDir::Persistent(_) = storage {
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(work_root(storage)?)?;
-    }
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(work_root(storage)?)?;
     open_root(storage, ensure_component)?;
     Ok(())
 }
@@ -28,7 +26,7 @@ pub(super) fn clear(storage: &WorkDir) -> io::Result<()> {
 
 pub(super) fn remove(storage: &WorkDir) -> io::Result<()> {
     let (_, name) = split_path(storage.path())?;
-    let parent = open_persistent_parent(storage, open_component)?;
+    let parent = open_parent(storage, open_component)?;
     let root = open_component(&parent, name)?;
     clear_directory(&root)?;
     Ok(fs::unlinkat(&parent, name, AtFlags::REMOVEDIR)?)
@@ -51,7 +49,7 @@ fn work_root(storage: &WorkDir) -> io::Result<&Path> {
         .ok_or_else(|| io::Error::other("scratchpad has no work root"))
 }
 
-fn open_persistent_parent(storage: &WorkDir, component: OpenComponent) -> io::Result<OwnedFd> {
+fn open_parent(storage: &WorkDir, component: OpenComponent) -> io::Result<OwnedFd> {
     let (parent, _) = split_path(storage.path())?;
     let (_, name) = split_path(parent)?;
     let root = fs::open(
@@ -63,11 +61,8 @@ fn open_persistent_parent(storage: &WorkDir, component: OpenComponent) -> io::Re
 }
 
 fn open_root(storage: &WorkDir, component: OpenComponent) -> io::Result<OwnedFd> {
-    let (parent, name) = split_path(storage.path())?;
-    let parent = match storage {
-        WorkDir::Persistent(_) => open_persistent_parent(storage, component)?,
-        WorkDir::Temp(_) => fs::open(parent, DIRECTORY - OFlags::NOFOLLOW, Mode::empty())?,
-    };
+    let (_, name) = split_path(storage.path())?;
+    let parent = open_parent(storage, component)?;
     component(&parent, name)
 }
 

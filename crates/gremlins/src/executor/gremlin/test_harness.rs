@@ -1,5 +1,5 @@
 //! Shared seeded executor fixtures.
-use super::{validate_gremlin_id, Gremlin, RuntimeConfig, WorkDir};
+use super::{validate_gremlin_id, Gremlin, RuntimeConfig, WorkDir, WorkRoot};
 use crate::executor::supervisor::run_registry::RunRegistry;
 use crate::{
     definition::{GremlinDefinition, StageSpec, StaticDefinition},
@@ -81,7 +81,7 @@ impl GremlinBuilder {
         let workdir = self.worktree.then(|| {
             let path = sandbox.path().join("worktree");
             std::fs::create_dir_all(&path).unwrap();
-            WorkDir::Persistent(path)
+            WorkDir(path)
         });
         let (shutdown, _) = tokio::sync::watch::channel(false);
         let mut config = RuntimeConfig::snapshot(Arc::new(crate::config::Config::default()));
@@ -230,8 +230,13 @@ impl GremlinBuilder {
         runtime_config: RuntimeConfig,
     ) -> Gremlin {
         let definition = self.take_definition();
+        let work_root = WorkRoot::Persistent(crate::config::work_root());
         Gremlin {
-            scratchpad: super::scratchpad(&validate_gremlin_id(&self.id).unwrap(), false).unwrap(),
+            scratchpad: super::scratchpad(
+                &validate_gremlin_id(&self.id).unwrap(),
+                work_root.path(),
+            ),
+            work_root,
             id: validate_gremlin_id(&self.id).unwrap(),
             definition: Box::new(definition),
             definition_path: None,

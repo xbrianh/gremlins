@@ -266,11 +266,9 @@ async fn recorded_parent_id(store: &dyn StateStore) -> Result<String, StateError
 /// struct existed.
 #[derive(Debug, Clone, Default)]
 pub struct GremlinConfig {
-    /// When `true`, state and workspace are both backed by
-    /// [`tempfile::TempDir`]s. Direct execution transfers their ownership to its
-    /// [`DirectRunResult`]; they vanish when that result is dropped or consumed.
-    /// An unexecuted worker releases them on drop. The runtime operates
-    /// identically regardless of backing.
+    /// When `true`, state lives in memory and the run family shares a temporary
+    /// work root. The root is removed after its last worker or result drops.
+    /// The runtime operates identically regardless of backing.
     pub ephemeral: bool,
     /// Additional filesystem roots to expose to the agent's tools
     /// sandbox beyond the worktree and artifact directory.
@@ -278,30 +276,31 @@ pub struct GremlinConfig {
     pub extra_sandbox_roots: Vec<PathBuf>,
 }
 
-/// Private enum for workspace storage: persistent path or temp dir.
-enum WorkDir {
+#[derive(Clone)]
+enum WorkRoot {
     Persistent(PathBuf),
-    Temp(tempfile::TempDir),
+    Temporary(Arc<tempfile::TempDir>),
 }
 
-impl WorkDir {
+impl WorkRoot {
     fn path(&self) -> &Path {
         match self {
-            WorkDir::Persistent(p) => p.as_path(),
-            WorkDir::Temp(t) => t.path(),
+            Self::Persistent(path) => path,
+            Self::Temporary(directory) => directory.path(),
         }
     }
 }
 
-/// Allocate run-local temporary storage without persisting its location.
-fn scratchpad(id: &GremlinId, ephemeral: bool) -> std::io::Result<WorkDir> {
-    if ephemeral {
-        tempfile::TempDir::new().map(WorkDir::Temp)
-    } else {
-        Ok(WorkDir::Persistent(
-            config::work_root().join("scratchpads").join(id.as_str()),
-        ))
+struct WorkDir(PathBuf);
+
+impl WorkDir {
+    fn path(&self) -> &Path {
+        &self.0
     }
+}
+
+fn scratchpad(id: &GremlinId, work_root: &Path) -> WorkDir {
+    WorkDir(work_root.join("scratchpads").join(id.as_str()))
 }
 
 /// A validated gremlin id.
@@ -426,6 +425,7 @@ pub struct Gremlin {
     state: Arc<dyn StateStore + Send + Sync>,
     invocation_cleanup: InvocationCleanup,
     location: (gremlins_state::Namespace, String),
+    work_root: WorkRoot,
     pub(in crate::executor) env: HashMap<String, String>,
     pub(in crate::executor) scripts: Option<Arc<tempfile::TempDir>>,
     pub(in crate::executor) loop_iter: String,
@@ -475,6 +475,7 @@ pub struct Gremlin {
 pub struct DirectRunResult {
     store: Arc<dyn StateStore + Send + Sync>,
     // Ownership keeps temporary resources alive; they are deliberately not exposed.
+    _work_root: WorkRoot,
     _workdir: Option<WorkDir>,
     _scratchpad: WorkDir,
     _scripts: Option<Arc<tempfile::TempDir>>,
@@ -1095,6 +1096,7 @@ impl Gremlin {
     fn into_direct_result(self, outcome: Result<RunCompletion, RunError>) -> DirectRunResult {
         DirectRunResult {
             store: self.state.clone(),
+            _work_root: self.work_root,
             _workdir: self.workdir,
             _scratchpad: self.scratchpad,
             _scripts: self.scripts,
@@ -1475,19 +1477,34 @@ impl Gremlin {
     pub(in crate::executor) async fn open(id: &str) -> Result<Gremlin, RunError> {
         let (_, store, location, raw) = view::open_run_state(id).await?;
         let stage_inputs = raw.get("stage_inputs").cloned();
-        Self::assemble_reopened(id, store, location, raw, stage_inputs)
+        Self::assemble_reopened(
+            id,
+            store,
+            location,
+            WorkRoot::Persistent(config::work_root()),
+            raw,
+            stage_inputs,
+        )
     }
 
     /// Reopen a recorded child in this run's namespace under the child's ID lock.
     pub(in crate::executor) async fn open_child(&self, id: &str) -> Result<Gremlin, RunError> {
-        Self::open_in(&self.location.0, id).await
+        self.open_in(id).await
     }
 
-    async fn open_in(namespace: &gremlins_state::Namespace, id: &str) -> Result<Self, RunError> {
+    async fn open_in(&self, id: &str) -> Result<Self, RunError> {
+        let namespace = &self.location.0;
         let (store, key) = discovery::required_in(namespace, id).await?;
         let raw = strict_checkpoint(store.as_ref()).await?;
         let stage_inputs = raw.get("stage_inputs").cloned();
-        Self::assemble_reopened(id, store, (namespace.clone(), key), raw, stage_inputs)
+        Self::assemble_reopened(
+            id,
+            store,
+            (namespace.clone(), key),
+            self.work_root.clone(),
+            raw,
+            stage_inputs,
+        )
     }
 
     async fn related_store(&self, id: &str) -> Result<Box<dyn StateStore + Send + Sync>, RunError> {
@@ -1512,7 +1529,14 @@ impl Gremlin {
         let requested = validate_gremlin_id(id).map_err(RunError::Message)?;
         let (store, location, raw) = discovery::confirmed_store(&requested).await?;
         let stage_inputs = raw.get("stage_inputs").cloned();
-        let mut gremlin = Self::assemble_reopened(id, store, location, raw.clone(), stage_inputs)?;
+        let mut gremlin = Self::assemble_reopened(
+            id,
+            store,
+            location,
+            WorkRoot::Persistent(config::work_root()),
+            raw.clone(),
+            stage_inputs,
+        )?;
         let attachment = snapshot::read(gremlin.state.as_ref())
             .await
             .map_err(RunError::from)
@@ -1538,6 +1562,7 @@ impl Gremlin {
         id: &str,
         store: Box<dyn StateStore + Send + Sync>,
         location: (gremlins_state::Namespace, String),
+        work_root: WorkRoot,
         raw: Map<String, Value>,
         stage_inputs: Option<Value>,
     ) -> Result<Gremlin, RunError> {
@@ -1548,7 +1573,7 @@ impl Gremlin {
         let workdir = str_field(&raw, "workdir");
 
         let workdir: Option<WorkDir> =
-            (!workdir.is_empty()).then(|| WorkDir::Persistent(PathBuf::from(&workdir)));
+            (!workdir.is_empty()).then(|| WorkDir(PathBuf::from(&workdir)));
 
         // Runtime loading uses the run's snapshot, never a definition discovered
         // by name. An explicit snapshot refresh still reads the recorded source path.
@@ -1581,9 +1606,7 @@ impl Gremlin {
             ..RuntimeConfig::default()
         };
 
-        let scratchpad = scratchpad(&gremlin_id, false).map_err(|error| {
-            RunError::Message(format!("failed to allocate scratchpad: {error}"))
-        })?;
+        let scratchpad = scratchpad(&gremlin_id, work_root.path());
         Ok(Gremlin {
             scratchpad,
             id: gremlin_id,
@@ -1594,6 +1617,7 @@ impl Gremlin {
             state: selected_store,
             invocation_cleanup: Default::default(),
             location,
+            work_root,
             env: HashMap::new(),
             scripts: None,
             loop_iter: "1".to_string(),
@@ -2817,7 +2841,7 @@ mod tests {
             }
             let gremlin = GremlinBuilder::new([]).stub().id(id).cleanup(
                 discovery::required_location(id).await.unwrap(),
-                workspace.map(|_| WorkDir::Persistent(workdir.clone())),
+                workspace.map(|_| WorkDir(workdir.clone())),
             );
             Self {
                 _sandbox: sandbox,

@@ -253,6 +253,7 @@ impl Gremlin {
             project_root,
             state: predecessor,
             location: _,
+            work_root,
             env,
             scripts,
             loop_iter,
@@ -283,6 +284,7 @@ impl Gremlin {
             project_root,
             state: Arc::from(backing),
             location: next_location,
+            work_root,
             env,
             scripts,
             loop_iter,
@@ -546,10 +548,6 @@ async fn load_definition_snapshot(gremlin: &Gremlin) -> Result<StaticDefinition,
         .await
         .map_err(|error| format!("gremlin {}: {error}", gremlin.id()))
 }
-
-#[cfg(test)]
-#[path = "ephemeral_tests.rs"]
-mod ephemeral_tests;
 
 #[cfg(test)]
 mod snapshot_tests {

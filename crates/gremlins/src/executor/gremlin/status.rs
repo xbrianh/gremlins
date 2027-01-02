@@ -333,6 +333,7 @@ async fn listed_attempts(project: Option<&str>) -> Result<Vec<ListedAttempt>, St
                 let result = async {
                     let store = namespace.open(&key).await?;
                     let summary = store.read_checkpoint_summary().await?;
+                    let status = decode_listing(&id, &summary).await?;
                     if summary.get("closed").and_then(Value::as_bool) == Some(true)
                         || project.is_some_and(|project| {
                             summary.get("project").and_then(Value::as_str) != Some(project)
@@ -340,7 +341,6 @@ async fn listed_attempts(project: Option<&str>) -> Result<Vec<ListedAttempt>, St
                     {
                         return Ok(None);
                     }
-                    let status = decode_listing(&id, &summary).await?;
                     Ok::<_, StateError>(Some((status, store)))
                 }
                 .await;

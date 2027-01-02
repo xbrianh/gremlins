@@ -114,10 +114,7 @@ impl Gremlin {
     ) -> gremlins_state::PreparationCopyBarrier {
         let child = format!("{}.drain", self.id());
         let key = super::discovery::first_key(&child);
-        let barrier = gremlins_state::PreparationCopyBarrier::arm_staging(
-            &gremlins_state::RawAttempt::new(crate::config::state_root(), &key),
-            None,
-        );
+        let barrier = arm_staging(&key, None);
         let mut write = Box::pin(super::prepare_binding_namespace(self.state.as_ref(), &key));
         tokio::select! {
             biased;
@@ -128,9 +125,25 @@ impl Gremlin {
         barrier
     }
 
+    pub(super) fn fail_next_staging(&self) -> impl Drop {
+        let barrier = arm_staging(
+            &self.location.1,
+            Some(Uri::parse("artifact://missing").unwrap()),
+        );
+        barrier.release();
+        barrier
+    }
+
     pub(in crate::executor) async fn initialize_run_definition(&self) {
         super::snapshot::save(self.state.as_ref(), &self.serialize_definition().unwrap())
             .await
             .unwrap();
     }
+}
+
+fn arm_staging(key: &str, missing: Option<Uri>) -> gremlins_state::PreparationCopyBarrier {
+    gremlins_state::PreparationCopyBarrier::arm_staging(
+        &gremlins_state::RawAttempt::new(crate::config::state_root(), key),
+        missing,
+    )
 }

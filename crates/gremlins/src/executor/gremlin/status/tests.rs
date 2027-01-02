@@ -417,11 +417,20 @@ async fn listings_filter_project_and_closed_from_latest_summaries_without_readin
         ));
     }
 
+    namespace
+        .create(
+            "gr-invalid-0001",
+            json!({"id": "gr-invalid"}).as_object().unwrap(),
+            &Map::new(),
+        )
+        .await
+        .unwrap();
+
     for (project, expected) in [
-        (Some("a"), vec!["gr-alpha"]),
-        (Some("b"), vec!["gr-beta"]),
-        (Some("nonmatching"), vec![]),
-        (None, vec!["gr-alpha", "gr-beta"]),
+        (Some("a"), vec!["gr-alpha", "gr-invalid"]),
+        (Some("b"), vec!["gr-beta", "gr-invalid"]),
+        (Some("nonmatching"), vec!["gr-invalid"]),
+        (None, vec!["gr-alpha", "gr-beta", "gr-invalid"]),
     ] {
         let runs = list_runs(project).await.unwrap();
         assert_eq!(
@@ -429,8 +438,13 @@ async fn listings_filter_project_and_closed_from_latest_summaries_without_readin
             expected
         );
         for run in runs {
-            let RunListing::Readable(status) = run else {
-                panic!("expected readable summary");
+            let status = match run {
+                RunListing::Readable(status) => status,
+                RunListing::Unreadable { id, error } => {
+                    assert_eq!(id, "gr-invalid");
+                    assert!(!error.is_empty());
+                    continue;
+                }
             };
             assert_eq!(status.launch_cmd, "gremlins launch test");
             assert_eq!(status.started_at, "2026-01-01");

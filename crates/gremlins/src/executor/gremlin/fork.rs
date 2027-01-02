@@ -6,7 +6,6 @@ use serde_json::{Map, Value};
 
 use super::str_field;
 use super::{inherit, validate_gremlin_id, Gremlin, GremlinId, RewindSeed, WorkDir};
-use crate::config;
 use crate::definition::GremlinDefinition;
 use crate::executor::RunError;
 use gremlins_state::contracts::{CheckpointWrite, StateError, StateStore};
@@ -101,13 +100,7 @@ impl Gremlin {
         let child_gremlin_id = Self::validate_fork_id(child_id, parent_id)?;
 
         let destination_key = super::discovery::first_key(child_id);
-        let scratchpad = super::scratchpad(
-            &child_gremlin_id,
-            matches!(&self.scratchpad, WorkDir::Temp(_)),
-        )
-        .map_err(|error| {
-            RunError::Message(format!("failed to allocate child scratchpad: {error}"))
-        })?;
+        let scratchpad = super::scratchpad(&child_gremlin_id, self.work_root.path());
         let child_workdir = self.create_child_workspace(&child_gremlin_id)?;
         let child_state = match self
             .write_fork_state(
@@ -148,6 +141,7 @@ impl Gremlin {
             project_root: self.project_root.clone(),
             state: child_state,
             location: (self.location.0.clone(), destination_key),
+            work_root: self.work_root.clone(),
             env: self.env.clone(),
             scripts: self.scripts.clone(),
             loop_iter: self.loop_iter.clone(),
@@ -190,29 +184,18 @@ impl Gremlin {
         // Give each fork a fresh workdir so fork commands never see
         // stale state from a prior run (e.g. leftover git worktree
         // metadata after a bail and cleanup).
-        let child_workdir = match &self.workdir {
-            Some(WorkDir::Temp(_)) => {
-                let temp = tempfile::TempDir::new().map_err(|e| {
-                    RunError::Message(format!("failed to create temp child workdir: {e}"))
-                })?;
-                WorkDir::Temp(temp)
-            }
-            _ => {
-                let path = config::work_root().join(format!(
-                    "{}-{}",
-                    child_gremlin_id.as_str(),
-                    crate::core::entropy::token_hex(4)
-                ));
-                std::fs::create_dir_all(&path).map_err(|e| {
-                    RunError::Message(format!(
-                        "failed to create child workdir {}: {e}",
-                        path.display()
-                    ))
-                })?;
-                WorkDir::Persistent(path)
-            }
-        };
-        Ok(child_workdir)
+        let path = self.work_root.path().join(format!(
+            "{}-{}",
+            child_gremlin_id.as_str(),
+            crate::core::entropy::token_hex(4)
+        ));
+        std::fs::create_dir_all(&path).map_err(|error| {
+            RunError::Message(format!(
+                "failed to create child workdir {}: {error}",
+                path.display()
+            ))
+        })?;
+        Ok(WorkDir(path))
     }
 
     fn validate_fork_id(child_id: &str, parent_id: &str) -> Result<GremlinId, RunError> {
@@ -254,7 +237,7 @@ impl Gremlin {
                 RunError::Message(format!("failed to read parent state for fork: {error}"))
             })?;
         let inherited = super::artifact_reads::listed_keys(&parent).map_err(RunError::from)?;
-        let definition = Self::prepare_fork_snapshot(child_provider, child_workdir, &inherited)?;
+        let definition = Self::prepare_fork_snapshot(child_provider, &inherited)?;
 
         let mut child = Map::new();
         for (name, default) in [
@@ -323,6 +306,7 @@ impl Gremlin {
         let failed = |e: &dyn std::fmt::Display| {
             RunError::Message(format!("failed to write child state: {e}"))
         };
+        self.clear_child_completion(destination_key).await?;
         let forked_store = crate::executor::gremlin::prepare_binding_namespace(
             self.state.as_ref(),
             destination_key,
@@ -389,16 +373,36 @@ impl Gremlin {
         Ok(Arc::from(forked_store))
     }
 
+    async fn clear_child_completion(&self, destination_key: &str) -> Result<(), RunError> {
+        let store = match self.location.0.open(destination_key).await {
+            Ok(store) => store,
+            Err(StateError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(());
+            }
+            Err(error) => return Err(error.into()),
+        };
+        match store.read_checkpoint().await {
+            Ok(_) => {}
+            Err(StateError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(());
+            }
+            Err(error) => return Err(error.into()),
+        }
+        edit_checkpoint(store.as_ref(), |checkpoint| {
+            checkpoint.remove("finished");
+            Ok::<_, RunError>(Change::Write(()))
+        })
+        .await
+    }
+
     fn prepare_fork_snapshot(
         child_provider: &dyn GremlinDefinition,
-        child_workdir: &WorkDir,
         inherited: &std::collections::BTreeSet<String>,
     ) -> Result<Option<Vec<u8>>, RunError> {
-        if matches!(child_workdir, WorkDir::Temp(_))
-            && child_provider
-                .stages()
-                .iter()
-                .any(|stage| stage.native_check_stage().is_some())
+        if child_provider
+            .stages()
+            .iter()
+            .any(|stage| stage.native_check_stage().is_some())
         {
             return Ok(None);
         }
@@ -428,5 +432,56 @@ impl From<RunError> for ForkStateError {
             error,
             backing: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::definition::StaticDefinition;
+    use crate::executor::test_harness::GremlinBuilder;
+
+    #[tokio::test]
+    async fn retried_child_is_not_finished_when_staging_fails() {
+        let (_sandbox, parent) = GremlinBuilder::new([]).build().await;
+        let child_id = "gr-test.child";
+        let child = parent
+            .fork_with_context(
+                child_id,
+                parent.id().as_str(),
+                "group",
+                "child",
+                None,
+                Box::new(StaticDefinition::stub()),
+            )
+            .await
+            .unwrap();
+        edit_checkpoint(child.state.as_ref(), |checkpoint| {
+            checkpoint.insert("finished".into(), Value::Bool(true));
+            Ok::<_, StateError>(Change::Write(()))
+        })
+        .await
+        .unwrap();
+
+        let _failure = child.fail_next_staging();
+        let result = parent
+            .fork_with_context(
+                child_id,
+                parent.id().as_str(),
+                "group",
+                "child",
+                None,
+                Box::new(StaticDefinition::stub()),
+            )
+            .await;
+        assert!(result.is_err());
+        let checkpoint = child
+            .state
+            .read_checkpoint()
+            .await
+            .unwrap()
+            .decode_object()
+            .unwrap();
+        assert!(!checkpoint.contains_key("finished"));
     }
 }

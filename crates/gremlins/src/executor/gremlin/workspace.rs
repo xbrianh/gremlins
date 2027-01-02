@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value};
 
-use super::{system_env, Gremlin, GremlinId, WorkDir};
+use super::{system_env, Gremlin, GremlinId, WorkDir, WorkRoot};
 use crate::core::proc::{run_logged_commands, ProcError};
 use crate::executor::{vars, RunError};
 use crate::interpolation::{placeholder_keys, resolve_key};
@@ -63,6 +63,7 @@ struct WorkspaceTeardown {
     id: GremlinId,
     store: Arc<dyn StateStore + Send + Sync>,
     location: (gremlins_state::Namespace, String),
+    _work_root: WorkRoot,
     workdir: Option<WorkDir>,
     scratchpad: WorkDir,
     project_root: PathBuf,
@@ -228,6 +229,7 @@ impl Gremlin {
             id: self.id,
             store: self.state.clone(),
             location: self.location,
+            _work_root: self.work_root,
             workdir: self.workdir,
             scratchpad: self.scratchpad,
             project_root: self.project_root,
@@ -511,14 +513,12 @@ impl WorkspaceTeardown {
         if let Some(workdir) = &self.workdir {
             workdir.remove_workspace();
         }
-        if let super::WorkDir::Persistent(path) = &self.scratchpad {
-            if let Err(error) = super::scratchpad::remove(&self.scratchpad) {
-                if error.kind() != std::io::ErrorKind::NotFound {
-                    log::warn!(
-                        "clean: could not remove scratchpad {}: {error}",
-                        path.display()
-                    );
-                }
+        if let Err(error) = super::scratchpad::remove(&self.scratchpad) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                log::warn!(
+                    "clean: could not remove scratchpad {}: {error}",
+                    self.scratchpad.path().display()
+                );
             }
         }
 
