@@ -91,7 +91,13 @@ async fn ephemeral_pipeline_forks_and_rewinds_within_its_namespace() {
     expected_keys.sort();
     assert_eq!(namespace.list("").await.unwrap(), expected_keys);
     assert_eq!(global.occupied_keys("").await.unwrap(), before);
-    child.clean(true).await;
+    let (child_successor, stage, _) = child
+        .prepare_opened_resume(Some("branch.first".into()))
+        .await
+        .unwrap();
+    assert_eq!(stage, "branch");
+    assert_eq!(global.occupied_keys("").await.unwrap(), before);
+    child_successor.clean(true).await;
     successor.clean(true).await;
     assert!(namespace.list("").await.unwrap().is_empty());
     drop(completed);

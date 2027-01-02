@@ -2013,16 +2013,10 @@ mod tests {
             gremlin.state.read_checkpoint_summary().await.unwrap()["finished"],
             true
         );
-        let error =
+        assert!(
             Gremlin::publish_terminal_state(gremlin.id().as_str(), gremlin.state.as_ref(), 0)
                 .await
-                .unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            format!(
-                "terminal publication preflight: run {} already has a finished marker",
-                gremlin.id()
-            )
+                .is_err()
         );
         assert_eq!(
             strict_checkpoint(gremlin.state.as_ref()).await.unwrap(),

@@ -441,22 +441,29 @@ impl StateStore for MemoryStore {
             if !image.checkpoint_matches(&expected, &replacement)? {
                 return Ok(CheckpointWrite::Conflict);
             }
-            let mut bytes = match image.read(HISTORY_STREAM) {
-                Err(StateError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-                    Vec::new()
-                }
-                result => result?,
-            };
             let boundary = usize::try_from(append.committed_bytes())
                 .map_err(|_| StateError::Other("checkpoint append boundary overflow".into()))?;
-            if bytes.len() < boundary {
-                return Err(StateError::Other(
-                    "history stream is shorter than committed prefix".into(),
-                ));
+            match image.file(HISTORY_STREAM) {
+                Ok(file) => {
+                    let mut payload = lock(&file.payload);
+                    if payload.bytes.len() < boundary {
+                        return Err(StateError::Other(
+                            "history stream is shorter than committed prefix".into(),
+                        ));
+                    }
+                    payload.bytes.truncate(boundary);
+                    payload.bytes.extend_from_slice(append.suffix());
+                }
+                Err(StateError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                    if boundary != 0 {
+                        return Err(StateError::Other(
+                            "history stream is shorter than committed prefix".into(),
+                        ));
+                    }
+                    image.put(HISTORY_STREAM, append.suffix().to_vec())?;
+                }
+                Err(error) => return Err(error),
             }
-            bytes.truncate(boundary);
-            bytes.extend_from_slice(append.suffix());
-            image.put(HISTORY_STREAM, bytes)?;
             image.checkpoint(replacement, summary)?;
             Ok(CheckpointWrite::Applied)
         })

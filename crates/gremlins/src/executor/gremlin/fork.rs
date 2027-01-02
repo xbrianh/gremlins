@@ -394,8 +394,12 @@ impl Gremlin {
         child_workdir: &WorkDir,
         inherited: &std::collections::BTreeSet<String>,
     ) -> Result<Option<Vec<u8>>, RunError> {
-        // Ephemeral/native children retain their live provider instead.
-        if !matches!(child_workdir, WorkDir::Persistent(_)) {
+        if matches!(child_workdir, WorkDir::Temp(_))
+            && child_provider
+                .stages()
+                .iter()
+                .any(|stage| stage.native_check_stage().is_some())
+        {
             return Ok(None);
         }
         let snapshot = child_provider
