@@ -248,6 +248,12 @@ enum Cmds {
         /// Backend name (`chatgpt` or `copilot` supports listing).
         backend: String,
     },
+    /// Send one message to a model without creating a run.
+    Oneshot {
+        /// Model spec (provider/model or profile/name), followed by message words.
+        #[arg(required = true, num_args = 2.., value_names = ["MODEL", "MESSAGE"], trailing_var_arg = true)]
+        words: Vec<String>,
+    },
     /// Manage provider authentication credentials.
     Auth {
         #[command(subcommand)]
@@ -439,6 +445,7 @@ async fn run_cli(cli: Cli, scope: Option<std::ffi::OsString>) {
         Some(Cmds::Version) => version_cmd().await,
         Some(Cmds::LogLevel { id, level }) => log_level_cmd(id, level).await,
         Some(Cmds::ListModels { backend }) => list_models_cmd(&backend).await,
+        Some(Cmds::Oneshot { words }) => oneshot_cmd(words).await,
         Some(Cmds::Auth { command }) => match command {
             AuthCmds::Foundry { command } => auth_foundry(command).await,
             AuthCmds::ChatGpt {
@@ -474,6 +481,37 @@ async fn run_cli(cli: Cli, scope: Option<std::ffi::OsString>) {
 // ---------------------------------------------------------------------------
 // Socket helpers
 // ---------------------------------------------------------------------------
+
+async fn oneshot_cmd(mut words: Vec<String>) -> Result<(), String> {
+    let model = words.remove(0);
+    let message = words.join(" ");
+    config::init_global().map_err(|e| e.to_string())?;
+    let response = executor_request(SessionRequest::Oneshot {
+        model,
+        message,
+        project_root: config::project_root().to_string_lossy().into_owned(),
+    })
+    .await?;
+    let text = response["text"]
+        .as_str()
+        .ok_or("oneshot response missing answer text")?;
+    println!("{text}");
+
+    let tokens = |key| {
+        response[key]
+            .as_u64()
+            .map_or_else(|| "unknown".to_owned(), |count| count.to_string())
+    };
+    eprintln!(
+        "Tokens: {} input, {} output",
+        tokens("input_tokens"),
+        tokens("output_tokens")
+    );
+    if response["truncated"] == true {
+        eprintln!("Answer truncated.");
+    }
+    Ok(())
+}
 
 async fn log_level_cmd(id: Option<String>, level: Option<String>) -> Result<(), String> {
     config::init_global().map_err(|e| e.to_string())?;

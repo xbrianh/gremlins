@@ -36,11 +36,13 @@ use serde_json::Value;
 use tokio::io::BufReader;
 use tokio::net::UnixListener;
 use tokio::sync::watch;
+use tokio::task::JoinSet;
 
 pub(crate) use self::rpc::ReplyWriter as SharedWriter;
 use crate::events::{init_bus, subscribe_all, Recv};
 use crate::executor::socket;
 
+use self::ops::handle_oneshot;
 use self::run_registry::RunRegistry;
 use crate::executor::gremlin::validate_gremlin_id;
 
@@ -282,6 +284,7 @@ async fn handle_connection(
         }
     });
 
+    let mut oneshots = JoinSet::new();
     loop {
         let request = match socket::read_json_line(&mut reader).await {
             Ok(Some(v)) => v,
@@ -298,6 +301,16 @@ async fn handle_connection(
             .unwrap_or("")
             .to_string();
         log::debug!("supervisor: received op={op:?}");
+
+        if op == "oneshot" {
+            while oneshots.try_join_next().is_some() {}
+            let reply = writer.for_request(&request);
+            oneshots.spawn(async move {
+                let response = handle_oneshot(&request).await;
+                let _ = reply.write_json_line(&response).await;
+            });
+            continue;
+        }
 
         let launch_wait =
             op == "launch" && request.get("wait").and_then(Value::as_bool) == Some(true);
@@ -331,6 +344,7 @@ async fn handle_connection(
                 )
                 .await;
             }
+            oneshots.shutdown().await;
             // The loop-scope teardown was already performed above;
             // return directly: both event_sub and event_handle were consumed,
             // so this path must not reach the disconnect cleanup below.
@@ -352,6 +366,7 @@ async fn handle_connection(
     drop(events_enabled_tx);
     event_handle.abort();
     drop(event_sub);
+    oneshots.shutdown().await;
     let _ = event_handle.await;
 
     // After this connection drops the `ConnectionGuard` will fire a

@@ -4,6 +4,7 @@
 pub(crate) mod control;
 pub(crate) mod log_level;
 pub(crate) mod model;
+mod oneshot;
 pub(crate) mod query;
 mod settings;
 
@@ -114,3 +115,4 @@ pub(crate) use settings::handle_config;
 
 // Model ops
 pub(crate) use model::{handle_chat_model, handle_compact, handle_model};
+pub(super) use oneshot::handle_oneshot;

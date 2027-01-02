@@ -15,6 +15,7 @@ the coordinating factory that creates a new TUI session.
 | `control.rs` | Lifecycle-mutating ops: `handle_launch`, `handle_stop`, `handle_resume`, `handle_rm`, `handle_session_stop`, `stop_session_chat_gremlin`. Also launch helpers: `parse_stage_inputs`, `resolve_filepath_source_values`, and `validate_launch_inputs`. |
 | `query.rs` | State inspection ops: `handle_status`, `handle_artifact` (read + write path), `handle_snapshot`. Shared live-first read-only view resolution lives in `supervisor/store.rs`. |
 | `model.rs` | TUI model configuration ops: `handle_model` (show/set/clear the TUI chat model override), `handle_chat_model` (read the effective chat model for a session), `handle_compact` (compact conversation history). |
+| `oneshot.rs` | Global `oneshot` op: load project settings, resolve the requested model, and send one message without run or chat state. |
 | `settings.rs` | `handle_config`: inspect effective project settings. |
 | `log_level.rs` | `handle_log_level`: change a registered run's log level. |
 

@@ -127,8 +127,9 @@ listener. It replies `{ "type": "ok", "chat_run_id": "chat-…" }`.
 
 ### Op dispatch
 
-The global socket routes by the JSON `"op"` field through `dispatch_op`,
-except the dedicated connection handoffs in `handle_connection`:
+The global socket routes by the JSON `"op"` field. `handle_connection` handles
+`oneshot` and the dedicated connection handoffs directly; it routes the other
+ops through `dispatch_op`:
 
 | Op | Handler | Module |
 |---|---|---|
@@ -142,10 +143,15 @@ except the dedicated connection handoffs in `handle_connection`:
 | `artifact` | `handle_artifact` | `ops/query.rs` |
 | `snapshot` | `handle_snapshot` (read-only definition query, including live runs) | `ops/query.rs` |
 | `model` | `handle_model` | `ops/model.rs` |
+| `oneshot` | `handle_oneshot` | `ops/oneshot.rs` |
 | `config` | `handle_config` | `ops/settings.rs` |
 | `log_level` | With `id`, `handle_log_level`; otherwise daemon `apply` | `ops/log_level.rs`, `executor/daemon_log_level.rs` |
 | `watch` | Handoff to `handle_watch` | `attachment.rs` |
 | `input` | Handoff to `handle_input` | `input.rs` |
+
+`oneshot` runs concurrently with the connection's other requests, which retain
+sequential handling. Its reply carries its own `req_id`, and unfinished one-shot
+requests are aborted when the connection ends. It does not open the event gate.
 
 The session main socket routes through `session.rs::handle_session_op`:
 

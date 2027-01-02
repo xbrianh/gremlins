@@ -77,6 +77,7 @@ do not try to run them yourself.
 | `/<skill> [arguments]` | run a skill immediately with raw arguments; builtin command names always win |
 | `/model` / `/model <spec>` / `/model clear` | show, set, or clear the TUI chat model (`model://provider/model` or `provider/model`) |
 | `/compact` | compact conversation history to reduce context usage |
+| `/oneshot <model> <message...>` | send one message to a model without using or changing the current chat |
 | `/bg` | list session-chat background commands with state and duration |
 | `/bg <id>` | show background command output; full ID or unique prefix |
 | `/bg stop <id>` | stop a background command; full ID or unique prefix |
@@ -159,6 +160,7 @@ to you. For run management, use the `gremlins` CLI through your Bash tool.
 | `/watch` | `gremlins watch RUN` for read-only JSONL observation, not the TUI table |
 | `/model` | none — TUI-only |
 | `/compact` | none — TUI-only |
+| `/oneshot <model> <message...>` | `gremlins oneshot <model> <message...>` |
 | `/bg` / `/bg <id>` / `/bg stop <id>` | none — TUI-only; use Read/Grep on `bash://<id>` for output or Bash `kill -- -<pgid>` to stop |
 | `/chat` | none — TUI-only |
 | `/clear` / `/new` | none — TUI-only |

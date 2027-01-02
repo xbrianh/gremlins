@@ -336,23 +336,23 @@ pub(crate) async fn resolve_model(spec: &str) -> Result<super::agent::task::Task
 #[derive(Debug)]
 pub(crate) struct NakedResponse {
     pub text: String,
-    pub finish_reason: Option<rig_core::completion::FinishReason>,
+    pub truncated: bool,
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
 }
 
-/// A single-turn completion run with no tools and no system prompt.
+/// A single-turn completion with no tools.
 ///
-/// The caller supplies the full message history, the assistant text trigger
-/// (the next user message that requests the completion), the preamble that
-/// carries the system instructions. The model spec sets the output-token ceiling.
-/// The agent loop contributes its normal retry, backoff, timeout, and
-/// cancellation behavior.
+/// The caller supplies the history, the next user message, and an optional
+/// system prompt, and chooses whether to label usage as compaction. The model
+/// spec sets the output-token ceiling. The agent loop supplies its usual
+/// retry, backoff, timeout, and cancellation behavior.
 pub(crate) async fn run_naked(
     spec: &str,
     messages: Vec<rig_core::completion::Message>,
     prompt: &str,
-    preamble: String,
+    preamble: Option<String>,
+    compaction: bool,
     corr_id: &CorrId,
     limits: &crate::config::RunLimits,
 ) -> Result<NakedResponse, ClientError> {
@@ -391,9 +391,9 @@ pub(crate) async fn run_naked(
         temperature: task_model.temperature,
         max_tokens: task_model.max_tokens,
         preserve_reasoning_in_history: task_model.preserve_reasoning.unwrap_or(false),
-        preamble: Some(preamble),
+        preamble,
         single_turn: true,
-        compaction: true,
+        compaction,
     };
 
     let completed = run_agent_loop(
@@ -408,7 +408,10 @@ pub(crate) async fn run_naked(
 
     Ok(NakedResponse {
         text: completed.text_result.unwrap_or_default(),
-        finish_reason: completed.finish_reason,
+        truncated: matches!(
+            completed.finish_reason,
+            Some(rig_core::completion::FinishReason::Length)
+        ),
         input_tokens: completed.token_usage.as_ref().and_then(|u| u.prompt_tokens),
         output_tokens: completed
             .token_usage
